@@ -1597,7 +1597,7 @@ impl App {
                                 continue;
                             }
                             KeyCode::Char('a') | KeyCode::Char('A')
-                                if self.active_mode == WorkstationMode::SystemEq
+                                if (self.active_mode == WorkstationMode::SystemEq && self.active_tab != 2)
                                     || (self.active_mode == WorkstationMode::Downloader && !self.downloader.is_capturing_input()) =>
                             {
                                 self.nicotine_modal.open_accounts();
@@ -1609,7 +1609,9 @@ impl App {
                                 self.set_status(&format!("Theme: {}", self.theme.name));
                                 continue;
                             }
-                            KeyCode::Char('v') | KeyCode::Char('V') => {
+                            KeyCode::Char('v') | KeyCode::Char('V')
+                                if !(self.active_mode == WorkstationMode::SystemEq && self.active_tab == 3) =>
+                            {
                                 self.visuals.cycle_mode();
                                 self.set_status(&format!("Visual Graph: {}", self.visuals.mode.label()));
                                 continue;
@@ -1684,7 +1686,9 @@ impl App {
                                 }
                                 continue;
                             }
-                            KeyCode::Char('a') | KeyCode::Char('A') if self.active_mode == WorkstationMode::SystemEq => {
+                            KeyCode::Char('a') | KeyCode::Char('A')
+                                if self.active_mode == WorkstationMode::SystemEq && self.active_tab == 2 =>
+                            {
                                 match self.streamer.set_iem_exclusive_mode() {
                                     Ok(msg) => {
                                         self.sync_active_transducer_gear();
@@ -1694,7 +1698,11 @@ impl App {
                                 }
                                 continue;
                             }
-                            KeyCode::Char('r') if self.active_mode == WorkstationMode::SystemEq && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            KeyCode::Char('r')
+                                if self.active_mode == WorkstationMode::SystemEq
+                                    && self.active_tab == 2
+                                    && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+                            {
                                 self.streamer.force_resync();
                                 self.set_status("Pure Rust Master Clock PLL forced re-sync (Phase & Cushion reset)");
                                 continue;

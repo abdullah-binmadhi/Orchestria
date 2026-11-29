@@ -53,7 +53,88 @@ pub fn get_default_sink() -> Option<String> {
     }
 }
 
+/// Parses `pactl list sinks` output into available, user-facing physical sink names,
+/// excluding virtual sinks, internal raw speaker nodes, and unplugged (`not available`) ports,
+/// and prioritizing active (`RUNNING` / `IDLE`) sinks first.
+pub fn parse_available_physical_sinks(output: &str) -> Vec<String> {
+    struct SinkInfo {
+        name: String,
+        state_rank: u8, // 0 = RUNNING, 1 = IDLE, 2 = SUSPENDED/other
+        active_port: Option<String>,
+        unavailable_ports: Vec<String>,
+    }
+
+    let mut sinks: Vec<SinkInfo> = Vec::new();
+    let mut current: Option<SinkInfo> = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Sink #") {
+            if let Some(s) = current.take() {
+                sinks.push(s);
+            }
+            current = Some(SinkInfo {
+                name: String::new(),
+                state_rank: 2,
+                active_port: None,
+                unavailable_ports: Vec::new(),
+            });
+            continue;
+        }
+        let Some(ref mut s) = current else {
+            continue;
+        };
+        if let Some(rest) = trimmed.strip_prefix("Name:") {
+            s.name = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("State:") {
+            let st = rest.trim().to_uppercase();
+            s.state_rank = if st == "RUNNING" {
+                0
+            } else if st == "IDLE" {
+                1
+            } else {
+                2
+            };
+        } else if let Some(rest) = trimmed.strip_prefix("Active Port:") {
+            s.active_port = Some(rest.trim().to_string());
+        } else if trimmed.contains("not available)") {
+            if let Some((port_name, _)) = trimmed.split_once(':') {
+                s.unavailable_ports.push(port_name.trim().to_string());
+            }
+        }
+    }
+    if let Some(s) = current {
+        sinks.push(s);
+    }
+
+    let mut filtered: Vec<(u8, String)> = sinks
+        .into_iter()
+        .filter(|s| {
+            !s.name.is_empty()
+                && !is_virtual_linux_sink(&s.name)
+                && !is_internal_raw_linux_sink(&s.name)
+                && !s
+                    .active_port
+                    .as_ref()
+                    .map(|ap| s.unavailable_ports.iter().any(|u| u == ap))
+                    .unwrap_or(false)
+        })
+        .map(|s| (s.state_rank, s.name))
+        .collect();
+
+    filtered.sort_by_key(|(rank, _)| *rank);
+    filtered.into_iter().map(|(_, name)| name).collect()
+}
+
 pub fn list_physical_sinks() -> Vec<String> {
+    if let Ok(out) = Command::new("pactl").args(["list", "sinks"]).output() {
+        if out.status.success() {
+            let avail = parse_available_physical_sinks(&String::from_utf8_lossy(&out.stdout));
+            if !avail.is_empty() {
+                return avail;
+            }
+        }
+    }
     let Ok(out) = Command::new("pactl").args(["list", "short", "sinks"]).output() else {
         return Vec::new();
     };
@@ -108,6 +189,8 @@ pub fn ensure_virtual_sink() -> Result<Option<u32>, String> {
             "load-module",
             "module-null-sink",
             &format!("sink_name={}", ORCHESTRIA_LINUX_SINK),
+            "rate=48000",
+            "channels=2",
             "sink_properties=device.description=Orchestria_Audio",
         ])
         .output()
@@ -221,5 +304,31 @@ mod tests {
         assert!(is_virtual_linux_sink(&sinks[1]));
         assert!(is_internal_raw_linux_sink("alsa_output.platform-sound.RawSpeakers"));
         assert!(!is_internal_raw_linux_sink("audio_effect.j413-convolver"));
+    }
+
+    #[test]
+    fn skips_unplugged_headphones_and_raw_speakers_when_selecting_sink() {
+        let sample = "\
+Sink #61
+\tState: SUSPENDED
+\tName: alsa_output.platform-sound.HiFi__Headphones__sink
+\tPorts:
+\t\t[Out] Headphones: Headphones (type: Headphones, priority: 300, availability group: Headphone, not available)
+\tActive Port: [Out] Headphones
+
+Sink #62
+\tState: RUNNING
+\tName: alsa_output.platform-sound.RawSpeakers
+
+Sink #87
+\tState: RUNNING
+\tName: audio_effect.j413-convolver
+
+Sink #123
+\tState: SUSPENDED
+\tName: Orchestria_Audio
+";
+        let avail = parse_available_physical_sinks(sample);
+        assert_eq!(avail, vec!["audio_effect.j413-convolver".to_string()]);
     }
 }

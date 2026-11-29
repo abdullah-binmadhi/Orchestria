@@ -395,7 +395,8 @@ impl LinuxOutputStream {
             "--format=float32le",
             &format!("--rate={}", sample_rate.max(8000)),
             "--channels=2",
-            "--latency-msec=20",
+            "--latency-msec=30",
+            "--process-time-msec=10",
             "--client-name=Orchestria",
             "--stream-name=Orchestria DSP Output",
         ]);
@@ -416,10 +417,22 @@ impl LinuxOutputStream {
             .take()
             .ok_or_else(|| "Failed to open pacat stdin pipe".to_string())?;
 
+        // Shrink the kernel pipe buffer to 16 KiB (1 page on 16K Apple Silicon / 4 pages on 4K x86)
+        // so PipeWire's own hardware clock paces stdin.write_all() cleanly without software sleep drift.
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            const F_SETPIPE_SZ: i32 = 1031;
+            unsafe {
+                let _ = fcntl(stdin.as_raw_fd(), F_SETPIPE_SZ, 16384i32);
+            }
+        }
+
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let child_arc = Arc::new(Mutex::new(Some(child)));
-        let sr = sample_rate.max(8000) as f64;
 
         let thread = std::thread::Builder::new()
             .name("orchestria-linux-pacat".to_string())
@@ -427,15 +440,18 @@ impl LinuxOutputStream {
                 const BLOCK_FRAMES: usize = 512;
                 let mut pcm = [0.0f32; BLOCK_FRAMES * 2];
                 let mut bytes = [0u8; BLOCK_FRAMES * 2 * 4];
-                let block_dur = std::time::Duration::from_secs_f64(BLOCK_FRAMES as f64 / sr);
-                let mut next_deadline = std::time::Instant::now();
 
                 while !stop_clone.load(Ordering::Relaxed) {
                     pcm.fill(0.0);
                     render_block(&mut pcm);
 
                     for (i, &sample) in pcm.iter().enumerate() {
-                        let b = sample.to_le_bytes();
+                        let clamped = if sample.is_finite() {
+                            sample.clamp(-0.995, 0.995)
+                        } else {
+                            0.0
+                        };
+                        let b = clamped.to_le_bytes();
                         let off = i * 4;
                         bytes[off] = b[0];
                         bytes[off + 1] = b[1];
@@ -448,16 +464,6 @@ impl LinuxOutputStream {
                             needs_rebuild.store(true, Ordering::SeqCst);
                         }
                         break;
-                    }
-
-                    next_deadline += block_dur;
-                    let now = std::time::Instant::now();
-                    if let Some(rem) = next_deadline.checked_duration_since(now) {
-                        std::thread::sleep(rem);
-                    } else if now.saturating_duration_since(next_deadline)
-                        > std::time::Duration::from_millis(100)
-                    {
-                        next_deadline = now;
                     }
                 }
             })
@@ -561,7 +567,8 @@ impl LinuxCaptureHandle {
                 "--format=float32le",
                 &format!("--rate={}", sample_rate),
                 "--channels=2",
-                "--latency-msec=20",
+                "--latency-msec=15",
+                "--process-time-msec=5",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -632,7 +639,7 @@ impl LinuxCaptureHandle {
 
                             if total_frames > 0 {
                                 captured_frames_total.fetch_add(total_frames as u64, Ordering::Relaxed);
-                                if let Ok(mut w) = writer.try_lock() {
+                                if let Ok(mut w) = writer.lock() {
                                     w.write(&frames[..total_frames]);
                                 }
                             }
@@ -2270,20 +2277,16 @@ impl AudioStreamer {
 
         #[cfg(target_os = "linux")]
         {
+            let available_sinks = crate::driver::linux::list_physical_sinks();
             let target_sink = self
                 .saved_linux_sink
                 .clone()
-                .filter(|s| {
-                    !crate::driver::linux::is_virtual_linux_sink(s)
-                        && !crate::driver::linux::is_internal_raw_linux_sink(s)
-                })
+                .filter(|s| available_sinks.iter().any(|a| a == s))
                 .or_else(|| {
-                    crate::driver::linux::get_default_sink().filter(|s| {
-                        !crate::driver::linux::is_virtual_linux_sink(s)
-                            && !crate::driver::linux::is_internal_raw_linux_sink(s)
-                    })
+                    crate::driver::linux::get_default_sink()
+                        .filter(|s| available_sinks.iter().any(|a| a == s))
                 })
-                .or_else(|| crate::driver::linux::list_physical_sinks().into_iter().next());
+                .or_else(|| available_sinks.into_iter().next());
 
             if let Some(ref sink) = target_sink {
                 self.saved_linux_sink = Some(sink.clone());
