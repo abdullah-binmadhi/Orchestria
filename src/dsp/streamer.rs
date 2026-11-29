@@ -365,12 +365,112 @@ pub struct AudioStreamer {
 
 #[cfg(target_os = "linux")]
 struct LinuxOutputStream {
+    stop_flag: Arc<AtomicBool>,
     stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxOutputStream {
+    /// Streams real-time DSP output directly to a specific PipeWire/PulseAudio physical sink via `pacat`.
+    /// Bypasses ALSA's `libasound_module_pcm_pipewire.so` (which can deadlock in `snd_pcm_prepare`
+    /// on Asahi Linux / multi-channel convolver graphs) and pins output straight to the hardware sink
+    /// so `Orchestria_Audio` capture never feeds back.
+    fn start_pacat<F>(
+        sample_rate: u32,
+        target_sink: Option<&str>,
+        needs_rebuild: Arc<AtomicBool>,
+        mut render_block: F,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(&mut [f32]) + Send + 'static,
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new("pacat");
+        cmd.args([
+            "--playback",
+            "--format=float32le",
+            &format!("--rate={}", sample_rate.max(8000)),
+            "--channels=2",
+            "--latency-msec=20",
+            "--client-name=Orchestria",
+            "--stream-name=Orchestria DSP Output",
+        ]);
+        if let Some(sink) = target_sink {
+            if !sink.is_empty() {
+                cmd.args(["--device", sink]);
+            }
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn pacat playback backend: {}", e))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open pacat stdin pipe".to_string())?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let sr = sample_rate.max(8000) as f64;
+
+        let thread = std::thread::Builder::new()
+            .name("orchestria-linux-pacat".to_string())
+            .spawn(move || {
+                const BLOCK_FRAMES: usize = 512;
+                let mut pcm = [0.0f32; BLOCK_FRAMES * 2];
+                let mut bytes = [0u8; BLOCK_FRAMES * 2 * 4];
+                let block_dur = std::time::Duration::from_secs_f64(BLOCK_FRAMES as f64 / sr);
+                let mut next_deadline = std::time::Instant::now();
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    pcm.fill(0.0);
+                    render_block(&mut pcm);
+
+                    for (i, &sample) in pcm.iter().enumerate() {
+                        let b = sample.to_le_bytes();
+                        let off = i * 4;
+                        bytes[off] = b[0];
+                        bytes[off + 1] = b[1];
+                        bytes[off + 2] = b[2];
+                        bytes[off + 3] = b[3];
+                    }
+
+                    if stdin.write_all(&bytes).is_err() {
+                        if !stop_clone.load(Ordering::Relaxed) {
+                            needs_rebuild.store(true, Ordering::SeqCst);
+                        }
+                        break;
+                    }
+
+                    next_deadline += block_dur;
+                    let now = std::time::Instant::now();
+                    if let Some(rem) = next_deadline.checked_duration_since(now) {
+                        std::thread::sleep(rem);
+                    } else if now.saturating_duration_since(next_deadline)
+                        > std::time::Duration::from_millis(100)
+                    {
+                        next_deadline = now;
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn pacat playback thread: {}", e))?;
+
+        Ok(Self {
+            stop_flag,
+            stop_tx: None,
+            child: child_arc,
+            thread: Some(thread),
+        })
+    }
+
     fn open_with_timeout<F>(
         timeout: std::time::Duration,
         build_and_play: F,
@@ -398,7 +498,9 @@ impl LinuxOutputStream {
 
         match ready_rx.recv_timeout(timeout) {
             Ok(Ok(())) => Ok(Self {
+                stop_flag: Arc::new(AtomicBool::new(false)),
                 stop_tx: Some(stop_tx),
+                child: Arc::new(Mutex::new(None)),
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -407,13 +509,20 @@ impl LinuxOutputStream {
             }
             Err(_) => {
                 drop(stop_tx);
-                Err("Audio output open timed out (PipeWire/ALSA backend did not respond in 3s)".to_string())
+                Err("Audio output open timed out (PipeWire/ALSA backend did not respond in 1.5s)".to_string())
             }
         }
     }
 
     fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
         self.stop_tx.take();
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2015,7 +2124,7 @@ impl AudioStreamer {
         #[cfg(target_os = "macos")]
         let qos_set_out = false;
 
-        let make_cb = move || {
+        let make_pcm_cb = move || {
             let pipeline_arc = Arc::clone(&pipeline_arc);
             let reader_for_out = Arc::clone(&reader_for_out);
             let test_active = Arc::clone(&test_active);
@@ -2035,7 +2144,7 @@ impl AudioStreamer {
             #[cfg(target_os = "macos")]
             let mut qos_set_out = qos_set_out;
 
-            move |data: &mut [f32], _: &_| {
+            move |data: &mut [f32]| {
                 #[cfg(target_os = "macos")]
                 if !qos_set_out {
                     unsafe {
@@ -2161,32 +2270,114 @@ impl AudioStreamer {
 
         #[cfg(target_os = "linux")]
         {
-            let err_cb = {
-                let needs_rebuild_out = Arc::clone(&needs_rebuild_out);
-                move |err| {
-                    eprintln!("Output audio stream error: {}", err);
-                    needs_rebuild_out.store(true, Ordering::SeqCst);
+            let target_sink = self
+                .saved_linux_sink
+                .clone()
+                .filter(|s| {
+                    !crate::driver::linux::is_virtual_linux_sink(s)
+                        && !crate::driver::linux::is_internal_raw_linux_sink(s)
+                })
+                .or_else(|| {
+                    crate::driver::linux::get_default_sink().filter(|s| {
+                        !crate::driver::linux::is_virtual_linux_sink(s)
+                            && !crate::driver::linux::is_internal_raw_linux_sink(s)
+                    })
+                })
+                .or_else(|| crate::driver::linux::list_physical_sinks().into_iter().next());
+
+            if let Some(ref sink) = target_sink {
+                self.saved_linux_sink = Some(sink.clone());
+            }
+
+            let linux_out = if is_linux_pipewire {
+                match LinuxOutputStream::start_pacat(
+                    sample_rate,
+                    target_sink.as_deref(),
+                    Arc::clone(&needs_rebuild_out),
+                    make_pcm_cb(),
+                ) {
+                    Ok(out) => out,
+                    Err(_) => {
+                        let err_cb = {
+                            let needs_rebuild_out = Arc::clone(&needs_rebuild_out);
+                            move |err| {
+                                eprintln!("Output audio stream error: {}", err);
+                                needs_rebuild_out.store(true, Ordering::SeqCst);
+                            }
+                        };
+                        LinuxOutputStream::open_with_timeout(
+                            std::time::Duration::from_millis(1500),
+                            move || {
+                                let mut cb1 = make_pcm_cb();
+                                let stream = match out_dev.build_output_stream(
+                                    &config,
+                                    move |d: &mut [f32], _: &_| cb1(d),
+                                    err_cb.clone(),
+                                    None,
+                                ) {
+                                    Ok(stream) => stream,
+                                    Err(_) if requested_hw_frames.is_some() => {
+                                        config.buffer_size = cpal::BufferSize::Default;
+                                        let mut cb2 = make_pcm_cb();
+                                        out_dev
+                                            .build_output_stream(
+                                                &config,
+                                                move |d: &mut [f32], _: &_| cb2(d),
+                                                err_cb,
+                                                None,
+                                            )
+                                            .map_err(|e| format!("Failed to build output stream: {}", e))?
+                                    }
+                                    Err(e) => return Err(format!("Failed to build output stream: {}", e)),
+                                };
+                                stream
+                                    .play()
+                                    .map_err(|e| format!("Failed to play output stream: {}", e))?;
+                                Ok(stream)
+                            },
+                        )?
+                    }
                 }
+            } else {
+                let err_cb = {
+                    let needs_rebuild_out = Arc::clone(&needs_rebuild_out);
+                    move |err| {
+                        eprintln!("Output audio stream error: {}", err);
+                        needs_rebuild_out.store(true, Ordering::SeqCst);
+                    }
+                };
+                LinuxOutputStream::open_with_timeout(
+                    std::time::Duration::from_millis(1500),
+                    move || {
+                        let mut cb1 = make_pcm_cb();
+                        let stream = match out_dev.build_output_stream(
+                            &config,
+                            move |d: &mut [f32], _: &_| cb1(d),
+                            err_cb.clone(),
+                            None,
+                        ) {
+                            Ok(stream) => stream,
+                            Err(_) if requested_hw_frames.is_some() => {
+                                config.buffer_size = cpal::BufferSize::Default;
+                                let mut cb2 = make_pcm_cb();
+                                out_dev
+                                    .build_output_stream(
+                                        &config,
+                                        move |d: &mut [f32], _: &_| cb2(d),
+                                        err_cb,
+                                        None,
+                                    )
+                                    .map_err(|e| format!("Failed to build output stream: {}", e))?
+                            }
+                            Err(e) => return Err(format!("Failed to build output stream: {}", e)),
+                        };
+                        stream
+                            .play()
+                            .map_err(|e| format!("Failed to play output stream: {}", e))?;
+                        Ok(stream)
+                    },
+                )?
             };
-            let linux_out = LinuxOutputStream::open_with_timeout(
-                std::time::Duration::from_millis(1500),
-                move || {
-                    let stream = match out_dev.build_output_stream(&config, make_cb(), err_cb.clone(), None) {
-                        Ok(stream) => stream,
-                        Err(_) if requested_hw_frames.is_some() => {
-                            config.buffer_size = cpal::BufferSize::Default;
-                            out_dev
-                                .build_output_stream(&config, make_cb(), err_cb, None)
-                                .map_err(|e| format!("Failed to build output stream: {}", e))?
-                        }
-                        Err(e) => return Err(format!("Failed to build output stream: {}", e)),
-                    };
-                    stream
-                        .play()
-                        .map_err(|e| format!("Failed to play output stream: {}", e))?;
-                    Ok(stream)
-                },
-            )?;
             self.linux_output = Some(linux_out);
         }
 
@@ -2203,12 +2394,24 @@ impl AudioStreamer {
 
                 // Try the preset's Fixed hardware quantum first; fall back transparently to OS Default if
                 // the active hardware driver (e.g. Bluetooth / shared WASAPI) refuses Fixed buffer sizes.
-                match out_dev.build_output_stream(&config, make_cb(), err_cb.clone(), None) {
+                let mut cb1 = make_pcm_cb();
+                match out_dev.build_output_stream(
+                    &config,
+                    move |d: &mut [f32], _: &_| cb1(d),
+                    err_cb.clone(),
+                    None,
+                ) {
                     Ok(stream) => stream,
                     Err(_) if requested_hw_frames.is_some() => {
                         config.buffer_size = cpal::BufferSize::Default;
+                        let mut cb2 = make_pcm_cb();
                         out_dev
-                            .build_output_stream(&config, make_cb(), err_cb, None)
+                            .build_output_stream(
+                                &config,
+                                move |d: &mut [f32], _: &_| cb2(d),
+                                err_cb,
+                                None,
+                            )
                             .map_err(|e| format!("Failed to build output stream: {}", e))?
                     }
                     Err(e) => return Err(format!("Failed to build output stream: {}", e)),
