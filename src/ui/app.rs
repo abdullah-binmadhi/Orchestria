@@ -1110,14 +1110,15 @@ impl App {
         let mut last_daemon_watchdog = Instant::now();
 
         loop {
-            // 1. Detect OS kernel sleep/wake time jump (e.g. laptop lid closed and reopened)
+            // 1. Detect OS kernel sleep/wake time jump (e.g. laptop lid closed and reopened).
+            // Measured strictly across event::poll() sleep (never across poll_health/restart)
+            // with a 5s threshold so slow audio backend calls can never self-trigger a restart loop.
             let elapsed_since_last_tick = last_tick.elapsed();
-            if elapsed_since_last_tick > Duration::from_millis(1500) {
+            if elapsed_since_last_tick > Duration::from_secs(5) {
                 self.streamer.heal_routing();
                 let _ = self.streamer.restart();
-                self.set_status("System wake detected: CoreAudio pipeline automatically healed.");
+                self.set_status("System wake detected: Audio pipeline automatically healed.");
             }
-            last_tick = Instant::now();
 
             // 2. Poll CoreAudio / WASAPI / PipeWire stream health, hot-plugs & self-healing retry
             if self.streamer.poll_health() {
@@ -1227,7 +1228,8 @@ impl App {
             } else {
                 active_tick_rate
             };
-            let timeout = tick_rate.saturating_sub(last_tick.elapsed());
+            last_tick = Instant::now();
+            let timeout = tick_rate;
             if event::poll(timeout)? {
                 match event::read()? {
                     Event::Paste(text) => {

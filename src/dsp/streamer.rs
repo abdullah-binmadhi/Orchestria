@@ -335,10 +335,12 @@ pub struct AudioStreamer {
     pub selected_output_name: Option<String>,
     pub user_pinned_output: bool,
     known_output_devices: Vec<String>,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     last_hotplug_probe_ms: u64,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     last_volume_poll_ms: u64,
     last_retry_ms: u64,
+    retry_backoff_ms: u64,
     pub saved_physical_output_id: Option<u32>,
     pub ipc_server: Option<Arc<super::transport::IpcAudioServer>>,
     pub input_capture_enabled: Arc<AtomicBool>,
@@ -591,6 +593,7 @@ impl AudioStreamer {
             last_hotplug_probe_ms: now_ms,
             last_volume_poll_ms: 0,
             last_retry_ms: 0,
+            retry_backoff_ms: 2000,
             saved_physical_output_id: None,
             ipc_server: None,
             input_capture_enabled: Arc::new(AtomicBool::new(false)),
@@ -1538,20 +1541,27 @@ impl AudioStreamer {
             .unwrap_or(0);
 
         // 1. Self-heal retry if a transient OS device-reset stopped the engine while it should be running.
+        // Uses exponential backoff (2s -> 4s -> 8s -> 15s) so a wedged backend never stalls the UI loop.
         if !self.is_running.load(Ordering::SeqCst) {
             if self.want_running.load(Ordering::SeqCst)
-                && now_ms.saturating_sub(self.last_retry_ms) >= 400
+                && now_ms.saturating_sub(self.last_retry_ms) >= self.retry_backoff_ms
             {
                 self.last_retry_ms = now_ms;
+                #[cfg(not(target_os = "linux"))]
                 let _ = self.rescan_output_devices(false);
                 if self.start().is_ok() {
+                    self.retry_backoff_ms = 2000;
                     return true;
+                } else {
+                    self.retry_backoff_ms = (self.retry_backoff_ms * 2).min(15_000);
                 }
             }
             return false;
         }
 
         // 2. Poll for newly plugged or unplugged DACs / headphones every 2.5s without restarting the app.
+        // Skipped on Linux because cpal ALSA enumeration opens every PCM device and hammers PipeWire/WirePlumber.
+        #[cfg(not(target_os = "linux"))]
         if now_ms.saturating_sub(self.last_hotplug_probe_ms) >= 2500 {
             self.last_hotplug_probe_ms = now_ms;
             let (_, changed) = self.rescan_output_devices(false);
@@ -1563,21 +1573,30 @@ impl AudioStreamer {
         // 3. Re-attach system-wide capture if OS audio topology reset left CaptureBackendKind::None.
         if self.is_input_capture_enabled()
             && self.active_capture_backend == CaptureBackendKind::None
-            && now_ms.saturating_sub(self.last_retry_ms) >= 600
+            && now_ms.saturating_sub(self.last_retry_ms) >= self.retry_backoff_ms
         {
             self.last_retry_ms = now_ms;
             if self.activate_system_capture_streams().is_ok() {
+                self.retry_backoff_ms = 2000;
                 return true;
+            } else {
+                self.retry_backoff_ms = (self.retry_backoff_ms * 2).min(15_000);
             }
         }
 
         let last_cb = self.last_callback_epoch_ms.load(Ordering::SeqCst);
         let is_stalled = !self.is_paused.load(Ordering::SeqCst)
             && last_cb > 0
-            && now_ms.saturating_sub(last_cb) > 2500;
+            && now_ms.saturating_sub(last_cb) > 2500
+            && now_ms.saturating_sub(self.last_retry_ms) >= self.retry_backoff_ms;
 
         if self.needs_rebuild.load(Ordering::SeqCst) || is_stalled {
             self.needs_rebuild.store(false, Ordering::SeqCst);
+            if is_stalled {
+                self.last_callback_epoch_ms.store(0, Ordering::SeqCst);
+                self.last_retry_ms = now_ms;
+            }
+            #[cfg(not(target_os = "linux"))]
             let _ = self.rescan_output_devices(false);
             self.heal_routing();
             if self.output_stream.is_some()
@@ -2150,7 +2169,7 @@ impl AudioStreamer {
                 }
             };
             let linux_out = LinuxOutputStream::open_with_timeout(
-                std::time::Duration::from_secs(3),
+                std::time::Duration::from_millis(1500),
                 move || {
                     let stream = match out_dev.build_output_stream(&config, make_cb(), err_cb.clone(), None) {
                         Ok(stream) => stream,
