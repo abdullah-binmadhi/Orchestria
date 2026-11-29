@@ -1961,12 +1961,13 @@ impl AudioStreamer {
         let reader_arc = Arc::new(Mutex::new(reader));
         self.reader_handle = Some(Arc::clone(&reader_arc));
 
+        if let Some(old_ipc) = self.ipc_server.take() {
+            old_ipc.stop();
+        }
         let ipc = Arc::new(super::transport::IpcAudioServer::new(writer));
         let writer_arc = ipc.writer();
         self.writer_handle = Some(writer_arc);
-        if let Err(e) = ipc.start() {
-            eprintln!("Warning: Failed to start Pure Rust IPC server: {}", e);
-        }
+        let _ = ipc.start();
         self.ipc_server = Some(ipc);
 
         // Build and start physical output stream.

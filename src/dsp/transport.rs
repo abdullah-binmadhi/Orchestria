@@ -293,6 +293,7 @@ pub struct IpcAudioServer {
     active_clients: Arc<AtomicUsize>,
     total_packets: Arc<AtomicU64>,
     total_frames: Arc<AtomicU64>,
+    listener_threads: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl IpcAudioServer {
@@ -303,6 +304,7 @@ impl IpcAudioServer {
             active_clients: Arc::new(AtomicUsize::new(0)),
             total_packets: Arc::new(AtomicU64::new(0)),
             total_frames: Arc::new(AtomicU64::new(0)),
+            listener_threads: Mutex::new(Vec::new()),
         }
     }
 
@@ -336,7 +338,7 @@ impl IpcAudioServer {
                 let running = Arc::clone(&self.is_running);
                 let clients = Arc::clone(&self.active_clients);
                 let sink = sink.clone();
-                thread::Builder::new()
+                let handle = thread::Builder::new()
                     .name("orchestria-ipc-transport".to_string())
                     .spawn(move || {
                         while running.load(Ordering::SeqCst) {
@@ -360,23 +362,21 @@ impl IpcAudioServer {
                                     );
                                 }
                                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) => {
-                                    if running.load(Ordering::SeqCst) {
-                                        eprintln!("orchestria-ipc-transport accept error: {}", e);
-                                    }
-                                    break;
-                                }
+                                Err(_) => break,
                             }
                         }
                         let _ = fs::remove_file(ORCHESTRIA_SOCKET_PATH);
                     })?;
+                if let Ok(mut threads) = self.listener_threads.lock() {
+                    threads.push(handle);
+                }
             }
         }
 
         let listener = std::net::TcpListener::bind(("127.0.0.1", ORCHESTRIA_TCP_PORT))?;
         let running = Arc::clone(&self.is_running);
         let clients = Arc::clone(&self.active_clients);
-        thread::Builder::new()
+        let tcp_handle = thread::Builder::new()
             .name("orchestria-tcp-transport".to_string())
             .spawn(move || {
                 while running.load(Ordering::SeqCst) {
@@ -399,6 +399,9 @@ impl IpcAudioServer {
                     }
                 }
             })?;
+        if let Ok(mut threads) = self.listener_threads.lock() {
+            threads.push(tcp_handle);
+        }
         Ok(())
     }
 
@@ -412,6 +415,15 @@ impl IpcAudioServer {
             }
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ORCHESTRIA_TCP_PORT));
             let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+        }
+        // Wait for listener threads to drop their sockets so immediate restart() never hits EADDRINUSE.
+        let handles: Vec<_> = self
+            .listener_threads
+            .lock()
+            .map(|mut t| std::mem::take(&mut *t))
+            .unwrap_or_default();
+        for h in handles {
+            let _ = h.join();
         }
         if Path::new(ORCHESTRIA_SOCKET_PATH).exists() {
             let _ = fs::remove_file(ORCHESTRIA_SOCKET_PATH);
