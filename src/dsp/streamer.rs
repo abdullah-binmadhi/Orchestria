@@ -336,6 +336,8 @@ pub struct AudioStreamer {
     pub user_pinned_output: bool,
     known_output_devices: Vec<String>,
     last_hotplug_probe_ms: u64,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    last_volume_poll_ms: u64,
     last_retry_ms: u64,
     pub saved_physical_output_id: Option<u32>,
     pub ipc_server: Option<Arc<super::transport::IpcAudioServer>>,
@@ -521,6 +523,7 @@ impl AudioStreamer {
             user_pinned_output: false,
             known_output_devices: initial_outputs,
             last_hotplug_probe_ms: now_ms,
+            last_volume_poll_ms: 0,
             last_retry_ms: 0,
             saved_physical_output_id: None,
             ipc_server: None,
@@ -818,9 +821,6 @@ impl AudioStreamer {
             }
         }
 
-        // Always keep chip profile in sync with active physical device.
-        let detected = super::hardware_detect::HardwareChipProfile::detect(Some(&current));
-        self.update_chip_profile(detected);
         (current, false)
     }
 
@@ -1481,8 +1481,8 @@ impl AudioStreamer {
             return false;
         }
 
-        // 2. Poll for newly plugged or unplugged DACs / headphones every 1.2s without restarting the app.
-        if now_ms.saturating_sub(self.last_hotplug_probe_ms) >= 1200 {
+        // 2. Poll for newly plugged or unplugged DACs / headphones every 2.5s without restarting the app.
+        if now_ms.saturating_sub(self.last_hotplug_probe_ms) >= 2500 {
             self.last_hotplug_probe_ms = now_ms;
             let (_, changed) = self.rescan_output_devices(false);
             if changed {
@@ -1522,7 +1522,8 @@ impl AudioStreamer {
         }
 
         #[cfg(target_os = "macos")]
-        {
+        if now_ms.saturating_sub(self.last_volume_poll_ms) >= 250 {
+            self.last_volume_poll_ms = now_ms;
             let target_id = if self.is_input_capture_enabled() {
                 get_macos_device_id_by_keyword("orchestria")
                     .or_else(|| get_macos_device_id_by_keyword("blackhole"))

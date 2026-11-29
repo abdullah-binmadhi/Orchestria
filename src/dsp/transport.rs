@@ -333,7 +333,6 @@ impl IpcAudioServer {
         {
             let _ = fs::remove_file(ORCHESTRIA_SOCKET_PATH);
             if let Ok(listener) = UnixListener::bind(ORCHESTRIA_SOCKET_PATH) {
-                let _ = listener.set_nonblocking(true);
                 let running = Arc::clone(&self.is_running);
                 let clients = Arc::clone(&self.active_clients);
                 let sink = sink.clone();
@@ -343,6 +342,9 @@ impl IpcAudioServer {
                         while running.load(Ordering::SeqCst) {
                             match listener.accept() {
                                 Ok((stream, _)) => {
+                                    if !running.load(Ordering::SeqCst) {
+                                        break;
+                                    }
                                     if clients.load(Ordering::SeqCst) >= MAX_CLIENTS {
                                         continue; // dropping the stream refuses the client
                                     }
@@ -357,14 +359,11 @@ impl IpcAudioServer {
                                         },
                                     );
                                 }
-                                Err(ref e)
-                                    if e.kind() == io::ErrorKind::WouldBlock
-                                        || e.kind() == io::ErrorKind::Interrupted =>
-                                {
-                                    thread::sleep(Duration::from_millis(5));
-                                }
+                                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
                                 Err(e) => {
-                                    eprintln!("orchestria-ipc-transport accept error: {}", e);
+                                    if running.load(Ordering::SeqCst) {
+                                        eprintln!("orchestria-ipc-transport accept error: {}", e);
+                                    }
                                     break;
                                 }
                             }
@@ -375,7 +374,6 @@ impl IpcAudioServer {
         }
 
         let listener = std::net::TcpListener::bind(("127.0.0.1", ORCHESTRIA_TCP_PORT))?;
-        let _ = listener.set_nonblocking(true);
         let running = Arc::clone(&self.is_running);
         let clients = Arc::clone(&self.active_clients);
         thread::Builder::new()
@@ -384,6 +382,9 @@ impl IpcAudioServer {
                 while running.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if !running.load(Ordering::SeqCst) {
+                                break;
+                            }
                             if clients.load(Ordering::SeqCst) >= MAX_CLIENTS {
                                 continue;
                             }
@@ -393,9 +394,7 @@ impl IpcAudioServer {
                                 serve_tcp_client(stream, &running, &sink);
                             });
                         }
-                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
-                        }
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -404,7 +403,16 @@ impl IpcAudioServer {
     }
 
     pub fn stop(&self) {
-        self.is_running.store(false, Ordering::SeqCst);
+        let was_running = self.is_running.swap(false, Ordering::SeqCst);
+        if was_running {
+            // Wake blocking accept() threads cleanly without busy-polling.
+            #[cfg(unix)]
+            {
+                let _ = UnixStream::connect(ORCHESTRIA_SOCKET_PATH);
+            }
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ORCHESTRIA_TCP_PORT));
+            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+        }
         if Path::new(ORCHESTRIA_SOCKET_PATH).exists() {
             let _ = fs::remove_file(ORCHESTRIA_SOCKET_PATH);
         }

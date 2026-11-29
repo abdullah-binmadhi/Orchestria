@@ -2073,6 +2073,7 @@ pub struct AudiophileEnhancer {
     transient_slow_env: [f32; 2],
     comp_opto_env: f32,
     comp_vca_env: f32,
+    scratch: Vec<[f32; 2]>,
 }
 
 impl AudiophileEnhancer {
@@ -2138,6 +2139,7 @@ impl AudiophileEnhancer {
             transient_slow_env: [0.0, 0.0],
             comp_opto_env: 0.0,
             comp_vca_env: 0.0,
+            scratch: Vec::with_capacity(2048),
         };
         enh.rebuild_filters();
         enh
@@ -2525,15 +2527,15 @@ impl AudiophileEnhancer {
 
         // 2. Sub-Bass Mono Consolidation (Elliptical Mono Maker)
         if self.mono_bass {
-            let mut side_buf = vec![[0.0f32; 2]; buffer.len()];
+            self.scratch.resize(buffer.len(), [0.0f32; 2]);
             for (i, frame) in buffer.iter().enumerate() {
                 let s = (frame[0] - frame[1]) * 0.5;
-                side_buf[i] = [s, s];
+                self.scratch[i] = [s, s];
             }
-            self.mono_bass_side_filter.process(&mut side_buf);
+            self.mono_bass_side_filter.process(&mut self.scratch);
             for (i, frame) in buffer.iter_mut().enumerate() {
                 let m = (frame[0] + frame[1]) * 0.5;
-                let s = side_buf[i][0];
+                let s = self.scratch[i][0];
                 frame[0] = m + s;
                 frame[1] = m - s;
             }
@@ -2560,11 +2562,12 @@ impl AudiophileEnhancer {
                 CrossfeedMode::Standard => 0.28,
                 CrossfeedMode::Off => 0.0,
             };
-            let mut x_shadow = buffer.to_vec();
-            self.crossfeed_filter.process(&mut x_shadow);
+            self.scratch.clear();
+            self.scratch.extend_from_slice(buffer);
+            self.crossfeed_filter.process(&mut self.scratch);
             for (i, frame) in buffer.iter_mut().enumerate() {
-                let cross_l = x_shadow[i][0] * feed_level;
-                let cross_r = x_shadow[i][1] * feed_level;
+                let cross_l = self.scratch[i][0] * feed_level;
+                let cross_r = self.scratch[i][1] * feed_level;
                 frame[0] += cross_r;
                 frame[1] += cross_l;
             }
@@ -2636,15 +2639,16 @@ impl AudiophileEnhancer {
 
         // 9. Dynamic Resonance De-Harshing
         if self.deharsh_enabled {
-            let mut det = buffer.to_vec();
-            self.deharsh_band_filter.process(&mut det);
+            self.scratch.clear();
+            self.scratch.extend_from_slice(buffer);
+            self.deharsh_band_filter.process(&mut self.scratch);
             let attack = 1.0 - (-1.0 / (self.sample_rate * 0.002)).exp();
             let release = 1.0 - (-1.0 / (self.sample_rate * 0.040)).exp();
             let threshold = 0.22;
             let mut max_gr = 0.0f32;
 
             for (i, frame) in buffer.iter_mut().enumerate() {
-                let det_level = det[i][0].abs().max(det[i][1].abs());
+                let det_level = self.scratch[i][0].abs().max(self.scratch[i][1].abs());
                 if det_level > self.deharsh_env {
                     self.deharsh_env += (det_level - self.deharsh_env) * attack;
                 } else {
@@ -2669,15 +2673,16 @@ impl AudiophileEnhancer {
 
         // 10. Dynamic De-Esser (5.0k - 8.5k Hz Sibilance Limiter)
         if self.deesser_enabled {
-            let mut det = buffer.to_vec();
-            self.deesser_band_filter.process(&mut det);
+            self.scratch.clear();
+            self.scratch.extend_from_slice(buffer);
+            self.deesser_band_filter.process(&mut self.scratch);
             let attack = 1.0 - (-1.0 / (self.sample_rate * 0.002)).exp();
             let release = 1.0 - (-1.0 / (self.sample_rate * 0.050)).exp();
             let threshold = 0.25;
 
             let mut max_gr = 0.0f32;
             for (i, frame) in buffer.iter_mut().enumerate() {
-                let det_level = det[i][0].abs().max(det[i][1].abs());
+                let det_level = self.scratch[i][0].abs().max(self.scratch[i][1].abs());
                 if det_level > self.deesser_env {
                     self.deesser_env += (det_level - self.deesser_env) * attack;
                 } else {

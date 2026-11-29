@@ -41,6 +41,7 @@ pub struct AudioPipeline {
     pub enhancer: AudiophileEnhancer,
     pub limiter: BrickwallLimiter,
     pub telemetry: TelemetryEngine,
+    silent_frames: usize,
 }
 
 impl AudioPipeline {
@@ -56,7 +57,15 @@ impl AudioPipeline {
             enhancer: AudiophileEnhancer::new(sample_rate),
             limiter: BrickwallLimiter::new(sample_rate),
             telemetry: TelemetryEngine::new(sample_rate),
+            silent_frames: 0,
         }
+    }
+
+    /// Returns `true` when the pipeline is currently idling on sustained silence.
+    #[inline]
+    pub fn is_idle_silent(&self) -> bool {
+        let idle_threshold = (self.sample_rate.max(8000.0) * 0.5) as usize;
+        self.silent_frames >= idle_threshold
     }
 
     /// Process a stereo audio buffer in-place through the full mastering chain.
@@ -64,6 +73,22 @@ impl AudioPipeline {
     pub fn process(&mut self, buffer: &mut [[f32; 2]]) {
         if buffer.is_empty() {
             return;
+        }
+
+        // Silence fast-path: after ~0.5s of pure silence (allowing all IIR/limiter tails to decay),
+        // skip the entire DSP & FFT chain until non-silent audio arrives again.
+        let is_silent = buffer
+            .iter()
+            .all(|f| f[0].abs() <= 1e-7 && f[1].abs() <= 1e-7);
+        if is_silent {
+            let idle_threshold = (self.sample_rate.max(8000.0) * 0.5) as usize;
+            self.silent_frames = self.silent_frames.saturating_add(buffer.len());
+            if self.silent_frames >= idle_threshold {
+                self.telemetry.update_silent();
+                return;
+            }
+        } else {
+            self.silent_frames = 0;
         }
 
         if self.bypass {

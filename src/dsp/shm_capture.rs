@@ -293,6 +293,7 @@ impl ShmCaptureHandle {
                 let mut shm_opt = initial_shm;
                 let mut scratch = [[0.0f32; 2]; 1024];
                 let mut last_rate = 0u32;
+                let mut idle_polls = 0u32;
 
                 while !stop_clone.load(Ordering::Relaxed) {
                     if shm_opt.is_none() {
@@ -322,18 +323,30 @@ impl ShmCaptureHandle {
                     if is_paused.load(Ordering::Relaxed) {
                         // Drain so cursor tracks live time without accumulating lag.
                         let _ = shm.read_available(&mut scratch);
-                        thread::sleep(Duration::from_millis(5));
+                        idle_polls = 0;
+                        thread::sleep(Duration::from_millis(15));
                         continue;
                     }
 
                     let n = shm.read_available(&mut scratch);
                     if n > 0 {
+                        idle_polls = 0;
                         captured_frames_counter.fetch_add(n as u64, Ordering::Relaxed);
                         if let Ok(mut w) = writer.lock() {
                             w.write(&scratch[..n]);
                         }
                     } else {
-                        thread::sleep(Duration::from_millis(1));
+                        // Adaptive backoff when idle so the CPU can enter deeper sleep states
+                        // while snapping back to 1ms immediately on the next incoming frame.
+                        idle_polls = idle_polls.saturating_add(1);
+                        let sleep_ms = if idle_polls < 20 {
+                            1
+                        } else if idle_polls < 50 {
+                            5
+                        } else {
+                            15
+                        };
+                        thread::sleep(Duration::from_millis(sleep_ms));
                     }
                 }
             })

@@ -6,6 +6,7 @@
 
 use super::enhancer::DacHardwareFlavor;
 use std::process::Command;
+use std::sync::OnceLock;
 
 /// Acoustic physical chassis category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -246,8 +247,15 @@ impl HardwareChipProfile {
         }
     }
 
-    /// Queries the machine model identifier from the operating system.
+    /// Queries the machine model identifier from the operating system (cached once per process).
     pub fn probe_machine_model() -> String {
+        static CACHED_MODEL: OnceLock<String> = OnceLock::new();
+        CACHED_MODEL
+            .get_or_init(Self::probe_machine_model_uncached)
+            .clone()
+    }
+
+    fn probe_machine_model_uncached() -> String {
         #[cfg(target_os = "macos")]
         {
             if let Ok(output) = Command::new("sysctl").arg("-n").arg("hw.model").output() {

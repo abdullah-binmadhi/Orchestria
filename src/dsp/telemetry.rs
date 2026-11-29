@@ -30,6 +30,7 @@ pub struct TelemetryEngine {
     fft_buffer: Vec<Complex<f32>>,
     hanning_window: Vec<f32>,
     lufs_m_history: Vec<f32>,
+    k_scratch: Vec<[f32; 2]>,
 }
 
 impl std::fmt::Debug for TelemetryEngine {
@@ -81,7 +82,22 @@ impl TelemetryEngine {
             fft_buffer: vec![Complex::new(0.0, 0.0); 2048],
             hanning_window: hanning,
             lufs_m_history: Vec::with_capacity(64),
+            k_scratch: Vec::with_capacity(2048),
         }
+    }
+
+    /// Fast-path update for completely silent buffers: resets meters without running K-weighting or FFT.
+    #[inline]
+    pub fn update_silent(&mut self) {
+        self.peak_left_db = -96.0;
+        self.peak_right_db = -96.0;
+        self.phase_correlation = 1.0;
+        self.lufs_momentary = -96.0;
+        self.lufs_short_term = -96.0;
+        self.crest_factor_db = 0.0;
+        self.spectrum_32 = [-60.0; 32];
+        self.mid_side_ratio = (1.0, 0.0);
+        self.accum_frames = 0;
     }
 
     /// Analyze an audio buffer and update telemetry metrics (~25-40 Hz throttling).
@@ -151,16 +167,31 @@ impl TelemetryEngine {
         if self.accum_frames >= 1024 {
             self.accum_frames = 0;
 
-            // 3. EBU R128 LUFS via K-weighting
-            let mut k_buf = buffer.to_vec();
-            self.k_filter.process(&mut k_buf);
+            // Skip K-weighting and 2048-point FFT when the block is completely silent
+            if max_l <= 1e-6 && max_r <= 1e-6 {
+                self.lufs_momentary = -96.0;
+                self.lufs_m_history.push(-96.0);
+                if self.lufs_m_history.len() > 16 {
+                    self.lufs_m_history.remove(0);
+                }
+                self.lufs_short_term =
+                    self.lufs_m_history.iter().sum::<f32>() / self.lufs_m_history.len() as f32;
+                self.crest_factor_db = 0.0;
+                self.spectrum_32 = [-60.0; 32];
+                return;
+            }
+
+            // 3. EBU R128 LUFS via K-weighting (reuse pre-allocated scratch buffer)
+            self.k_scratch.clear();
+            self.k_scratch.extend_from_slice(buffer);
+            self.k_filter.process(&mut self.k_scratch);
 
             let mut k_energy = 0.0f32;
-            for frame in k_buf.iter() {
+            for frame in self.k_scratch.iter() {
                 // ITU-R BS.1770 stereo channel weights: 1.0 for L and R
                 k_energy += frame[0] * frame[0] + frame[1] * frame[1];
             }
-            let mean_sq = k_energy / (k_buf.len() as f32 * 2.0);
+            let mean_sq = k_energy / (self.k_scratch.len() as f32 * 2.0);
             let lufs = if mean_sq > 1e-10 {
                 -0.691 + 10.0 * mean_sq.log10()
             } else {

@@ -7,27 +7,49 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+/// Precomputed 4-term Blackman-Harris window (-92 dB sidelobes) for 16 taps,
+/// pre-multiplied by `(-1)^i` so `sinc_interp_16` needs zero `sin()`/`cos()` calls per sample.
+/// Derivation: for `t = (i - 7) - frac`, `sin(pi * t) = (-1)^i * sin(pi * frac)`.
+/// Since `sin(pi * frac) / pi` is a positive scalar shared across all 16 taps, it cancels
+/// exactly during weight normalization (`sum / sum_w`).
+const SIGNED_BH_WINDOW_16: [f32; 16] = [
+     0.00006000, // i=0,  +w
+    -0.00462877, // i=1,  -w
+     0.03140020, // i=2,  +w
+    -0.11121011, // i=3,  -w
+     0.27386510, // i=4,  +w
+    -0.52057500, // i=5,  -w
+     0.79383430, // i=6,  +w
+    -0.97565573, // i=7,  -w
+     0.97565573, // i=8,  +w
+    -0.79383430, // i=9,  -w
+     0.52057500, // i=10, +w
+    -0.27386510, // i=11, -w
+     0.11121011, // i=12, +w
+    -0.03140020, // i=13, -w
+     0.00462877, // i=14, +w
+    -0.00006000, // i=15, -w
+];
+
 /// 16-point Blackman-Harris windowed sinc interpolator.
-/// Provides -100 dB alias rejection and true mathematical bandlimited reconstruction.
+/// Provides -100 dB alias rejection and true mathematical bandlimited reconstruction
+/// with zero trigonometric calls per sample.
 #[inline(always)]
 pub fn sinc_interp_16(history: &[[f32; 2]; 16], frac: f32) -> [f32; 2] {
+    if frac <= 1e-5 {
+        return history[7];
+    }
+    if frac >= 1.0 - 1e-5 {
+        return history[8];
+    }
+
     let mut sum_l = 0.0f32;
     let mut sum_r = 0.0f32;
     let mut sum_w = 0.0f32;
 
     for i in 0..16 {
         let t = (i as f32 - 7.0) - frac;
-        let sinc = if t.abs() < 1e-5 {
-            1.0
-        } else {
-            let pi_t = std::f32::consts::PI * t;
-            pi_t.sin() / pi_t
-        };
-        // 4-term Blackman-Harris window: -92 dB sidelobes
-        let tau = (i as f32) / 15.0;
-        let two_pi_tau = 2.0 * std::f32::consts::PI * tau;
-        let w = 0.35875 - 0.48829 * two_pi_tau.cos() + 0.14128 * (2.0 * two_pi_tau).cos() - 0.01168 * (3.0 * two_pi_tau).cos();
-        let weight = sinc * w;
+        let weight = SIGNED_BH_WINDOW_16[i] / t;
         sum_l += history[i][0] * weight;
         sum_r += history[i][1] * weight;
         sum_w += weight;
@@ -518,5 +540,54 @@ mod tests {
             "Backlog should trim quickly on downgrade, remaining={}",
             reader.available()
         );
+    }
+
+    #[test]
+    fn test_sinc_interp_16_matches_exact_trig_reference() {
+        let mut history = [[0.0f32; 2]; 16];
+        for i in 0..16 {
+            let t = i as f32 * 0.37;
+            history[i] = [t.sin() * 0.8, (t * 1.3 + 0.5).cos() * 0.6];
+        }
+
+        let reference_sinc = |hist: &[[f32; 2]; 16], frac: f32| -> [f32; 2] {
+            let mut sum_l = 0.0f32;
+            let mut sum_r = 0.0f32;
+            let mut sum_w = 0.0f32;
+            for i in 0..16 {
+                let t = (i as f32 - 7.0) - frac;
+                let sinc = if t.abs() < 1e-5 {
+                    1.0
+                } else {
+                    let pi_t = std::f32::consts::PI * t;
+                    pi_t.sin() / pi_t
+                };
+                let tau = (i as f32) / 15.0;
+                let two_pi_tau = 2.0 * std::f32::consts::PI * tau;
+                let w = 0.35875
+                    - 0.48829 * two_pi_tau.cos()
+                    + 0.14128 * (2.0 * two_pi_tau).cos()
+                    - 0.01168 * (3.0 * two_pi_tau).cos();
+                let weight = sinc * w;
+                sum_l += hist[i][0] * weight;
+                sum_r += hist[i][1] * weight;
+                sum_w += weight;
+            }
+            let norm = if sum_w.abs() > 1e-6 { 1.0 / sum_w } else { 1.0 };
+            [sum_l * norm, sum_r * norm]
+        };
+
+        for step in 0..=100 {
+            let frac = step as f32 / 100.0;
+            let fast = sinc_interp_16(&history, frac);
+            let exact = reference_sinc(&history, frac);
+            assert!(
+                (fast[0] - exact[0]).abs() < 1e-4 && (fast[1] - exact[1]).abs() < 1e-4,
+                "Mismatch at frac={}: fast={:?} exact={:?}",
+                frac,
+                fast,
+                exact
+            );
+        }
     }
 }

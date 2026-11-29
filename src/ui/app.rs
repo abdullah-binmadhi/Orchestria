@@ -1104,7 +1104,8 @@ impl App {
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
 
-        let tick_rate = Duration::from_millis(33); // 30 FPS
+        let active_tick_rate = Duration::from_millis(33); // 30 FPS when audio/workers are active
+        let idle_tick_rate = Duration::from_millis(200); // 5 FPS when silent & idle (keypresses still wake immediately)
         let mut last_tick = Instant::now();
         let mut last_daemon_watchdog = Instant::now();
 
@@ -1214,6 +1215,18 @@ impl App {
 
             terminal.draw(|f| self.render(f))?;
 
+            let audio_idle = self.streamer.is_paused()
+                || self
+                    .streamer
+                    .pipeline
+                    .try_lock()
+                    .map(|p| p.is_idle_silent())
+                    .unwrap_or(false);
+            let tick_rate = if audio_idle && !self.archiver.is_batch_active {
+                idle_tick_rate
+            } else {
+                active_tick_rate
+            };
             let timeout = tick_rate.saturating_sub(last_tick.elapsed());
             if event::poll(timeout)? {
                 match event::read()? {
