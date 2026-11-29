@@ -33,6 +33,13 @@ pub fn is_virtual_linux_sink(name: &str) -> bool {
     low.contains("orchestria") || low.contains("null")
 }
 
+/// Internal hardware sinks (e.g. Asahi Linux `RawSpeakers` behind a speaker-safety convolver)
+/// must never be chosen as the system default sink, or PipeWire/WirePlumber links fail to activate.
+pub fn is_internal_raw_linux_sink(name: &str) -> bool {
+    let low = name.to_lowercase();
+    low.contains("rawspeakers") || low.contains("raw_speakers")
+}
+
 pub fn get_default_sink() -> Option<String> {
     let out = Command::new("pactl").args(["get-default-sink"]).output().ok()?;
     if !out.status.success() {
@@ -55,8 +62,22 @@ pub fn list_physical_sinks() -> Vec<String> {
     }
     parse_pactl_sinks(&String::from_utf8_lossy(&out.stdout))
         .into_iter()
-        .filter(|s| !is_virtual_linux_sink(s))
+        .filter(|s| !is_virtual_linux_sink(s) && !is_internal_raw_linux_sink(s))
         .collect()
+}
+
+/// Ensures PipeWire/PulseAudio is pointing at a real user-facing sink (not a stranded
+/// `Orchestria_Audio` null sink or an internal `RawSpeakers` node) before opening an ALSA stream.
+pub fn ensure_valid_default_sink_before_open() {
+    let needs_restore = match get_default_sink() {
+        None => true,
+        Some(cur) => is_virtual_linux_sink(&cur) || is_internal_raw_linux_sink(&cur),
+    };
+    if needs_restore {
+        if let Some(first_phys) = list_physical_sinks().first() {
+            let _ = set_default_sink(first_phys);
+        }
+    }
 }
 
 pub fn set_default_sink(sink_name: &str) -> Result<(), String> {
@@ -103,7 +124,7 @@ pub fn ensure_virtual_sink() -> Result<Option<u32>, String> {
 
 pub fn teardown_virtual_sink(module_id: Option<u32>, saved_sink: Option<&str>) {
     if let Some(sink) = saved_sink {
-        if !is_virtual_linux_sink(sink) {
+        if !is_virtual_linux_sink(sink) && !is_internal_raw_linux_sink(sink) {
             let _ = set_default_sink(sink);
         }
     } else if let Some(first_phys) = list_physical_sinks().first() {
@@ -198,5 +219,7 @@ mod tests {
         );
         assert!(!is_virtual_linux_sink(&sinks[0]));
         assert!(is_virtual_linux_sink(&sinks[1]));
+        assert!(is_internal_raw_linux_sink("alsa_output.platform-sound.RawSpeakers"));
+        assert!(!is_internal_raw_linux_sink("audio_effect.j413-convolver"));
     }
 }

@@ -355,8 +355,74 @@ pub struct AudioStreamer {
     linux_null_sink_module: Option<u32>,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     linux_capture: Option<LinuxCaptureHandle>,
+    #[cfg(target_os = "linux")]
+    linux_output: Option<LinuxOutputStream>,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     saved_windows_output_name: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxOutputStream {
+    stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxOutputStream {
+    fn open_with_timeout<F>(
+        timeout: std::time::Duration,
+        build_and_play: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce() -> Result<Stream, String> + Send + 'static,
+    {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        let thread = std::thread::Builder::new()
+            .name("orchestria-linux-output".to_string())
+            .spawn(move || match build_and_play() {
+                Ok(stream) => {
+                    let _ = ready_tx.send(Ok(()));
+                    let _ = stop_rx.recv();
+                    let _ = stream.pause();
+                    drop(stream);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            })
+            .map_err(|e| format!("Failed to spawn Linux output thread: {}", e))?;
+
+        match ready_rx.recv_timeout(timeout) {
+            Ok(Ok(())) => Ok(Self {
+                stop_tx: Some(stop_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                drop(stop_tx);
+                Err("Audio output open timed out (PipeWire/ALSA backend did not respond in 3s)".to_string())
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxOutputStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -535,6 +601,8 @@ impl AudioStreamer {
             writer_handle: None,
             shm_capture: None,
             linux_capture: None,
+            #[cfg(target_os = "linux")]
+            linux_output: None,
             active_capture_backend: CaptureBackendKind::None,
             saved_linux_sink: None,
             linux_null_sink_module: None,
@@ -1190,7 +1258,9 @@ impl AudioStreamer {
         #[cfg(target_os = "linux")]
         {
             if let Some(cur) = crate::driver::linux::get_default_sink() {
-                if !crate::driver::linux::is_virtual_linux_sink(&cur) {
+                if !crate::driver::linux::is_virtual_linux_sink(&cur)
+                    && !crate::driver::linux::is_internal_raw_linux_sink(&cur)
+                {
                     self.saved_linux_sink = Some(cur);
                 }
             }
@@ -1799,6 +1869,11 @@ impl AudioStreamer {
         }
         self.want_running.store(true, Ordering::SeqCst);
 
+        // On Linux, ensure PipeWire/PulseAudio isn't stranded on a virtual null sink or
+        // an internal RawSpeakers node from a prior crash before opening ALSA/PipeWire.
+        #[cfg(target_os = "linux")]
+        crate::driver::linux::ensure_valid_default_sink_before_open();
+
         let (_in_dev, out_dev) = self.find_devices();
         let out_dev = out_dev.ok_or_else(|| "No output playback device found".to_string())?;
 
@@ -1920,151 +1995,152 @@ impl AudioStreamer {
         #[cfg(target_os = "macos")]
         let qos_set_out = false;
 
-        let out_stream = {
-            let make_cb = || {
-                let pipeline_arc = Arc::clone(&pipeline_arc);
-                let reader_for_out = Arc::clone(&reader_for_out);
-                let test_active = Arc::clone(&test_active);
-                let test_mode_arc = Arc::clone(&test_mode_arc);
-                let is_paused_out = Arc::clone(&is_paused_out);
-                let player_arc = Arc::clone(&player_arc);
-                let last_cb_arc = Arc::clone(&last_cb_arc);
-                let dsp_load_arc = Arc::clone(&dsp_load_arc);
-                let hw_buf_arc = Arc::clone(&hw_buf_arc);
-                let sys_vol_arc = Arc::clone(&sys_vol_arc);
-                let mut smoothed_gain = smoothed_gain;
-                let mut sample_idx = sample_idx;
-                let mut b0 = b0;
-                let mut b1 = b1;
-                let mut b2 = b2;
-                let mut seed = seed;
+        let make_cb = move || {
+            let pipeline_arc = Arc::clone(&pipeline_arc);
+            let reader_for_out = Arc::clone(&reader_for_out);
+            let test_active = Arc::clone(&test_active);
+            let test_mode_arc = Arc::clone(&test_mode_arc);
+            let is_paused_out = Arc::clone(&is_paused_out);
+            let player_arc = Arc::clone(&player_arc);
+            let last_cb_arc = Arc::clone(&last_cb_arc);
+            let dsp_load_arc = Arc::clone(&dsp_load_arc);
+            let hw_buf_arc = Arc::clone(&hw_buf_arc);
+            let sys_vol_arc = Arc::clone(&sys_vol_arc);
+            let mut smoothed_gain = smoothed_gain;
+            let mut sample_idx = sample_idx;
+            let mut b0 = b0;
+            let mut b1 = b1;
+            let mut b2 = b2;
+            let mut seed = seed;
+            #[cfg(target_os = "macos")]
+            let mut qos_set_out = qos_set_out;
+
+            move |data: &mut [f32], _: &_| {
                 #[cfg(target_os = "macos")]
-                let mut qos_set_out = qos_set_out;
-
-                move |data: &mut [f32], _: &_| {
-                    #[cfg(target_os = "macos")]
-                    if !qos_set_out {
-                        unsafe {
-                            pthread_set_qos_class_self_np(0x21, 0);
-                        }
-                        qos_set_out = true;
+                if !qos_set_out {
+                    unsafe {
+                        pthread_set_qos_class_self_np(0x21, 0);
                     }
+                    qos_set_out = true;
+                }
 
-                    let actual_frames = data.len() / 2;
-                    if actual_frames > 0 {
-                        hw_buf_arc.store(actual_frames, Ordering::Relaxed);
+                let actual_frames = data.len() / 2;
+                if actual_frames > 0 {
+                    hw_buf_arc.store(actual_frames, Ordering::Relaxed);
+                }
+
+                if is_paused_out.load(Ordering::SeqCst) {
+                    data.fill(0.0);
+                    return;
+                }
+
+                let cb_t0 = std::time::Instant::now();
+                let n_frames = actual_frames.min(2048);
+                let mut scratch = [[0.0f32, 0.0f32]; 2048];
+
+                let player_frames = if player_arc.is_playing() {
+                    player_arc.read_frames(&mut scratch[..n_frames])
+                } else {
+                    0
+                };
+
+                if player_frames == 0 {
+                    if let Ok(mut r) = reader_for_out.try_lock() {
+                        r.read(&mut scratch[..n_frames]);
                     }
+                }
 
-                    if is_paused_out.load(Ordering::SeqCst) {
-                        data.fill(0.0);
-                        return;
-                    }
-
-                    let cb_t0 = std::time::Instant::now();
-                    let n_frames = actual_frames.min(2048);
-                    let mut scratch = [[0.0f32, 0.0f32]; 2048];
-
-                    let player_frames = if player_arc.is_playing() {
-                        player_arc.read_frames(&mut scratch[..n_frames])
-                    } else {
-                        0
-                    };
-
-                    if player_frames == 0 {
-                        if let Ok(mut r) = reader_for_out.try_lock() {
-                            r.read(&mut scratch[..n_frames]);
-                        }
-                    }
-
-                    if test_active.load(Ordering::SeqCst) {
-                        let current_mode = test_mode_arc
-                            .try_lock()
-                            .map(|m| *m)
-                            .unwrap_or(TestToneMode::AcousticHarmonics);
-                        let sr = 48000.0f32;
-
-                        for frame in scratch[..n_frames].iter_mut() {
-                            let t = sample_idx as f32 / sr;
-                            let (sig_l, sig_r) = match current_mode {
-                                TestToneMode::AcousticHarmonics => {
-                                    let sub = 0.35 * (2.0 * std::f32::consts::PI * 55.0 * t).sin();
-                                    let mid = 0.25 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
-                                    let pres = 0.18 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
-                                    let air = 0.12 * (2.0 * std::f32::consts::PI * 3520.0 * t).sin();
-                                    let sheen = 0.06 * (2.0 * std::f32::consts::PI * 12000.0 * t).sin();
-                                    let mono = sub + mid + pres + air + sheen;
-                                    (mono * 0.7, (mono + 0.15 * air - 0.15 * pres) * 0.7)
-                                }
-                                TestToneMode::PinkNoise => {
-                                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                                    let white = ((seed >> 32) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
-                                    b0 = 0.99886 * b0 + white * 0.0555179;
-                                    b1 = 0.99332 * b1 + white * 0.0750759;
-                                    b2 = 0.96900 * b2 + white * 0.1538520;
-                                    let pink = (b0 + b1 + b2 + white * 0.5362) * 0.12;
-                                    (pink, pink)
-                                }
-                                TestToneMode::Sine1k => {
-                                    let s = 0.4 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
-                                    (s, s)
-                                }
-                                TestToneMode::FrequencySweep => {
-                                    let sweep_t = (t % 2.0) / 2.0;
-                                    let f = 20.0 * (1000.0_f32).powf(sweep_t);
-                                    let s = 0.35 * (2.0 * std::f32::consts::PI * f * t).sin();
-                                    (s, s)
-                                }
-                            };
-
-                            frame[0] += sig_l;
-                            frame[1] += sig_r;
-                            sample_idx = sample_idx.wrapping_add(1);
-                        }
-                    }
-
-                    if let Ok(mut pipe) = pipeline_arc.try_lock() {
-                        pipe.process(&mut scratch[..n_frames]);
-                    }
-
-                    let v = f32::from_bits(sys_vol_arc.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-                    let target_gain = if v <= 0.001 {
-                        0.0f32
-                    } else if out_is_external_dac {
-                        v * v * v
-                    } else {
-                        1.0f32
-                    };
+                if test_active.load(Ordering::SeqCst) {
+                    let current_mode = test_mode_arc
+                        .try_lock()
+                        .map(|m| *m)
+                        .unwrap_or(TestToneMode::AcousticHarmonics);
+                    let sr = 48000.0f32;
 
                     for frame in scratch[..n_frames].iter_mut() {
-                        smoothed_gain += (target_gain - smoothed_gain) * 0.1f32;
-                        frame[0] *= smoothed_gain;
-                        frame[1] *= smoothed_gain;
-                    }
+                        let t = sample_idx as f32 / sr;
+                        let (sig_l, sig_r) = match current_mode {
+                            TestToneMode::AcousticHarmonics => {
+                                let sub = 0.35 * (2.0 * std::f32::consts::PI * 55.0 * t).sin();
+                                let mid = 0.25 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+                                let pres = 0.18 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+                                let air = 0.12 * (2.0 * std::f32::consts::PI * 3520.0 * t).sin();
+                                let sheen = 0.06 * (2.0 * std::f32::consts::PI * 12000.0 * t).sin();
+                                let mono = sub + mid + pres + air + sheen;
+                                (mono * 0.7, (mono + 0.15 * air - 0.15 * pres) * 0.7)
+                            }
+                            TestToneMode::PinkNoise => {
+                                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                let white = ((seed >> 32) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
+                                b0 = 0.99886 * b0 + white * 0.0555179;
+                                b1 = 0.99332 * b1 + white * 0.0750759;
+                                b2 = 0.96900 * b2 + white * 0.1538520;
+                                let pink = (b0 + b1 + b2 + white * 0.5362) * 0.12;
+                                (pink, pink)
+                            }
+                            TestToneMode::Sine1k => {
+                                let s = 0.4 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+                                (s, s)
+                            }
+                            TestToneMode::FrequencySweep => {
+                                let sweep_t = (t % 2.0) / 2.0;
+                                let f = 20.0 * (1000.0_f32).powf(sweep_t);
+                                let s = 0.35 * (2.0 * std::f32::consts::PI * f * t).sin();
+                                (s, s)
+                            }
+                        };
 
-                    for i in 0..n_frames {
-                        data[i * 2] = scratch[i][0];
-                        data[i * 2 + 1] = scratch[i][1];
+                        frame[0] += sig_l;
+                        frame[1] += sig_r;
+                        sample_idx = sample_idx.wrapping_add(1);
                     }
-
-                    let budget_secs = (n_frames.max(1) as f64) / callback_sr;
-                    if budget_secs > 0.0 {
-                        let used_per_mille = ((cb_t0.elapsed().as_secs_f64() / budget_secs) * 1000.0)
-                            .clamp(2.0, 1000.0) as u32;
-                        let prev = dsp_load_arc.load(Ordering::Relaxed);
-                        let smoothed = ((prev * 7) + used_per_mille) / 8;
-                        dsp_load_arc.store(smoothed.max(1), Ordering::Relaxed);
-                    }
-
-                    last_cb_arc.store(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0),
-                        Ordering::SeqCst,
-                    );
                 }
-            };
 
+                if let Ok(mut pipe) = pipeline_arc.try_lock() {
+                    pipe.process(&mut scratch[..n_frames]);
+                }
+
+                let v = f32::from_bits(sys_vol_arc.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+                let target_gain = if v <= 0.001 {
+                    0.0f32
+                } else if out_is_external_dac {
+                    v * v * v
+                } else {
+                    1.0f32
+                };
+
+                for frame in scratch[..n_frames].iter_mut() {
+                    smoothed_gain += (target_gain - smoothed_gain) * 0.1f32;
+                    frame[0] *= smoothed_gain;
+                    frame[1] *= smoothed_gain;
+                }
+
+                for i in 0..n_frames {
+                    data[i * 2] = scratch[i][0];
+                    data[i * 2 + 1] = scratch[i][1];
+                }
+
+                let budget_secs = (n_frames.max(1) as f64) / callback_sr;
+                if budget_secs > 0.0 {
+                    let used_per_mille = ((cb_t0.elapsed().as_secs_f64() / budget_secs) * 1000.0)
+                        .clamp(2.0, 1000.0) as u32;
+                    let prev = dsp_load_arc.load(Ordering::Relaxed);
+                    let smoothed = ((prev * 7) + used_per_mille) / 8;
+                    dsp_load_arc.store(smoothed.max(1), Ordering::Relaxed);
+                }
+
+                last_cb_arc.store(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                    Ordering::SeqCst,
+                );
+            }
+        };
+
+        #[cfg(target_os = "linux")]
+        {
             let err_cb = {
                 let needs_rebuild_out = Arc::clone(&needs_rebuild_out);
                 move |err| {
@@ -2072,26 +2148,60 @@ impl AudioStreamer {
                     needs_rebuild_out.store(true, Ordering::SeqCst);
                 }
             };
+            let linux_out = LinuxOutputStream::open_with_timeout(
+                std::time::Duration::from_secs(3),
+                move || {
+                    let stream = match out_dev.build_output_stream(&config, make_cb(), err_cb.clone(), None) {
+                        Ok(stream) => stream,
+                        Err(_) if requested_hw_frames.is_some() => {
+                            config.buffer_size = cpal::BufferSize::Default;
+                            out_dev
+                                .build_output_stream(&config, make_cb(), err_cb, None)
+                                .map_err(|e| format!("Failed to build output stream: {}", e))?
+                        }
+                        Err(e) => return Err(format!("Failed to build output stream: {}", e)),
+                    };
+                    stream
+                        .play()
+                        .map_err(|e| format!("Failed to play output stream: {}", e))?;
+                    Ok(stream)
+                },
+            )?;
+            self.linux_output = Some(linux_out);
+        }
 
-            // Try the preset's Fixed hardware quantum first; fall back transparently to OS Default if
-            // the active hardware driver (e.g. Bluetooth / shared WASAPI) refuses Fixed buffer sizes.
-            match out_dev.build_output_stream(&config, make_cb(), err_cb.clone(), None) {
-                Ok(stream) => stream,
-                Err(_) if requested_hw_frames.is_some() => {
-                    config.buffer_size = cpal::BufferSize::Default;
-                    out_dev
-                        .build_output_stream(&config, make_cb(), err_cb, None)
-                        .map_err(|e| format!("Failed to build output stream: {}", e))?
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out_stream = {
+                let err_cb = {
+                    let needs_rebuild_out = Arc::clone(&needs_rebuild_out);
+                    move |err| {
+                        eprintln!("Output audio stream error: {}", err);
+                        needs_rebuild_out.store(true, Ordering::SeqCst);
+                    }
+                };
+
+                // Try the preset's Fixed hardware quantum first; fall back transparently to OS Default if
+                // the active hardware driver (e.g. Bluetooth / shared WASAPI) refuses Fixed buffer sizes.
+                match out_dev.build_output_stream(&config, make_cb(), err_cb.clone(), None) {
+                    Ok(stream) => stream,
+                    Err(_) if requested_hw_frames.is_some() => {
+                        config.buffer_size = cpal::BufferSize::Default;
+                        out_dev
+                            .build_output_stream(&config, make_cb(), err_cb, None)
+                            .map_err(|e| format!("Failed to build output stream: {}", e))?
+                    }
+                    Err(e) => return Err(format!("Failed to build output stream: {}", e)),
                 }
-                Err(e) => return Err(format!("Failed to build output stream: {}", e)),
-            }
-        };
+            };
 
-        out_stream
-            .play()
-            .map_err(|e| format!("Failed to play output stream: {}", e))?;
+            out_stream
+                .play()
+                .map_err(|e| format!("Failed to play output stream: {}", e))?;
 
-        self.output_stream = Some(out_stream);
+            self.output_stream = Some(out_stream);
+        }
+
         self.is_running.store(true, Ordering::SeqCst);
 
         // Strictly honor `input_capture_enabled`: ONLY switch OS default output & capture when armed.
@@ -2128,6 +2238,10 @@ impl AudioStreamer {
         }
         if let Some(ipc) = self.ipc_server.take() {
             ipc.stop();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(mut lo) = self.linux_output.take() {
+            lo.stop();
         }
         if let Some(s) = self.output_stream.take() {
             let _ = s.pause();
