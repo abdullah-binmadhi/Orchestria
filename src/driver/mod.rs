@@ -26,10 +26,20 @@ pub struct SystemAudioHealth {
     pub default_output_name: Option<String>,
 }
 
-/// Identifies virtual loopback/cable endpoints so Orchestria never mistakes them for physical speakers/DACs.
+/// Identifies virtual loopback/cable endpoints (and ALSA's silent `null`/plugin PCMs on Linux)
+/// so Orchestria never mistakes them for physical speakers/DACs.
 pub fn is_virtual_audio_device_name(name: &str) -> bool {
-    let low = name.to_lowercase();
-    low.contains("orchestria")
+    let low = name.trim().to_lowercase();
+    low == "null"
+        || low.starts_with("null:")
+        || low == "lavrate"
+        || low == "samplerate"
+        || low == "speexrate"
+        || low == "upmix"
+        || low == "vdownmix"
+        || low == "oss"
+        || low == "jack"
+        || low.contains("orchestria")
         || low.contains("omnirip")
         || low.contains("blackhole")
         || low.contains("soundflower")
@@ -939,6 +949,11 @@ mod tests {
         assert!(is_virtual_audio_device_name("Orchestria Audio"));
         assert!(is_virtual_audio_device_name("BlackHole 2ch"));
         assert!(is_virtual_audio_device_name("CABLE Input (VB-Audio Virtual)"));
+        assert!(is_virtual_audio_device_name("null"));
+        assert!(is_virtual_audio_device_name("null:CARD=0"));
+        assert!(is_virtual_audio_device_name("lavrate"));
+        assert!(!is_virtual_audio_device_name("pipewire"));
+        assert!(!is_virtual_audio_device_name("default"));
         assert!(!is_virtual_audio_device_name("AirPods Pro"));
         assert!(!is_virtual_audio_device_name("LG ULTRAGEAR (DisplayPort)"));
         assert!(!is_virtual_audio_device_name("iBasso DC03 Pro"));

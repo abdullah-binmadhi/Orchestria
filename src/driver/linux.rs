@@ -11,6 +11,12 @@ use std::process::Command;
 
 pub const ORCHESTRIA_LINUX_SINK: &str = "Orchestria_Audio";
 
+fn pactl_cmd() -> Command {
+    let mut cmd = Command::new("pactl");
+    cmd.env("LC_ALL", "C");
+    cmd
+}
+
 /// Parses `pactl list short sinks` output into sink names.
 pub fn parse_pactl_sinks(output: &str) -> Vec<String> {
     output
@@ -41,7 +47,7 @@ pub fn is_internal_raw_linux_sink(name: &str) -> bool {
 }
 
 pub fn get_default_sink() -> Option<String> {
-    let out = Command::new("pactl").args(["get-default-sink"]).output().ok()?;
+    let out = pactl_cmd().args(["get-default-sink"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -127,7 +133,7 @@ pub fn parse_available_physical_sinks(output: &str) -> Vec<String> {
 }
 
 pub fn list_physical_sinks() -> Vec<String> {
-    if let Ok(out) = Command::new("pactl").args(["list", "sinks"]).output() {
+    if let Ok(out) = pactl_cmd().args(["list", "sinks"]).output() {
         if out.status.success() {
             let avail = parse_available_physical_sinks(&String::from_utf8_lossy(&out.stdout));
             if !avail.is_empty() {
@@ -135,7 +141,7 @@ pub fn list_physical_sinks() -> Vec<String> {
             }
         }
     }
-    let Ok(out) = Command::new("pactl").args(["list", "short", "sinks"]).output() else {
+    let Ok(out) = pactl_cmd().args(["list", "short", "sinks"]).output() else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -162,11 +168,11 @@ pub fn ensure_valid_default_sink_before_open() {
 }
 
 pub fn set_default_sink(sink_name: &str) -> Result<(), String> {
-    let status = Command::new("pactl")
+    let out = pactl_cmd()
         .args(["set-default-sink", sink_name])
-        .status()
+        .output()
         .map_err(|e| format!("Failed to invoke pactl: {}", e))?;
-    if status.success() {
+    if out.status.success() {
         Ok(())
     } else {
         Err(format!("pactl set-default-sink '{}' failed", sink_name))
@@ -175,7 +181,7 @@ pub fn set_default_sink(sink_name: &str) -> Result<(), String> {
 
 /// Ensures the user-space `Orchestria_Audio` virtual sink exists, returning its PulseAudio module ID if newly created.
 pub fn ensure_virtual_sink() -> Result<Option<u32>, String> {
-    if let Ok(out) = Command::new("pactl").args(["list", "short", "sinks"]).output() {
+    if let Ok(out) = pactl_cmd().args(["list", "short", "sinks"]).output() {
         if out.status.success() {
             let existing = parse_pactl_sinks(&String::from_utf8_lossy(&out.stdout));
             if existing.iter().any(|s| s == ORCHESTRIA_LINUX_SINK) {
@@ -184,7 +190,7 @@ pub fn ensure_virtual_sink() -> Result<Option<u32>, String> {
         }
     }
 
-    let out = Command::new("pactl")
+    let out = pactl_cmd()
         .args([
             "load-module",
             "module-null-sink",
@@ -205,24 +211,60 @@ pub fn ensure_virtual_sink() -> Result<Option<u32>, String> {
     Ok(mod_id)
 }
 
+fn find_sink_index(sink_name: &str) -> Option<String> {
+    let out = pactl_cmd().args(["list", "short", "sinks"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let idx = cols.next()?;
+        let name = cols.next()?;
+        if name == sink_name {
+            return Some(idx.to_string());
+        }
+    }
+    None
+}
+
 pub fn teardown_virtual_sink(module_id: Option<u32>, saved_sink: Option<&str>) {
-    if let Some(sink) = saved_sink {
-        if !is_virtual_linux_sink(sink) && !is_internal_raw_linux_sink(sink) {
+    let orch_sink_idx = find_sink_index(ORCHESTRIA_LINUX_SINK);
+    let default_is_orch = get_default_sink()
+        .as_deref()
+        .map(is_virtual_linux_sink)
+        .unwrap_or(false);
+
+    // Do not disturb desktop audio if Orchestria's virtual sink was never active.
+    if module_id.is_none() && orch_sink_idx.is_none() && !default_is_orch {
+        return;
+    }
+
+    let physical = list_physical_sinks();
+    let restore_target = saved_sink
+        .filter(|s| physical.iter().any(|p| p == s))
+        .map(|s| s.to_string())
+        .or_else(|| physical.into_iter().next());
+
+    if let Some(ref sink) = restore_target {
+        if default_is_orch || module_id.is_some() {
             let _ = set_default_sink(sink);
         }
-    } else if let Some(first_phys) = list_physical_sinks().first() {
-        let _ = set_default_sink(first_phys);
+        // Only move desktop apps currently routed through `Orchestria_Audio` back onto the physical sink.
+        if let Some(ref idx) = orch_sink_idx {
+            move_user_sink_inputs_from_sink(std::process::id(), idx, sink);
+        }
     }
 
     if let Some(id) = module_id {
-        let _ = Command::new("pactl")
+        let _ = pactl_cmd()
             .args(["unload-module", &id.to_string()])
-            .status();
+            .output();
     }
 }
 
 pub fn is_virtual_sink_ready() -> bool {
-    let Ok(out) = Command::new("pactl").args(["list", "short", "sinks"]).output() else {
+    let Ok(out) = pactl_cmd().args(["list", "short", "sinks"]).output() else {
         return false;
     };
     if !out.status.success() {
@@ -233,43 +275,133 @@ pub fn is_virtual_sink_ready() -> bool {
         .any(|s| s == ORCHESTRIA_LINUX_SINK)
 }
 
-/// Moves any PipeWire/PulseAudio sink-inputs belonging to `pid` (or named `orchestria`)
+#[derive(Debug, Default)]
+struct ParsedSinkInput {
+    id: String,
+    sink_field: String,
+    is_orchestria: bool,
+    is_internal_filter: bool,
+}
+
+fn parse_sink_inputs(text: &str, pid: u32) -> Vec<ParsedSinkInput> {
+    let pid_needle = format!("application.process.id = \"{}\"", pid);
+    let mut out = Vec::new();
+    let mut current: Option<ParsedSinkInput> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
+            if let Some(prev) = current.take() {
+                out.push(prev);
+            }
+            current = Some(ParsedSinkInput {
+                id: rest.trim().to_string(),
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some(ref mut cur) = current else {
+            continue;
+        };
+        if let Some(rest) = trimmed.strip_prefix("Sink:") {
+            cur.sink_field = rest.trim().to_string();
+        } else if trimmed == pid_needle
+            || trimmed.contains("PipeWire ALSA [orchestria]")
+            || trimmed == "application.name = \"Orchestria\""
+            || trimmed == "node.name = \"Orchestria\""
+            || trimmed == "media.name = \"Orchestria DSP Output\""
+        {
+            cur.is_orchestria = true;
+        } else if trimmed.contains("effect_output.")
+            || trimmed.contains("audio_effect.")
+            || trimmed.to_ascii_lowercase().contains("convolver")
+        {
+            cur.is_internal_filter = true;
+        }
+    }
+    if let Some(prev) = current {
+        out.push(prev);
+    }
+    out
+}
+
+/// Pure parser selecting Orchestria's own sink-input IDs (both ALSA and `pacat` child streams).
+pub fn parse_orchestria_sink_input_ids(text: &str, pid: u32) -> Vec<String> {
+    parse_sink_inputs(text, pid)
+        .into_iter()
+        .filter(|s| !s.id.is_empty() && s.is_orchestria)
+        .map(|s| s.id)
+        .collect()
+}
+
+/// Pure parser selecting normal desktop app sink-input IDs (e.g. Firefox, Chrome, mpv) while
+/// strictly excluding Orchestria's own output and PipeWire internal filter/convolver nodes
+/// (such as Asahi Linux's `effect_output.j413-convolver` speaker safety chain).
+pub fn parse_movable_user_sink_input_ids(text: &str, pid: u32) -> Vec<String> {
+    parse_sink_inputs(text, pid)
+        .into_iter()
+        .filter(|s| {
+            !s.id.is_empty()
+                && !s.is_orchestria
+                && !s.is_internal_filter
+                && s.sink_field != "4294967295"
+        })
+        .map(|s| s.id)
+        .collect()
+}
+
+/// Moves any PipeWire/PulseAudio sink-inputs belonging to Orchestria (`pid`, ALSA, or `pacat`)
 /// onto `target_sink` so Orchestria's own output never feeds back into `Orchestria_Audio`.
 pub fn route_pid_sink_inputs(pid: u32, target_sink: &str) {
-    let Ok(out) = Command::new("pactl").args(["list", "sink-inputs"]).output() else {
+    let Ok(out) = pactl_cmd().args(["list", "sink-inputs"]).output() else {
         return;
     };
     if !out.status.success() {
         return;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let pid_needle = format!("application.process.id = \"{}\"", pid);
-    let mut current_id: Option<String> = None;
-    let mut matches_pid = false;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
-            if matches_pid {
-                if let Some(ref id) = current_id {
-                    let _ = Command::new("pactl")
-                        .args(["move-sink-input", id, target_sink])
-                        .status();
-                }
-            }
-            current_id = Some(rest.trim().to_string());
-            matches_pid = false;
-        } else if trimmed == pid_needle
-            || trimmed.contains("PipeWire ALSA [orchestria]")
-        {
-            matches_pid = true;
-        }
+    for id in parse_orchestria_sink_input_ids(&text, pid) {
+        let _ = pactl_cmd()
+            .args(["move-sink-input", &id, target_sink])
+            .output();
     }
-    if matches_pid {
-        if let Some(ref id) = current_id {
-            let _ = Command::new("pactl")
-                .args(["move-sink-input", id, target_sink])
-                .status();
+}
+
+/// Moves active user desktop app playback streams (e.g. already-playing browser/mpv videos)
+/// onto `target_sink` without ever touching Orchestria's own output or PipeWire DSP convolvers.
+pub fn move_user_sink_inputs(pid: u32, target_sink: &str) {
+    let Ok(out) = pactl_cmd().args(["list", "sink-inputs"]).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for id in parse_movable_user_sink_input_ids(&text, pid) {
+        let _ = pactl_cmd()
+            .args(["move-sink-input", &id, target_sink])
+            .output();
+    }
+}
+
+/// Moves only user sink-inputs currently attached to `from_sink_idx` onto `target_sink`.
+fn move_user_sink_inputs_from_sink(pid: u32, from_sink_idx: &str, target_sink: &str) {
+    let Ok(out) = pactl_cmd().args(["list", "sink-inputs"]).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for s in parse_sink_inputs(&text, pid) {
+        if !s.id.is_empty()
+            && !s.is_orchestria
+            && !s.is_internal_filter
+            && s.sink_field == from_sink_idx
+        {
+            let _ = pactl_cmd()
+                .args(["move-sink-input", &s.id, target_sink])
+                .output();
         }
     }
 }
@@ -330,5 +462,36 @@ Sink #123
 ";
         let avail = parse_available_physical_sinks(sample);
         assert_eq!(avail, vec!["audio_effect.j413-convolver".to_string()]);
+    }
+
+    #[test]
+    fn parses_orchestria_pacat_and_user_streams_excluding_convolver() {
+        let sample = "\
+Sink Input #86
+\tSink: 4294967295
+\t\tnode.name = \"effect_output.j413-convolver\"
+\t\tmedia.name = \"MacBook Air J413 Speakers DSP Out\"
+
+Sink Input #18502
+\tSink: 64
+\t\tapplication.process.id = \"207121\"
+\t\tapplication.name = \"mpv\"
+\t\tnode.name = \"mpv\"
+
+Sink Input #19030
+\tSink: 64
+\t\tapplication.process.id = \"213877\"
+\t\tapplication.name = \"Orchestria\"
+\t\tnode.name = \"Orchestria\"
+\t\tmedia.name = \"Orchestria DSP Output\"
+";
+        assert_eq!(
+            parse_orchestria_sink_input_ids(sample, 99999),
+            vec!["19030".to_string()]
+        );
+        assert_eq!(
+            parse_movable_user_sink_input_ids(sample, 99999),
+            vec!["18502".to_string()]
+        );
     }
 }

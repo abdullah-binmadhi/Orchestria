@@ -9,6 +9,7 @@ pub mod musicbrainz;
 pub mod nicotine;
 pub mod playlist_parser;
 pub mod slskd;
+pub mod soulseek;
 pub mod spectral;
 pub mod stream_resolver;
 pub mod tagger;
@@ -24,7 +25,11 @@ pub use musicbrainz::{build_nicotine_query, fetch_cover_art_archive, lookup_meta
 pub use nicotine::{score_candidate, DiscoveredAccount, NicotineCandidate, NicotineConfig};
 pub use playlist_parser::{ParsedPlaylist, ParsedTrack, PlaylistParser, StreamingService};
 pub use slskd::{SlskdClient, SlskdDownloadStatus, SlskdFileResult};
-pub use spectral::{analyze_file, analyze_samples, QualityVerdict, SpectralAnalysisResult};
+pub use soulseek::{EnginePreference, SharePolicy, SoulseekOrchestrator};
+pub use spectral::{
+    analyze_file, analyze_partial_file, analyze_samples, QualityVerdict, SpectralAnalysisResult,
+    SpectralConfidence,
+};
 pub use tagger::{read_tags, write_tags, AudioTrackInfo};
 pub use title_cleaner::{clean_title, CleanedTrackMeta};
 pub use updater::{check_latest_release, parse_semver, UpdateInfo};
@@ -39,7 +44,7 @@ pub struct HarvesterManager {
 impl Default for HarvesterManager {
     fn default() -> Self {
         Self {
-            slskd: SlskdClient::new("http://localhost:5030", None),
+            slskd: SlskdClient::detect_local(),
             download_dir: "./downloads".to_string(),
         }
     }

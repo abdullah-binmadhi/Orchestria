@@ -3,6 +3,8 @@
 //! account switching, provides empty-state guidance for new users, and supports manual login.
 
 use crate::harvest::nicotine::{score_candidate, DiscoveredAccount, NicotineCandidate, NicotineConfig};
+use crate::harvest::slskd::SlskdClient;
+use crate::harvest::soulseek::SoulseekOrchestrator;
 use crate::ui::theme::ThemePalette;
 use crossterm::event::KeyCode;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -10,6 +12,16 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
+use std::sync::mpsc;
+
+const CONNECT_SPINNER_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+
+#[derive(Debug, Clone)]
+pub enum SoulseekConnectEvent {
+    Progress(String),
+    Connected(DiscoveredAccount),
+    Failed(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NicotineModalView {
@@ -24,7 +36,27 @@ pub enum NicotineModalAction {
     SubmitSearch(String),
     SelectCandidate(NicotineCandidate),
     SelectAccount(DiscoveredAccount),
+    Logout,
+    RemoveAccount(DiscoveredAccount),
     RestartDaemon,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NicotineModalHitboxes {
+    pub modal_rect: Rect,
+    pub account_rows: Vec<(Rect, usize)>,
+    pub btn_sign_in: Rect,
+    pub btn_logout: Rect,
+    pub btn_remove: Rect,
+    pub btn_sharing: Rect,
+    pub btn_manual: Rect,
+    pub btn_scan: Rect,
+    pub btn_close: Rect,
+    pub manual_user_rect: Rect,
+    pub manual_pass_rect: Rect,
+    pub manual_submit_btn: Rect,
+    pub manual_back_btn: Rect,
+    pub candidate_rows: Vec<(Rect, usize)>,
 }
 
 pub struct NicotineModal {
@@ -40,6 +72,11 @@ pub struct NicotineModal {
     pub candidates: Vec<NicotineCandidate>,
     pub selected_idx: usize,
     pub status_msg: String,
+    pub is_connecting: bool,
+    pub connect_error: Option<String>,
+    spinner_idx: usize,
+    connect_rx: Option<mpsc::Receiver<SoulseekConnectEvent>>,
+    pub hitboxes: NicotineModalHitboxes,
 }
 
 impl NicotineModal {
@@ -66,7 +103,197 @@ impl NicotineModal {
             candidates: Vec::new(),
             selected_idx: 0,
             status_msg,
+            is_connecting: false,
+            connect_error: None,
+            spinner_idx: 0,
+            connect_rx: None,
+            hitboxes: NicotineModalHitboxes::default(),
         }
+    }
+
+    pub fn handle_click(&mut self, col: u16, row: u16, double_click: bool) -> Option<NicotineModalAction> {
+        use crate::ui::keybinds_modal::rect_contains;
+        if !self.is_open {
+            return None;
+        }
+        let hb = self.hitboxes.clone();
+        if !rect_contains(hb.modal_rect, col, row) {
+            return self.handle_key(KeyCode::Esc);
+        }
+
+        match self.view_mode {
+            NicotineModalView::Accounts => {
+                for &(r, idx) in &hb.account_rows {
+                    if rect_contains(r, col, row) {
+                        self.selected_account_idx = idx;
+                        if double_click {
+                            return self.handle_key(KeyCode::Enter);
+                        }
+                        return None;
+                    }
+                }
+                if rect_contains(hb.btn_sign_in, col, row) {
+                    return self.handle_key(KeyCode::Enter);
+                }
+                if rect_contains(hb.btn_logout, col, row) {
+                    return self.handle_key(KeyCode::Char('l'));
+                }
+                if rect_contains(hb.btn_remove, col, row) {
+                    return self.handle_key(KeyCode::Char('x'));
+                }
+                if rect_contains(hb.btn_sharing, col, row) {
+                    return self.handle_key(KeyCode::Char('s'));
+                }
+                if rect_contains(hb.btn_manual, col, row) {
+                    return self.handle_key(KeyCode::Char('m'));
+                }
+                if rect_contains(hb.btn_scan, col, row) {
+                    return self.handle_key(KeyCode::Char('r'));
+                }
+                if rect_contains(hb.btn_close, col, row) {
+                    return self.handle_key(KeyCode::Esc);
+                }
+                None
+            }
+            NicotineModalView::ManualEntry => {
+                if rect_contains(hb.manual_user_rect, col, row) {
+                    self.manual_field = 0;
+                    return None;
+                }
+                if rect_contains(hb.manual_pass_rect, col, row) {
+                    self.manual_field = 1;
+                    return None;
+                }
+                if rect_contains(hb.manual_submit_btn, col, row) {
+                    return self.handle_key(KeyCode::Enter);
+                }
+                if rect_contains(hb.manual_back_btn, col, row) {
+                    return self.handle_key(KeyCode::Esc);
+                }
+                None
+            }
+            NicotineModalView::Candidates => {
+                for &(r, idx) in &hb.candidate_rows {
+                    if rect_contains(r, col, row) {
+                        self.selected_idx = idx;
+                        if double_click {
+                            return self.handle_key(KeyCode::Enter);
+                        }
+                        return None;
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Launches the asynchronous zero-config Soulseek connection & verification flow
+    /// via `SoulseekOrchestrator` (Native engine primary with silent `slskd` fallback).
+    pub fn start_connect(&mut self, acc: DiscoveredAccount) {
+        let pass = acc.password.as_deref().unwrap_or("").trim().to_string();
+        if pass.is_empty() {
+            self.manual_username = acc.username;
+            self.manual_password.clear();
+            self.manual_field = 1;
+            self.view_mode = NicotineModalView::ManualEntry;
+            let msg = "Password required to connect to Soulseek.".to_string();
+            self.connect_error = Some(msg.clone());
+            self.status_msg = msg;
+            return;
+        }
+
+        self.is_connecting = true;
+        self.connect_error = None;
+        self.status_msg = format!("Connecting to Soulseek as '{}'...", acc.username);
+
+        let (tx, rx) = mpsc::channel();
+        self.connect_rx = Some(rx);
+
+        let username = acc.username.clone();
+        std::thread::spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => {
+                    let tx_prog = tx.clone();
+                    let res = rt.block_on(SoulseekOrchestrator::global().connect_and_verify(
+                        &username,
+                        &pass,
+                        move |msg| {
+                            let _ = tx_prog.send(SoulseekConnectEvent::Progress(msg));
+                        },
+                    ));
+                    match res {
+                        Ok(()) => {
+                            let _ = tx.send(SoulseekConnectEvent::Connected(acc));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(SoulseekConnectEvent::Failed(e.to_string()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(SoulseekConnectEvent::Failed(format!(
+                        "Failed to initialize async runtime: {}",
+                        e
+                    )));
+                }
+            }
+        });
+    }
+
+    /// Non-blocking poll invoked on each UI tick to receive live Soulseek connection progress.
+    pub fn poll_connect_worker(&mut self) -> Option<NicotineModalAction> {
+        if self.is_connecting {
+            self.spinner_idx = (self.spinner_idx + 1) % CONNECT_SPINNER_FRAMES.len();
+        }
+
+        let mut drained = Vec::new();
+        let mut disconnected = false;
+        if let Some(ref rx) = self.connect_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => drained.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.connect_rx = None;
+            if self.is_connecting {
+                self.is_connecting = false;
+            }
+        }
+
+        let mut action = None;
+        for ev in drained {
+            match ev {
+                SoulseekConnectEvent::Progress(msg) => {
+                    self.status_msg = msg;
+                }
+                SoulseekConnectEvent::Connected(acc) => {
+                    self.is_connecting = false;
+                    self.connect_error = None;
+                    self.connect_rx = None;
+                    self.rescan();
+                    self.status_msg = format!("Verified & connected as '{}'!", acc.username);
+                    self.is_open = false;
+                    action = Some(NicotineModalAction::SelectAccount(acc));
+                }
+                SoulseekConnectEvent::Failed(err) => {
+                    self.is_connecting = false;
+                    self.connect_rx = None;
+                    self.connect_error = Some(err.clone());
+                    self.status_msg = format!("Login failed: {}", err);
+                }
+            }
+        }
+        action
     }
 
     /// Opens the modal directly into the Account Discovery & Selection view, re-scanning local storage.
@@ -111,6 +338,15 @@ impl NicotineModal {
             return None;
         }
 
+        if self.is_connecting {
+            if matches!(code, KeyCode::Esc) {
+                self.is_connecting = false;
+                self.connect_rx = None;
+                self.status_msg = "Soulseek connection canceled.".to_string();
+            }
+            return None;
+        }
+
         match self.view_mode {
             NicotineModalView::Accounts => match code {
                 KeyCode::Esc => {
@@ -140,23 +376,51 @@ impl NicotineModal {
                 KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::F(5) => {
                     Some(NicotineModalAction::RestartDaemon)
                 }
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    self.connect_error = None;
+                    Some(NicotineModalAction::Logout)
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete => {
+                    if !self.accounts.is_empty() && self.selected_account_idx < self.accounts.len() {
+                        let selected = self.accounts[self.selected_account_idx].clone();
+                        self.connect_error = None;
+                        Some(NicotineModalAction::RemoveAccount(selected))
+                    } else {
+                        None
+                    }
+                }
                 KeyCode::Char('m') | KeyCode::Char('M') => {
                     self.view_mode = NicotineModalView::ManualEntry;
                     self.manual_field = 0;
+                    self.connect_error = None;
                     None
                 }
                 KeyCode::Char('s') | KeyCode::Char('S') => {
+                    let next = SoulseekOrchestrator::global().toggle_share_policy_sync();
+                    self.status_msg = format!("Sharing mode updated: {}", next.ui_label());
+                    std::thread::spawn(move || {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            let _ = rt.block_on(SoulseekOrchestrator::global().set_share_policy(next));
+                        }
+                    });
+                    None
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
                     self.view_mode = NicotineModalView::Candidates;
                     None
                 }
                 KeyCode::Enter => {
                     if !self.accounts.is_empty() && self.selected_account_idx < self.accounts.len() {
                         let selected = self.accounts[self.selected_account_idx].clone();
-                        let _ = NicotineConfig::save_active_account(&selected.username, selected.password.as_deref());
-                        self.is_open = false;
-                        Some(NicotineModalAction::SelectAccount(selected))
+                        self.start_connect(selected);
+                        None
                     } else {
                         self.view_mode = NicotineModalView::ManualEntry;
+                        self.manual_field = 0;
+                        self.connect_error = None;
                         None
                     }
                 }
@@ -165,29 +429,36 @@ impl NicotineModal {
             NicotineModalView::ManualEntry => match code {
                 KeyCode::Esc => {
                     self.view_mode = NicotineModalView::Accounts;
+                    self.connect_error = None;
                     None
                 }
-                KeyCode::Tab | KeyCode::BackTab => {
+                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
                     self.manual_field = (self.manual_field + 1) % 2;
                     None
                 }
                 KeyCode::Enter => {
                     let u = self.manual_username.trim().to_string();
                     let p = self.manual_password.trim().to_string();
-                    if !u.is_empty() {
-                        let _ = NicotineConfig::save_active_account(&u, Some(&p));
-                        self.rescan();
+                    if u.is_empty() {
+                        let msg = "Please enter a valid Soulseek username.".to_string();
+                        self.connect_error = Some(msg.clone());
+                        self.status_msg = msg;
+                        None
+                    } else if p.is_empty() {
+                        self.manual_field = 1;
+                        let msg = "Please enter your Soulseek password.".to_string();
+                        self.connect_error = Some(msg.clone());
+                        self.status_msg = msg;
+                        None
+                    } else {
                         let acc = DiscoveredAccount {
                             username: u,
-                            password: if p.is_empty() { None } else { Some(p) },
-                            source: "Manual Entry (Orchestria Config)".to_string(),
-                            config_path: None,
+                            password: Some(p),
+                            source: "Manual Entry (Orchestria Managed)".to_string(),
+                            config_path: Some(SlskdClient::canonical_config_path()),
                             is_active: true,
                         };
-                        self.is_open = false;
-                        Some(NicotineModalAction::SelectAccount(acc))
-                    } else {
-                        self.status_msg = "Please enter a valid username".to_string();
+                        self.start_connect(acc);
                         None
                     }
                 }
@@ -259,16 +530,18 @@ impl NicotineModal {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, palette: &ThemePalette) {
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, palette: &ThemePalette) {
         if !self.is_open {
             return;
         }
+        self.hitboxes = NicotineModalHitboxes::default();
 
-        let popup_width = (area.width * 85 / 100).max(64);
-        let popup_height = (area.height * 80 / 100).max(18);
+        let popup_width = (area.width * 85 / 100).max(64).min(area.width);
+        let popup_height = (area.height * 80 / 100).max(18).min(area.height);
         let x = (area.width.saturating_sub(popup_width)) / 2;
         let y = (area.height.saturating_sub(popup_height)) / 2;
         let modal_area = Rect::new(x, y, popup_width, popup_height);
+        self.hitboxes.modal_rect = modal_area;
 
         frame.render_widget(Clear, modal_area);
 
@@ -281,7 +554,7 @@ impl NicotineModal {
         }
     }
 
-    fn render_accounts_view(&self, frame: &mut Frame, area: Rect, border_style: Style, palette: &ThemePalette) {
+    fn render_accounts_view(&mut self, frame: &mut Frame, area: Rect, border_style: Style, palette: &ThemePalette) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(border_style)
@@ -299,26 +572,61 @@ impl NicotineModal {
         let layout = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(2), // Status header
+                Constraint::Length(3), // Status header + Sharing policy line
                 Constraint::Min(6),    // Account list or empty guidance
                 Constraint::Length(2), // Hotkey footer
             ])
             .split(inner);
 
-        // Header status & daemon health
-        let daemon_online = crate::harvest::slskd::SlskdClient::is_daemon_online();
-        let daemon_badge = if daemon_online {
-            Span::styled(" [● Swarm Daemon Online: 5030] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+        // Header status & connection health (engine-agnostic)
+        let orch = SoulseekOrchestrator::global();
+        let soulseek_online = orch.is_online();
+        let share_policy = orch.share_policy();
+        let daemon_badge = if self.is_connecting {
+            let spin = CONNECT_SPINNER_FRAMES[self.spinner_idx % CONNECT_SPINNER_FRAMES.len()];
+            Span::styled(
+                format!(" [{} Connecting...] ", spin),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )
+        } else if soulseek_online {
+            Span::styled(
+                " [● Soulseek Online] ",
+                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            )
         } else {
-            Span::styled(" [○ Swarm Daemon Offline: Press D/F5] ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD))
+            Span::styled(
+                " [○ Soulseek Offline: Press Enter or M] ",
+                Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+            )
         };
 
-        let header_p = Paragraph::new(Line::from(vec![
-            Span::styled(" STATUS: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled(&self.status_msg, Style::default().fg(Color::Yellow)),
-            Span::raw("  "),
-            daemon_badge,
-        ]));
+        let status_color = if self.connect_error.is_some() {
+            Color::LightRed
+        } else if self.is_connecting {
+            Color::Cyan
+        } else {
+            Color::Yellow
+        };
+
+        let share_color = if share_policy.is_polite() {
+            Color::Green
+        } else {
+            Color::DarkGray
+        };
+
+        let header_p = Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(" STATUS: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(&self.status_msg, Style::default().fg(status_color)),
+                Span::raw("  "),
+                daemon_badge,
+            ]),
+            Line::from(vec![
+                Span::styled(" SHARING: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(share_policy.ui_label(), Style::default().fg(share_color).add_modifier(Modifier::BOLD)),
+                Span::styled("  ([S] Toggle Polite / Off)", Style::default().fg(Color::DarkGray)),
+            ]),
+        ]);
         frame.render_widget(header_p, layout[0]);
 
         if self.accounts.is_empty() {
@@ -335,14 +643,30 @@ impl NicotineModal {
             let guidance_p = Paragraph::new(guidance);
             frame.render_widget(guidance_p, layout[1]);
 
+            let b_manual = " [M] Manual Entry ";
+            let b_sharing = " [S] Toggle Sharing ";
+            let b_scan = " [R] Re-Scan Storage ";
+            let b_close = " [Esc] Dismiss ";
+            let sep = " | ";
+            let fy = layout[2].y;
+            let mut fx = layout[2].x;
+            let sw = sep.chars().count() as u16;
+            self.hitboxes.btn_manual = Rect::new(fx, fy, b_manual.chars().count() as u16, 1);
+            fx += b_manual.chars().count() as u16 + sw;
+            self.hitboxes.btn_sharing = Rect::new(fx, fy, b_sharing.chars().count() as u16, 1);
+            fx += b_sharing.chars().count() as u16 + sw;
+            self.hitboxes.btn_scan = Rect::new(fx, fy, b_scan.chars().count() as u16, 1);
+            fx += b_scan.chars().count() as u16 + sw;
+            self.hitboxes.btn_close = Rect::new(fx, fy, b_close.chars().count() as u16, 1);
+
             let footer = Line::from(vec![
-                Span::styled(" [M] Manual Entry ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::raw(" | "),
-                Span::styled(" [D/F5] Start Daemon ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                Span::raw(" | "),
-                Span::styled(" [R] Re-Scan Storage ", Style::default().fg(Color::Green)),
-                Span::raw(" | "),
-                Span::styled(" [Esc] Dismiss ", Style::default().fg(Color::DarkGray)),
+                Span::styled(b_manual, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::raw(sep),
+                Span::styled(b_sharing, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::raw(sep),
+                Span::styled(b_scan, Style::default().fg(Color::Green)),
+                Span::raw(sep),
+                Span::styled(b_close, Style::default().fg(Color::DarkGray)),
             ]);
             frame.render_widget(Paragraph::new(footer), layout[2]);
         } else {
@@ -354,31 +678,44 @@ impl NicotineModal {
                 Span::styled("STATUS", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             ]));
 
-            for (idx, acc) in self.accounts.iter().enumerate() {
-                let is_selected = idx == self.selected_account_idx;
-                let bg_color = if is_selected {
-                    Color::Rgb(30, 45, 70)
-                } else {
-                    Color::Reset
-                };
+            let live_online_user = if soulseek_online {
+                orch.active_username()
+            } else {
+                None
+            };
 
-                let marker = if is_selected { " [►] " } else { " [ ] " };
+            for (idx, acc) in self.accounts.iter().enumerate() {
+                let row_y = layout[1].y + 1 + idx as u16;
+                if row_y < layout[1].y + layout[1].height {
+                    self.hitboxes
+                        .account_rows
+                        .push((Rect::new(layout[1].x, row_y, layout[1].width, 1), idx));
+                }
+                let is_selected = idx == self.selected_account_idx;
+
+                let marker = if is_selected { " [▸] " } else { " [ ] " };
                 let user_col = format!("{:<16}", truncate_str(&acc.username, 16));
                 let source_col = format!("{:<44}", truncate_str(&acc.source, 44));
-                let status_col = if acc.is_active {
-                    Span::styled(" [ACTIVE • VERIFIED] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+                let is_live_this = live_online_user
+                    .as_deref()
+                    .map(|u| u.eq_ignore_ascii_case(&acc.username))
+                    .unwrap_or(false);
+                let status_col = if is_live_this {
+                    Span::styled(" [ONLINE • VERIFIED] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+                } else if acc.is_active {
+                    Span::styled(" [Saved • Offline] ", Style::default().fg(Color::Yellow))
                 } else {
                     Span::styled(" [Standby] ", Style::default().fg(Color::DarkGray))
                 };
 
                 let row_style = if is_selected {
-                    Style::default().fg(Color::Yellow).bg(bg_color).add_modifier(Modifier::BOLD)
+                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                 } else {
-                    Style::default().fg(Color::White).bg(bg_color)
+                    Style::default().fg(palette.text)
                 };
 
                 list_lines.push(Line::from(vec![
-                    Span::styled(marker, Style::default().fg(Color::Yellow)),
+                    Span::styled(marker, Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
                     Span::styled(user_col, row_style),
                     Span::styled(source_col, Style::default().fg(Color::Gray)),
                     status_col,
@@ -388,24 +725,95 @@ impl NicotineModal {
             let accounts_p = Paragraph::new(list_lines);
             frame.render_widget(accounts_p, layout[1]);
 
-            let footer = Line::from(vec![
-                Span::styled(" [Enter] Select & Activate ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::raw(" | "),
-                Span::styled(" [↑/↓] Navigate ", Style::default().fg(Color::White)),
-                Span::raw(" | "),
-                Span::styled(" [D/F5] Restart Daemon ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                Span::raw(" | "),
-                Span::styled(" [R] Re-Scan ", Style::default().fg(Color::Green)),
-                Span::raw(" | "),
-                Span::styled(" [M] Manual Entry ", Style::default().fg(Color::Magenta)),
-                Span::raw(" | "),
-                Span::styled(" [Esc] Close ", Style::default().fg(Color::DarkGray)),
-            ]);
-            frame.render_widget(Paragraph::new(footer), layout[2]);
+            let b_sign = " [Enter] Sign In ";
+            let b_logout = " [L] Logout ";
+            let b_remove = " [X] Remove ";
+            let b_sharing = " [S] Sharing ";
+            let b_manual = " [M] Manual ";
+            let b_scan = " [R] Scan ";
+            let b_close = " [Esc] Close ";
+            let sep = " | ";
+            let sw = sep.chars().count() as u16;
+            let max_x = layout[2].x.saturating_add(layout[2].width);
+
+            // Split cleanly across 2 rows whenever the modal is narrower than all 7 buttons on 1 row
+            let one_row_needed: u16 = [b_sign, b_logout, b_remove, b_sharing, b_manual, b_scan, b_close]
+                .iter()
+                .map(|s| s.chars().count() as u16)
+                .sum::<u16>()
+                + sw * 6;
+
+            let place = |fx: &mut u16, fy: u16, lbl: &str| -> Rect {
+                let w = lbl.chars().count() as u16;
+                let clamped_w = w.min(max_x.saturating_sub(*fx));
+                let r = if clamped_w > 0 { Rect::new(*fx, fy, clamped_w, 1) } else { Rect::default() };
+                *fx = fx.saturating_add(w + sw);
+                r
+            };
+
+            let footer_lines = if one_row_needed <= layout[2].width {
+                let mut fx = layout[2].x;
+                let fy = layout[2].y;
+                self.hitboxes.btn_sign_in = place(&mut fx, fy, b_sign);
+                self.hitboxes.btn_logout = place(&mut fx, fy, b_logout);
+                self.hitboxes.btn_remove = place(&mut fx, fy, b_remove);
+                self.hitboxes.btn_sharing = place(&mut fx, fy, b_sharing);
+                self.hitboxes.btn_manual = place(&mut fx, fy, b_manual);
+                self.hitboxes.btn_scan = place(&mut fx, fy, b_scan);
+                self.hitboxes.btn_close = place(&mut fx, fy, b_close);
+                vec![Line::from(vec![
+                    Span::styled(b_sign, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::raw(sep),
+                    Span::styled(b_logout, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                    Span::raw(sep),
+                    Span::styled(b_remove, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+                    Span::raw(sep),
+                    Span::styled(b_sharing, Style::default().fg(Color::Green)),
+                    Span::raw(sep),
+                    Span::styled(b_manual, Style::default().fg(Color::Magenta)),
+                    Span::raw(sep),
+                    Span::styled(b_scan, Style::default().fg(Color::White)),
+                    Span::raw(sep),
+                    Span::styled(b_close, Style::default().fg(Color::DarkGray)),
+                ])]
+            } else {
+                let mut fx1 = layout[2].x;
+                let fy1 = layout[2].y;
+                self.hitboxes.btn_sign_in = place(&mut fx1, fy1, b_sign);
+                self.hitboxes.btn_logout = place(&mut fx1, fy1, b_logout);
+                self.hitboxes.btn_remove = place(&mut fx1, fy1, b_remove);
+
+                let mut fx2 = layout[2].x;
+                let fy2 = layout[2].y.saturating_add(1);
+                self.hitboxes.btn_sharing = place(&mut fx2, fy2, b_sharing);
+                self.hitboxes.btn_manual = place(&mut fx2, fy2, b_manual);
+                self.hitboxes.btn_scan = place(&mut fx2, fy2, b_scan);
+                self.hitboxes.btn_close = place(&mut fx2, fy2, b_close);
+
+                vec![
+                    Line::from(vec![
+                        Span::styled(b_sign, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::raw(sep),
+                        Span::styled(b_logout, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                        Span::raw(sep),
+                        Span::styled(b_remove, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(b_sharing, Style::default().fg(Color::Green)),
+                        Span::raw(sep),
+                        Span::styled(b_manual, Style::default().fg(Color::Magenta)),
+                        Span::raw(sep),
+                        Span::styled(b_scan, Style::default().fg(Color::White)),
+                        Span::raw(sep),
+                        Span::styled(b_close, Style::default().fg(Color::DarkGray)),
+                    ]),
+                ]
+            };
+            frame.render_widget(Paragraph::new(footer_lines), layout[2]);
         }
     }
 
-    fn render_manual_entry_view(&self, frame: &mut Frame, area: Rect, border_style: Style, palette: &ThemePalette) {
+    fn render_manual_entry_view(&mut self, frame: &mut Frame, area: Rect, border_style: Style, palette: &ThemePalette) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(border_style)
@@ -438,37 +846,87 @@ impl NicotineModal {
         frame.render_widget(guide_p, layout[0]);
 
         // Username
+        self.hitboxes.manual_user_rect = layout[1];
         let user_border = if self.manual_field == 0 { Color::Yellow } else { Color::DarkGray };
         let user_p = Paragraph::new(self.manual_username.as_str())
             .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(user_border)).title(" Username "));
         frame.render_widget(user_p, layout[1]);
 
         // Password (masked)
+        self.hitboxes.manual_pass_rect = layout[2];
         let pass_border = if self.manual_field == 1 { Color::Yellow } else { Color::DarkGray };
         let masked_pass: String = "•".repeat(self.manual_password.len());
         let pass_p = Paragraph::new(masked_pass.as_str())
             .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(pass_border)).title(" Password "));
         frame.render_widget(pass_p, layout[2]);
 
-        let note_p = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(" • Persists to ~/.config/orchestria/soulseek.ini and syncs with Nicotine+", Style::default().fg(Color::DarkGray))),
-            Line::from(Span::styled(" • slskd internal API keys are automatically generated (no manual setup required)", Style::default().fg(Color::DarkGray))),
-            Line::from(Span::styled(" • Live authentication automatically verifies your password against vps.slsknet.org", Style::default().fg(Color::DarkGray))),
-        ]);
+        let mut note_lines = vec![Line::from("")];
+        if self.is_connecting {
+            let spin = CONNECT_SPINNER_FRAMES[self.spinner_idx % CONNECT_SPINNER_FRAMES.len()];
+            note_lines.push(Line::from(Span::styled(
+                format!(" [{}] {}", spin, self.status_msg),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            note_lines.push(Line::from(""));
+        } else if let Some(ref err) = self.connect_error {
+            note_lines.push(Line::from(Span::styled(
+                format!(" [!] {}", err),
+                Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+            )));
+            note_lines.push(Line::from(""));
+        }
+        note_lines.push(Line::from(Span::styled(
+            " • Just enter your Soulseek username & password — zero configuration required",
+            Style::default().fg(Color::DarkGray),
+        )));
+        note_lines.push(Line::from(Span::styled(
+            " • Instant built-in Soulseek engine with automatic seamless fallback",
+            Style::default().fg(Color::DarkGray),
+        )));
+        note_lines.push(Line::from(Span::styled(
+            " • Live authentication verifies your account directly against server.slsknet.org",
+            Style::default().fg(Color::DarkGray),
+        )));
+        let note_p = Paragraph::new(note_lines);
         frame.render_widget(note_p, layout[3]);
 
-        let footer = Line::from(vec![
-            Span::styled(" [Tab] Switch Field ", Style::default().fg(Color::Cyan)),
-            Span::raw(" | "),
-            Span::styled(" [Enter] Save & Connect ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::raw(" | "),
-            Span::styled(" [Esc] Back to Accounts ", Style::default().fg(Color::DarkGray)),
-        ]);
+        let footer = if self.is_connecting {
+            let b_conn = " Connecting & verifying with Soulseek... ";
+            let b_cancel = " [Esc] Cancel ";
+            let sep = " | ";
+            self.hitboxes.manual_back_btn = Rect::new(
+                layout[4].x + (b_conn.chars().count() + sep.chars().count()) as u16,
+                layout[4].y,
+                b_cancel.chars().count() as u16,
+                1,
+            );
+            Line::from(vec![
+                Span::styled(b_conn, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::raw(sep),
+                Span::styled(b_cancel, Style::default().fg(Color::DarkGray)),
+            ])
+        } else {
+            let b_tab = " [Tab / ↑↓] Switch Field ";
+            let b_sub = " [Enter] Sign In & Verify ";
+            let b_back = " [Esc] Back to Accounts ";
+            let sep = " | ";
+            let sw = sep.chars().count() as u16;
+            let mut fx = layout[4].x + b_tab.chars().count() as u16 + sw;
+            self.hitboxes.manual_submit_btn = Rect::new(fx, layout[4].y, b_sub.chars().count() as u16, 1);
+            fx += b_sub.chars().count() as u16 + sw;
+            self.hitboxes.manual_back_btn = Rect::new(fx, layout[4].y, b_back.chars().count() as u16, 1);
+            Line::from(vec![
+                Span::styled(b_tab, Style::default().fg(Color::Cyan)),
+                Span::raw(sep),
+                Span::styled(b_sub, Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::raw(sep),
+                Span::styled(b_back, Style::default().fg(Color::DarkGray)),
+            ])
+        };
         frame.render_widget(Paragraph::new(footer), layout[4]);
     }
 
-    fn render_candidates_view(&self, frame: &mut Frame, area: Rect, border_style: Style, palette: &ThemePalette) {
+    fn render_candidates_view(&mut self, frame: &mut Frame, area: Rect, border_style: Style, palette: &ThemePalette) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(border_style)
@@ -539,14 +997,19 @@ impl NicotineModal {
             )));
         } else {
             for (idx, c) in self.candidates.iter().take(15).enumerate() {
+                let row_y = layout[1].y + 1 + idx as u16;
+                if row_y < layout[1].y + layout[1].height {
+                    self.hitboxes
+                        .candidate_rows
+                        .push((Rect::new(layout[1].x, row_y, layout[1].width, 1), idx));
+                }
                 let is_selected = idx == self.selected_idx;
-                let bg_color = if is_selected {
-                    Color::Rgb(30, 45, 70)
-                } else {
-                    Color::Reset
-                };
 
-                let rank_str = format!("  #{:02} ", idx + 1);
+                let rank_str = if is_selected {
+                    format!(" ▸#{:02} ", idx + 1)
+                } else {
+                    format!("  #{:02} ", idx + 1)
+                };
                 let peer_str = format!("{:<12}", truncate_str(&c.username, 12));
                 let fmt_str = if c.is_flac() { "FLAC    " } else if c.is_wav() { "WAV     " } else { "MP3     " };
                 let depth_str = c.bit_depth.map(|d| format!("{:02}-bit  ", d)).unwrap_or_else(|| "--      ".into());
@@ -556,9 +1019,9 @@ impl NicotineModal {
                 let name_str = truncate_str(&c.filename, 35);
 
                 let row_style = if is_selected {
-                    Style::default().fg(Color::Yellow).bg(bg_color).add_modifier(Modifier::BOLD)
+                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                 } else {
-                    Style::default().fg(Color::White).bg(bg_color)
+                    Style::default().fg(palette.text)
                 };
 
                 list_lines.push(Line::from(vec![
@@ -622,5 +1085,29 @@ pub mod tests {
 
         let action_f5 = modal.handle_key(KeyCode::F(5));
         assert_eq!(action_f5, Some(NicotineModalAction::RestartDaemon));
+    }
+
+    #[test]
+    pub fn test_nicotine_modal_logout_and_remove_keys() {
+        let mut modal = NicotineModal::new();
+        modal.open_accounts();
+        modal.accounts = vec![DiscoveredAccount {
+            username: "audiophile".into(),
+            password: Some("pass".into()),
+            source: "Orchestria Config".into(),
+            config_path: None,
+            is_active: true,
+        }];
+        modal.selected_account_idx = 0;
+
+        assert_eq!(modal.handle_key(KeyCode::Char('l')), Some(NicotineModalAction::Logout));
+        assert_eq!(
+            modal.handle_key(KeyCode::Char('x')),
+            Some(NicotineModalAction::RemoveAccount(modal.accounts[0].clone()))
+        );
+        assert_eq!(
+            modal.handle_key(KeyCode::Delete),
+            Some(NicotineModalAction::RemoveAccount(modal.accounts[0].clone()))
+        );
     }
 }

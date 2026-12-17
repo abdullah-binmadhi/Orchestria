@@ -318,7 +318,7 @@ impl LinkBankModal {
                 let url_str = truncate_display_str(&entry.url, url_w);
 
                 let row_style = if is_selected {
-                    Style::default().bg(Color::Rgb(35, 45, 65)).fg(Color::White)
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
                 };

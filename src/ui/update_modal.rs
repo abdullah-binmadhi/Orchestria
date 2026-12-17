@@ -486,8 +486,7 @@ impl UpdateModalState {
                     .title(Span::styled(
                         " 🚀 Orchestria Update Available ",
                         Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
+                            .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
                     ))
                     .borders(Borders::ALL)
@@ -594,8 +593,7 @@ impl UpdateModalState {
                     .title(Span::styled(
                         " ⬇ Installing Orchestria Update ",
                         Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
+                            .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
                     ))
                     .borders(Borders::ALL)
@@ -637,7 +635,6 @@ impl UpdateModalState {
                     .gauge_style(
                         Style::default()
                             .fg(Color::Cyan)
-                            .bg(Color::Black)
                             .add_modifier(Modifier::BOLD),
                     )
                     .percent((*pct).min(100));
@@ -665,8 +662,7 @@ impl UpdateModalState {
                     .title(Span::styled(
                         " ✨ Orchestria Update Ready ",
                         Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::LightGreen)
+                            .fg(Color::LightGreen)
                             .add_modifier(Modifier::BOLD),
                     ))
                     .borders(Borders::ALL)
@@ -735,8 +731,7 @@ impl UpdateModalState {
                     .title(Span::styled(
                         format!(" ✨ Orchestria Just Got Better! (v{}) ", version_label),
                         Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::LightGreen)
+                            .fg(Color::LightGreen)
                             .add_modifier(Modifier::BOLD),
                     ))
                     .borders(Borders::ALL)
@@ -780,8 +775,7 @@ impl UpdateModalState {
                     .title(Span::styled(
                         " ⚠ Update Notice ",
                         Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Yellow)
+                            .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     ))
                     .borders(Borders::ALL)

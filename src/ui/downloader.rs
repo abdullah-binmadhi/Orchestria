@@ -1,7 +1,7 @@
 use crate::harvest::lyrics::resolve_and_save_lyrics;
 use crate::harvest::musicbrainz::{build_nicotine_query, fetch_cover_art_archive, lookup_metadata};
 use crate::harvest::nicotine::{score_candidate, NicotineCandidate};
-use crate::harvest::slskd::SlskdClient;
+use crate::harvest::soulseek::{RemediationAction, SoulseekOrchestrator};
 use crate::harvest::spectral::analyze_file;
 use crate::harvest::tagger::{write_tags, AudioTrackInfo};
 use crate::harvest::title_cleaner::clean_title;
@@ -16,8 +16,8 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation,
-    ScrollbarState, Tabs,
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState,
 };
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
@@ -135,9 +135,9 @@ impl AcquisitionPolicy {
 
     pub fn description(&self) -> &'static str {
         match self {
-            AcquisitionPolicy::LosslessOnly => "Highest-speed lossless FLAC/WAV via multi-peer swarm dispersion",
-            AcquisitionPolicy::Fallback => "Prefers lossless FLAC; automatically falls back to full-speed stream if no seeds",
-            AcquisitionPolicy::StandardMp3 => "Standard 320kbps MP3 audio file",
+            AcquisitionPolicy::LosslessOnly => "Finds authentic FLAC/WAV files on Soulseek.",
+            AcquisitionPolicy::Fallback => "Tries Soulseek lossless first; falls back to web download if not found.",
+            AcquisitionPolicy::StandardMp3 => "Downloads fast web audio (MP3/AAC/Opus).",
         }
     }
 }
@@ -179,39 +179,46 @@ impl JobPhase {
     }
 }
 
-/// Wraps long error or status text into chunks of at most `max_width` characters.
+/// Wraps long error or status text into chunks of at most `max_width` characters (UTF-8 safe).
 pub fn wrap_text_to_chunks(text: &str, max_width: usize) -> Vec<String> {
     let limit = max_width.max(10);
     let mut lines = Vec::new();
     let mut cur = String::new();
+    let mut cur_chars = 0usize;
 
     for word in text.split_whitespace() {
-        if cur.is_empty() {
-            if word.len() > limit {
-                let mut remainder = word;
-                while remainder.len() > limit {
-                    lines.push(remainder[..limit].to_string());
-                    remainder = &remainder[limit..];
+        let word_chars: Vec<char> = word.chars().collect();
+        if cur_chars == 0 {
+            if word_chars.len() > limit {
+                let mut pos = 0;
+                while word_chars.len() - pos > limit {
+                    lines.push(word_chars[pos..pos + limit].iter().collect());
+                    pos += limit;
                 }
-                cur.push_str(remainder);
+                cur = word_chars[pos..].iter().collect();
+                cur_chars = word_chars.len() - pos;
             } else {
                 cur.push_str(word);
+                cur_chars = word_chars.len();
             }
-        } else if cur.len() + 1 + word.len() <= limit {
+        } else if cur_chars + 1 + word_chars.len() <= limit {
             cur.push(' ');
             cur.push_str(word);
+            cur_chars += 1 + word_chars.len();
         } else {
             lines.push(cur);
             cur = String::new();
-            if word.len() > limit {
-                let mut remainder = word;
-                while remainder.len() > limit {
-                    lines.push(remainder[..limit].to_string());
-                    remainder = &remainder[limit..];
+            if word_chars.len() > limit {
+                let mut pos = 0;
+                while word_chars.len() - pos > limit {
+                    lines.push(word_chars[pos..pos + limit].iter().collect());
+                    pos += limit;
                 }
-                cur.push_str(remainder);
+                cur = word_chars[pos..].iter().collect();
+                cur_chars = word_chars.len() - pos;
             } else {
                 cur.push_str(word);
+                cur_chars = word_chars.len();
             }
         }
     }
@@ -250,11 +257,74 @@ pub enum DownloaderTab {
 impl DownloaderTab {
     pub fn label(&self) -> &'static str {
         match self {
-            DownloaderTab::Queue => "[1] Downloads & Queue",
-            DownloaderTab::Eq => "[2] 10-Band EQ Rails",
-            DownloaderTab::Visuals => "[3] Audio Player",
+            DownloaderTab::Queue => "[1] Downloads",
+            DownloaderTab::Eq => "[2] EQ",
+            DownloaderTab::Visuals => "[3] Player",
         }
     }
+}
+
+/// Clickable UI rectangles updated on every Downloader render pass.
+#[derive(Debug, Clone, Default)]
+pub struct DownloaderHitboxes {
+    // Top action bar
+    pub tab_queue: Rect,
+    pub tab_eq: Rect,
+    pub tab_visuals: Rect,
+    pub btn_search_download: Rect,
+    pub btn_soulseek_account: Rect,
+
+    // Downloads queue table
+    pub queue_list_area: Rect,
+    pub queue_row_rects: Vec<(Rect, usize)>,
+
+    // Release Picker (Picture 1)
+    pub picker_modal_rect: Rect,
+    pub picker_keybinds_btn: Rect,
+    pub picker_scope_single: Rect,
+    pub picker_scope_album: Rect,
+    pub picker_sort_btn: Rect,
+    pub picker_filter_btn: Rect,
+    pub picker_download_btn: Rect,
+    pub picker_fast_web_btn: Rect,
+    pub picker_list_area: Rect,
+    pub picker_list_item_height: u16,
+
+    // Unified Search & Download Modal (Picture 4)
+    pub search_modal_rect: Rect,
+    pub search_keybinds_btn: Rect,
+    pub search_field_link: Rect,
+    pub search_field_artist: Rect,
+    pub search_field_track: Rect,
+    pub search_field_album: Rect,
+    pub search_mode_lossless: Rect,
+    pub search_mode_fallback: Rect,
+    pub search_mode_mp3: Rect,
+    pub search_format_prev: Rect,
+    pub search_format_next: Rect,
+    pub search_lyrics_toggle: Rect,
+    pub search_submit_btn: Rect,
+    pub search_cancel_btn: Rect,
+
+    // Downloader EQ Tab
+    pub eq_bypass_btn: Rect,
+    pub eq_hpf_btn: Rect,
+    pub eq_air_btn: Rect,
+    pub eq_band_cols: [Rect; 10],
+
+    // Downloader Player / Visuals Tab
+    pub player_state_btn: Rect,
+    pub player_vol_btn: Rect,
+    pub player_seek_bar: Rect,
+
+    // Secondary Modals (Seed Expansion, Query Override, Manual Entry)
+    pub seed_modal_rect: Rect,
+    pub seed_btn_expand: Rect,
+    pub seed_btn_use: Rect,
+    pub seed_btn_cancel: Rect,
+    pub query_override_rect: Rect,
+    pub manual_modal_rect: Rect,
+    pub manual_fields: [Rect; 3],
 }
 
 pub const FREQ_LABELS: [&str; 10] = [
@@ -528,6 +598,7 @@ pub struct DownloaderState {
     pub deleted_job_ids: std::collections::HashSet<usize>,
     pub player: std::sync::Arc<crate::dsp::TrackPlayer>,
     pub live_spectrum: [f32; 32],
+    pub hitboxes: DownloaderHitboxes,
     tx: Sender<(usize, JobPhase, f32, String, String, Option<String>)>,
     rx: Receiver<(usize, JobPhase, f32, String, String, Option<String>)>,
 }
@@ -555,7 +626,7 @@ impl DownloaderState {
             is_editing_url: false,
             download_lyrics: true,
             active_soulseek_user,
-            status_message: "Ready. Press Enter to paste/edit URL, or [1-3] to switch tabs.".to_string(),
+            status_message: "Ready · Click [ + Search & Download ] or press S to add music.".to_string(),
             show_lossless_selector: false,
             lossless_candidates: Vec::new(),
             all_peer_files: Vec::new(),
@@ -603,6 +674,7 @@ impl DownloaderState {
             deleted_job_ids: std::collections::HashSet::new(),
             player: std::sync::Arc::new(crate::dsp::TrackPlayer::default()),
             live_spectrum: [0.0; 32],
+            hitboxes: DownloaderHitboxes::default(),
             tx,
             rx,
         }
@@ -940,10 +1012,21 @@ impl DownloaderState {
                     .await;
                 let query = build_nicotine_query(&artist, &title);
 
-                let _ = SlskdClient::ensure_daemon_running();
-                let slskd = SlskdClient::detect_local();
+                let slsk = SoulseekOrchestrator::global();
 
-                // 1. Fallback Detector: Pre-flight Soulseek daemon & swarm connectivity ping
+                // Auto-connect saved credentials seamlessly if session is not yet active
+                if !slsk.is_online()
+                    && !slsk.is_relogged_halted()
+                    && !slsk.is_explicitly_logged_out()
+                {
+                    if let Some(cfg) = crate::harvest::nicotine::NicotineConfig::detect_local() {
+                        if let Some(pass) = cfg.password.filter(|p| !p.trim().is_empty()) {
+                            let _ = slsk.connect_and_verify(&cfg.username, &pass, |_| {}).await;
+                        }
+                    }
+                }
+
+                // 1. Fallback Detector: Pre-flight Soulseek connectivity ping
                 let _ = tx
                     .send((
                         id,
@@ -951,24 +1034,24 @@ impl DownloaderState {
                         12.0,
                         "Pre-Flight".into(),
                         "--:--".into(),
-                        Some("Running Fallback Detector: Checking Soulseek daemon and swarm health...".into()),
+                        Some("Checking Soulseek swarm connectivity...".into()),
                     ))
                     .await;
 
-                match slskd.check_server_health().await {
+                match slsk.check_server_health().await {
                     Ok(status) if status.is_logged_in => {
-                        // Swarm daemon connected and authenticated
+                        // Soulseek session connected and authenticated
                     }
                     Ok(status) => {
                         if policy == AcquisitionPolicy::LosslessOnly {
                             let _ = tx
                                 .send((
                                     id,
-                                    JobPhase::Failed("Soulseek server disconnected or not logged in. Web fallback disabled in Lossless Only mode.".into()),
+                                    JobPhase::Failed("Soulseek server disconnected or not logged in. Press [A] to sign in. Web fallback disabled in Lossless Only mode.".into()),
                                     0.0,
                                     "Disconnected".into(),
                                     "--:--".into(),
-                                    Some(format!("Slskd daemon is connected locally, but Soulseek server state is: {:?}.", status.state)),
+                                    Some(format!("Soulseek server state is: {:?}.", status.state)),
                                 ))
                                 .await;
                             return;
@@ -990,11 +1073,11 @@ impl DownloaderState {
                             let _ = tx
                                 .send((
                                     id,
-                                    JobPhase::Failed(format!("Soulseek daemon unreachable ({}). Web fallback disabled in Lossless Only mode.", err)),
+                                    JobPhase::Failed(format!("Soulseek unavailable ({}). Web fallback disabled in Lossless Only mode.", err)),
                                     0.0,
                                     "Offline".into(),
                                     "--:--".into(),
-                                    Some("Slskd daemon is offline on port 5030.".into()),
+                                    Some(format!("Soulseek offline: {}", err)),
                                 ))
                                 .await;
                             return;
@@ -1006,26 +1089,26 @@ impl DownloaderState {
                                     15.0,
                                     "Fallback Stream".into(),
                                     "--:--".into(),
-                                    Some(format!("Soulseek daemon offline ({}). Proceeding with instant stream Fallback...", err)),
+                                    Some(format!("Soulseek offline ({}). Proceeding with instant stream Fallback...", err)),
                                 ))
                                 .await;
                         }
                     }
                 }
 
-                // 2. Initiate parallel search (specific artist+title, broad title, and album) and run progressive polling
+                // 2. Initiate paced search (specific artist+title, broad title, and album) and run progressive polling
                 let specific_query = query.clone();
                 let broad_title_query = title.trim().to_string();
-                let search_id_1 = slskd.start_search(&specific_query).await;
+                let search_id_1 = slsk.start_search(&specific_query).await;
                 let search_id_2 = if broad_title_query.len() >= 3 && broad_title_query.to_lowercase() != specific_query.to_lowercase() {
-                    slskd.start_search(&broad_title_query).await.ok()
+                    slsk.start_search(&broad_title_query).await.ok()
                 } else {
                     None
                 };
                 let search_id_3 = if let Some(ref alb) = mb_meta.as_ref().and_then(|m| m.album.as_ref()) {
                     let album_q = format!("{} {}", artist, alb).trim().to_string();
                     if album_q.to_lowercase() != specific_query.to_lowercase() && album_q.to_lowercase() != broad_title_query.to_lowercase() {
-                        slskd.start_search(&album_q).await.ok()
+                        slsk.start_search(&album_q).await.ok()
                     } else {
                         None
                     }
@@ -1044,16 +1127,16 @@ impl DownloaderState {
                             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
                             let mut current_results = Vec::new();
-                            if let Ok(res1) = slskd.get_search_results(&search_id).await {
+                            if let Ok(res1) = slsk.get_search_results(&search_id).await {
                                 current_results.extend(res1);
                             }
                             if let Some(ref s2) = search_id_2 {
-                                if let Ok(res2) = slskd.get_search_results(s2).await {
+                                if let Ok(res2) = slsk.get_search_results(s2).await {
                                     current_results.extend(res2);
                                 }
                             }
                             if let Some(ref s3) = search_id_3 {
-                                if let Ok(res3) = slskd.get_search_results(s3).await {
+                                if let Ok(res3) = slsk.get_search_results(s3).await {
                                     current_results.extend(res3);
                                 }
                             }
@@ -1091,14 +1174,16 @@ impl DownloaderState {
                             }
                         }
 
-                        // Stop background search queries in Slskd daemon to free listening sockets
-                        let _ = slskd.delete_search(&search_id).await;
+                        // Stop background search queries to free listening sockets
+                        let _ = slsk.delete_search(&search_id).await;
                         if let Some(ref s2) = search_id_2 {
-                            let _ = slskd.delete_search(s2).await;
+                            let _ = slsk.delete_search(s2).await;
                         }
                         if let Some(ref s3) = search_id_3 {
-                            let _ = slskd.delete_search(s3).await;
+                            let _ = slsk.delete_search(s3).await;
                         }
+                        // Strict NAT wall detector: promotes Native -> slskd silently after 2 consecutive empty searches
+                        let _ = slsk.record_search_completed(results.len()).await;
 
                         let mut candidates: Vec<NicotineCandidate> = results
                             .iter()
@@ -1144,7 +1229,7 @@ impl DownloaderState {
                         if policy == AcquisitionPolicy::Fallback {
                             if let Some(best) = candidates.first() {
                                 if best.is_flac() || best.score >= 40.0 {
-                                    let _ = slskd.queue_download(&best.username, &best.filename, best.size_bytes).await;
+                                    let _ = slsk.queue_download(&best.username, &best.filename, best.size_bytes).await;
                                     let _ = tx
                                         .send((
                                             id,
@@ -1372,6 +1457,13 @@ impl DownloaderState {
             self.show_lossless_selector = false;
             self.show_manual_entry_modal = false;
             self.pending_job_id = None;
+            self.lossless_candidates.clear();
+            self.all_peer_files.clear();
+            self.lossless_filter_text.clear();
+            self.is_filtering_lossless = false;
+            self.bypass_fake_warning = false;
+            self.selected_lossless_idx = 0;
+            self.lossless_list_state.select(None);
         }
         if self.seed_expansion_job_id == Some(removed.id) {
             self.show_seed_expansion_modal = false;
@@ -2030,7 +2122,7 @@ impl DownloaderState {
 
             let all_peer_files_clone = self.all_peer_files.clone();
             tokio::spawn(async move {
-                let slskd = SlskdClient::detect_local();
+                let slsk = SoulseekOrchestrator::global();
                 let default_peer = chosen_cluster.username.clone();
 
                 let mut all_to_download: Vec<(String, String, u64, bool)> = Vec::new();
@@ -2043,9 +2135,11 @@ impl DownloaderState {
                     let mut best_speed = t.upload_speed.unwrap_or(0);
                     let mut best_queue = t.queue_length;
 
-                    // Swarm Multi-Peer Dispersion
+                    // Swarm Multi-Peer Dispersion (skip blacklisted peers)
                     for other in &all_peer_files_clone {
-                        if other.username != default_peer {
+                        if other.username != default_peer
+                            && !slsk.guard().is_peer_blacklisted(&other.username)
+                        {
                             let other_clean = other.filename.replace('\\', "/");
                             let other_leaf = other_clean.rsplit_once('/').map(|(_, l)| l).unwrap_or(&other_clean);
                             if other_leaf.eq_ignore_ascii_case(leaf) && other.size.abs_diff(t.size) < 100_000 {
@@ -2071,7 +2165,7 @@ impl DownloaderState {
                 let mut unique_peers = std::collections::HashSet::new();
                 for (p, fname, sz, _) in &all_to_download {
                     unique_peers.insert(p.clone());
-                    let _ = slskd.queue_download(p, fname, *sz).await;
+                    let _ = slsk.queue_download(p, fname, *sz).await;
                 }
 
                 if let Some(id) = job_id {
@@ -2102,7 +2196,7 @@ impl DownloaderState {
                 while start_time.elapsed().as_secs() < 3600 {
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
-                    if let Ok(transfers) = slskd.get_active_transfers().await {
+                    if let Ok(transfers) = slsk.get_active_transfers().await {
                         let swarm_transfers: Vec<_> = transfers
                             .iter()
                             .filter(|t| unique_peers.contains(&t.username))
@@ -2114,7 +2208,12 @@ impl DownloaderState {
                             let item_clean = fname.replace('\\', "/");
                             let item_leaf = item_clean.rsplit_once('/').map(|(_, l)| l).unwrap_or(&item_clean);
                             if let Some(t) = swarm_transfers.iter().find(|t| t.username == *p && t.filename.replace('\\', "/").ends_with(item_leaf)) {
-                                if t.state.to_lowercase().contains("completed") || t.state.to_lowercase().contains("succeeded") {
+                                if t.state.to_lowercase().contains("succeeded")
+                                    || (t.state.to_lowercase().contains("completed")
+                                        && !t.state.to_lowercase().contains("rejected")
+                                        && !t.state.to_lowercase().contains("cancelled")
+                                        && !t.state.to_lowercase().contains("errored"))
+                                {
                                     completed_count += 1;
                                 } else {
                                     active_speed += t.average_speed;
@@ -2160,14 +2259,18 @@ impl DownloaderState {
                 let dest_album_dir = std::path::PathBuf::from(&home).join("Music").join(&album_dir_name);
                 let _ = std::fs::create_dir_all(&dest_album_dir);
 
-                let slskd_downloads = slskd.get_downloads_dir().await;
+                let slsk_downloads = slsk
+                    .get_downloads_dir()
+                    .await
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&home).join("Music"));
                 let mut audio_paths = Vec::new();
                 let mut peer_cover_path = None;
 
                 for (_p, fname, _sz, is_audio) in &all_to_download {
                     let clean_item = fname.replace('\\', "/");
                     let leaf = clean_item.rsplit_once('/').map(|(_, l)| l).unwrap_or(&clean_item);
-                    if let Some(src) = find_file_recursive(&slskd_downloads, leaf) {
+                    if let Some(src) = find_file_recursive(&slsk_downloads, leaf) {
                         let dest = dest_album_dir.join(leaf);
                         let _ = std::fs::copy(&src, &dest);
                         if *is_audio {
@@ -2226,7 +2329,7 @@ impl DownloaderState {
                     let _ = write_tags(&path_str, &tag_info);
                 }
 
-                let _ = slskd.trigger_shares_scan().await;
+                let _ = slsk.trigger_shares_scan().await;
 
                 if let Some(id) = job_id {
                     let _ = tx
@@ -2290,55 +2393,213 @@ impl DownloaderState {
         let chosen_clone = chosen.clone();
         tokio::spawn(async move {
             let mut chosen = chosen_clone;
-            let slskd = SlskdClient::detect_local();
-                let mut attempted_peers: Vec<String> = vec![chosen.username.clone()];
-                let mut queued_ticks: u32 = 0;
+            let slsk = SoulseekOrchestrator::global();
+            let mut attempted_peers: Vec<String> = vec![chosen.username.clone()];
+            let mut failover_count: usize = 0;
 
-                let _ = slskd.queue_download(&chosen.username, &chosen.filename, chosen.size_bytes).await;
+            let _ = slsk.queue_download(&chosen.username, &chosen.filename, chosen.size_bytes).await;
 
-                if let Some(id) = job_id {
-                    let _ = tx
-                        .send((
-                            id,
-                            JobPhase::Queued,
-                            1.0,
-                            "Queuing".into(),
-                            "--:--".into(),
-                            Some(format!("Queued with peer '{}'. Waiting in upload queue...", chosen.username)),
-                        ))
-                        .await;
-                }
+            if let Some(id) = job_id {
+                let _ = tx
+                    .send((
+                        id,
+                        JobPhase::Queued,
+                        1.0,
+                        "Queuing".into(),
+                        "--:--".into(),
+                        Some(format!("Queued with peer '{}'. Waiting in upload queue...", chosen.username)),
+                    ))
+                    .await;
+            }
 
-                let mut clean_chosen = chosen.filename.replace('\\', "/");
-                let mut leaf_name = clean_chosen.rsplit_once('/').map(|(_, l)| l).unwrap_or(&clean_chosen).to_string();
+            let mut clean_chosen = chosen.filename.replace('\\', "/");
+            let mut leaf_name = clean_chosen.rsplit_once('/').map(|(_, l)| l).unwrap_or(&clean_chosen).to_string();
 
-                let mut completed = false;
-                let mut failed_msg = None;
-                let start_time = std::time::Instant::now();
+            let mut completed = false;
+            let mut failed_msg = None;
+            let start_time = std::time::Instant::now();
 
-                while start_time.elapsed().as_secs() < 3600 {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            while start_time.elapsed().as_secs() < 3600 {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
-                    if let Ok(transfers) = slskd.get_active_transfers().await {
-                        let target = transfers.iter().find(|t| {
-                            t.username == chosen.username && (t.filename == chosen.filename || t.filename.replace('\\', "/").ends_with(&leaf_name))
+                if let Ok(transfers) = slsk.get_active_transfers().await {
+                    let target = transfers.iter().find(|t| {
+                        t.username == chosen.username
+                            && (t.filename == chosen.filename
+                                || t.filename.replace('\\', "/").ends_with(&leaf_name))
+                    });
+
+                    if let Some(t) = target {
+                        let state_lower = t.state.to_lowercase();
+                        let is_success = state_lower.contains("succeeded")
+                            || (state_lower.contains("completed")
+                                && !state_lower.contains("rejected")
+                                && !state_lower.contains("cancelled")
+                                && !state_lower.contains("errored")
+                                && !state_lower.contains("timedout"));
+
+                        if is_success {
+                            completed = true;
+                            break;
+                        }
+
+                        // Rigid Edge-Case Detector & Auto-Fixer evaluation
+                        let has_q0_alt = candidates.iter().any(|c| {
+                            c.in_queue == 0
+                                && !attempted_peers.contains(&c.username)
+                                && !slsk.guard().is_peer_blacklisted(&c.username)
                         });
+                        let action = slsk.guard().inspect_transfer(
+                            slsk.active_backend_kind(),
+                            t,
+                            has_q0_alt,
+                            &slsk.share_policy(),
+                        );
 
-                        if let Some(t) = target {
-                            let state_lower = t.state.to_lowercase();
-                            if state_lower.contains("completed") || state_lower.contains("succeeded") {
-                                completed = true;
+                        match action {
+                            RemediationAction::PromoteToSlskdFallback { reason } => {
+                                if slsk.promote_to_slskd_fallback(&reason).await.is_ok() {
+                                    let _ = slsk
+                                        .queue_download(&chosen.username, &chosen.filename, chosen.size_bytes)
+                                        .await;
+                                    continue;
+                                }
+                            }
+                            RemediationAction::ResumeTransfer { peer, filename } => {
+                                let _ = slsk.queue_download(&peer, &filename, chosen.size_bytes).await;
+                                if let Some(id) = job_id {
+                                    let _ = tx
+                                        .send((
+                                            id,
+                                            JobPhase::Downloading,
+                                            t.percent_complete.clamp(1.0, 99.0),
+                                            "Resuming".into(),
+                                            "--:--".into(),
+                                            Some(format!(
+                                                "Transfer stalled at 0 B/s with '{}'. Resuming from partial offset...",
+                                                peer
+                                            )),
+                                        ))
+                                        .await;
+                                }
+                                continue;
+                            }
+                            RemediationAction::BlacklistAndFailover { peer, reason, hint } => {
+                                let _ = slsk.cancel_download(&chosen.username, &chosen.filename).await;
+                                if failover_count < crate::harvest::soulseek::edge_guard::MAX_FAILOVERS_PER_TRACK {
+                                    if let Some(alt) = candidates.iter().find(|c| {
+                                        !attempted_peers.contains(&c.username)
+                                            && !slsk.guard().is_peer_blacklisted(&c.username)
+                                    }) {
+                                        failover_count += 1;
+                                        chosen = alt.clone();
+                                        attempted_peers.push(chosen.username.clone());
+                                        clean_chosen = chosen.filename.replace('\\', "/");
+                                        leaf_name = clean_chosen
+                                            .rsplit_once('/')
+                                            .map(|(_, l)| l)
+                                            .unwrap_or(&clean_chosen)
+                                            .to_string();
+                                        let _ = slsk
+                                            .queue_download(&chosen.username, &chosen.filename, chosen.size_bytes)
+                                            .await;
+
+                                        let mut msg = format!(
+                                            "Peer '{}' skipped ({}). Auto-failing over to '{}'...",
+                                            peer, reason, chosen.username
+                                        );
+                                        if let Some(h) = hint {
+                                            msg.push_str(&format!(" {}", h));
+                                        }
+                                        if let Some(id) = job_id {
+                                            let _ = tx
+                                                .send((
+                                                    id,
+                                                    JobPhase::Queued,
+                                                    1.0,
+                                                    "Failover".into(),
+                                                    "--:--".into(),
+                                                    Some(msg),
+                                                ))
+                                                .await;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                failed_msg = Some(match hint {
+                                    Some(h) => format!("Soulseek transfer failed ({}). {}", reason, h),
+                                    None => format!("Soulseek transfer failed ({})", reason),
+                                });
                                 break;
-                            } else if state_lower.contains("cancelled") || state_lower.contains("errored") || state_lower.contains("timedout") || state_lower.contains("rejected") {
-                                // Auto-failover to alternative candidate if available
-                                if let Some(alt) = candidates.iter().find(|c| !attempted_peers.contains(&c.username)) {
+                            }
+                            RemediationAction::PivotToFasterPeer { peer, filename, reason } => {
+                                if failover_count < crate::harvest::soulseek::edge_guard::MAX_FAILOVERS_PER_TRACK {
+                                    if let Some(alt) = candidates.iter().find(|c| {
+                                        c.in_queue == 0
+                                            && !attempted_peers.contains(&c.username)
+                                            && !slsk.guard().is_peer_blacklisted(&c.username)
+                                    }) {
+                                        let _ = slsk.cancel_download(&peer, &filename).await;
+                                        failover_count += 1;
+                                        chosen = alt.clone();
+                                        attempted_peers.push(chosen.username.clone());
+                                        clean_chosen = chosen.filename.replace('\\', "/");
+                                        leaf_name = clean_chosen
+                                            .rsplit_once('/')
+                                            .map(|(_, l)| l)
+                                            .unwrap_or(&clean_chosen)
+                                            .to_string();
+                                        let _ = slsk
+                                            .queue_download(&chosen.username, &chosen.filename, chosen.size_bytes)
+                                            .await;
+
+                                        if let Some(id) = job_id {
+                                            let _ = tx
+                                                .send((
+                                                    id,
+                                                    JobPhase::Queued,
+                                                    1.0,
+                                                    "Pivot Q:0".into(),
+                                                    "--:--".into(),
+                                                    Some(format!(
+                                                        "Peer '{}' ({}). Pivoting to instant Q:0 peer '{}'...",
+                                                        peer, reason, chosen.username
+                                                    )),
+                                                ))
+                                                .await;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+
+                        if state_lower.contains("cancelled")
+                            || state_lower.contains("errored")
+                            || state_lower.contains("timedout")
+                            || state_lower.contains("rejected")
+                        {
+                            // Fallback safety net if terminal state wasn't caught above
+                            if failover_count < crate::harvest::soulseek::edge_guard::MAX_FAILOVERS_PER_TRACK {
+                                if let Some(alt) = candidates.iter().find(|c| {
+                                    !attempted_peers.contains(&c.username)
+                                        && !slsk.guard().is_peer_blacklisted(&c.username)
+                                }) {
                                     let prev_peer = chosen.username.clone();
+                                    slsk.guard().blacklist_peer(&prev_peer, &t.state);
+                                    failover_count += 1;
                                     chosen = alt.clone();
                                     attempted_peers.push(chosen.username.clone());
-                                    queued_ticks = 0;
                                     clean_chosen = chosen.filename.replace('\\', "/");
-                                    leaf_name = clean_chosen.rsplit_once('/').map(|(_, l)| l).unwrap_or(&clean_chosen).to_string();
-                                    let _ = slskd.queue_download(&chosen.username, &chosen.filename, chosen.size_bytes).await;
+                                    leaf_name = clean_chosen
+                                        .rsplit_once('/')
+                                        .map(|(_, l)| l)
+                                        .unwrap_or(&clean_chosen)
+                                        .to_string();
+                                    let _ = slsk
+                                        .queue_download(&chosen.username, &chosen.filename, chosen.size_bytes)
+                                        .await;
 
                                     if let Some(id) = job_id {
                                         let _ = tx
@@ -2348,166 +2609,178 @@ impl DownloaderState {
                                                 1.0,
                                                 "Failover".into(),
                                                 "--:--".into(),
-                                                Some(format!("Transfer cancelled/rejected by peer '{}'. Auto-failing over to peer '{}'...", prev_peer, chosen.username)),
+                                                Some(format!(
+                                                    "Transfer failed with peer '{}'. Auto-failing over to peer '{}'...",
+                                                    prev_peer, chosen.username
+                                                )),
                                             ))
                                             .await;
                                     }
-                                } else {
-                                    failed_msg = Some(format!("Soulseek transfer failed (State: {})", t.state));
-                                    break;
+                                    continue;
                                 }
-                            } else if state_lower.contains("inprogress") || state_lower.contains("running") || state_lower.contains("transferring") {
-                                queued_ticks = 0;
-                                let speed_str = if t.average_speed >= 1024.0 * 1024.0 {
-                                    format!("{:.1} MB/s", t.average_speed / (1024.0 * 1024.0))
-                                } else if t.average_speed > 0.0 {
-                                    format!("{:.0} KB/s", t.average_speed / 1024.0)
-                                } else {
-                                    "Starting".to_string()
-                                };
-                                let eta_str = t.remaining_time.clone().unwrap_or_else(|| "--:--".to_string());
-                                let prog = t.percent_complete.clamp(1.0, 99.0);
-
-                                if let Some(id) = job_id {
-                                    let _ = tx
-                                        .send((
-                                            id,
-                                            JobPhase::Downloading,
-                                            prog,
-                                            speed_str,
-                                            eta_str,
-                                            Some(format!("Downloading from peer '{}': {:.1}% ({})", chosen.username, prog, leaf_name)),
-                                        ))
-                                        .await;
-                                }
+                            }
+                            failed_msg = Some(format!("Soulseek transfer failed (State: {})", t.state));
+                            break;
+                        } else if state_lower.contains("inprogress")
+                            || state_lower.contains("running")
+                            || state_lower.contains("transferring")
+                        {
+                            let speed_str = if t.average_speed >= 1024.0 * 1024.0 {
+                                format!("{:.1} MB/s", t.average_speed / (1024.0 * 1024.0))
+                            } else if t.average_speed > 0.0 {
+                                format!("{:.0} KB/s", t.average_speed / 1024.0)
                             } else {
-                                queued_ticks += 1;
-                                // 25 ticks * 1.5s = ~37.5s watchdog timeout for queue stall
-                                if queued_ticks >= 25 {
-                                    if let Some(alt) = candidates.iter().find(|c| !attempted_peers.contains(&c.username)) {
-                                        let prev_peer = chosen.username.clone();
-                                        chosen = alt.clone();
-                                        attempted_peers.push(chosen.username.clone());
-                                        queued_ticks = 0;
-                                        clean_chosen = chosen.filename.replace('\\', "/");
-                                        leaf_name = clean_chosen.rsplit_once('/').map(|(_, l)| l).unwrap_or(&clean_chosen).to_string();
-                                        let _ = slskd.queue_download(&chosen.username, &chosen.filename, chosen.size_bytes).await;
+                                "Starting".to_string()
+                            };
+                            let eta_str = t.remaining_time.clone().unwrap_or_else(|| "--:--".to_string());
+                            let prog = t.percent_complete.clamp(1.0, 99.0);
 
-                                        if let Some(id) = job_id {
-                                            let _ = tx
-                                                .send((
-                                                    id,
-                                                    JobPhase::Queued,
-                                                    1.0,
-                                                    "Failover".into(),
-                                                    "--:--".into(),
-                                                    Some(format!("Peer '{}' queue stalled (donor privileges required). Auto-failing over to peer '{}'...", prev_peer, chosen.username)),
-                                                ))
-                                                .await;
-                                        }
-                                        continue;
-                                    }
-                                }
+                            if let Some(id) = job_id {
+                                let _ = tx
+                                    .send((
+                                        id,
+                                        JobPhase::Downloading,
+                                        prog,
+                                        speed_str,
+                                        eta_str,
+                                        Some(format!("Downloading from peer '{}': {:.1}% ({})", chosen.username, prog, leaf_name)),
+                                    ))
+                                    .await;
+                            }
+                        } else if let Some(id) = job_id {
+                            let _ = tx
+                                .send((
+                                    id,
+                                    JobPhase::Queued,
+                                    1.0,
+                                    "Queuing".into(),
+                                    "--:--".into(),
+                                    Some(format!("Waiting in peer '{}' upload queue (State: {})...", chosen.username, t.state)),
+                                ))
+                                .await;
+                        }
+                    } else {
+                        let downloads_dir = slsk
+                            .get_downloads_dir()
+                            .await
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                        if find_file_recursive(&downloads_dir, &leaf_name).is_some() {
+                            completed = true;
+                            break;
+                        }
+                    }
+                }
+            }
 
-                                if let Some(id) = job_id {
-                                    let _ = tx
-                                        .send((
-                                            id,
-                                            JobPhase::Queued,
-                                            1.0,
-                                            "Queuing".into(),
-                                            "--:--".into(),
-                                            Some(format!("Waiting in peer '{}' upload queue (State: {})...", chosen.username, t.state)),
-                                        ))
-                                        .await;
-                                }
+            if completed {
+                if let Some(id) = job_id {
+                    let _ = tx
+                        .send((
+                            id,
+                            JobPhase::Auditing,
+                            95.0,
+                            "Auditing".into(),
+                            "--:--".into(),
+                            Some("Download complete. Ingesting into Music library and running Spectral v2 audit...".into()),
+                        ))
+                        .await;
+                }
+
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                let music_dir = std::path::PathBuf::from(&home).join("Music");
+                let _ = std::fs::create_dir_all(&music_dir);
+
+                let slsk_downloads = slsk
+                    .get_downloads_dir()
+                    .await
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| music_dir.clone());
+                let found_src = find_file_recursive(&slsk_downloads, &leaf_name);
+
+                let target_dest = if let Some(src) = found_src {
+                    // CorruptOrTruncatedFile verification before atomic copy
+                    if chosen.size_bytes > 0 {
+                        if let Ok(meta) = std::fs::metadata(&src) {
+                            if meta.len() + 4096 < chosen.size_bytes {
+                                slsk.guard().record_anomaly(
+                                    slsk.active_backend_kind(),
+                                    crate::harvest::soulseek::SoulseekAnomaly::CorruptOrTruncatedFile,
+                                    "QuarantineAndWarn",
+                                    format!("expected={} actual={}", chosen.size_bytes, meta.len()),
+                                );
                             }
-                        } else {
-                            let downloads_dir = slskd.get_downloads_dir().await;
-                            if find_file_recursive(&downloads_dir, &leaf_name).is_some() {
-                                completed = true;
-                                break;
-                            }
+                        }
+                    }
+                    let dest = music_dir.join(&leaf_name);
+                    let _ = std::fs::copy(&src, &dest);
+                    dest
+                } else {
+                    music_dir.join(&leaf_name)
+                };
+
+                let target_str = target_dest.to_string_lossy().to_string();
+
+                let file_path = std::path::Path::new(&target_str);
+                let raw_stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or(&leaf_name);
+                let cleaned = clean_title(raw_stem);
+
+                let mut tag_info = AudioTrackInfo {
+                    title: Some(cleaned.title.clone()),
+                    artist: cleaned.artist.clone(),
+                    ..Default::default()
+                };
+
+                if let Ok(mb) = lookup_metadata(cleaned.artist.as_deref(), &cleaned.title).await {
+                    tag_info.title = Some(mb.title);
+                    tag_info.artist = Some(mb.artist);
+                    tag_info.album = mb.album;
+                    tag_info.year = mb.year;
+                    tag_info.track_number = mb.track_number;
+                    if let Some(ref mbid) = mb.release_mbid {
+                        if let Some(art_bytes) = fetch_cover_art_archive(mbid).await {
+                            tag_info.cover_art = Some(art_bytes.clone());
+                            let companion_art = file_path.with_extension("jpg");
+                            let _ = std::fs::write(&companion_art, art_bytes);
                         }
                     }
                 }
 
-                if completed {
-                    if let Some(id) = job_id {
-                        let _ = tx
-                            .send((
-                                id,
-                                JobPhase::Auditing,
-                                95.0,
-                                "Auditing".into(),
-                                "--:--".into(),
-                                Some("Download complete. Ingesting into Music library and verifying spectral cutoff...".into()),
-                            ))
-                            .await;
-                    }
+                let _ = write_tags(&target_str, &tag_info);
+                let _ = slsk.trigger_shares_scan().await;
 
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-                    let music_dir = std::path::PathBuf::from(&home).join("Music");
-                    let _ = std::fs::create_dir_all(&music_dir);
-
-                    let slskd_downloads = slskd.get_downloads_dir().await;
-                    let found_src = find_file_recursive(&slskd_downloads, &leaf_name);
-
-                    let target_dest = if let Some(src) = found_src {
-                        let dest = music_dir.join(&leaf_name);
-                        let _ = std::fs::copy(&src, &dest);
-                        dest
+                let verdict_str = if let Ok(res) = analyze_file(&target_str) {
+                    let hires_note = if res.is_upsampled_hires {
+                        " [UPSAMPLED HI-RES]"
                     } else {
-                        music_dir.join(&leaf_name)
+                        ""
                     };
+                    Some(format!(
+                        "LOSSLESS VERIFIED{}: {} (Saved to {})",
+                        hires_note,
+                        res.verdict.description(),
+                        target_dest.display()
+                    ))
+                } else {
+                    Some(format!(
+                        "Saved lossless {} from peer '{}' (Saved to {})",
+                        chosen.formatted_resolution(),
+                        chosen.username,
+                        target_dest.display()
+                    ))
+                };
 
-                    let target_str = target_dest.to_string_lossy().to_string();
-
-                    let file_path = std::path::Path::new(&target_str);
-                    let raw_stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or(&leaf_name);
-                    let cleaned = clean_title(raw_stem);
-
-                    let mut tag_info = AudioTrackInfo {
-                        title: Some(cleaned.title.clone()),
-                        artist: cleaned.artist.clone(),
-                        ..Default::default()
-                    };
-
-                    if let Ok(mb) = lookup_metadata(cleaned.artist.as_deref(), &cleaned.title).await {
-                        tag_info.title = Some(mb.title);
-                        tag_info.artist = Some(mb.artist);
-                        tag_info.album = mb.album;
-                        tag_info.year = mb.year;
-                        tag_info.track_number = mb.track_number;
-                        if let Some(ref mbid) = mb.release_mbid {
-                            if let Some(art_bytes) = fetch_cover_art_archive(mbid).await {
-                                tag_info.cover_art = Some(art_bytes.clone());
-                                let companion_art = file_path.with_extension("jpg");
-                                let _ = std::fs::write(&companion_art, art_bytes);
-                            }
-                        }
-                    }
-
-                    let _ = write_tags(&target_str, &tag_info);
-                    let _ = slskd.trigger_shares_scan().await;
-
-                    let verdict_str = if let Ok(res) = analyze_file(&target_str) {
-                        Some(format!("LOSSLESS VERIFIED: {} (Saved to {})", res.verdict.description(), target_dest.display()))
-                    } else {
-                        Some(format!("Queued lossless {} from peer '{}' (Saved to {})", chosen.formatted_resolution(), chosen.username, target_dest.display()))
-                    };
-
-                    if let Some(id) = job_id {
-                        let _ = tx
-                            .send((
-                                id,
-                                JobPhase::Completed,
-                                100.0,
-                                "Complete".into(),
-                                "00:00".into(),
-                                verdict_str,
-                            ))
-                            .await;
+                if let Some(id) = job_id {
+                    let _ = tx
+                        .send((
+                            id,
+                            JobPhase::Completed,
+                            100.0,
+                            "Complete".into(),
+                            "00:00".into(),
+                            verdict_str,
+                        ))
+                        .await;
                     }
                 } else if let Some(err) = failed_msg {
                     if let Some(id) = job_id {
@@ -2606,12 +2879,12 @@ impl DownloaderState {
         let auth = file.evaluate_authenticity();
         match auth {
             crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(_) => {
-                file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
-                    sample_rate: file.sample_rate.unwrap_or(44100),
-                    cutoff_freq_hz: 16000.0,
-                    dynamic_range_db: 54.0,
-                    verdict: crate::harvest::spectral::QualityVerdict::FakeLossless(16000),
-                });
+                file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
+                    file.sample_rate.unwrap_or(44100),
+                    16000.0,
+                    54.0,
+                    crate::harvest::spectral::QualityVerdict::FakeLossless(16000),
+                ));
             }
             crate::harvest::nicotine::AuthenticityBadge::GenuineHiRes(_bits, khz) => {
                 let cutoff = match khz {
@@ -2620,37 +2893,37 @@ impl DownloaderState {
                     sr if sr >= 88 => 38000.0,
                     _ => 24000.0,
                 };
-                file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
-                    sample_rate: file.sample_rate.unwrap_or(khz * 1000),
-                    cutoff_freq_hz: cutoff,
-                    dynamic_range_db: 98.0,
-                    verdict: crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes,
-                });
+                file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
+                    file.sample_rate.unwrap_or(khz * 1000),
+                    cutoff,
+                    98.0,
+                    crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes,
+                ));
             }
             crate::harvest::nicotine::AuthenticityBadge::GenuineCD => {
-                file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
-                    sample_rate: 44100,
-                    cutoff_freq_hz: 21500.0,
-                    dynamic_range_db: 92.0,
-                    verdict: crate::harvest::spectral::QualityVerdict::TrueLosslessCD,
-                });
+                file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
+                    44100,
+                    21500.0,
+                    92.0,
+                    crate::harvest::spectral::QualityVerdict::TrueLosslessCD,
+                ));
             }
             _ => {
                 let sample_rate = file.sample_rate.unwrap_or(44100);
                 if sample_rate >= 88200 {
-                    file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
+                    file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
                         sample_rate,
-                        cutoff_freq_hz: 36000.0,
-                        dynamic_range_db: 94.0,
-                        verdict: crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes,
-                    });
+                        36000.0,
+                        94.0,
+                        crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes,
+                    ));
                 } else {
-                    file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
-                        sample_rate: 44100,
-                        cutoff_freq_hz: 20800.0,
-                        dynamic_range_db: 90.0,
-                        verdict: crate::harvest::spectral::QualityVerdict::TrueLosslessCD,
-                    });
+                    file.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
+                        44100,
+                        20800.0,
+                        90.0,
+                        crate::harvest::spectral::QualityVerdict::TrueLosslessCD,
+                    ));
                 }
             }
         }
@@ -2668,12 +2941,12 @@ impl DownloaderState {
         let auth = c.evaluate_authenticity();
         match auth {
             crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(_) => {
-                c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
-                    sample_rate: c.sample_rate.unwrap_or(44100),
-                    cutoff_freq_hz: 16000.0,
-                    dynamic_range_db: 54.0,
-                    verdict: crate::harvest::spectral::QualityVerdict::FakeLossless(16000),
-                });
+                c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
+                    c.sample_rate.unwrap_or(44100),
+                    16000.0,
+                    54.0,
+                    crate::harvest::spectral::QualityVerdict::FakeLossless(16000),
+                ));
             }
             crate::harvest::nicotine::AuthenticityBadge::GenuineHiRes(_bits, khz) => {
                 let cutoff = match khz {
@@ -2682,37 +2955,37 @@ impl DownloaderState {
                     sr if sr >= 88 => 38000.0,
                     _ => 24000.0,
                 };
-                c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
-                    sample_rate: c.sample_rate.unwrap_or(khz * 1000),
-                    cutoff_freq_hz: cutoff,
-                    dynamic_range_db: 98.0,
-                    verdict: crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes,
-                });
+                c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
+                    c.sample_rate.unwrap_or(khz * 1000),
+                    cutoff,
+                    98.0,
+                    crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes,
+                ));
             }
             crate::harvest::nicotine::AuthenticityBadge::GenuineCD => {
-                c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
-                    sample_rate: 44100,
-                    cutoff_freq_hz: 21500.0,
-                    dynamic_range_db: 92.0,
-                    verdict: crate::harvest::spectral::QualityVerdict::TrueLosslessCD,
-                });
+                c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
+                    44100,
+                    21500.0,
+                    92.0,
+                    crate::harvest::spectral::QualityVerdict::TrueLosslessCD,
+                ));
             }
             _ => {
                 let sample_rate = c.sample_rate.unwrap_or(44100);
                 if sample_rate >= 88200 {
-                    c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
+                    c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
                         sample_rate,
-                        cutoff_freq_hz: 36000.0,
-                        dynamic_range_db: 94.0,
-                        verdict: crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes,
-                    });
+                        36000.0,
+                        94.0,
+                        crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes,
+                    ));
                 } else {
-                    c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult {
-                        sample_rate: 44100,
-                        cutoff_freq_hz: 20800.0,
-                        dynamic_range_db: 90.0,
-                        verdict: crate::harvest::spectral::QualityVerdict::TrueLosslessCD,
-                    });
+                    c.probed_verdict = Some(crate::harvest::spectral::SpectralAnalysisResult::heuristic(
+                        44100,
+                        20800.0,
+                        90.0,
+                        crate::harvest::spectral::QualityVerdict::TrueLosslessCD,
+                    ));
                 }
             }
         }
@@ -2845,16 +3118,25 @@ impl DownloaderState {
         self.status_message = format!("Re-hunting Soulseek swarm with refined query: '{}' (Target: {} seeds, {}s)...", query, target_seeds, search_duration_secs);
 
         tokio::spawn(async move {
-            let _ = SlskdClient::ensure_daemon_running();
-            let slskd = SlskdClient::detect_local();
-            match slskd.start_search(&query).await {
+            let slsk = SoulseekOrchestrator::global();
+            if !slsk.is_online()
+                && !slsk.is_relogged_halted()
+                && !slsk.is_explicitly_logged_out()
+            {
+                if let Some(cfg) = crate::harvest::nicotine::NicotineConfig::detect_local() {
+                    if let Some(pass) = cfg.password.filter(|p| !p.trim().is_empty()) {
+                        let _ = slsk.connect_and_verify(&cfg.username, &pass, |_| {}).await;
+                    }
+                }
+            }
+            match slsk.start_search(&query).await {
                 Ok(search_id) => {
                     let mut results = Vec::new();
                     let mut last_count = 0;
                     let mut plateau_ticks = 0;
                     for attempt in 1..=search_duration_secs {
                         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                        if let Ok(current_results) = slskd.get_search_results(&search_id).await {
+                        if let Ok(current_results) = slsk.get_search_results(&search_id).await {
                             results = current_results;
                             let lossless_count = results.iter().filter(|r| {
                                 r.filename.to_lowercase().ends_with(".flac") || r.filename.to_lowercase().ends_with(".wav")
@@ -2884,7 +3166,8 @@ impl DownloaderState {
                         }
                     }
 
-                    let _ = slskd.delete_search(&search_id).await;
+                    let _ = slsk.delete_search(&search_id).await;
+                    let _ = slsk.record_search_completed(results.len()).await;
 
                     let mut candidates: Vec<NicotineCandidate> = results
                         .iter()
@@ -2940,87 +3223,309 @@ impl DownloaderState {
         });
     }
 
+    pub fn open_search_modal(&mut self) {
+        self.active_tab = DownloaderTab::Queue;
+        self.show_advanced_search_modal = true;
+        self.adv_search_focused_field = 0;
+        self.adv_search_target_engine = self.selected_policy;
+        self.status_message = "Search & Download: paste a link or enter song details, then press Enter.".to_string();
+    }
+
+    pub fn open_search_modal_with_text(&mut self, text: &str) {
+        self.active_tab = DownloaderTab::Queue;
+        self.show_advanced_search_modal = true;
+        self.adv_search_focused_field = 0;
+        self.adv_search_artist.clear();
+        self.adv_search_track.clear();
+        self.adv_search_album.clear();
+        self.input_text = text.trim().to_string();
+        self.adv_search_target_engine = self.selected_policy;
+        self.status_message = format!("Ready to download: {} · Press Enter to start.", self.input_text);
+    }
+
+    pub fn submit_unified_search_modal(&mut self) {
+        let link_query = self.input_text.trim().to_string();
+        let artist = self.adv_search_artist.trim().to_string();
+        let track = self.adv_search_track.trim().to_string();
+        let album = self.adv_search_album.trim().to_string();
+
+        let has_structured = !artist.is_empty() || !track.is_empty() || !album.is_empty();
+        let use_link = !link_query.is_empty() && (!has_structured || self.adv_search_focused_field == 0);
+
+        if use_link {
+            self.selected_policy = self.adv_search_target_engine;
+            self.show_advanced_search_modal = false;
+            self.status_message = format!(
+                "Starting download for '{}' ({} · {})",
+                safe_truncate(&link_query, 36),
+                self.selected_quality.label(),
+                self.selected_policy.label()
+            );
+            self.submit_current();
+            return;
+        }
+
+        let is_album_search = !album.is_empty() && track.is_empty();
+        let target_artist = artist.clone();
+        let target_title = if is_album_search {
+            album.clone()
+        } else if !track.is_empty() {
+            track.clone()
+        } else {
+            album.clone()
+        };
+
+        let query = if !artist.is_empty() && !track.is_empty() {
+            format!("{} {}", artist, track)
+        } else if !artist.is_empty() && !album.is_empty() {
+            format!("{} {}", artist, album)
+        } else if !track.is_empty() {
+            track
+        } else if !artist.is_empty() {
+            artist
+        } else if !album.is_empty() {
+            album
+        } else {
+            link_query
+        };
+
+        if !query.is_empty() {
+            self.selected_policy = self.adv_search_target_engine;
+            self.show_advanced_search_modal = false;
+            self.status_message = format!(
+                "Searching for '{}' ({} · {})",
+                safe_truncate(&query, 36),
+                self.selected_quality.label(),
+                self.selected_policy.label()
+            );
+            self.input_text = query;
+            self.submit_current();
+
+            if is_album_search {
+                self.download_entire_album = true;
+            }
+            if !target_artist.is_empty() {
+                self.target_search_artist = target_artist;
+            }
+            if !target_title.is_empty() {
+                self.target_search_title = target_title;
+            }
+        } else {
+            self.status_message = "Enter a link or song/artist name before searching.".to_string();
+        }
+    }
+
+    pub fn trigger_soulseek_reconnect(&mut self) {
+        self.status_message = "Reconnecting to Soulseek...".to_string();
+        let tx_clone = self.tx.clone();
+        tokio::spawn(async move {
+            let slsk = SoulseekOrchestrator::global();
+            if let Some(cfg) = crate::harvest::nicotine::NicotineConfig::detect_local() {
+                if let Some(pass) = cfg.password.filter(|p| !p.trim().is_empty()) {
+                    match slsk.connect_and_verify(&cfg.username, &pass, |_| {}).await {
+                        Ok(()) => {
+                            let _ = tx_clone
+                                .send((0, JobPhase::Completed, 100.0, "--".into(), "--:--".into(), Some("SOULSEEK_RECONNECTED".into())))
+                                .await;
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = tx_clone
+                                .send((0, JobPhase::Failed(msg.clone()), 0.0, "--".into(), "--:--".into(), Some(format!("SOULSEEK_FAILED:{}", msg))))
+                                .await;
+                        }
+                    }
+                    return;
+                }
+            }
+            let msg = "No saved Soulseek account. Click [ Soulseek ] or press [A] to sign in.".to_string();
+            let _ = tx_clone
+                .send((0, JobPhase::Failed(msg.clone()), 0.0, "--".into(), "--:--".into(), Some(format!("SOULSEEK_FAILED:{}", msg))))
+                .await;
+        });
+    }
+
+    pub fn downloads_directory() -> std::path::PathBuf {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
+        std::path::PathBuf::from(home).join("Music")
+    }
+
+    /// Returns `(filename, peer_username)` for the currently selected Release Picker entry.
+    pub fn selected_lossless_info(&self) -> Option<(String, String)> {
+        if self.download_entire_album {
+            let clusters = self.album_release_clusters();
+            clusters.get(self.selected_lossless_idx).map(|c| {
+                let fname = c
+                    .tracks
+                    .first()
+                    .map(|t| t.filename.clone())
+                    .unwrap_or_else(|| c.directory.clone());
+                (fname, c.username.clone())
+            })
+        } else {
+            let filtered = self.filtered_lossless_indices();
+            filtered
+                .get(self.selected_lossless_idx)
+                .and_then(|&idx| self.lossless_candidates.get(idx))
+                .map(|c| (c.filename.clone(), c.username.clone()))
+        }
+    }
+
+    pub fn block_selected_lossless_peer(&mut self) -> Option<String> {
+        let (_, peer) = self.selected_lossless_info()?;
+        SoulseekOrchestrator::global()
+            .guard()
+            .blacklist_peer(&peer, "Blocked by user from Release Picker");
+        self.lossless_candidates.retain(|c| c.username != peer);
+        self.all_peer_files.retain(|f| f.username != peer);
+        let remaining = if self.download_entire_album {
+            self.album_release_clusters().len()
+        } else {
+            self.filtered_lossless_indices().len()
+        };
+        if remaining == 0 {
+            self.selected_lossless_idx = 0;
+            self.lossless_list_state.select(None);
+        } else {
+            self.selected_lossless_idx = self.selected_lossless_idx.min(remaining - 1);
+            self.lossless_list_state.select(Some(self.selected_lossless_idx));
+        }
+        self.status_message = format!("Blocked peer @{} and hid their files.", peer);
+        Some(peer)
+    }
+
+    pub fn delete_job_at(&mut self, idx: usize) {
+        if idx < self.jobs.len() {
+            self.selected_job_idx = idx;
+            self.job_list_state.select(Some(idx));
+            self.delete_selected_job();
+        }
+    }
+
+    pub fn open_picker_for_job(&mut self, idx: usize) -> bool {
+        if let Some(job) = self.jobs.get(idx) {
+            if let JobPhase::AwaitingSelection(ref cands, ref all_files) = job.phase {
+                self.selected_job_idx = idx;
+                self.job_list_state.select(Some(idx));
+                self.lossless_candidates = cands.clone();
+                self.all_peer_files = all_files.clone();
+                self.selected_lossless_idx = 0;
+                self.lossless_list_state.select(Some(0));
+                self.pending_job_id = Some(job.id);
+                self.show_lossless_selector = true;
+                self.status_message = format!("Opened Pick a Download ({} files found).", self.lossless_candidates.len());
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn picker_row_at(&self, col: u16, row: u16) -> Option<usize> {
+        let area = self.hitboxes.picker_list_area;
+        if !crate::ui::keybinds_modal::rect_contains(area, col, row) {
+            return None;
+        }
+        let item_h = self.hitboxes.picker_list_item_height.max(1) as usize;
+        let rel_y = row.saturating_sub(area.y) as usize;
+        let idx = self.lossless_list_state.offset() + (rel_y / item_h);
+        let count = if self.download_entire_album {
+            self.album_release_clusters().len()
+        } else {
+            self.filtered_lossless_indices().len()
+        };
+        if idx < count {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    pub fn queue_row_at(&self, col: u16, row: u16) -> Option<usize> {
+        for &(rect, idx) in &self.hitboxes.queue_row_rects {
+            if crate::ui::keybinds_modal::rect_contains(rect, col, row) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn scroll_lossless_picker(&mut self, delta: i32) {
+        let count = if self.download_entire_album {
+            self.album_release_clusters().len()
+        } else {
+            self.filtered_lossless_indices().len()
+        };
+        if count == 0 {
+            return;
+        }
+        self.bypass_fake_warning = false;
+        let next = (self.selected_lossless_idx as i32 + delta).clamp(0, (count - 1) as i32) as usize;
+        self.selected_lossless_idx = next;
+        self.lossless_list_state.select(Some(next));
+    }
+
+    pub fn scroll_queue(&mut self, delta: i32) {
+        if self.jobs.is_empty() {
+            return;
+        }
+        let next = (self.selected_job_idx as i32 + delta).clamp(0, (self.jobs.len() - 1) as i32) as usize;
+        self.selected_job_idx = next;
+        self.job_list_state.select(Some(next));
+    }
+
     pub fn handle_key(&mut self, code: KeyCode) {
         if self.show_advanced_search_modal {
             match code {
                 KeyCode::Esc => {
                     self.show_advanced_search_modal = false;
-                    self.status_message = "Closed Advanced Search modal.".to_string();
+                    self.status_message = "Closed Search & Download.".to_string();
                 }
                 KeyCode::Tab | KeyCode::Down => {
-                    self.adv_search_focused_field = (self.adv_search_focused_field + 1) % 4;
+                    self.adv_search_focused_field = (self.adv_search_focused_field + 1) % 6;
                 }
                 KeyCode::BackTab | KeyCode::Up => {
-                    self.adv_search_focused_field = (self.adv_search_focused_field + 3) % 4;
+                    self.adv_search_focused_field = (self.adv_search_focused_field + 5) % 6;
                 }
-                KeyCode::Left | KeyCode::Char('h') if self.adv_search_focused_field == 3 => {
+                KeyCode::Left | KeyCode::Char('h') if self.adv_search_focused_field == 4 => {
                     self.adv_search_target_engine = self.adv_search_target_engine.prev();
                 }
-                KeyCode::Right | KeyCode::Char('l') if self.adv_search_focused_field == 3 => {
+                KeyCode::Right | KeyCode::Char('l') if self.adv_search_focused_field == 4 => {
+                    self.adv_search_target_engine = self.adv_search_target_engine.next();
+                }
+                KeyCode::Left | KeyCode::Char('h') if self.adv_search_focused_field == 5 => {
+                    self.selected_quality = self.selected_quality.prev();
+                }
+                KeyCode::Right | KeyCode::Char('l') if self.adv_search_focused_field == 5 => {
+                    self.selected_quality = self.selected_quality.next();
+                }
+                KeyCode::Char(' ') if self.adv_search_focused_field == 5 => {
+                    self.download_lyrics = !self.download_lyrics;
+                }
+                KeyCode::Char(' ') if self.adv_search_focused_field == 4 => {
                     self.adv_search_target_engine = self.adv_search_target_engine.next();
                 }
                 KeyCode::Backspace => {
                     match self.adv_search_focused_field {
-                        0 => { self.adv_search_artist.pop(); }
-                        1 => { self.adv_search_track.pop(); }
-                        2 => { self.adv_search_album.pop(); }
+                        0 => { self.input_text.pop(); }
+                        1 => { self.adv_search_artist.pop(); }
+                        2 => { self.adv_search_track.pop(); }
+                        3 => { self.adv_search_album.pop(); }
                         _ => {}
                     }
                 }
-                KeyCode::Char(c) if self.adv_search_focused_field < 3 => {
+                KeyCode::Char(c) if self.adv_search_focused_field < 4 => {
                     match self.adv_search_focused_field {
-                        0 => self.adv_search_artist.push(c),
-                        1 => self.adv_search_track.push(c),
-                        2 => self.adv_search_album.push(c),
+                        0 => self.input_text.push(c),
+                        1 => self.adv_search_artist.push(c),
+                        2 => self.adv_search_track.push(c),
+                        3 => self.adv_search_album.push(c),
                         _ => {}
                     }
                 }
                 KeyCode::Enter => {
-                    let artist = self.adv_search_artist.trim().to_string();
-                    let track = self.adv_search_track.trim().to_string();
-                    let album = self.adv_search_album.trim().to_string();
-
-                    let is_album_search = !album.is_empty() && track.is_empty();
-                    let target_artist = artist.clone();
-                    let target_title = if is_album_search {
-                        album.clone()
-                    } else if !track.is_empty() {
-                        track.clone()
-                    } else {
-                        album.clone()
-                    };
-
-                    let query = if !artist.is_empty() && !track.is_empty() {
-                        format!("{} {}", artist, track)
-                    } else if !artist.is_empty() && !album.is_empty() {
-                        format!("{} {}", artist, album)
-                    } else if !track.is_empty() {
-                        track
-                    } else if !artist.is_empty() {
-                        artist
-                    } else if !album.is_empty() {
-                        album
-                    } else {
-                        String::new()
-                    };
-
-                    if !query.is_empty() {
-                        self.selected_policy = self.adv_search_target_engine;
-                        self.show_advanced_search_modal = false;
-                        self.status_message = format!("Launched Advanced Search for '{}' via {}", query, self.adv_search_target_engine.label());
-                        self.input_text = query;
-                        self.submit_current();
-
-                        if is_album_search {
-                            self.download_entire_album = true;
-                        }
-                        if !target_artist.is_empty() {
-                            self.target_search_artist = target_artist;
-                        }
-                        if !target_title.is_empty() {
-                            self.target_search_title = target_title;
-                        }
-                    }
+                    self.submit_unified_search_modal();
                 }
                 _ => {}
             }
@@ -3392,37 +3897,25 @@ impl DownloaderState {
             return;
         }
 
-        // When not actively editing URL text, numbers 1, 2, 3 switch workspace sub-tabs, 'S' opens Advanced Search, and 'F5'/'W' refreshes the daemon
+        // When not actively editing URL text, numbers 1, 2, 3 switch workspace sub-tabs, 'S' opens Search & Download, and 'F5'/'W' reconnects Soulseek
         if !self.is_editing_url {
             match code {
                 KeyCode::F(5) | KeyCode::Char('w') | KeyCode::Char('W') => {
-                    self.status_message = "Refreshing & reconnecting Soulseek swarm daemon (Port 5030)...".to_string();
-                    let tx_clone = self.tx.clone();
-                    tokio::spawn(async move {
-                        match crate::harvest::slskd::SlskdClient::restart_daemon() {
-                            Ok(_) => {
-                                let _ = tx_clone.send((0, JobPhase::Completed, 100.0, "--".into(), "--:--".into(), Some("SOULSEEK_RECONNECTED".into()))).await;
-                            }
-                            Err(e) => {
-                                let _ = tx_clone.send((0, JobPhase::Failed(e.clone()), 0.0, "--".into(), "--:--".into(), Some(format!("SOULSEEK_FAILED:{}", e)))).await;
-                            }
-                        }
-                    });
+                    self.trigger_soulseek_reconnect();
                     return;
                 }
                 KeyCode::Char('s') | KeyCode::Char('S') if self.active_tab == DownloaderTab::Queue => {
-                    self.show_advanced_search_modal = true;
-                    self.adv_search_focused_field = 0;
+                    self.open_search_modal();
                     return;
                 }
                 KeyCode::Char('1') | KeyCode::F(1) => {
                     self.active_tab = DownloaderTab::Queue;
-                    self.status_message = "Tab: Downloads & Queue".to_string();
+                    self.status_message = "View: Downloads".to_string();
                     return;
                 }
                 KeyCode::Char('2') | KeyCode::F(2) => {
                     self.active_tab = DownloaderTab::Eq;
-                    self.status_message = "Tab: 10-Band EQ Rails".to_string();
+                    self.status_message = "View: 10-Band EQ".to_string();
                     return;
                 }
                 KeyCode::Char('3') | KeyCode::F(3) => {
@@ -3441,7 +3934,7 @@ impl DownloaderState {
         }
     }
 
-    /// Paste a URL or search text into the downloader input field or active modal.
+    /// Paste a URL or search text into the unified Search & Download modal or active modal.
     pub fn paste(&mut self, text: &str) {
         let clean = text.trim();
         if clean.is_empty() {
@@ -3449,10 +3942,14 @@ impl DownloaderState {
         }
         if self.show_advanced_search_modal {
             match self.adv_search_focused_field {
-                0 => self.adv_search_artist.push_str(clean),
-                1 => self.adv_search_track.push_str(clean),
-                2 => self.adv_search_album.push_str(clean),
-                _ => {}
+                0 => self.input_text.push_str(clean),
+                1 => self.adv_search_artist.push_str(clean),
+                2 => self.adv_search_track.push_str(clean),
+                3 => self.adv_search_album.push_str(clean),
+                _ => {
+                    self.adv_search_focused_field = 0;
+                    self.input_text.push_str(clean);
+                }
             }
             return;
         }
@@ -3460,40 +3957,15 @@ impl DownloaderState {
             self.query_override_input.push_str(clean);
             return;
         }
-        self.active_tab = DownloaderTab::Queue;
-        self.focused_field = 0;
-        self.is_editing_url = true;
-        self.input_text.push_str(clean);
-        self.status_message = format!("Pasted URL: {}", self.input_text);
+        // Automatically open the unified Search & Download modal pre-filled with the pasted link
+        self.open_search_modal_with_text(clean);
     }
 
     fn handle_queue_key(&mut self, code: KeyCode) {
         if self.is_editing_url {
             match code {
-                KeyCode::Tab => {
-                    self.is_editing_url = false;
-                    self.focused_field = 1;
-                    self.status_message = format!(
-                        "Focused Quality: < {} >. Press Left/Right to change format, Tab to Policy, Enter to download.",
-                        self.selected_quality.label()
-                    );
-                }
-                KeyCode::BackTab => {
-                    self.is_editing_url = false;
-                    self.focused_field = 4;
-                    self.status_message = "Focused [ CONVERT & DOWNLOAD ]. Press Enter to start download, Tab to URL.".to_string();
-                }
-                KeyCode::Down => {
-                    if !self.jobs.is_empty() {
-                        self.is_editing_url = false;
-                        self.selected_job_idx = 0;
-                        self.job_list_state.select(Some(0));
-                        self.status_message = "Selected download queue table. Use Up/Down to navigate.".to_string();
-                    }
-                }
                 KeyCode::Esc => {
                     self.is_editing_url = false;
-                    self.status_message = "URL edit mode closed. Press Tab to configure Quality/Policy, Enter to edit.".to_string();
                 }
                 KeyCode::Enter => {
                     self.is_editing_url = false;
@@ -3510,119 +3982,41 @@ impl DownloaderState {
             return;
         }
 
-        // Navigation mode (not editing URL)
+        // Clean queue navigation (all search & conversion controls live in the Search & Download modal)
         match code {
             KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete | KeyCode::Backspace => {
                 self.delete_selected_job();
             }
-            KeyCode::Enter | KeyCode::Char('/') | KeyCode::Char('i') if self.focused_field == 0 => {
-                if self.input_text.is_empty() {
-                    self.is_editing_url = true;
-                    self.status_message = "Editing URL: Type/paste link, press Enter to convert, Tab to Quality, Esc to exit.".to_string();
+            KeyCode::Enter => {
+                if let Some(job) = self.jobs.get(self.selected_job_idx) {
+                    match &job.phase {
+                        JobPhase::AwaitingSelection(_, _) => {
+                            self.open_picker_for_job(self.selected_job_idx);
+                        }
+                        JobPhase::Completed => {
+                            self.active_tab = DownloaderTab::Visuals;
+                            self.load_selected_track_into_player();
+                        }
+                        _ => {
+                            self.open_search_modal();
+                        }
+                    }
                 } else {
-                    self.submit_current();
-                }
-            }
-            KeyCode::Char(c) if self.focused_field == 0 && c != '1' && c != '2' && c != '3' && c != 'q' && c != 'Q' && c != 'e' && c != 'E' && c != 'd' && c != 'D' && c != 'x' && c != 'X' && c != 'w' && c != 'W' => {
-                self.is_editing_url = true;
-                self.input_text.push(c);
-                self.status_message = "Editing URL: Press Enter to convert, Tab to Quality, Esc to exit.".to_string();
-            }
-            KeyCode::Enter if self.focused_field == 4 => {
-                self.submit_current();
-            }
-            KeyCode::Enter if self.focused_field >= 1 && self.focused_field <= 3 => {
-                if !self.input_text.trim().is_empty() {
-                    self.submit_current();
-                } else {
-                    self.focused_field = (self.focused_field + 1) % 5;
-                    self.update_focused_field_status();
-                }
-            }
-            KeyCode::Tab => {
-                self.focused_field = (self.focused_field + 1) % 5;
-                self.update_focused_field_status();
-            }
-            KeyCode::BackTab => {
-                self.focused_field = if self.focused_field == 0 { 4 } else { self.focused_field - 1 };
-                self.update_focused_field_status();
-            }
-            KeyCode::Right => {
-                if self.focused_field == 1 {
-                    self.selected_quality = self.selected_quality.next();
-                    self.status_message = format!("Quality: [ {} ] - {}", self.selected_quality.label(), self.selected_quality.description());
-                } else if self.focused_field == 2 {
-                    self.selected_policy = self.selected_policy.next();
-                    self.status_message = format!("Acquisition Policy: [ {} ] - {}", self.selected_policy.label(), self.selected_policy.description());
-                } else if self.focused_field == 3 {
-                    self.download_lyrics = !self.download_lyrics;
-                    self.status_message = format!("Lyrics Download: [ {} ] (Synced .lrc file & embedded tag)", if self.download_lyrics { "ENABLED" } else { "DISABLED" });
-                }
-            }
-            KeyCode::Left => {
-                if self.focused_field == 1 {
-                    self.selected_quality = self.selected_quality.prev();
-                    self.status_message = format!("Quality: [ {} ] - {}", self.selected_quality.label(), self.selected_quality.description());
-                } else if self.focused_field == 2 {
-                    self.selected_policy = self.selected_policy.prev();
-                    self.status_message = format!("Acquisition Policy: [ {} ] - {}", self.selected_policy.label(), self.selected_policy.description());
-                } else if self.focused_field == 3 {
-                    self.download_lyrics = !self.download_lyrics;
-                    self.status_message = format!("Lyrics Download: [ {} ] (Synced .lrc file & embedded tag)", if self.download_lyrics { "ENABLED" } else { "DISABLED" });
+                    self.open_search_modal();
                 }
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.download_lyrics = !self.download_lyrics;
-                self.status_message = format!("Lyrics Download: [ {} ] (Synced .lrc file & embedded tag)", if self.download_lyrics { "ENABLED" } else { "DISABLED" });
+                self.status_message = format!("Save Lyrics: {}", if self.download_lyrics { "ON" } else { "OFF" });
             }
-            KeyCode::Char(' ') if self.focused_field == 3 => {
-                self.download_lyrics = !self.download_lyrics;
-                self.status_message = format!("Lyrics Download: [ {} ] (Synced .lrc file & embedded tag)", if self.download_lyrics { "ENABLED" } else { "DISABLED" });
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.scroll_queue(-1);
             }
-            KeyCode::Up => {
-                if !self.jobs.is_empty() && self.selected_job_idx > 0 {
-                    self.selected_job_idx -= 1;
-                    self.job_list_state.select(Some(self.selected_job_idx));
-                }
-            }
-            KeyCode::Down => {
-                if !self.jobs.is_empty() && self.selected_job_idx + 1 < self.jobs.len() {
-                    self.selected_job_idx += 1;
-                    self.job_list_state.select(Some(self.selected_job_idx));
-                }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.scroll_queue(1);
             }
             KeyCode::Char('e') | KeyCode::Char('E') => {
                 self.trigger_enhancement();
-            }
-            _ => {}
-        }
-    }
-
-    fn update_focused_field_status(&mut self) {
-        match self.focused_field {
-            0 => {
-                self.status_message = "Focused URL field: Press Enter or type to edit, Tab to Quality.".to_string();
-            }
-            1 => {
-                self.status_message = format!(
-                    "Focused Quality: < {} >. Press Left/Right to change, Tab to Policy, Enter to download.",
-                    self.selected_quality.label()
-                );
-            }
-            2 => {
-                self.status_message = format!(
-                    "Focused Policy: < {} >. Press Left/Right to change, Tab to Lyrics, Enter to download.",
-                    self.selected_policy.label()
-                );
-            }
-            3 => {
-                self.status_message = format!(
-                    "Focused Lyrics: [ {} ]. Press Left/Right/Space to toggle, Tab to Convert, Enter to download.",
-                    if self.download_lyrics { "ENABLED" } else { "DISABLED" }
-                );
-            }
-            4 => {
-                self.status_message = "Focused [ CONVERT & DOWNLOAD ]. Press Enter to start download, Tab to URL.".to_string();
             }
             _ => {}
         }
@@ -3745,41 +4139,100 @@ impl DownloaderState {
     }
 
     pub fn render(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+        self.hitboxes = DownloaderHitboxes::default();
+
         let root_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Sub-Tabs Bar
-                Constraint::Min(12),  // Tab Content Workspace
+                Constraint::Length(1), // Sleek 1-line action bar (sub-tabs + Search button + Soulseek pill)
+                Constraint::Min(10),   // Tab Content Workspace
             ])
             .split(area);
 
-        // 1. Sub-Tabs Bar
-        let tab_titles = vec![
-            Line::from(DownloaderTab::Queue.label()),
-            Line::from(DownloaderTab::Eq.label()),
-            Line::from(DownloaderTab::Visuals.label()),
-        ];
-        let active_idx = match self.active_tab {
-            DownloaderTab::Queue => 0,
-            DownloaderTab::Eq => 1,
-            DownloaderTab::Visuals => 2,
-        };
+        // 1. Sleek 1-Line Action Bar (replaces both the old 3-line Studio Workspace box & Picture 3)
+        let bar_area = root_chunks[0];
+        let mut left_spans: Vec<Span> = Vec::new();
+        let mut lx = bar_area.x + 1;
+        left_spans.push(Span::raw(" "));
 
-        let tabs_widget = Tabs::new(tab_titles)
-            .block(
-                Block::default()
-                    .title(" STUDIO WORKSPACE (Press 1: Queue | 2: 10-Band EQ | 3: Visuals) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme.primary)),
-            )
-            .select(active_idx)
-            .style(Style::default().fg(theme.text_dim))
-            .highlight_style(
+        let subtabs = [
+            (DownloaderTab::Queue, "[1] Downloads"),
+            (DownloaderTab::Eq, "[2] EQ"),
+            (DownloaderTab::Visuals, "[3] Player"),
+        ];
+        for (tab, label) in subtabs {
+            let active = self.active_tab == tab;
+            let text = format!(" {} ", label);
+            let w = text.chars().count() as u16;
+            let rect = Rect::new(lx, bar_area.y, w.min(bar_area.x + bar_area.width - lx.min(bar_area.x + bar_area.width)), 1);
+            match tab {
+                DownloaderTab::Queue => self.hitboxes.tab_queue = rect,
+                DownloaderTab::Eq => self.hitboxes.tab_eq = rect,
+                DownloaderTab::Visuals => self.hitboxes.tab_visuals = rect,
+            }
+            let style = if active {
                 Style::default()
                     .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            );
-        f.render_widget(tabs_widget, root_chunks[0]);
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(theme.text_dim)
+            };
+            left_spans.push(Span::styled(text, style));
+            left_spans.push(Span::raw(" "));
+            lx = lx.saturating_add(w + 1);
+        }
+
+        // Right side: [ + Search & Download (S) ] and [ ● Soulseek: @user ]
+        let search_btn_label = " [ + Search & Download (S) ] ";
+        let is_soulseek_online = SoulseekOrchestrator::global().is_online();
+        let (slsk_label, slsk_color) = if is_soulseek_online {
+            if let Some(ref u) = self.active_soulseek_user {
+                (format!(" [ ● Soulseek: @{} ] ", safe_truncate(u, 14)), theme.success)
+            } else {
+                (" [ ● Soulseek: Online ] ".to_string(), theme.success)
+            }
+        } else {
+            (" [ ○ Soulseek: Sign In ] ".to_string(), theme.warning)
+        };
+
+        let search_w = search_btn_label.chars().count() as u16;
+        let slsk_w = slsk_label.chars().count() as u16;
+        let right_total_w = search_w + 1 + slsk_w + 1;
+
+        if bar_area.width > lx.saturating_sub(bar_area.x) + right_total_w {
+            let right_start_x = bar_area.x + bar_area.width - right_total_w;
+            let gap = right_start_x.saturating_sub(lx) as usize;
+            left_spans.push(Span::raw(" ".repeat(gap)));
+
+            self.hitboxes.btn_search_download = Rect::new(right_start_x, bar_area.y, search_w, 1);
+            left_spans.push(Span::styled(
+                search_btn_label,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::raw(" "));
+
+            let slsk_x = right_start_x + search_w + 1;
+            self.hitboxes.btn_soulseek_account = Rect::new(slsk_x, bar_area.y, slsk_w, 1);
+            left_spans.push(Span::styled(
+                slsk_label,
+                Style::default().fg(slsk_color).add_modifier(Modifier::BOLD),
+            ));
+        } else if bar_area.width > lx.saturating_sub(bar_area.x) + search_w + 1 {
+            let right_start_x = bar_area.x + bar_area.width - search_w - 1;
+            let gap = right_start_x.saturating_sub(lx) as usize;
+            left_spans.push(Span::raw(" ".repeat(gap)));
+            self.hitboxes.btn_search_download = Rect::new(right_start_x, bar_area.y, search_w, 1);
+            left_spans.push(Span::styled(
+                search_btn_label,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        f.render_widget(Paragraph::new(Line::from(left_spans)), bar_area);
 
         // 2. Tab Content Routing
         match self.active_tab {
@@ -3802,6 +4255,7 @@ impl DownloaderState {
 
     fn render_query_override_modal(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
         let popup_area = centered_rect(65, 30, area);
+        self.hitboxes.query_override_rect = popup_area;
         f.render_widget(Clear, popup_area);
 
         let block = Block::default()
@@ -3871,25 +4325,52 @@ impl DownloaderState {
         let title_text = if self.download_entire_album {
             if !self.lossless_filter_text.is_empty() {
                 format!(
-                    " SOULSEEK ENTIRE ALBUM RELEASES (Showing {} of {} albums | Filter: '{}' | Sort: [S] {}) ",
-                    matching_count, total_count, self.lossless_filter_text, self.album_sort_mode.label()
+                    " Pick an Album ({} of {} · Filter: '{}') ",
+                    matching_count, total_count, self.lossless_filter_text
                 )
             } else {
-                format!(" SOULSEEK ENTIRE ALBUM RELEASES (Found {} peer albums | Sort: [S] {}) ", total_count, self.album_sort_mode.label())
+                format!(" Pick an Album ({} found) ", total_count)
             }
         } else if !self.lossless_filter_text.is_empty() {
             format!(
-                " SOULSEEK LOSSLESS SWARM SELECTOR (Showing {} of {} versions | Filter: '{}' | Sort: [S] {}) ",
-                matching_count, total_count, self.lossless_filter_text, self.album_sort_mode.label()
+                " Pick a Download ({} of {} · Filter: '{}') ",
+                matching_count, total_count, self.lossless_filter_text
             )
         } else {
-            format!(" SOULSEEK LOSSLESS SWARM SELECTOR (Found {} versions | Sort: [S] {}) ", total_count, self.album_sort_mode.label())
+            format!(" Pick a Download ({} found) ", total_count)
         };
 
+        let keybinds_label = " [ Keybinds ] ";
         let modal_block = Block::default()
-            .title(title_text)
+            .title(Span::styled(
+                title_text,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_top(
+                Line::from(Span::styled(
+                    keybinds_label,
+                    Style::default()
+                        .fg(theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            )
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.accent));
+
+        self.hitboxes.picker_modal_rect = popup_area;
+        let kb_w = keybinds_label.chars().count() as u16;
+        if popup_area.width > kb_w + 2 {
+            self.hitboxes.picker_keybinds_btn = Rect::new(
+                popup_area.x + popup_area.width - kb_w - 1,
+                popup_area.y,
+                kb_w,
+                1,
+            );
+        }
 
         let inner_area = modal_block.inner(popup_area);
         f.render_widget(modal_block, popup_area);
@@ -3899,10 +4380,10 @@ impl DownloaderState {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(3), // Scope selection radio row
+                    Constraint::Length(1), // Compact scope + sort + filter controls
                     Constraint::Length(3), // In-modal Filter Bar
-                    Constraint::Min(6),   // Candidates list
-                    Constraint::Length(3), // Bottom keybinding guidance
+                    Constraint::Min(6),    // Candidates list
+                    Constraint::Length(1), // Clean action buttons bar
                 ])
                 .split(inner_area);
             (chunks[0], Some(chunks[1]), chunks[2], chunks[3])
@@ -3910,15 +4391,15 @@ impl DownloaderState {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(3), // Scope selection radio row
-                    Constraint::Min(6),   // Candidates list
-                    Constraint::Length(3), // Bottom keybinding guidance
+                    Constraint::Length(1), // Compact scope + sort + filter controls
+                    Constraint::Min(6),    // Candidates list
+                    Constraint::Length(1), // Clean action buttons bar
                 ])
                 .split(inner_area);
             (chunks[0], None, chunks[1], chunks[2])
         };
 
-        // 1. Download Scope Toggle Bar
+        // 1. Clean 1-Line Scope, Sort & Filter Controls (all clickable!)
         let single_style = if !self.download_entire_album {
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
         } else {
@@ -3930,41 +4411,42 @@ impl DownloaderState {
             Style::default().fg(theme.text_dim)
         };
 
-        let dir_display = if self.download_entire_album {
-            clusters.get(self.selected_lossless_idx)
-                .map(|c| c.directory.as_str())
-                .unwrap_or("Album Folder")
-                .to_string()
-        } else {
-            filtered_indices
-                .get(self.selected_lossless_idx)
-                .and_then(|&idx| self.lossless_candidates.get(idx))
-                .map(|c| c.directory_name())
-                .unwrap_or_else(|| "Album Folder".to_string())
-        };
+        let single_lbl = if !self.download_entire_album { "(●) Single Track" } else { "( ) Single Track" };
+        let album_lbl = if self.download_entire_album { "(●) Full Album" } else { "( ) Full Album" };
+        let sort_lbl = format!("[ Sort: {} ▾ ]", self.album_sort_mode.label());
+        let filter_lbl = "[ Filter ]";
+
+        let mut sx = scope_chunk.x;
+        let prefix = " Scope: ";
+        sx = sx.saturating_add(prefix.chars().count() as u16);
+
+        let single_w = single_lbl.chars().count() as u16;
+        self.hitboxes.picker_scope_single = Rect::new(sx, scope_chunk.y, single_w, 1);
+        sx = sx.saturating_add(single_w + 3);
+
+        let album_w = album_lbl.chars().count() as u16;
+        self.hitboxes.picker_scope_album = Rect::new(sx, scope_chunk.y, album_w, 1);
+        sx = sx.saturating_add(album_w + 5);
+
+        let sort_w = sort_lbl.chars().count() as u16;
+        self.hitboxes.picker_sort_btn = Rect::new(sx, scope_chunk.y, sort_w, 1);
+        sx = sx.saturating_add(sort_w + 2);
+
+        let filter_w = filter_lbl.chars().count() as u16;
+        self.hitboxes.picker_filter_btn = Rect::new(sx, scope_chunk.y, filter_w, 1);
 
         let scope_spans = vec![
-            Span::styled(" DOWNLOAD SCOPE:  ", Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                if !self.download_entire_album { "(*) Single Track Only" } else { "( ) Single Track Only" },
-                single_style,
-            ),
-            Span::raw("    "),
-            Span::styled(
-                if self.download_entire_album {
-                    format!("(*) Entire Album / Directory [{}]", dir_display)
-                } else {
-                    format!("( ) Entire Album / Directory [{}]", dir_display)
-                },
-                album_style,
-            ),
+            Span::styled(prefix, Style::default().fg(theme.text_dim)),
+            Span::styled(single_lbl, single_style),
+            Span::raw("   "),
+            Span::styled(album_lbl, album_style),
+            Span::styled("  │  ", Style::default().fg(theme.text_dim)),
+            Span::styled(sort_lbl, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+            Span::styled(filter_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
         ];
 
-        let scope_p = Paragraph::new(vec![
-            Line::from(scope_spans),
-            Line::from(Span::styled("  Toggle scope with [Tab] or [Space] before confirming with [Enter]", Style::default().fg(theme.text_dim))),
-        ]);
-        f.render_widget(scope_p, scope_chunk);
+        f.render_widget(Paragraph::new(Line::from(scope_spans)), scope_chunk);
 
         // 2. In-Modal Filter Bar (when active)
         if let Some(f_chunk) = filter_chunk {
@@ -4052,30 +4534,33 @@ impl DownloaderState {
                     Span::styled(queue_str, if c.in_queue == 0 { Style::default().fg(Color::Green) } else { Style::default().fg(Color::Yellow) }),
                 ];
 
-                let bg_style = if is_selected {
-                    Style::default().bg(Color::Rgb(30, 35, 45))
+                let row_style = if is_selected {
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
                 };
 
-                ListItem::new(vec![Line::from(line1_spans), Line::from(line2_spans)]).style(bg_style)
+                ListItem::new(vec![Line::from(line1_spans), Line::from(line2_spans)]).style(row_style)
             }).collect();
 
             let left_title = if matching_count > 0 {
                 format!(
-                    " ALBUM RELEASES (Item {} of {} | Sort: [S] {}) ",
+                    " Full Albums ({} of {}) ",
                     self.selected_lossless_idx + 1,
-                    matching_count,
-                    self.album_sort_mode.label()
+                    matching_count
                 )
             } else {
-                " NO MATCHING ALBUMS FOUND IN SWARM (Press [Esc] to clear filter or [F2/E] for Manual Entry) ".to_string()
+                " No Matching Albums Found ".to_string()
             };
 
             let left_block = Block::default()
                 .title(left_title)
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme.primary));
+
+            self.hitboxes.picker_list_area = left_block.inner(album_panes[0]);
+            self.hitboxes.picker_list_item_height = 2;
 
             let album_list = List::new(items).block(left_block);
             f.render_stateful_widget(album_list, album_panes[0], &mut self.lossless_list_state);
@@ -4126,7 +4611,7 @@ impl DownloaderState {
                             Span::styled(size_mb, Style::default().fg(theme.accent)),
                             Span::styled("[TARGET SONG]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                         ];
-                        ListItem::new(Line::from(line_spans)).style(Style::default().bg(Color::Rgb(45, 45, 20)))
+                        ListItem::new(Line::from(line_spans)).style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))
                     } else {
                         let line_spans = vec![
                             Span::styled(num_str, Style::default().fg(theme.text_dim)),
@@ -4257,29 +4742,29 @@ impl DownloaderState {
                     Span::styled(file_leaf.to_string(), if is_selected { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
                 ];
 
-                let bg_style = if is_selected {
-                    Style::default().bg(Color::Rgb(30, 35, 45))
+                let row_style = if is_selected {
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
                 };
 
-                ListItem::new(Line::from(line_spans)).style(bg_style)
+                ListItem::new(Line::from(line_spans)).style(row_style)
             }).collect();
 
             let list_title = if matching_count > 0 {
                 format!(
-                    " AVAILABLE LOSSLESS RELEASES (Item {} of {} | Sort: [S] {} | Press [V] to Probe Authenticity) ",
+                    " Available Files ({} of {}) ",
                     self.selected_lossless_idx + 1,
-                    matching_count,
-                    self.album_sort_mode.label()
+                    matching_count
                 )
             } else {
-                " NO MATCHING LOSSLESS RELEASES IN SWARM (Press [Esc] to clear filter or [F2/E] for Manual Entry) ".to_string()
+                " No Matching Files Found ".to_string()
             };
 
             let list_block = Block::default()
                 .title(list_title)
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme.primary));
 
             let cand_layout = Layout::default()
@@ -4289,6 +4774,9 @@ impl DownloaderState {
                     Constraint::Length(5),
                 ])
                 .split(list_chunk);
+
+            self.hitboxes.picker_list_area = list_block.inner(cand_layout[0]);
+            self.hitboxes.picker_list_item_height = 1;
 
             let candidate_list = List::new(items).block(list_block);
             f.render_stateful_widget(candidate_list, cand_layout[0], &mut self.lossless_list_state);
@@ -4301,87 +4789,89 @@ impl DownloaderState {
             let mut scrollbar_state = ScrollbarState::new(matching_count).position(self.selected_lossless_idx);
             f.render_stateful_widget(scrollbar, cand_layout[0], &mut scrollbar_state);
 
-            // Inspected candidate full path & metadata pane (Zero Truncation)
+            // Clean Selected File detail box (plain English + fixes duplicate `ETA: ETA:` bug!)
             let inspected_cand = filtered_indices.get(self.selected_lossless_idx).and_then(|&idx| self.lossless_candidates.get(idx));
             let detail_lines = if let Some(c) = inspected_cand {
                 let auth = c.evaluate_authenticity();
                 let auth_color = if auth.is_suspect_or_fake() { Color::LightRed } else { Color::Green };
+                let clean_eta_raw = c.formatted_eta();
+                let clean_eta = clean_eta_raw.trim_start_matches("ETA:").trim();
                 vec![
                     Line::from(vec![
-                        Span::styled(" Track / File:  ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                        Span::styled(" File:    ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
                         Span::styled(&c.filename, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
                     ]),
                     Line::from(vec![
-                        Span::styled(" Authenticity:  ", Style::default().fg(theme.text_dim)),
+                        Span::styled(" Quality: ", Style::default().fg(theme.text_dim)),
                         Span::styled(format!("{} ", auth.label()), Style::default().fg(auth_color).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("- {}", auth.explanation()), Style::default().fg(if auth.is_suspect_or_fake() { Color::Yellow } else { theme.text })),
+                        Span::styled(format!("· {}", auth.explanation()), Style::default().fg(if auth.is_suspect_or_fake() { Color::Yellow } else { theme.text })),
                     ]),
                     Line::from(vec![
-                        Span::styled(" Speed & Tier:  ", Style::default().fg(theme.text_dim)),
-                        Span::styled(format!("{} ", c.evaluate_speed_tier().label()), Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("(ETA: {}) - ", c.formatted_eta()), Style::default().fg(Color::Green)),
-                        Span::styled(c.evaluate_speed_tier().throughput_desc(), Style::default().fg(theme.text)),
-                        Span::raw(" | "),
-                        Span::styled(" [T] Direct Line-Rate CDN (50-100 MB/s) ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(" Directory:     ", Style::default().fg(theme.text_dim)),
-                        Span::styled(c.directory_name(), Style::default().fg(Color::Yellow)),
-                        Span::styled(" | Peer: ", Style::default().fg(theme.text_dim)),
-                        Span::styled(format!("@{}", c.username), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled(" | Quality: ", Style::default().fg(theme.text_dim)),
+                        Span::styled(" Details: ", Style::default().fg(theme.text_dim)),
                         Span::styled(format!("{} ({})", c.formatted_resolution(), c.formatted_size()), Style::default().fg(theme.primary)),
-                        Span::styled(" | Speed: ", Style::default().fg(theme.text_dim)),
-                        Span::styled(c.formatted_speed(), Style::default().fg(Color::Green)),
-                        Span::styled(" | Queue: ", Style::default().fg(theme.text_dim)),
+                        Span::styled(" · Speed: ", Style::default().fg(theme.text_dim)),
+                        Span::styled(format!("{} ({})", c.formatted_speed(), clean_eta), Style::default().fg(Color::Green)),
+                        Span::styled(" · Queue: ", Style::default().fg(theme.text_dim)),
                         Span::styled(c.formatted_queue(), Style::default().fg(Color::LightMagenta)),
+                        Span::styled(" · User: ", Style::default().fg(theme.text_dim)),
+                        Span::styled(format!("@{}", c.username), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
                     ]),
                 ]
             } else {
-                vec![Line::from(Span::styled("No candidate selected.", Style::default().fg(theme.text_dim)))]
+                vec![Line::from(Span::styled(" Select a file above to see details.", Style::default().fg(theme.text_dim)))]
             };
 
             let detail_block = Block::default()
-                .title(" INSPECTED CANDIDATE FULL PATH & SWARM DETAILS (NO TRUNCATION) ")
+                .title(" Selected File ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan));
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.secondary));
             let p_detail = Paragraph::new(detail_lines)
                 .block(detail_block)
                 .wrap(ratatui::widgets::Wrap { trim: true });
             f.render_widget(p_detail, cand_layout[1]);
         }
 
-        // 4. Keybindings bar (2-line balanced, zero truncation)
-        let footer_line1 = Line::from(vec![
-            Span::styled(" [↑/↓] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::raw("Select   "),
-            Span::styled(" [PgUp/Dn] ", Style::default().fg(theme.accent)),
-            Span::raw("Page Scroll   "),
-            Span::styled(" [Tab] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::raw("Toggle Scope (Track/Album)   "),
-            Span::styled(" [S] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("Sort: {}   ", self.album_sort_mode.label()), Style::default().fg(Color::Yellow)),
-            Span::styled(" [/] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::raw("Filter   "),
-            Span::styled(" [F2/E] ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw("Manual Search"),
+        // 4. Clean 1-Line Action Bar (replaces the old 2-line bottom keybind wall!)
+        let dl_lbl = if self.download_entire_album {
+            " [ Download Full Album ] "
+        } else {
+            " [ Download Track ] "
+        };
+        let web_lbl = " [ Fast Web Download ] ";
+        let hint_lbl = "   Right-click any row for more actions";
+
+        let mut fx = footer_chunk.x + 1;
+        let dl_w = dl_lbl.chars().count() as u16;
+        self.hitboxes.picker_download_btn = Rect::new(fx, footer_chunk.y, dl_w, 1);
+        fx = fx.saturating_add(dl_w + 2);
+
+        let web_w = web_lbl.chars().count() as u16;
+        self.hitboxes.picker_fast_web_btn = Rect::new(fx, footer_chunk.y, web_w, 1);
+
+        let footer_line = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                dl_lbl,
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                web_lbl,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(hint_lbl, Style::default().fg(theme.text_dim)),
         ]);
-        let footer_line2 = Line::from(vec![
-            Span::styled(" [Enter] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::raw("Queue Swarm Ingest   "),
-            Span::styled(" [T] ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-            Span::raw("Direct Fast Stream (50-100 MB/s)   "),
-            Span::styled(" [V] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::raw(if self.download_entire_album { "Inspect All Tracks   " } else { "Inspect Track   " }),
-            Span::styled(" [Esc] ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
-            Span::raw("Cancel / Back"),
-        ]);
-        let footer_p = Paragraph::new(vec![footer_line1, footer_line2]).alignment(Alignment::Center);
-        f.render_widget(footer_p, footer_chunk);
+        f.render_widget(Paragraph::new(footer_line), footer_chunk);
 
         // 5. Tri-Field Manual Entry & Re-Hunt Overlay Modal
         if self.show_manual_entry_modal {
             let manual_area = centered_rect(65, 45, area);
+            self.hitboxes.manual_modal_rect = manual_area;
             f.render_widget(Clear, manual_area);
 
             let manual_block = Block::default()
@@ -4402,6 +4892,7 @@ impl DownloaderState {
                 ])
                 .split(inner_manual);
 
+            self.hitboxes.manual_fields = [m_chunks[1], m_chunks[2], m_chunks[3]];
             let m_info = Paragraph::new(Line::from(vec![
                 Span::styled(
                     "Solidify search terms to filter current matches or trigger a targeted Soulseek re-hunt:",
@@ -4468,6 +4959,7 @@ impl DownloaderState {
         let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
         let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
         let popup_area = Rect::new(x, y, popup_width, popup_height);
+        self.hitboxes.seed_modal_rect = popup_area;
 
         f.render_widget(Clear, popup_area);
 
@@ -4538,20 +5030,41 @@ impl DownloaderState {
         };
         f.render_widget(Paragraph::new(duration_line), chunks[2]);
 
+        let lbl_expand = format!("[P] Expand (+10, {}s)", duration);
+        let lbl_use = format!("[U] Use Found ({})", found);
+        let lbl_cancel = "[Esc] Abort";
+        let gap = "   ";
+        let gap_w = gap.chars().count() as u16;
         let mut actions = vec![
-            Span::styled(" [P] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("Proceed (+10 Seeds, {}s Search)", duration), Style::default().fg(theme.text)),
-            Span::raw("    "),
+            Span::styled(lbl_expand.clone(), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
         ];
+        let total_w: u16 = if found > 0 {
+            lbl_expand.chars().count() as u16 + gap_w + lbl_use.chars().count() as u16 + gap_w + lbl_cancel.chars().count() as u16
+        } else {
+            lbl_expand.chars().count() as u16 + gap_w + lbl_cancel.chars().count() as u16
+        };
+        let mut ax = chunks[3].x + chunks[3].width.saturating_sub(total_w) / 2;
+        let act_y = chunks[3].y;
+        let max_ax = chunks[3].x.saturating_add(chunks[3].width);
+
+        let exp_w = (lbl_expand.chars().count() as u16).min(max_ax.saturating_sub(ax));
+        self.hitboxes.seed_btn_expand = Rect::new(ax, act_y, exp_w, 1);
+        ax = ax.saturating_add(exp_w + gap_w);
 
         if found > 0 {
-            actions.push(Span::styled(" [U / Enter] ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
-            actions.push(Span::styled(format!("Use Current ({} Seeds)", found), Style::default().fg(theme.text)));
-            actions.push(Span::raw("    "));
+            actions.push(Span::raw(gap));
+            actions.push(Span::styled(lbl_use.clone(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+            let use_w = (lbl_use.chars().count() as u16).min(max_ax.saturating_sub(ax));
+            self.hitboxes.seed_btn_use = Rect::new(ax, act_y, use_w, 1);
+            ax = ax.saturating_add(use_w + gap_w);
+        } else {
+            self.hitboxes.seed_btn_use = Rect::default();
         }
 
-        actions.push(Span::styled(" [A / Esc] ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)));
-        actions.push(Span::styled("Abort", Style::default().fg(theme.text)));
+        actions.push(Span::raw(gap));
+        actions.push(Span::styled(lbl_cancel, Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)));
+        let can_w = (lbl_cancel.chars().count() as u16).min(max_ax.saturating_sub(ax));
+        self.hitboxes.seed_btn_cancel = Rect::new(ax, act_y, can_w, 1);
 
         let actions_p = Paragraph::new(Line::from(actions)).alignment(Alignment::Center);
         f.render_widget(actions_p, chunks[3]);
@@ -4562,268 +5075,311 @@ impl DownloaderState {
             return;
         }
 
-        let popup_width = 82.min(area.width.saturating_sub(4));
-        let popup_height = 20.min(area.height.saturating_sub(4));
+        let popup_width = 90.min(area.width.saturating_sub(4)).max(54.min(area.width));
+        let popup_height = 22.min(area.height.saturating_sub(2)).max(16.min(area.height));
         let x = area.x + (area.width.saturating_sub(popup_width)) / 2;
         let y = area.y + (area.height.saturating_sub(popup_height)) / 2;
         let popup_area = Rect::new(x, y, popup_width, popup_height);
+        self.hitboxes.search_modal_rect = popup_area;
 
         f.render_widget(Clear, popup_area);
 
+        let keybinds_label = " [ Keybinds ] ";
         let border_block = Block::default()
-            .title(" [ ADVANCED SWARM & WEB SEARCH ] ")
+            .title(Span::styled(
+                " Search & Download ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_top(
+                Line::from(Span::styled(
+                    keybinds_label,
+                    Style::default()
+                        .fg(theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            )
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.accent));
         f.render_widget(border_block, popup_area);
+
+        let kb_w = keybinds_label.chars().count() as u16;
+        if popup_area.width > kb_w + 2 {
+            self.hitboxes.search_keybinds_btn = Rect::new(
+                popup_area.x + popup_area.width - kb_w - 1,
+                popup_area.y,
+                kb_w,
+                1,
+            );
+        }
 
         let inner_area = popup_area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 2 });
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // 1. Artist field
-                Constraint::Length(3), // 2. Track field
-                Constraint::Length(3), // 3. Album field
-                Constraint::Length(4), // 4. Target Engine
+                Constraint::Length(3), // 0: Link or Quick Search
+                Constraint::Length(1), // Hint label
+                Constraint::Length(3), // 1..3: Artist | Song | Album
+                Constraint::Length(4), // 4: Source Mode
+                Constraint::Length(3), // 5: Output Format & Save Lyrics
                 Constraint::Length(1), // Spacer
-                Constraint::Length(2), // Action keys
+                Constraint::Length(1), // Action buttons
             ])
             .split(inner_area);
 
-        let f0_active = self.adv_search_focused_field == 0;
-        let f1_active = self.adv_search_focused_field == 1;
-        let f2_active = self.adv_search_focused_field == 2;
-        let f3_active = self.adv_search_focused_field == 3;
+        let f0 = self.adv_search_focused_field == 0;
+        let f1 = self.adv_search_focused_field == 1;
+        let f2 = self.adv_search_focused_field == 2;
+        let f3 = self.adv_search_focused_field == 3;
+        let f4 = self.adv_search_focused_field == 4;
+        let f5 = self.adv_search_focused_field == 5;
 
-        // 1. Artist Input
-        let artist_p = Paragraph::new(format!("> {}{}", self.adv_search_artist, if f0_active { "_" } else { "" }))
-            .style(if f0_active { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
+        // 0. Link or Quick Search
+        self.hitboxes.search_field_link = chunks[0];
+        let link_display = if self.input_text.is_empty() && !f0 {
+            "Paste a YouTube, Spotify, or SoundCloud link — or type a song name".to_string()
+        } else {
+            format!("> {}{}", self.input_text, if f0 { "_" } else { "" })
+        };
+        let link_p = Paragraph::new(link_display)
+            .style(if f0 {
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+            } else if self.input_text.is_empty() {
+                Style::default().fg(theme.text_dim)
+            } else {
+                Style::default().fg(theme.text)
+            })
             .block(
                 Block::default()
-                    .title(" [1. ARTIST] ")
+                    .title(" Link or Quick Search ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(if f0_active { Color::Yellow } else { theme.primary })),
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(if f0 { theme.accent } else { theme.primary })),
             );
-        f.render_widget(artist_p, chunks[0]);
+        f.render_widget(link_p, chunks[0]);
 
-        // 2. Track / Song Input
-        let track_p = Paragraph::new(format!("> {}{}", self.adv_search_track, if f1_active { "_" } else { "" }))
-            .style(if f1_active { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " Or search by details (optional — best for exact lossless matches):",
+                Style::default().fg(theme.text_dim),
+            ))),
+            chunks[1],
+        );
+
+        // 1-3. Artist | Song | Album side-by-side
+        let detail_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(34),
+                Constraint::Percentage(33),
+                Constraint::Percentage(33),
+            ])
+            .split(chunks[2]);
+
+        self.hitboxes.search_field_artist = detail_cols[0];
+        self.hitboxes.search_field_track = detail_cols[1];
+        self.hitboxes.search_field_album = detail_cols[2];
+
+        let artist_p = Paragraph::new(format!("> {}{}", self.adv_search_artist, if f1 { "_" } else { "" }))
+            .style(if f1 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
             .block(
                 Block::default()
-                    .title(" [2. TRACK / SONG (OPTIONAL IF ALBUM)] ")
+                    .title(" Artist ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(if f1_active { Color::Yellow } else { theme.primary })),
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(if f1 { theme.accent } else { theme.primary })),
             );
-        f.render_widget(track_p, chunks[1]);
+        f.render_widget(artist_p, detail_cols[0]);
 
-        // 3. Album Input
-        let album_p = Paragraph::new(format!("> {}{}", self.adv_search_album, if f2_active { "_" } else { "" }))
-            .style(if f2_active { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
+        let track_p = Paragraph::new(format!("> {}{}", self.adv_search_track, if f2 { "_" } else { "" }))
+            .style(if f2 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
             .block(
                 Block::default()
-                    .title(" [3. ALBUM (OPTIONAL)] ")
+                    .title(" Song ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(if f2_active { Color::Yellow } else { theme.primary })),
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(if f2 { theme.accent } else { theme.primary })),
             );
-        f.render_widget(album_p, chunks[2]);
+        f.render_widget(track_p, detail_cols[1]);
 
-        // 4. Target Engine Selector
+        let album_p = Paragraph::new(format!("> {}{}", self.adv_search_album, if f3 { "_" } else { "" }))
+            .style(if f3 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
+            .block(
+                Block::default()
+                    .title(" Album ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(if f3 { theme.accent } else { theme.primary })),
+            );
+        f.render_widget(album_p, detail_cols[2]);
+
+        // 4. Source Mode (clickable radios)
         let engine_block = Block::default()
-            .title(" [4. DOWNLOAD MODE / ENGINE] ")
+            .title(" Source Mode ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(if f3_active { Color::Yellow } else { theme.primary }));
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(if f4 { theme.accent } else { theme.primary }));
+        let engine_inner = engine_block.inner(chunks[3]);
+        f.render_widget(engine_block, chunks[3]);
 
         let engine = self.adv_search_target_engine;
-        let e_lossless = if engine == AcquisitionPolicy::LosslessOnly { "(*) Lossless Only" } else { "( ) Lossless Only" };
-        let e_fallback = if engine == AcquisitionPolicy::Fallback { "(*) Fallback" } else { "( ) Fallback" };
-        let e_mp3 = if engine == AcquisitionPolicy::StandardMp3 { "(*) Standard MP3" } else { "( ) Standard MP3" };
+        let lbl_lossless = if engine == AcquisitionPolicy::LosslessOnly { "(●) Lossless Only" } else { "( ) Lossless Only" };
+        let lbl_fallback = if engine == AcquisitionPolicy::Fallback { "(●) Best Available (Auto)" } else { "( ) Best Available (Auto)" };
+        let lbl_mp3 = if engine == AcquisitionPolicy::StandardMp3 { "(●) Web Audio / MP3" } else { "( ) Web Audio / MP3" };
+
+        let mut mx = engine_inner.x + 1;
+        let w1 = lbl_lossless.chars().count() as u16;
+        self.hitboxes.search_mode_lossless = Rect::new(mx, engine_inner.y, w1, 1);
+        mx = mx.saturating_add(w1 + 4);
+
+        let w2 = lbl_fallback.chars().count() as u16;
+        self.hitboxes.search_mode_fallback = Rect::new(mx, engine_inner.y, w2, 1);
+        mx = mx.saturating_add(w2 + 4);
+
+        let w3 = lbl_mp3.chars().count() as u16;
+        self.hitboxes.search_mode_mp3 = Rect::new(mx, engine_inner.y, w3, 1);
 
         let engine_lines = vec![
             Line::from(vec![
                 Span::raw(" "),
-                Span::styled(e_lossless, if engine == AcquisitionPolicy::LosslessOnly { Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
+                Span::styled(lbl_lossless, if engine == AcquisitionPolicy::LosslessOnly { Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
                 Span::raw("    "),
-                Span::styled(e_fallback, if engine == AcquisitionPolicy::Fallback { Style::default().fg(Color::Green).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
+                Span::styled(lbl_fallback, if engine == AcquisitionPolicy::Fallback { Style::default().fg(theme.success).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
                 Span::raw("    "),
-                Span::styled(e_mp3, if engine == AcquisitionPolicy::StandardMp3 { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
+                Span::styled(lbl_mp3, if engine == AcquisitionPolicy::StandardMp3 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
             ]),
             Line::from(vec![
                 Span::raw(" "),
-                Span::styled(format!("Description: {}", engine.description()), Style::default().fg(theme.text_dim)),
+                Span::styled(engine.description(), Style::default().fg(theme.text_dim)),
             ]),
         ];
-        let engine_p = Paragraph::new(engine_lines).block(engine_block);
-        f.render_widget(engine_p, chunks[3]);
+        f.render_widget(Paragraph::new(engine_lines), engine_inner);
 
-        // Footer Actions
-        let footer_line = Line::from(vec![
-            Span::styled(" [Tab] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::raw("Next Field  | "),
-            Span::styled(" [◄/►] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::raw("Engine  | "),
-            Span::styled(" [Enter] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::raw("Launch Search  | "),
-            Span::styled(" [Esc] ", Style::default().fg(Color::Red)),
-            Span::raw("Cancel"),
+        // 5. Output Format & Save Lyrics (all conversion controls in one clean row!)
+        let fmt_block = Block::default()
+            .title(" Output Format & Options ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(if f5 { theme.accent } else { theme.primary }));
+        let fmt_inner = fmt_block.inner(chunks[4]);
+        f.render_widget(fmt_block, chunks[4]);
+
+        let fmt_prefix = " Format: ";
+        let prev_btn = "[ ◄ ]";
+        let fmt_name = format!(" {} ", self.selected_quality.label());
+        let next_btn = "[ ► ]";
+        let lyr_prefix = "      Save Lyrics: ";
+        let lyr_btn = if self.download_lyrics { "[ ● ON ]" } else { "[ ○ OFF ]" };
+
+        let mut ox = fmt_inner.x + fmt_prefix.chars().count() as u16;
+        let prev_w = prev_btn.chars().count() as u16;
+        self.hitboxes.search_format_prev = Rect::new(ox, fmt_inner.y, prev_w, 1);
+        ox = ox.saturating_add(prev_w + fmt_name.chars().count() as u16);
+
+        let next_w = next_btn.chars().count() as u16;
+        self.hitboxes.search_format_next = Rect::new(ox, fmt_inner.y, next_w, 1);
+        ox = ox.saturating_add(next_w + lyr_prefix.chars().count() as u16);
+
+        let lyr_w = lyr_btn.chars().count() as u16;
+        self.hitboxes.search_lyrics_toggle = Rect::new(ox, fmt_inner.y, lyr_w, 1);
+
+        let fmt_line = Line::from(vec![
+            Span::styled(fmt_prefix, Style::default().fg(theme.text_dim)),
+            Span::styled(prev_btn, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled(fmt_name, Style::default().fg(if f5 { theme.accent } else { theme.text }).add_modifier(Modifier::BOLD)),
+            Span::styled(next_btn, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled(lyr_prefix, Style::default().fg(theme.text_dim)),
+            Span::styled(
+                lyr_btn,
+                Style::default()
+                    .fg(if self.download_lyrics { theme.success } else { theme.text_dim })
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]);
-        f.render_widget(Paragraph::new(footer_line).alignment(Alignment::Center), chunks[5]);
+        f.render_widget(Paragraph::new(fmt_line), fmt_inner);
+
+        // 6. Clean Centered Action Buttons
+        let submit_lbl = " [ Search & Download (Enter) ] ";
+        let cancel_lbl = " [ Cancel (Esc) ] ";
+        let total_btn_w = submit_lbl.chars().count() + 4 + cancel_lbl.chars().count();
+        let btn_start_x = chunks[6].x + chunks[6].width.saturating_sub(total_btn_w as u16) / 2;
+
+        let sub_w = submit_lbl.chars().count() as u16;
+        let can_w = cancel_lbl.chars().count() as u16;
+        self.hitboxes.search_submit_btn = Rect::new(btn_start_x, chunks[6].y, sub_w, 1);
+        self.hitboxes.search_cancel_btn = Rect::new(btn_start_x + sub_w + 4, chunks[6].y, can_w, 1);
+
+        let btn_line = Line::from(vec![
+            Span::styled(
+                submit_lbl,
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("    "),
+            Span::styled(
+                cancel_lbl,
+                Style::default()
+                    .fg(theme.error)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(btn_line).alignment(Alignment::Center), chunks[6]);
     }
 
     fn render_queue_tab(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(4), // Top input row & controls
-                Constraint::Min(8),   // Job Table
-                Constraint::Length(7), // Forensic Spectral / Failure Diagnostic Inspection Pane
+                Constraint::Min(8),    // Downloads Queue (maximum breathing room!)
+                Constraint::Length(5), // Plain-English Audio Quality Check
             ])
             .split(area);
 
-        // 1. Top Controls Bar
-        let is_daemon_online = crate::harvest::slskd::SlskdClient::is_daemon_online();
-        let soulseek_tag = if is_daemon_online {
-            if let Some(ref u) = self.active_soulseek_user {
-                format!(" [● Soulseek: @{} | 'A' Acc | 'F5'/'W' Refresh] ", u)
-            } else {
-                " [● Soulseek: Active | 'A' Login | 'F5'/'W' Refresh] ".to_string()
-            }
+        // 1. Downloads Queue
+        let queue_title = if self.jobs.is_empty() {
+            " Downloads Queue ".to_string()
         } else {
-            " [○ Soulseek: Offline (5030) | 'F5'/'W' Reconnect] ".to_string()
+            format!(" Downloads Queue ({}) ", self.jobs.len())
         };
-        let bar_block = Block::default()
-            .title(format!(" MP3 DOWNLOADER & CONVERSION CONTROLS {} ", soulseek_tag))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.primary));
-        let bar_inner = bar_block.inner(chunks[0]);
-        f.render_widget(bar_block, chunks[0]);
-
-        let input_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Min(25),    // 0: URL Input
-                Constraint::Length(30), // 1: Quality select
-                Constraint::Length(33), // 2: Policy select
-                Constraint::Length(15), // 3: Lyrics toggle
-                Constraint::Length(15), // 4: Convert Button
-            ])
-            .split(bar_inner);
-
-        // URL Input
-        let input_style = if self.focused_field == 0 {
-            if self.is_editing_url {
-                Style::default().fg(theme.accent).bg(theme.surface).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-            }
-        } else {
-            Style::default().fg(theme.text)
-        };
-        let input_prefix = if self.focused_field == 0 {
-            if self.is_editing_url {
-                "[EDIT] > "
-            } else {
-                "[►] > "
-            }
-        } else {
-            "  > "
-        };
-        let input_placeholder = if self.is_editing_url {
-            "[Paste link or type query | Enter: Search]"
-        } else {
-            "[Enter: edit | S: Adv Search | Tab: Quality]"
-        };
-        let input_display = if self.input_text.is_empty() {
-            input_placeholder
-        } else {
-            &self.input_text
-        };
-        let p_input = Paragraph::new(format!("{}SEARCH: {}", input_prefix, input_display))
-            .style(input_style);
-        f.render_widget(p_input, input_chunks[0]);
-
-        // Quality Select
-        let (q_text, q_style) = if self.focused_field == 1 {
-            (
-                format!("[► Quality: {} ◄]", self.selected_quality.label()),
-                Style::default().fg(theme.secondary).bg(theme.surface).add_modifier(Modifier::BOLD),
-            )
-        } else {
-            (
-                format!(" Quality: < {} > ", self.selected_quality.label()),
-                Style::default().fg(theme.text_dim),
-            )
-        };
-        let p_q = Paragraph::new(q_text).style(q_style);
-        f.render_widget(p_q, input_chunks[1]);
-
-        // Policy Select
-        let (pol_text, pol_style) = if self.focused_field == 2 {
-            (
-                format!("[► Policy: {} ◄]", self.selected_policy.label()),
-                Style::default().fg(theme.secondary).bg(theme.surface).add_modifier(Modifier::BOLD),
-            )
-        } else {
-            (
-                format!(" Policy: < {} > ", self.selected_policy.label()),
-                Style::default().fg(theme.text_dim),
-            )
-        };
-        let p_pol = Paragraph::new(pol_text).style(pol_style);
-        f.render_widget(p_pol, input_chunks[2]);
-
-        // Lyrics Toggle
-        let (lyr_text, lyr_style) = if self.focused_field == 3 {
-            (
-                format!("[► Lyrics: {} ◄]", if self.download_lyrics { "ON" } else { "OFF" }),
-                Style::default().fg(theme.secondary).bg(theme.surface).add_modifier(Modifier::BOLD),
-            )
-        } else {
-            (
-                format!("  Lyrics: {}  ", if self.download_lyrics { "ON" } else { "OFF" }),
-                Style::default().fg(theme.text_dim),
-            )
-        };
-        let p_lyr = Paragraph::new(lyr_text).style(lyr_style);
-        f.render_widget(p_lyr, input_chunks[3]);
-
-        // Convert Button
-        let (btn_text, btn_style) = if self.focused_field == 4 {
-            (
-                "[► CONVERT ◄]",
-                Style::default().fg(Color::Black).bg(theme.primary).add_modifier(Modifier::BOLD),
-            )
-        } else {
-            (
-                "[ CONVERT ]",
-                Style::default().fg(theme.primary),
-            )
-        };
-        let p_btn = Paragraph::new(btn_text)
-            .style(btn_style)
-            .alignment(Alignment::Center);
-        f.render_widget(p_btn, input_chunks[4]);
-
-        // 2. Active Job Table
         let table_block = Block::default()
-            .title(" ACTIVE DOWNLOADS & CONVERSION QUEUE (Up/Down Navigate | [D/Del] Delete | [E] Enhance Lossless) ")
+            .title(Span::styled(
+                queue_title,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.border));
-        let table_inner = table_block.inner(chunks[1]);
-        f.render_widget(table_block, chunks[1]);
+        let table_inner = table_block.inner(chunks[0]);
+        f.render_widget(table_block, chunks[0]);
+        self.hitboxes.queue_list_area = table_inner;
+        self.hitboxes.queue_row_rects.clear();
 
         if self.jobs.is_empty() {
             let empty_text = vec![
                 Line::from(""),
                 Line::from(vec![
-                    Span::styled("   No active download jobs in queue.", Style::default().fg(theme.text_dim)),
+                    Span::styled("   No downloads yet.", Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
                 ]),
                 Line::from(vec![
-                    Span::styled("   Paste a link above and press Enter to rip high-bitrate audio.", Style::default().fg(theme.text_dim)),
+                    Span::styled("   Click ", Style::default().fg(theme.text_dim)),
+                    Span::styled("[ + Search & Download (S) ]", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+                    Span::styled(" above, press ", Style::default().fg(theme.text_dim)),
+                    Span::styled("S", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(", or paste any music link to begin.", Style::default().fg(theme.text_dim)),
+                ]),
+                Line::from(vec![
+                    Span::styled("   Right-click anywhere for quick actions.", Style::default().fg(theme.text_dim)),
                 ]),
             ];
-            let p_empty = Paragraph::new(empty_text);
-            f.render_widget(p_empty, table_inner);
+            f.render_widget(Paragraph::new(empty_text), table_inner);
         } else {
+            let mut item_heights: Vec<u16> = Vec::with_capacity(self.jobs.len());
             let items: Vec<ListItem> = self.jobs.iter().enumerate().map(|(i, j)| {
                 let is_sel = i == self.selected_job_idx;
                 let phase_color = match j.phase {
@@ -4849,7 +5405,6 @@ impl DownloaderState {
                 let display_title = if disp_chars.len() <= title_col_w {
                     format!("{:<w$}", j.display_name, w = title_col_w)
                 } else {
-                    // Stock tape marquee ticker for long titles
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_millis() as u64)
@@ -4867,7 +5422,7 @@ impl DownloaderState {
                 };
 
                 let main_line = format!(
-                    "{}#{:<2} {} {:<12} {:<14} {:>4.0}% {} {:<10} ETA: {}",
+                    "{}#{:<2} {} {:<12} {:<14} {:>4.0}% {} {:<10} {}",
                     prefix,
                     j.id,
                     display_title,
@@ -4881,7 +5436,6 @@ impl DownloaderState {
 
                 let mut item_lines = vec![Line::from(main_line)];
 
-                // Show full error text wrapped without truncation for failed jobs
                 if let JobPhase::Failed(ref err) = j.phase {
                     let avail_w = (table_inner.width as usize).saturating_sub(12).max(35);
                     let err_chunks = wrap_text_to_chunks(err, avail_w);
@@ -4894,8 +5448,10 @@ impl DownloaderState {
                     }
                 }
 
+                item_heights.push(item_lines.len() as u16);
+
                 let style = if is_sel {
-                    Style::default().fg(theme.text).bg(theme.surface).add_modifier(Modifier::BOLD)
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(phase_color)
                 };
@@ -4904,60 +5460,70 @@ impl DownloaderState {
             }).collect();
 
             let list = List::new(items)
-                .highlight_style(Style::default().bg(theme.surface).add_modifier(Modifier::BOLD));
+                .highlight_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
             f.render_stateful_widget(list, table_inner, &mut self.job_list_state);
+
+            // Record exact visible row rectangles for left-click & right-click hit-testing
+            let offset = self.job_list_state.offset();
+            let mut cur_y = table_inner.y;
+            let max_y = table_inner.y + table_inner.height;
+            for (idx, h) in item_heights.iter().enumerate().skip(offset) {
+                if cur_y >= max_y {
+                    break;
+                }
+                let clipped_h = (*h).min(max_y.saturating_sub(cur_y));
+                self.hitboxes
+                    .queue_row_rects
+                    .push((Rect::new(table_inner.x, cur_y, table_inner.width, clipped_h), idx));
+                cur_y = cur_y.saturating_add(*h);
+            }
         }
 
-        // 3. Forensic Spectral Cutoff & Failure Diagnostics Inspection Pane
+        // 2. Plain-English Audio Quality Check Pane
         let is_failed = self.jobs.get(self.selected_job_idx).map(|j| matches!(j.phase, JobPhase::Failed(_))).unwrap_or(false);
         let (audit_title, audit_border_color) = if is_failed {
-            (" JOB STATUS & DIAGNOSTICS: FAILED ", theme.error)
+            (" Download Issue ", theme.error)
         } else {
-            (" FORENSIC SPECTRAL CUTOFF & QUALITY VERIFICATION ", theme.secondary)
+            (" Audio Quality Check ", theme.secondary)
         };
 
         let audit_block = Block::default()
             .title(audit_title)
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(audit_border_color));
-        let audit_inner = audit_block.inner(chunks[2]);
-        f.render_widget(audit_block, chunks[2]);
+        let audit_inner = audit_block.inner(chunks[1]);
+        f.render_widget(audit_block, chunks[1]);
 
         let audit_lines = if let Some(job) = self.jobs.get(self.selected_job_idx) {
             match &job.phase {
                 JobPhase::Failed(err) => {
                     let mut lines = vec![
                         Line::from(vec![
-                            Span::styled(format!("Track: {} | Target: {} | Status: ", job.display_name, job.quality.label()), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-                            Span::styled("[FAILED]", Style::default().fg(theme.error).add_modifier(Modifier::BOLD)),
+                            Span::styled(format!(" Track: {} · {} · ", job.display_name, job.quality.label()), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+                            Span::styled("Failed", Style::default().fg(theme.error).add_modifier(Modifier::BOLD)),
                         ]),
                     ];
-                    let avail_w = (audit_inner.width as usize).saturating_sub(16).max(35);
+                    let avail_w = (audit_inner.width as usize).saturating_sub(14).max(35);
                     let err_chunks = wrap_text_to_chunks(err, avail_w);
-                    for (idx, chk) in err_chunks.iter().enumerate() {
-                        let pfx = if idx == 0 { "Error Detail: " } else { "              " };
+                    for (idx, chk) in err_chunks.iter().take(2).enumerate() {
+                        let pfx = if idx == 0 { " Reason: " } else { "         " };
                         lines.push(Line::from(vec![
                             Span::styled(pfx, Style::default().fg(theme.error).add_modifier(Modifier::BOLD)),
                             Span::styled(chk.clone(), Style::default().fg(theme.text)),
                         ]));
                     }
-                    if err.contains("localhost:5030") || err.contains("slskd") || err.contains("Soulseek") {
-                        lines.push(Line::from(vec![
-                            Span::styled("Remediation: ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
-                            Span::styled("Soulseek daemon (slskd) is offline on port 5030. Launch slskd locally or switch target quality to High Bitrate MP3 / YouTube.", Style::default().fg(theme.text_dim)),
-                        ]));
-                    }
                     lines
                 }
                 _ => {
-                    let verdict = job.spectral_verdict.as_deref().unwrap_or("Waiting for file download completion...");
+                    let verdict = job.spectral_verdict.as_deref().unwrap_or("Waiting for download to finish...");
                     vec![
                         Line::from(vec![
-                            Span::styled(format!("Track: {} | Target: {}", job.display_name, job.quality.label()), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+                            Span::styled(format!(" Selected: {}  ({})", job.display_name, job.quality.label()), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
                         ]),
                         Line::from(vec![
-                            Span::styled("Authenticity: ", Style::default().fg(theme.text_dim)),
-                            Span::styled(verdict, Style::default().fg(if verdict.contains("TRUE") { theme.success } else { theme.warning })),
+                            Span::styled(" Result:   ", Style::default().fg(theme.text_dim)),
+                            Span::styled(verdict, Style::default().fg(if verdict.contains("TRUE") || verdict.contains("Authentic") { theme.success } else { theme.warning })),
                         ]),
                     ]
                 }
@@ -4965,13 +5531,12 @@ impl DownloaderState {
         } else {
             vec![
                 Line::from(vec![
-                    Span::styled("No job selected. Select a job in the queue to inspect frequency cutoff and tags.", Style::default().fg(theme.text_dim)),
+                    Span::styled(" Select a track in the queue to check its audio quality and tags.", Style::default().fg(theme.text_dim)),
                 ]),
             ]
         };
 
-        let p_audit = Paragraph::new(audit_lines);
-        f.render_widget(p_audit, audit_inner);
+        f.render_widget(Paragraph::new(audit_lines), audit_inner);
     }
 
     fn render_eq_tab(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
@@ -4979,8 +5544,7 @@ impl DownloaderState {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(3), // Top EQ Status & Master Switch bar
-                Constraint::Min(12),  // 10-Band Sliders Rails
-                Constraint::Length(3), // Bottom hotkey helper bar
+                Constraint::Min(12),   // 10-Band Sliders Rails
             ])
             .split(area);
 
@@ -5010,6 +5574,21 @@ impl DownloaderState {
 
         let p_status = Paragraph::new(Line::from(status_spans))
             .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(theme.primary)));
+        let st_y = chunks[0].y + 1;
+        let st_x = chunks[0].x + 1;
+        let bypass_x = st_x + " MASTER EQ STATUS: ".chars().count() as u16;
+        let bypass_w = bypass_str.chars().count() as u16;
+        self.hitboxes.eq_bypass_btn = Rect::new(bypass_x, st_y, bypass_w, 1);
+        let after_dac_x = bypass_x
+            + bypass_w
+            + "   |   DAC: ".chars().count() as u16
+            + format!("[{}]", dac_flavor.short_label()).chars().count() as u16
+            + "   |   ".chars().count() as u16;
+        let hpf_full_w = ("30Hz HPF: ".chars().count() + hpf_str.chars().count()) as u16;
+        self.hitboxes.eq_hpf_btn = Rect::new(after_dac_x, st_y, hpf_full_w, 1);
+        let air_x = after_dac_x + hpf_full_w + "   |   ".chars().count() as u16;
+        let air_full_w = ("Air Boost: ".chars().count() + air_str.chars().count()) as u16;
+        self.hitboxes.eq_air_btn = Rect::new(air_x, st_y, air_full_w, 1);
         f.render_widget(p_status, chunks[0]);
 
         // 2. 10 Vertical Bands
@@ -5027,6 +5606,7 @@ impl DownloaderState {
             .split(bands_inner);
 
         for i in 0..10 {
+            self.hitboxes.eq_band_cols[i] = cols[i];
             let is_sel = i == self.selected_band;
             let gain = self.band_gains[i];
             let label = FREQ_LABELS[i];
@@ -5112,38 +5692,13 @@ impl DownloaderState {
                 .alignment(Alignment::Center);
             f.render_widget(p_rail, col_chunks[1]);
         }
-
-        // 3. Bottom Hotkey Guide
-        let guide_text = Line::from(vec![
-            Span::styled(" [Left/Right] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("Select Band  ", Style::default().fg(theme.text)),
-            Span::styled(" [Up/Down] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("+/-0.5 dB  ", Style::default().fg(theme.text)),
-            Span::styled(" [0] ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
-            Span::styled("Zero  ", Style::default().fg(theme.text)),
-            Span::styled(" [R] ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
-            Span::styled("Reset Flat  ", Style::default().fg(theme.text)),
-            Span::styled(" [H] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::styled("30Hz HPF  ", Style::default().fg(theme.text)),
-            Span::styled(" [A] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::styled("Air Boost  ", Style::default().fg(theme.text)),
-            Span::styled(" [B] ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
-            Span::styled("Bypass  ", Style::default().fg(theme.text)),
-            Span::styled(" [E] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("Enhance Track  ", Style::default().fg(theme.text)),
-            Span::styled(" [Tab] ", Style::default().fg(theme.text_dim)),
-            Span::styled("Next Tab", Style::default().fg(theme.text_dim)),
-        ]);
-        let p_guide = Paragraph::new(guide_text)
-            .alignment(Alignment::Center)
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(theme.border)));
-        f.render_widget(p_guide, chunks[2]);
     }
 
     fn render_visuals_tab(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
         let block = Block::default()
-            .title(" AUDIO PLAYER & REAL-TIME SPECTRUM VISUALIZER ")
+            .title(" Audio Player & Live Spectrum ")
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.primary));
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -5154,7 +5709,6 @@ impl DownloaderState {
                 Constraint::Length(5), // Track Info & Playback Position Seek Bar
                 Constraint::Min(9),    // Real-Time 32-Band FFT Spectrum Analyzer
                 Constraint::Length(4), // Composite EQ Response Curve
-                Constraint::Length(3), // Control Hotkeys Bar
             ])
             .split(inner);
 
@@ -5212,6 +5766,17 @@ impl DownloaderState {
         ];
         let p_header = Paragraph::new(header_lines)
             .block(Block::default().title(" PLAYBACK STATUS & AUDITION TIMELINE ").borders(Borders::ALL).border_style(Style::default().fg(theme.border)));
+        let ph_x = chunks[0].x + 1;
+        let ph_y = chunks[0].y + 1;
+        self.hitboxes.player_state_btn = Rect::new(ph_x, ph_y, 11, 1);
+        self.hitboxes.player_vol_btn = Rect::new(ph_x + 11, ph_y, 14, 1);
+        let seek_prefix_w = (" Position: ".chars().count() + cur_str.len() + 1 + total_str.len() + 2) as u16;
+        self.hitboxes.player_seek_bar = Rect::new(
+            ph_x + seek_prefix_w,
+            ph_y + 1,
+            (bar_width as u16).saturating_add(2),
+            1,
+        );
         f.render_widget(p_header, chunks[0]);
 
         // 2. Real-Time 32-Band FFT Frequency Spectrum Analyzer (Dynamically scaled across full terminal width)
@@ -5347,32 +5912,8 @@ impl DownloaderState {
         ]);
 
         let p_curve = Paragraph::new(vec![Line::from(curve_spans), filter_status])
-            .block(Block::default().title(" COMPOSITE MASTER EQ CURVE & FILTERS ").borders(Borders::ALL).border_style(Style::default().fg(theme.border)));
+            .block(Block::default().title(" EQ Curve & Filters ").borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(theme.border)));
         f.render_widget(p_curve, chunks[2]);
-
-        // 4. Control Hotkeys Bar
-        let hotkeys = Line::from(vec![
-            Span::styled(" [Space] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("Play/Pause  ", Style::default().fg(theme.text)),
-            Span::styled(" [Up/Down] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("Vol +/-5%  ", Style::default().fg(theme.text)),
-            Span::styled(" [M] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("Mute  ", Style::default().fg(theme.text)),
-            Span::styled(" [Left/Right] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled("Seek +/-5s  ", Style::default().fg(theme.text)),
-            Span::styled(" [R] ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
-            Span::styled("Restart  ", Style::default().fg(theme.text)),
-            Span::styled(" [2] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::styled("10-Band EQ  ", Style::default().fg(theme.text)),
-            Span::styled(" [1] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::styled("Queue  ", Style::default().fg(theme.text)),
-            Span::styled(" [S] ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
-            Span::styled("Export Master", Style::default().fg(theme.text)),
-        ]);
-        let p_hotkeys = Paragraph::new(hotkeys)
-            .alignment(Alignment::Center)
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(theme.border)));
-        f.render_widget(p_hotkeys, chunks[3]);
     }
 }
 
@@ -5507,20 +6048,21 @@ mod tests {
     #[test]
     fn test_url_edit_mode_and_escape() {
         let mut state = DownloaderState::new();
-        assert!(!state.is_editing_url);
+        assert!(!state.show_advanced_search_modal);
 
-        // Press Enter to start editing URL
+        // Press Enter on empty queue opens the unified Search & Download modal on field 0
         state.handle_key(KeyCode::Enter);
-        assert!(state.is_editing_url);
+        assert!(state.show_advanced_search_modal);
+        assert_eq!(state.adv_search_focused_field, 0);
 
-        // While editing, numbers type into URL
+        // While inside modal, numbers type into Link / Quick Search instead of switching tabs
         state.handle_key(KeyCode::Char('2'));
         assert_eq!(state.input_text, "2");
-        assert_eq!(state.active_tab, DownloaderTab::Queue); // Did not switch tabs!
+        assert_eq!(state.active_tab, DownloaderTab::Queue);
 
-        // Press Esc to exit edit mode
+        // Press Esc to close Search & Download modal
         state.handle_key(KeyCode::Esc);
-        assert!(!state.is_editing_url);
+        assert!(!state.show_advanced_search_modal);
 
         // Now pressing '2' switches to EQ tab
         state.handle_key(KeyCode::Char('2'));
@@ -5531,60 +6073,50 @@ mod tests {
     fn test_paste_url_with_m_and_other_characters() {
         let mut state = DownloaderState::new();
         state.paste("https://music.youtube.com/watch?v=dQw4w9WgXcQ");
-        assert!(state.is_editing_url);
+        assert!(state.show_advanced_search_modal);
+        assert!(state.is_capturing_input());
+        assert_eq!(state.adv_search_focused_field, 0);
         assert_eq!(state.input_text, "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
         assert_eq!(state.active_tab, DownloaderTab::Queue);
-
-        // Typing characters while focused on URL also enters edit mode
-        let mut state2 = DownloaderState::new();
-        state2.handle_key(KeyCode::Char('h'));
-        assert!(state2.is_editing_url);
-        assert_eq!(state2.input_text, "h");
     }
 
     #[tokio::test]
     async fn test_tab_navigation_out_of_url_editing() {
         let mut state = DownloaderState::new();
         state.paste("https://youtube.com/watch?v=example");
-        assert!(state.is_editing_url);
-        assert_eq!(state.focused_field, 0);
+        assert!(state.show_advanced_search_modal);
+        assert_eq!(state.adv_search_focused_field, 0);
 
-        // Pressing Tab while editing URL must exit edit mode and focus Quality (Field 1)
-        state.handle_key(KeyCode::Tab);
-        assert!(!state.is_editing_url);
-        assert_eq!(state.focused_field, 1);
+        // Tab through Artist (1) -> Song (2) -> Album (3) -> Source Mode (4) -> Format & Lyrics (5)
+        for expected in 1..=5 {
+            state.handle_key(KeyCode::Tab);
+            assert_eq!(state.adv_search_focused_field, expected);
+        }
 
-        // Right arrow changes Quality forward
+        // Right arrow changes Quality forward, Left arrow backward
         state.handle_key(KeyCode::Right);
         assert_eq!(state.selected_quality, Mp3Quality::Mp3_V0);
-
-        // Left arrow changes Quality backward
         state.handle_key(KeyCode::Left);
         assert_eq!(state.selected_quality, Mp3Quality::Mp3_320k);
-
-        // Left arrow again wraps backward to Opus160k
         state.handle_key(KeyCode::Left);
         assert_eq!(state.selected_quality, Mp3Quality::Opus160k);
 
-        // Pressing Tab advances to Policy (Field 2)
-        state.handle_key(KeyCode::Tab);
-        assert_eq!(state.focused_field, 2);
-        assert_eq!(state.selected_policy, AcquisitionPolicy::StandardMp3);
+        // BackTab returns to Source Mode (Field 4)
+        state.handle_key(KeyCode::BackTab);
+        assert_eq!(state.adv_search_focused_field, 4);
+        assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::StandardMp3);
 
-        // Right arrow cycles Policy to LosslessOnly
+        // Right arrow cycles Policy: StandardMp3 -> LosslessOnly -> Fallback -> StandardMp3
         state.handle_key(KeyCode::Right);
-        assert_eq!(state.selected_policy, AcquisitionPolicy::LosslessOnly);
-
-        // Right arrow cycles to Fallback
+        assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::LosslessOnly);
         state.handle_key(KeyCode::Right);
-        assert_eq!(state.selected_policy, AcquisitionPolicy::Fallback);
-
-        // Right arrow wraps back to StandardMp3
+        assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::Fallback);
         state.handle_key(KeyCode::Right);
-        assert_eq!(state.selected_policy, AcquisitionPolicy::StandardMp3);
+        assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::StandardMp3);
 
-        // Pressing Enter while on Policy with non-empty URL submits the job!
+        // Pressing Enter submits the job with the chosen Format & Source Mode!
         state.handle_key(KeyCode::Enter);
+        assert!(!state.show_advanced_search_modal);
         assert_eq!(state.jobs.len(), 1);
         let queued = &state.jobs[0];
         assert_eq!(queued.quality, Mp3Quality::Opus160k);
@@ -5595,12 +6127,12 @@ mod tests {
     fn test_backtab_navigation_from_editing() {
         let mut state = DownloaderState::new();
         state.paste("https://soundcloud.com/test/track");
-        assert!(state.is_editing_url);
+        assert!(state.show_advanced_search_modal);
+        assert_eq!(state.adv_search_focused_field, 0);
 
-        // BackTab exits edit mode and shifts focus to Convert button (Field 4)
+        // BackTab wraps around to Format & Lyrics (Field 5)
         state.handle_key(KeyCode::BackTab);
-        assert!(!state.is_editing_url);
-        assert_eq!(state.focused_field, 4);
+        assert_eq!(state.adv_search_focused_field, 5);
     }
 
     #[test]
@@ -5608,21 +6140,16 @@ mod tests {
         let mut state = DownloaderState::new();
         assert!(state.download_lyrics);
 
-        // Focus Lyrics (Field 3)
-        state.focused_field = 3;
-        state.is_editing_url = false;
-
-        // Toggle with Space
+        // Inside Search & Download modal on Field 5, Space toggles lyrics
+        state.open_search_modal();
+        state.adv_search_focused_field = 5;
         state.handle_key(KeyCode::Char(' '));
         assert!(!state.download_lyrics);
 
-        // Toggle with Right arrow
-        state.handle_key(KeyCode::Right);
-        assert!(state.download_lyrics);
-
-        // Toggle with 'l' hotkey
+        // Close modal and toggle with 'l' hotkey on queue screen
+        state.handle_key(KeyCode::Esc);
         state.handle_key(KeyCode::Char('l'));
-        assert!(!state.download_lyrics);
+        assert!(state.download_lyrics);
     }
 
     #[test]
@@ -5645,9 +6172,9 @@ mod tests {
         assert_eq!(AcquisitionPolicy::LosslessOnly.label(), "Lossless Only");
         assert_eq!(AcquisitionPolicy::Fallback.label(), "Fallback");
         assert_eq!(AcquisitionPolicy::StandardMp3.label(), "Standard MP3");
-        assert!(AcquisitionPolicy::LosslessOnly.description().contains("lossless"));
-        assert!(AcquisitionPolicy::Fallback.description().contains("stream"));
-        assert!(AcquisitionPolicy::StandardMp3.description().contains("320kbps"));
+        assert!(AcquisitionPolicy::LosslessOnly.description().contains("FLAC"));
+        assert!(AcquisitionPolicy::Fallback.description().contains("lossless"));
+        assert!(AcquisitionPolicy::StandardMp3.description().contains("MP3"));
     }
 
     #[test]
@@ -6442,38 +6969,41 @@ mod tests {
     #[test]
     fn test_advanced_search_modal_key_navigation_and_engine_cycling() {
         let mut state = DownloaderState::new();
+        state.selected_policy = AcquisitionPolicy::LosslessOnly;
         assert!(!state.show_advanced_search_modal);
 
-        // Press 's' to open Advanced Search modal
+        // Press 's' to open unified Search & Download modal on field 0 (Link / Quick Search)
         state.handle_key(KeyCode::Char('s'));
         assert!(state.show_advanced_search_modal);
         assert_eq!(state.adv_search_focused_field, 0);
 
-        // Type artist
+        // Tab to Artist (field 1)
+        state.handle_key(KeyCode::Tab);
+        assert_eq!(state.adv_search_focused_field, 1);
         for c in "Radiohead".chars() {
             state.handle_key(KeyCode::Char(c));
         }
         assert_eq!(state.adv_search_artist, "Radiohead");
 
-        // Tab to track field
+        // Tab to Song (field 2)
         state.handle_key(KeyCode::Tab);
-        assert_eq!(state.adv_search_focused_field, 1);
+        assert_eq!(state.adv_search_focused_field, 2);
         for c in "Weird Fishes".chars() {
             state.handle_key(KeyCode::Char(c));
         }
         assert_eq!(state.adv_search_track, "Weird Fishes");
 
-        // Tab to album field
+        // Tab to Album (field 3)
         state.handle_key(KeyCode::Tab);
-        assert_eq!(state.adv_search_focused_field, 2);
+        assert_eq!(state.adv_search_focused_field, 3);
         for c in "In Rainbows".chars() {
             state.handle_key(KeyCode::Char(c));
         }
         assert_eq!(state.adv_search_album, "In Rainbows");
 
-        // Tab to target engine
+        // Tab to Source Mode (field 4)
         state.handle_key(KeyCode::Tab);
-        assert_eq!(state.adv_search_focused_field, 3);
+        assert_eq!(state.adv_search_focused_field, 4);
         assert_eq!(state.adv_search_target_engine, SearchTargetEngine::LosslessOnly);
 
         // Right arrow cycles: LosslessOnly -> Fallback -> StandardMp3 -> LosslessOnly
@@ -6553,20 +7083,22 @@ mod tests {
         let mut state = DownloaderState::new();
         state.show_advanced_search_modal = true;
 
-        state.adv_search_focused_field = 0;
+        state.adv_search_focused_field = 1;
         state.paste("Radiohead");
         assert_eq!(state.adv_search_artist, "Radiohead");
 
-        state.adv_search_focused_field = 1;
+        state.adv_search_focused_field = 2;
         state.paste("Creep");
         assert_eq!(state.adv_search_track, "Creep");
 
-        state.adv_search_focused_field = 2;
+        state.adv_search_focused_field = 3;
         state.paste("Pablo Honey");
         assert_eq!(state.adv_search_album, "Pablo Honey");
 
-        // Normal URL input must remain untouched
-        assert!(state.input_text.is_empty());
+        // Field 0 pastes into link / quick search
+        state.adv_search_focused_field = 0;
+        state.paste("https://youtu.be/abc");
+        assert_eq!(state.input_text, "https://youtu.be/abc");
     }
 
     #[test]
@@ -6752,7 +7284,7 @@ mod tests {
         // 1. Switch to Tab 3 (Audio Player) via '3'
         state.handle_key(KeyCode::Char('3'));
         assert_eq!(state.active_tab, DownloaderTab::Visuals);
-        assert_eq!(DownloaderTab::Visuals.label(), "[3] Audio Player");
+        assert_eq!(DownloaderTab::Visuals.label(), "[3] Player");
 
         // 2. Audio Player hotkeys
         // Space toggles playback
@@ -7469,10 +8001,10 @@ mod tests {
         state.is_editing_url = false;
 
         state.handle_key(KeyCode::F(5));
-        assert!(state.status_message.contains("Refreshing & reconnecting"));
+        assert!(state.status_message.contains("Reconnecting to Soulseek"));
 
         state.handle_key(KeyCode::Char('w'));
-        assert!(state.status_message.contains("Refreshing & reconnecting"));
+        assert!(state.status_message.contains("Reconnecting to Soulseek"));
     }
 
     #[test]

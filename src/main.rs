@@ -1,7 +1,7 @@
 //! Orchestria: Audiophile Studio System EQ, Mastering Suite & Harvester in pure Rust.
 
 use crossterm::cursor::Show;
-use crossterm::event::DisableBracketedPaste;
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
 
@@ -54,7 +54,14 @@ fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableBracketedPaste, Show);
+        let _ = execute!(
+            std::io::stdout(),
+            LeaveAlternateScreen,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            Show
+        );
+        harvest::slskd::SlskdClient::stop_managed_daemon();
         dsp::streamer::restore_system_output();
         default_hook(info);
     }));

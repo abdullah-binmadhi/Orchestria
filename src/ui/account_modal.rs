@@ -834,20 +834,20 @@ impl AccountSyncModal {
         let focus_field = self.focused_field;
 
         // 1. Settings Bar & Link Bank Access
-        let browser_style = if focus_field == 3 { Style::default().fg(Color::Black).bg(theme.accent) } else { Style::default().fg(theme.accent) };
-        let dedup_style = if focus_field == 4 { Style::default().fg(Color::Black).bg(theme.success) } else { Style::default().fg(theme.success) };
-        let sort_style = if focus_field == 5 { Style::default().fg(Color::Black).bg(theme.primary) } else { Style::default().fg(theme.primary) };
+        let browser_style = if focus_field == 3 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { Style::default().fg(theme.accent) };
+        let dedup_style = if focus_field == 4 { Style::default().fg(theme.success).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { Style::default().fg(theme.success) };
+        let sort_style = if focus_field == 5 { Style::default().fg(theme.primary).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { Style::default().fg(theme.primary) };
 
         let bank_total = self.link_bank_modal.store.entries.len();
         let bank_active = self.link_bank_modal.store.active_entries().len();
         let sort_label = self.sort_mode.short_label();
 
         let settings_line = Line::from(vec![
-            Span::styled(" [A] AUTO-DETECT ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(" [A] AUTO-DETECT ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
             Span::raw("  "),
             Span::styled(
                 format!(" [B] LINK BANK ({}/{}) ", bank_active, bank_total),
-                Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
             Span::styled(format!(" [Browser: {}] ", self.youtube_browser.to_uppercase()), browser_style.add_modifier(Modifier::BOLD)),

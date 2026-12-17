@@ -301,17 +301,21 @@ pub fn restore_system_output() {
 }
 
 fn score_output_device_name(name: &str) -> u8 {
-    let n = name.to_lowercase();
+    let n = name.trim().to_lowercase();
     if n.contains("ibasso") || n.contains("dac") || n.contains("fiio") || n.contains("chord") || n.contains("schiit") {
         0
-    } else if n.contains("headphone") {
+    } else if cfg!(target_os = "linux") && n == "pipewire" {
         1
-    } else if n.contains("airpods") || n.contains("bluetooth") || n.contains("beats") {
+    } else if cfg!(target_os = "linux") && (n == "default" || n == "pulse") {
         2
-    } else if n.contains("speaker") || n.contains("built-in") || n.contains("macbook") {
+    } else if n.contains("headphone") {
         3
-    } else {
+    } else if n.contains("airpods") || n.contains("bluetooth") || n.contains("beats") {
         4
+    } else if n.contains("speaker") || n.contains("built-in") || n.contains("macbook") {
+        5
+    } else {
+        6
     }
 }
 
@@ -556,6 +560,7 @@ impl LinuxCaptureHandle {
         writer: Arc<Mutex<ServoWriter>>,
         is_paused: Arc<AtomicBool>,
         captured_frames_total: Arc<AtomicU64>,
+        needs_rebuild: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         use std::io::Read;
         use std::process::{Command, Stdio};
@@ -594,7 +599,12 @@ impl LinuxCaptureHandle {
 
                 while !stop_clone.load(Ordering::Relaxed) {
                     match stdout.read(&mut byte_buf) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                needs_rebuild.store(true, Ordering::SeqCst);
+                            }
+                            break;
+                        }
                         Ok(n) => {
                             if is_paused.load(Ordering::Relaxed) {
                                 carry_len = 0;
@@ -644,7 +654,12 @@ impl LinuxCaptureHandle {
                                 }
                             }
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                needs_rebuild.store(true, Ordering::SeqCst);
+                            }
+                            break;
+                        }
                     }
                 }
             })
@@ -1186,6 +1201,9 @@ impl AudioStreamer {
                     r.reset();
                 }
             }
+        } else {
+            // Prevent spurious stall-restart immediately after resuming from a >2.5s pause.
+            self.last_callback_epoch_ms.store(0, Ordering::SeqCst);
         }
         next
     }
@@ -1397,6 +1415,13 @@ impl AudioStreamer {
             if let Some(ref saved_sink) = self.saved_linux_sink {
                 crate::driver::linux::route_pid_sink_inputs(std::process::id(), saved_sink);
             }
+            // Route any already-playing desktop media streams (browsers, mpv, etc.) into
+            // `Orchestria_Audio` while leaving Orchestria's own `pacat` stream and PipeWire
+            // internal convolvers untouched.
+            crate::driver::linux::move_user_sink_inputs(
+                std::process::id(),
+                crate::driver::linux::ORCHESTRIA_LINUX_SINK,
+            );
             let out_rate = self.active_sample_rate() as u32;
             if let Ok(mut r) = reader_arc.lock() {
                 r.set_nominal_ratio(1.0);
@@ -1406,6 +1431,7 @@ impl AudioStreamer {
                 writer_arc,
                 Arc::clone(&self.is_paused),
                 Arc::clone(&self.captured_frames_total),
+                Arc::clone(&self.needs_rebuild),
             ) {
                 Ok(handle) => {
                     self.linux_capture = Some(handle);
@@ -2039,9 +2065,11 @@ impl AudioStreamer {
             self.update_chip_profile(detected);
         }
 
-        let dev_name_lower = out_dev.name().map(|n| n.to_lowercase()).unwrap_or_default();
+        let dev_name_lower = out_dev.name().map(|n| n.trim().to_lowercase()).unwrap_or_default();
         let is_linux_pipewire = cfg!(target_os = "linux")
-            && (dev_name_lower == "pipewire" || dev_name_lower == "default");
+            && (dev_name_lower == "pipewire"
+                || dev_name_lower == "default"
+                || dev_name_lower == "pulse");
 
         let sample_rate = if is_linux_pipewire {
             let supports_48k = out_dev
@@ -2278,12 +2306,13 @@ impl AudioStreamer {
         #[cfg(target_os = "linux")]
         {
             let available_sinks = crate::driver::linux::list_physical_sinks();
-            let target_sink = self
-                .saved_linux_sink
-                .clone()
+            // Prefer the live OS default sink if it is an available physical sink (respects newly
+            // plugged Bluetooth/USB DACs), falling back to saved_linux_sink or first physical sink.
+            let target_sink = crate::driver::linux::get_default_sink()
                 .filter(|s| available_sinks.iter().any(|a| a == s))
                 .or_else(|| {
-                    crate::driver::linux::get_default_sink()
+                    self.saved_linux_sink
+                        .clone()
                         .filter(|s| available_sinks.iter().any(|a| a == s))
                 })
                 .or_else(|| available_sinks.into_iter().next());
@@ -2591,6 +2620,17 @@ mod tests {
         assert!(score_output_device_name("External Headphones") < score_output_device_name("AirPods Pro"));
         assert!(score_output_device_name("AirPods Pro") < score_output_device_name("MacBook Pro Speakers"));
         assert!(score_output_device_name("MacBook Pro Speakers") < score_output_device_name("LG ULTRAGEAR"));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(score_output_device_name("pipewire") < score_output_device_name("default"));
+            assert!(score_output_device_name("default") < score_output_device_name("sysdefault:CARD=AppleJ413"));
+            let outputs = AudioStreamer::available_output_names();
+            assert!(
+                !outputs.iter().any(|o| o.eq_ignore_ascii_case("null")),
+                "ALSA 'null' black-hole PCM must never appear in output devices: {:?}",
+                outputs
+            );
+        }
     }
 
     #[test]

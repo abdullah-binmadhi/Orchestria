@@ -101,6 +101,51 @@ impl ToolResolver {
         None
     }
 
+    /// Dedicated directory for Orchestria-managed `slskd` runtime files (binary + any companion assets).
+    pub fn slskd_runtime_dir() -> PathBuf {
+        Self::user_tools_dir()
+            .parent()
+            .map(|p| p.join("slskd-runtime"))
+            .unwrap_or_else(|| Self::user_tools_dir().join("slskd-runtime"))
+    }
+
+    /// Resolve the `slskd` binary across Orchestria's managed runtime dir, user tools dir,
+    /// workspace `tools/slskd/`, and system `PATH`.
+    pub fn resolve_slskd() -> Option<PathBuf> {
+        let exe_name = if cfg!(target_os = "windows") {
+            "slskd.exe"
+        } else {
+            "slskd"
+        };
+
+        // 1. Orchestria auto-bootstrapped slskd runtime directory
+        let runtime_bin = Self::slskd_runtime_dir().join(exe_name);
+        if runtime_bin.is_file() {
+            return Some(runtime_bin);
+        }
+
+        // 2. Standard tool resolution (user bin dir, sibling bin/tools, system PATH)
+        if let Some(found) = Self::resolve_tool("slskd") {
+            return Some(found);
+        }
+
+        // 3. Local workspace dev paths
+        let local_dev = PathBuf::from("tools/slskd").join(exe_name);
+        if local_dev.is_file() {
+            return Some(local_dev);
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let workspace_dev = PathBuf::from(home)
+                .join("Projects/Orchestria/tools/slskd")
+                .join(exe_name);
+            if workspace_dev.is_file() {
+                return Some(workspace_dev);
+            }
+        }
+
+        None
+    }
+
     /// Check the status and version of a specific tool.
     pub fn probe_tool(name: &str) -> ToolInfo {
         if let Some(path) = Self::resolve_tool(name) {
@@ -188,6 +233,37 @@ impl OfficialToolUrls {
             "yt-dlp",
         );
     }
+
+    /// Official GitHub release asset suffix for `slskd/slskd` matching the current OS and CPU architecture.
+    pub fn slskd_asset_suffix() -> &'static str {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        return "osx-arm64.zip";
+
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        return "osx-x64.zip";
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return "linux-x64.zip";
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        return "linux-arm64.zip";
+
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        return "win-x64.zip";
+
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        return "win-arm64.zip";
+
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "macos", target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "aarch64")
+        )))]
+        return "linux-x64.zip";
+    }
 }
 
 /// Asynchronous bootstrapper that downloads missing tools into Orchestria's isolated user directory.
@@ -233,7 +309,13 @@ impl ToolBootstrapper {
         }
 
         if let Some(expected) = expected_sha256 {
-            let actual = crate::harvest::integrity::sha256_file(&temp_dest)?;
+            let actual = match crate::harvest::integrity::sha256_file(&temp_dest) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&temp_dest);
+                    return Err(e);
+                }
+            };
             if !actual.eq_ignore_ascii_case(expected.trim()) {
                 let _ = std::fs::remove_file(&temp_dest);
                 return Err(format!(
@@ -245,8 +327,10 @@ impl ToolBootstrapper {
             }
         }
 
-        std::fs::rename(&temp_dest, dest_path)
-            .map_err(|e| format!("Failed to move downloaded file to destination: {}", e))?;
+        if let Err(e) = std::fs::rename(&temp_dest, dest_path) {
+            let _ = std::fs::remove_file(&temp_dest);
+            return Err(format!("Failed to move downloaded file to destination: {}", e));
+        }
 
         // On Unix, apply executable permission (0o755)
         #[cfg(unix)]
@@ -400,6 +484,253 @@ impl ToolBootstrapper {
 
         Ok(ToolResolver::resolve_tool("ffmpeg"))
     }
+
+    /// Unpacks a `.zip` archive into `dest_dir` using cross-platform system extractors.
+    fn extract_zip_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+        let _ = std::fs::create_dir_all(dest_dir);
+        let archive_str = archive_path
+            .to_str()
+            .ok_or_else(|| "Invalid archive path encoding".to_string())?;
+        let dest_str = dest_dir
+            .to_str()
+            .ok_or_else(|| "Invalid extraction directory encoding".to_string())?;
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            // 1. Prefer `unzip` on Unix (works on both Linux and macOS)
+            if let Ok(status) = Command::new("unzip")
+                .args(["-o", "-q", archive_str, "-d", dest_str])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+
+            // 2. Fallback to BSD `tar` (macOS / bsdtar)
+            if let Ok(status) = Command::new("tar")
+                .args(["-xf", archive_str, "-C", dest_str])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+
+            // 3. Fallback to `python3 -m zipfile` (widely available on Linux/macOS)
+            if let Ok(status) = Command::new("python3")
+                .args(["-m", "zipfile", "-e", archive_str, dest_str])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(status) = Command::new("tar")
+                .args(["-xf", archive_str, "-C", dest_str])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+
+            let ps_cmd = format!(
+                "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+                archive_str.replace('\'', "''"),
+                dest_str.replace('\'', "''")
+            );
+            if let Ok(status) = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps_cmd])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+
+        Err("Could not extract slskd archive (tried unzip, tar, python3/powershell).".to_string())
+    }
+
+    /// Recursively locates an executable named `exe_name` inside `root`.
+    pub fn find_extracted_binary(root: &Path, exe_name: &str) -> Option<PathBuf> {
+        let direct = root.join(exe_name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let entries = std::fs::read_dir(root).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = Self::find_extracted_binary(&path, exe_name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// Copies all contents from `src_dir` into `dst_dir` recursively.
+    fn copy_dir_contents(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dst_dir)
+            .map_err(|e| format!("Failed to create directory {}: {}", dst_dir.display(), e))?;
+        let entries = std::fs::read_dir(src_dir)
+            .map_err(|e| format!("Failed to read directory {}: {}", src_dir.display(), e))?;
+        for entry in entries.flatten() {
+            let src_path = entry.path();
+            let dst_path = dst_dir.join(entry.file_name());
+            if src_path.is_dir() {
+                Self::copy_dir_contents(&src_path, &dst_path)?;
+            } else {
+                std::fs::copy(&src_path, &dst_path)
+                    .map_err(|e| format!("Failed to copy {} to {}: {}", src_path.display(), dst_path.display(), e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Automatically downloads and installs the official `slskd` binary into Orchestria's isolated
+    /// runtime directory (`~/.local/share/orchestria/slskd-runtime/`) if not already available.
+    pub async fn bootstrap_slskd<F>(progress_cb: F, cancel_signal: Arc<AtomicBool>) -> Result<PathBuf, String>
+    where
+        F: Fn(u64, Option<u64>) + Send + 'static,
+    {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::OnceLock;
+        static SLSKD_BOOTSTRAP_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let _guard = SLSKD_BOOTSTRAP_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        if let Some(existing) = ToolResolver::resolve_slskd() {
+            return Ok(existing);
+        }
+
+        if cancel_signal.load(Ordering::Relaxed) {
+            return Err("slskd setup canceled by user.".to_string());
+        }
+
+        let suffix = OfficialToolUrls::slskd_asset_suffix();
+        let client = reqwest::Client::builder()
+            .user_agent("Orchestria-Harvester")
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+
+        let release: serde_json::Value = client
+            .get("https://api.github.com/repos/slskd/slskd/releases/latest")
+            .send()
+            .await
+            .map_err(|e| format!("Failed to query slskd GitHub release: {}", e))?
+            .error_for_status()
+            .map_err(|e| format!("GitHub release API error for slskd: {}", e))?
+            .json()
+            .await
+            .map_err(|e| format!("Failed to parse slskd release JSON: {}", e))?;
+
+        let download_url = release
+            .get("assets")
+            .and_then(|a| a.as_array())
+            .and_then(|assets| {
+                assets.iter().find_map(|asset| {
+                    let name = asset.get("name")?.as_str()?;
+                    if name.ends_with(suffix) && !name.contains("musl") {
+                        asset.get("browser_download_url")?.as_str().map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .ok_or_else(|| format!("No matching slskd release asset found for '{}'", suffix))?;
+
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_root = std::env::temp_dir().join(format!(
+            "orchestria_slskd_dl_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let _ = std::fs::create_dir_all(&temp_root);
+        let zip_path = temp_root.join("slskd.zip");
+        let extract_dir = temp_root.join("extracted");
+
+        let dl_res = Self::download_file(&download_url, &zip_path, progress_cb, cancel_signal, None).await;
+        if let Err(e) = dl_res {
+            let _ = std::fs::remove_dir_all(&temp_root);
+            return Err(format!("Failed to download slskd: {}", e));
+        }
+
+        if let Err(e) = Self::extract_zip_archive(&zip_path, &extract_dir) {
+            let _ = std::fs::remove_dir_all(&temp_root);
+            return Err(e);
+        }
+
+        let exe_name = if cfg!(target_os = "windows") {
+            "slskd.exe"
+        } else {
+            "slskd"
+        };
+
+        let located_bin = Self::find_extracted_binary(&extract_dir, exe_name)
+            .ok_or_else(|| {
+                let _ = std::fs::remove_dir_all(&temp_root);
+                format!("Downloaded archive did not contain '{}'", exe_name)
+            })?;
+
+        let source_root = located_bin.parent().unwrap_or(&extract_dir);
+        let runtime_dir = ToolResolver::slskd_runtime_dir();
+        let staging_dir = runtime_dir.with_file_name(format!(
+            "slskd-runtime.staging.{}.{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        if let Err(e) = Self::copy_dir_contents(source_root, &staging_dir) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            let _ = std::fs::remove_dir_all(&temp_root);
+            return Err(e);
+        }
+
+        let staged_bin = staging_dir.join(exe_name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(metadata) = std::fs::metadata(&staged_bin) {
+                let mut perms = metadata.permissions();
+                perms.set_mode(0o755);
+                let _ = std::fs::set_permissions(&staged_bin, perms);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+        if let Err(e) = std::fs::rename(&staging_dir, &runtime_dir) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            let _ = std::fs::remove_dir_all(&temp_root);
+            return Err(format!("Failed to finalize slskd runtime directory: {}", e));
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let installed_bin = runtime_dir.join(exe_name);
+        Ok(installed_bin)
+    }
 }
 
 #[cfg(test)]
@@ -441,5 +772,28 @@ mod tests {
         let path = std::env::var("PATH").unwrap();
         let tools_dir = ToolResolver::user_tools_dir();
         assert!(path.contains(tools_dir.to_str().unwrap()));
+    }
+
+    #[test]
+    fn test_slskd_asset_suffix_is_valid_zip() {
+        let suffix = OfficialToolUrls::slskd_asset_suffix();
+        assert!(suffix.ends_with(".zip"));
+        assert!(
+            suffix.starts_with("linux-")
+                || suffix.starts_with("osx-")
+                || suffix.starts_with("win-")
+        );
+    }
+
+    #[test]
+    fn test_find_extracted_binary_nested() {
+        let temp = std::env::temp_dir().join(format!("orchestria_find_bin_{}", std::process::id()));
+        let nested = temp.join("slskd-0.26.2");
+        std::fs::create_dir_all(&nested).unwrap();
+        let bin = nested.join("slskd");
+        std::fs::write(&bin, b"binary").unwrap();
+        let found = ToolBootstrapper::find_extracted_binary(&temp, "slskd");
+        assert_eq!(found, Some(bin));
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

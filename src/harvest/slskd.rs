@@ -3,6 +3,21 @@
 
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Debug, Default)]
+struct ManagedSlskdState {
+    child: Option<std::process::Child>,
+    api_key: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+}
+
+fn managed_state() -> &'static Mutex<ManagedSlskdState> {
+    static STATE: OnceLock<Mutex<ManagedSlskdState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(ManagedSlskdState::default()))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -332,78 +347,393 @@ impl SlskdClient {
     /// Checks the server authentication status to detect whether credentials are valid or invalid.
     pub async fn check_login_status(&self) -> Result<SoulseekLoginStatus, String> {
         let status = self.check_server_health().await?;
+        let has_managed = managed_state()
+            .lock()
+            .map(|g| g.child.is_some())
+            .unwrap_or(false);
         if status.is_logged_in {
             Ok(SoulseekLoginStatus::Valid)
-        } else if status.is_connected && !status.is_logged_in {
-            let reason = status.state.unwrap_or_else(|| "Invalid username or password".to_string());
-            Ok(SoulseekLoginStatus::InvalidCredentials(reason))
+        } else if has_managed {
+            if let Some(log_err) = Self::detect_recent_log_auth_error() {
+                return Ok(SoulseekLoginStatus::InvalidCredentials(log_err));
+            }
+            if status.is_connected && !status.is_logging_in {
+                let state_low = status
+                    .state
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if state_low.contains("invalid")
+                    || state_low.contains("reject")
+                    || state_low.contains("fail")
+                    || state_low.contains("error")
+                {
+                    let reason = status
+                        .state
+                        .unwrap_or_else(|| "Invalid username or password".to_string());
+                    return Ok(SoulseekLoginStatus::InvalidCredentials(reason));
+                }
+                return Ok(SoulseekLoginStatus::Connecting);
+            }
+            if status.is_connecting || status.is_logging_in {
+                Ok(SoulseekLoginStatus::Connecting)
+            } else {
+                Ok(SoulseekLoginStatus::Offline)
+            }
+        } else if status.is_connected && !status.is_logging_in {
+            let state_low = status
+                .state
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if state_low.contains("invalid")
+                || state_low.contains("reject")
+                || state_low.contains("fail")
+            {
+                let reason = status
+                    .state
+                    .unwrap_or_else(|| "Invalid username or password".to_string());
+                Ok(SoulseekLoginStatus::InvalidCredentials(reason))
+            } else {
+                Ok(SoulseekLoginStatus::Connecting)
+            }
         } else if status.is_connecting || status.is_logging_in {
             Ok(SoulseekLoginStatus::Connecting)
-        } else if !status.is_connected {
-            Ok(SoulseekLoginStatus::Offline)
         } else {
             Ok(SoulseekLoginStatus::Offline)
         }
     }
 
-    /// Generates a cryptographically secure 32-byte (64 hex characters) API key.
+    /// Generates a cryptographically secure 32-byte (64 hex characters) API key using the OS CSPRNG.
     pub fn generate_secure_api_key() -> String {
         let mut bytes = [0u8; 32];
-        let mut filled = false;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            use std::io::Read;
-            if f.read_exact(&mut bytes).is_ok() {
-                filled = true;
-            }
-        }
-        if !filled {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let pid = std::process::id() as u128;
-            let seed = now ^ (pid << 32);
-            for (i, b) in bytes.iter_mut().enumerate() {
-                *b = ((seed >> ((i % 16) * 8)) & 0xFF) as u8 ^ ((i as u8).wrapping_mul(31));
-            }
-        }
+        getrandom::getrandom(&mut bytes)
+            .expect("OS cryptographic RNG (getrandom) unavailable");
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
     }
 
-    /// Auto-provisions slskd YAML config at a target path with the specified credentials and API key.
-    pub fn ensure_slskd_config_at(target_path: &std::path::Path, username: &str, password: &str) -> Result<(std::path::PathBuf, String), String> {
-        let existing_key = Self::detect_local().api_key;
-        let api_key = match existing_key {
-            Some(k) if !k.is_empty() && !k.contains("CHANGE_ME") => k,
-            _ => Self::generate_secure_api_key(),
-        };
-
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let music_dir = format!("{}/Music", home);
-        let yaml_content = format!(
-            "# Auto-provisioned by Orchestria\nsoulseek:\n  username: {}\n  password: {}\n  listen_port: 50300\nweb:\n  listen:\n    ip: 127.0.0.1\n    ports:\n      - 5030\n  authentication:\n    api_key: {}\n  url_base: /\nremote_configuration: true\nfeature:\n  swagger: true\nshares:\n  directories:\n    - {}\n",
-            username, password, api_key, music_dir
-        );
-
-        if let Some(parent) = target_path.parent() {
+    /// Atomically creates or truncates a secret file with `0o600` permissions on Unix (no chmod TOCTOU).
+    pub fn write_secret_file(path: &Path, content: &str) -> Result<(), String> {
+        use std::io::Write;
+        if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        std::fs::write(target_path, &yaml_content)
-            .map_err(|e| format!("Failed to write config at {:?}: {}", target_path, e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("Failed to open secret file {:?}: {}", path, e))?;
+            // Ensure existing files with wider permissions are tightened as well.
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file.write_all(content.as_bytes())
+                .map_err(|e| format!("Failed to write secret file {:?}: {}", path, e))?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .map_err(|e| format!("Failed to open secret file {:?}: {}", path, e))?;
+            file.write_all(content.as_bytes())
+                .map_err(|e| format!("Failed to write secret file {:?}: {}", path, e))?;
+            Ok(())
+        }
+    }
+
+    /// Safely percent-encodes an untrusted URL path segment (`username`, `search_id`, `transfer_id`).
+    pub fn percent_encode_path_segment(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        for b in input.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out
+    }
+
+    /// Safely double-quotes a string for YAML so special characters (`:`, `#`, `@`, quotes) never break parsing.
+    pub fn yaml_quote(val: &str) -> String {
+        let escaped = val
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
+        format!("\"{}\"", escaped)
+    }
+
+    /// Reverses `yaml_quote` (and strips single/double quotes) when reading YAML scalar values.
+    pub fn yaml_unquote(val: &str) -> String {
+        let trimmed = val.trim();
+        if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('"') => out.push('"'),
+                        Some('\\') => out.push('\\'),
+                        Some(other) => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+            trimmed[1..trimmed.len() - 1].replace("''", "'")
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Canonical Orchestria config directory (`~/.config/orchestria` on Unix, `%APPDATA%\orchestria` on Windows).
+    pub fn config_dir() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("orchestria");
+        }
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return PathBuf::from(home).join(".config/orchestria");
+        }
+        PathBuf::from(".config/orchestria")
+    }
+
+    /// Canonical Orchestria-managed `slskd.yml` path.
+    pub fn canonical_config_path() -> PathBuf {
+        Self::config_dir().join("slskd.yml")
+    }
+
+    /// Isolated `slskd` application data directory (`~/.local/share/orchestria/slskd` on Unix).
+    pub fn app_data_dir() -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("Orchestria").join("slskd");
+        }
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return PathBuf::from(home).join(".local/share/orchestria/slskd");
+        }
+        PathBuf::from(".orchestria_slskd")
+    }
+
+    /// Path to the managed `slskd` process log file (captures startup/auth diagnostics).
+    pub fn daemon_log_path() -> PathBuf {
+        Self::app_data_dir().join("slskd.log")
+    }
+
+    /// Path to the PID file tracking the Orchestria-managed `slskd` daemon.
+    fn pid_file_path() -> PathBuf {
+        Self::config_dir().join("slskd.pid")
+    }
+
+    /// Inspects recent `slskd.log` output for Soulseek authentication rejection messages.
+    pub fn detect_recent_log_auth_error() -> Option<String> {
+        let content = std::fs::read_to_string(Self::daemon_log_path()).ok()?;
+        Self::parse_log_auth_error(&content)
+    }
+
+    /// Pure parser for Soulseek authentication errors inside `slskd` log lines.
+    pub fn parse_log_auth_error(log_content: &str) -> Option<String> {
+        for line in log_content.lines().rev().take(60) {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("invalidpass")
+                || lower.contains("invalid password")
+                || lower.contains("rejected: invalidpass")
+            {
+                return Some("Invalid Soulseek password (server rejected login)".to_string());
+            }
+            if lower.contains("invalidusername") || lower.contains("invalid username") {
+                return Some("Invalid Soulseek username".to_string());
+            }
+            if lower.contains("banned") && lower.contains("login") {
+                return Some("Soulseek account/IP rejected by server".to_string());
+            }
+        }
+        None
+    }
+
+    /// Returns the last meaningful error line from `slskd.log` for diagnostics.
+    fn recent_log_tail() -> Option<String> {
+        let content = std::fs::read_to_string(Self::daemon_log_path()).ok()?;
+        content
+            .lines()
+            .rev()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .map(|s| s.chars().take(180).collect())
+    }
+
+    /// Extracts an API key from a `slskd` YAML config, supporting both modern
+    /// `web.authentication.api_keys.<name>.key` and legacy `web.authentication.api_key`.
+    pub fn extract_api_key_from_yaml(content: &str) -> Option<String> {
+        let mut in_api_keys = false;
+        let mut api_keys_indent: usize = 0;
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+
+            if in_api_keys && indent <= api_keys_indent {
+                in_api_keys = false;
+            }
+
+            if trimmed == "api_keys:" || trimmed.starts_with("api_keys:") {
+                in_api_keys = true;
+                api_keys_indent = indent;
+                continue;
+            }
+
+            if in_api_keys && trimmed.starts_with("key:") {
+                if let Some((_, val)) = trimmed.split_once(':') {
+                    let key = val.trim().trim_matches('"').trim_matches('\'');
+                    if !key.is_empty() && !key.contains("CHANGE_ME") {
+                        return Some(key.to_string());
+                    }
+                }
+            }
+
+            if trimmed.starts_with("api_key:") {
+                if let Some((_, val)) = trimmed.split_once(':') {
+                    let key = val.trim().trim_matches('"').trim_matches('\'');
+                    if !key.is_empty() && !key.contains("CHANGE_ME") {
+                        return Some(key.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Reads both `username` and `password` from the `soulseek:` section of a `slskd` YAML file.
+    fn credentials_from_config(content: &str) -> Option<(String, String)> {
+        let mut in_soulseek_section = false;
+        let mut user = None;
+        let mut pass = None;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed == "soulseek:" {
+                in_soulseek_section = true;
+                continue;
+            }
+            if in_soulseek_section && !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty() {
+                in_soulseek_section = false;
+            }
+            if in_soulseek_section {
+                if trimmed.starts_with("username:") {
+                    if let Some((_, val)) = trimmed.split_once(':') {
+                        let u = Self::yaml_unquote(val);
+                        if !u.is_empty() && u != "YOUR_SOULSEEK_USERNAME" {
+                            user = Some(u);
+                        }
+                    }
+                } else if trimmed.starts_with("password:") {
+                    if let Some((_, val)) = trimmed.split_once(':') {
+                        let p = Self::yaml_unquote(val);
+                        if !p.is_empty() && p != "CHANGE_ME" {
+                            pass = Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        match (user, pass) {
+            (Some(u), Some(p)) => Some((u, p)),
+            _ => None,
+        }
+    }
+
+    /// Auto-provisions a valid modern `slskd.yml` config at `target_path` with the given Soulseek
+    /// credentials, HTTP port, and auto-generated (or supplied) API key.
+    pub fn ensure_slskd_config_at_with_key(
+        target_path: &Path,
+        username: &str,
+        password: &str,
+        port: u16,
+        explicit_api_key: Option<&str>,
+    ) -> Result<(PathBuf, String), String> {
+        let api_key = match explicit_api_key {
+            Some(k) if !k.is_empty() && !k.contains("CHANGE_ME") => k.to_string(),
+            _ => {
+                let existing = std::fs::read_to_string(target_path)
+                    .ok()
+                    .and_then(|c| Self::extract_api_key_from_yaml(&c))
+                    .or_else(|| Self::detect_local().api_key);
+                match existing {
+                    Some(k) if !k.is_empty() && !k.contains("CHANGE_ME") => k,
+                    _ => Self::generate_secure_api_key(),
+                }
+            }
+        };
+
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_string());
+        let music_dir = PathBuf::from(&home).join("Music");
+        let downloads_dir = Self::app_data_dir().join("downloads");
+        let incomplete_dir = Self::app_data_dir().join("incomplete");
+        let _ = std::fs::create_dir_all(&downloads_dir);
+        let _ = std::fs::create_dir_all(&incomplete_dir);
+
+        let shares_block = if music_dir.is_dir() {
+            format!("shares:\n  directories:\n    - {}\n", Self::yaml_quote(&music_dir.to_string_lossy()))
+        } else {
+            String::new()
+        };
+
+        let yaml_content = format!(
+            "# Auto-provisioned by Orchestria\nsoulseek:\n  username: {}\n  password: {}\n  listen_port: 50300\nweb:\n  port: {}\n  ip_address: 127.0.0.1\n  https:\n    disabled: true\n  authentication:\n    disabled: false\n    api_keys:\n      orchestria:\n        key: {}\n        role: administrator\n        cidr: 127.0.0.1/32,::1/128\n  url_base: /\nremote_configuration: true\ndirectories:\n  downloads: {}\n  incomplete: {}\n{}",
+            Self::yaml_quote(username),
+            Self::yaml_quote(password),
+            port,
+            Self::yaml_quote(&api_key),
+            Self::yaml_quote(&downloads_dir.to_string_lossy()),
+            Self::yaml_quote(&incomplete_dir.to_string_lossy()),
+            shares_block
+        );
+
+        Self::write_secret_file(target_path, &yaml_content)?;
 
         Ok((target_path.to_path_buf(), api_key))
     }
 
-    /// Auto-provisions slskd YAML config with the specified Soulseek credentials and an auto-generated API key.
-    pub fn ensure_slskd_config(username: &str, password: &str) -> Result<(std::path::PathBuf, String), String> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let global_dir = std::path::PathBuf::from(&home).join(".config/orchestria");
-        let _ = std::fs::create_dir_all(&global_dir);
-        let global_path = global_dir.join("slskd.yml");
-        let _ = Self::ensure_slskd_config_at(&global_path, username, password);
+    /// Auto-provisions slskd YAML config at a target path with the specified credentials and API key.
+    pub fn ensure_slskd_config_at(target_path: &Path, username: &str, password: &str) -> Result<(PathBuf, String), String> {
+        let port = Self::active_port();
+        Self::ensure_slskd_config_at_with_key(target_path, username, password, port, None)
+    }
 
-        let local_path = std::path::PathBuf::from("tools/slskd/slskd.local.yml");
-        Self::ensure_slskd_config_at(&local_path, username, password)
+    /// Auto-provisions the canonical `~/.config/orchestria/slskd.yml` config with the specified
+    /// Soulseek credentials and an auto-generated API key (and mirrors to `tools/slskd/slskd.local.yml`
+    /// when running inside the source repository).
+    pub fn ensure_slskd_config(username: &str, password: &str) -> Result<(PathBuf, String), String> {
+        let global_path = Self::canonical_config_path();
+        let port = Self::active_port();
+        let (path, api_key) = Self::ensure_slskd_config_at_with_key(&global_path, username, password, port, None)?;
+
+        let local_dir = PathBuf::from("tools/slskd");
+        if local_dir.is_dir() {
+            let local_path = local_dir.join("slskd.local.yml");
+            let _ = Self::ensure_slskd_config_at_with_key(&local_path, username, password, port, Some(&api_key));
+        }
+
+        Ok((path, api_key))
     }
 
     pub fn new(base_url: &str, api_key: Option<String>) -> Self {
@@ -426,20 +756,41 @@ impl SlskdClient {
         }
     }
 
-    /// Automatically connects to local slskd daemon, discovering API key from environment or local config.
+    /// Returns the currently active localhost port for `slskd` (defaults to 5030).
+    pub fn active_port() -> u16 {
+        if let Ok(guard) = managed_state().lock() {
+            if let Some(p) = guard.port {
+                return p;
+            }
+        }
+        5030
+    }
+
+    /// Automatically connects to the local `slskd` daemon, preferring Orchestria's active
+    /// managed session key & port, then environment variables, then local YAML configs.
     pub fn detect_local() -> Self {
-        let base_url = std::env::var("SLSKD_URL").unwrap_or_else(|_| "http://localhost:5030".to_string());
-        let mut api_key = std::env::var("SLSKD_API_KEY").ok();
+        if let Ok(guard) = managed_state().lock() {
+            if let (Some(ref key), Some(port)) = (&guard.api_key, guard.port) {
+                let url = format!("http://localhost:{}", port);
+                return Self::new(&url, Some(key.clone()));
+            }
+        }
+
+        let base_url = std::env::var("SLSKD_URL")
+            .unwrap_or_else(|_| format!("http://localhost:{}", Self::active_port()));
+        let mut api_key = std::env::var("SLSKD_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty());
 
         if api_key.is_none() {
             let mut candidates = vec![
-                std::path::PathBuf::from("tools/slskd/slskd.local.yml"),
-                std::path::PathBuf::from("tools/slskd/slskd.yml"),
-                std::path::PathBuf::from("slskd.yml"),
+                Self::canonical_config_path(),
+                PathBuf::from("tools/slskd/slskd.local.yml"),
+                PathBuf::from("tools/slskd/slskd.yml"),
+                PathBuf::from("slskd.yml"),
             ];
             if let Ok(home) = std::env::var("HOME") {
-                let home_p = std::path::PathBuf::from(home);
-                candidates.push(home_p.join(".config/orchestria/slskd.yml"));
+                let home_p = PathBuf::from(home);
                 candidates.push(home_p.join("Projects/Orchestria/tools/slskd/slskd.local.yml"));
                 candidates.push(home_p.join("Projects/Orchestria/tools/slskd/slskd.yml"));
                 candidates.push(home_p.join("Library/Application Support/slskd/slskd.yml"));
@@ -447,19 +798,8 @@ impl SlskdClient {
             }
             for path in candidates {
                 if let Ok(content) = std::fs::read_to_string(&path) {
-                    for line in content.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("api_key:") {
-                            if let Some((_, val)) = trimmed.split_once(':') {
-                                let key = val.trim().trim_matches('"').trim_matches('\'');
-                                if !key.is_empty() && !key.contains("CHANGE_ME") {
-                                    api_key = Some(key.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if api_key.is_some() {
+                    if let Some(key) = Self::extract_api_key_from_yaml(&content) {
+                        api_key = Some(key);
                         break;
                     }
                 }
@@ -471,14 +811,20 @@ impl SlskdClient {
 
     /// Detects the configured Soulseek account username from local configuration files.
     pub fn detect_configured_username() -> Option<String> {
+        if let Ok(guard) = managed_state().lock() {
+            if let Some(ref u) = guard.username {
+                return Some(u.clone());
+            }
+        }
+
         let mut candidates = vec![
-            std::path::PathBuf::from("tools/slskd/slskd.local.yml"),
-            std::path::PathBuf::from("tools/slskd/slskd.yml"),
-            std::path::PathBuf::from("slskd.yml"),
+            Self::canonical_config_path(),
+            PathBuf::from("tools/slskd/slskd.local.yml"),
+            PathBuf::from("tools/slskd/slskd.yml"),
+            PathBuf::from("slskd.yml"),
         ];
         if let Ok(home) = std::env::var("HOME") {
-            let home_p = std::path::PathBuf::from(home);
-            candidates.push(home_p.join(".config/orchestria/slskd.yml"));
+            let home_p = PathBuf::from(home);
             candidates.push(home_p.join("Library/Application Support/slskd/slskd.yml"));
             candidates.push(home_p.join(".config/slskd/slskd.yml"));
         }
@@ -489,7 +835,7 @@ impl SlskdClient {
     }
 
     /// Reads `username` under the `soulseek:` section of a slskd YAML document. The template placeholder counts as unset.
-    fn username_from_config(content: &str) -> Option<String> {
+    pub fn username_from_config(content: &str) -> Option<String> {
         let mut in_soulseek_section = false;
         for line in content.lines() {
             let trimmed = line.trim();
@@ -497,14 +843,18 @@ impl SlskdClient {
                 in_soulseek_section = true;
                 continue;
             }
-            if in_soulseek_section && !line.starts_with(' ') && !line.starts_with('\t') {
+            if in_soulseek_section
+                && !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && !trimmed.is_empty()
+            {
                 in_soulseek_section = false;
             }
             if in_soulseek_section && trimmed.starts_with("username:") {
                 if let Some((_, val)) = trimmed.split_once(':') {
-                    let user = val.trim().trim_matches('"').trim_matches('\'');
+                    let user = Self::yaml_unquote(val);
                     if !user.is_empty() && user != "YOUR_SOULSEEK_USERNAME" {
-                        return Some(user.to_string());
+                        return Some(user);
                     }
                 }
             }
@@ -512,17 +862,75 @@ impl SlskdClient {
         None
     }
 
-    /// Fast non-blocking check to verify if the local slskd daemon is listening on port 5030.
+    /// Fast non-blocking check to verify if the local `slskd` daemon is listening on its active port.
     pub fn is_daemon_online() -> bool {
+        let port = Self::active_port();
         std::net::TcpStream::connect_timeout(
-            &std::net::SocketAddr::from(([127, 0, 0, 1], 5030)),
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
             std::time::Duration::from_millis(150),
-        ).is_ok()
+        )
+        .is_ok()
     }
 
-    /// Ensures the local slskd daemon is running. If unreachable on localhost:5030,
-    /// attempts to launch the binary in the background using tools/slskd/slskd.local.yml
-    /// with memory-hardened .NET GC parameters.
+    /// Picks `preferred` (5030) if bindable on 127.0.0.1, otherwise falls back to an open port in `5032..=5050`.
+    fn pick_available_port(preferred: u16) -> u16 {
+        if std::net::TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+            return preferred;
+        }
+        for port in 5032..=5050 {
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+        preferred
+    }
+
+    /// Cleanly terminates any `slskd` daemon process spawned/tracked by Orchestria.
+    pub fn stop_managed_daemon() {
+        if let Ok(mut guard) = managed_state().lock() {
+            if let Some(mut child) = guard.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            guard.api_key = None;
+            guard.port = None;
+            guard.username = None;
+        }
+
+        let pid_path = Self::pid_file_path();
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_path) {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                #[cfg(unix)]
+                {
+                    let is_slskd = std::process::Command::new("ps")
+                        .args(["-p", &pid.to_string(), "-o", "comm="])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("slskd"))
+                        .unwrap_or(false);
+                    if is_slskd {
+                        let _ = std::process::Command::new("kill")
+                            .args(["-TERM", &pid.to_string()])
+                            .output();
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        let _ = std::process::Command::new("kill")
+                            .args(["-KILL", &pid.to_string()])
+                            .output();
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F"])
+                        .output();
+                }
+            }
+            let _ = std::fs::remove_file(&pid_path);
+        }
+    }
+
+    /// Ensures the local `slskd` daemon is running. If unreachable on its active port,
+    /// launches the managed binary with saved credentials and auto-generated API key.
     pub fn ensure_daemon_running() -> Result<(), String> {
         if Self::is_daemon_online() {
             return Ok(());
@@ -531,60 +939,285 @@ impl SlskdClient {
         Self::spawn_hardened_daemon()
     }
 
-    /// Completely restarts the Soulseek daemon, terminating any hanging or stale process,
-    /// clearing port conflicts, and re-spawning with memory-hardened parameters.
+    /// Completely restarts the Soulseek daemon, terminating any managed/stale process
+    /// and re-spawning with hardened memory parameters and fresh env-injected auth.
     pub fn restart_daemon() -> Result<(), String> {
+        Self::stop_managed_daemon();
         #[cfg(unix)]
         {
             let _ = std::process::Command::new("pkill")
                 .arg("-f")
                 .arg("tools/slskd/slskd")
                 .output();
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
 
         Self::spawn_hardened_daemon()
     }
 
-    /// Spawns the slskd daemon with hardened .NET GC and memory limits to prevent OOM aborts.
-    pub fn spawn_hardened_daemon() -> Result<(), String> {
-        let mut candidates = vec![
-            (std::path::PathBuf::from("tools/slskd/slskd"), std::path::PathBuf::from("tools/slskd/slskd.local.yml")),
-            (std::path::PathBuf::from("tools/slskd/slskd"), std::path::PathBuf::from("tools/slskd/slskd.yml")),
-        ];
-        if let Ok(home) = std::env::var("HOME") {
-            let home_p = std::path::PathBuf::from(home);
-            candidates.push((
-                home_p.join("Projects/Orchestria/tools/slskd/slskd"),
-                home_p.join("Projects/Orchestria/tools/slskd/slskd.local.yml"),
-            ));
-        }
-
-        for (bin, cfg) in candidates {
-            if bin.exists() && cfg.exists() {
-                let _ = std::process::Command::new(&bin)
-                    .arg("--config")
-                    .arg(&cfg)
-                    .env("DOTNET_GCServer", "0") // Workstation GC: ~75% lower RAM usage
-                    .env("DOTNET_GCHeapHardLimit", "0x18000000") // 384 MB hard memory ceiling
-                    .env("DOTNET_GCLargeObjectHeapCompactionMode", "1")
-                    .env("DOTNET_EnableWriteXorExecute", "1")
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("Failed to spawn slskd daemon: {}", e))?;
-
-                for _ in 0..15 {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    if Self::is_daemon_online() {
-                        return Ok(());
-                    }
-                }
-                return Ok(());
+    /// Discovers stored `(username, password)` from Orchestria/Nicotine+/slskd configs.
+    fn detect_saved_credentials() -> Option<(String, String)> {
+        if let Some(cfg) = crate::harvest::nicotine::NicotineConfig::detect_local() {
+            if let Some(pass) = cfg.password.filter(|p| !p.trim().is_empty()) {
+                return Some((cfg.username, pass));
             }
         }
 
-        Err("slskd daemon is offline on port 5030 and binary not found in tools/slskd/".to_string())
+        let candidates = [
+            Self::canonical_config_path(),
+            PathBuf::from("tools/slskd/slskd.local.yml"),
+        ];
+        for path in candidates {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if let Some(creds) = Self::credentials_from_config(&content) {
+                    return Some(creds);
+                }
+            }
+        }
+        None
+    }
+
+    /// Spawns the `slskd` daemon using saved credentials (if available) and hardened .NET GC limits.
+    pub fn spawn_hardened_daemon() -> Result<(), String> {
+        let creds = Self::detect_saved_credentials();
+        match creds {
+            Some((u, p)) => Self::spawn_managed_daemon_with_credentials(&u, &p),
+            None => Err(
+                "No Soulseek credentials configured yet. Press [A] -> [M] to sign in with your Soulseek username and password."
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Spawns Orchestria's managed `slskd` daemon with explicit Soulseek credentials and an
+    /// auto-generated API key injected directly via environment variables AND synced to
+    /// `~/.config/orchestria/slskd.yml`.
+    pub fn spawn_managed_daemon_with_credentials(username: &str, password: &str) -> Result<(), String> {
+        let bin = crate::harvest::bootstrap::ToolResolver::resolve_slskd().ok_or_else(|| {
+            "slskd daemon binary is not installed yet. Open [A] Soulseek Accounts and sign in to auto-download it."
+                .to_string()
+        })?;
+
+        // Cleanly stop any previous Orchestria-managed daemon before binding the port
+        Self::stop_managed_daemon();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let port = Self::pick_available_port(5030);
+        let api_key = Self::generate_secure_api_key();
+        let cfg_path = Self::canonical_config_path();
+        Self::ensure_slskd_config_at_with_key(&cfg_path, username, password, port, Some(&api_key))?;
+
+        let local_dir = PathBuf::from("tools/slskd");
+        if local_dir.is_dir() {
+            let _ = Self::ensure_slskd_config_at_with_key(
+                &local_dir.join("slskd.local.yml"),
+                username,
+                password,
+                port,
+                Some(&api_key),
+            );
+        }
+
+        let app_dir = Self::app_data_dir();
+        let _ = std::fs::create_dir_all(&app_dir);
+        let log_path = Self::daemon_log_path();
+        let log_file = std::fs::File::create(&log_path).ok();
+        let stdout_cfg = log_file
+            .as_ref()
+            .and_then(|f| f.try_clone().ok())
+            .map(std::process::Stdio::from)
+            .unwrap_or_else(std::process::Stdio::null);
+        let stderr_cfg = log_file
+            .map(std::process::Stdio::from)
+            .unwrap_or_else(std::process::Stdio::null);
+
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--config")
+            .arg(&cfg_path)
+            .env("SLSKD_APP_DIR", &app_dir)
+            .env("SLSKD_CONFIG", &cfg_path)
+            .env("SLSKD_SLSK_USERNAME", username)
+            .env("SLSKD_SLSK_PASSWORD", password)
+            .env("SLSKD_API_KEY", &api_key)
+            .env("SLSKD_HTTP_PORT", port.to_string())
+            .env("SLSKD_NO_HTTPS", "true")
+            .env("DOTNET_GCServer", "0") // Workstation GC: ~75% lower RAM usage
+            .env("DOTNET_GCHeapHardLimit", "0x18000000") // 384 MB hard memory ceiling
+            .env("DOTNET_GCLargeObjectHeapCompactionMode", "1")
+            .env("DOTNET_EnableWriteXorExecute", "1")
+            .stdout(stdout_cfg)
+            .stderr(stderr_cfg);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn slskd daemon ({}): {}", bin.display(), e))?;
+
+        let pid = child.id();
+        let _ = std::fs::create_dir_all(Self::config_dir());
+        let _ = std::fs::write(Self::pid_file_path(), pid.to_string());
+
+        // Wait up to 8 seconds for the HTTP API socket to come up, failing fast if slskd exits early
+        let mut online = false;
+        for _ in 0..40 {
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                let _ = std::fs::remove_file(Self::pid_file_path());
+                let tail = Self::recent_log_tail().unwrap_or_default();
+                let detail = if tail.is_empty() {
+                    format!("slskd exited immediately with {}", exit_status)
+                } else {
+                    format!("slskd exited ({}): {}", exit_status, tail)
+                };
+                return Err(detail);
+            }
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                std::time::Duration::from_millis(120),
+            )
+            .is_ok()
+            {
+                online = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+
+        if !online {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(Self::pid_file_path());
+            let tail = Self::recent_log_tail().unwrap_or_default();
+            if tail.is_empty() {
+                return Err(format!("slskd did not respond on localhost:{} within 8s", port));
+            }
+            return Err(format!("slskd failed to start on localhost:{}: {}", port, tail));
+        }
+
+        if let Ok(mut guard) = managed_state().lock() {
+            guard.child = Some(child);
+            guard.api_key = Some(api_key);
+            guard.port = Some(port);
+            guard.username = Some(username.to_string());
+        }
+
+        Ok(())
+    }
+
+    /// Complete zero-config Soulseek login flow:
+    /// 1. Saves username + password locally.
+    /// 2. Auto-downloads the `slskd` binary if not installed.
+    /// 3. Starts/restarts the managed `slskd` daemon with an auto-generated `SLSKD_API_KEY`.
+    /// 4. Polls live Soulseek server authentication until `Valid` or a concrete login error.
+    pub async fn connect_and_verify<F>(
+        username: &str,
+        password: &str,
+        status_cb: F,
+    ) -> Result<SlskdClient, String>
+    where
+        F: Fn(String) + Send + Sync + 'static,
+    {
+        let user = username.trim();
+        let pass = password.trim();
+        if user.is_empty() {
+            return Err("Please enter a Soulseek username.".to_string());
+        }
+        if pass.is_empty() {
+            return Err("Please enter your Soulseek password.".to_string());
+        }
+
+        status_cb("Saving Soulseek credentials...".to_string());
+        let _ = crate::harvest::nicotine::NicotineConfig::save_active_account(user, Some(pass));
+
+        if crate::harvest::bootstrap::ToolResolver::resolve_slskd().is_none() {
+            status_cb("Downloading slskd daemon (one-time setup)...".to_string());
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cb_arc = std::sync::Arc::new(status_cb);
+            let cb_dl = std::sync::Arc::clone(&cb_arc);
+            crate::harvest::bootstrap::ToolBootstrapper::bootstrap_slskd(
+                move |dl, tot| {
+                    if let Some(t) = tot {
+                        if t > 0 {
+                            let pct = ((dl * 100) / t).min(100);
+                            cb_dl(format!("Downloading slskd daemon... {}%", pct));
+                        }
+                    } else {
+                        cb_dl(format!("Downloading slskd daemon ({} KB)...", dl / 1024));
+                    }
+                },
+                cancel,
+            )
+            .await?;
+
+            cb_arc("Starting slskd with auto-generated API key...".to_string());
+            let user_owned = user.to_string();
+            let pass_owned = pass.to_string();
+            tokio::task::spawn_blocking(move || {
+                Self::spawn_managed_daemon_with_credentials(&user_owned, &pass_owned)
+            })
+            .await
+            .map_err(|e| format!("Daemon launcher task failed: {}", e))??;
+
+            return Self::poll_until_verified(user, move |m| cb_arc(m)).await;
+        }
+
+        status_cb("Starting slskd with auto-generated API key...".to_string());
+        let user_owned = user.to_string();
+        let pass_owned = pass.to_string();
+        tokio::task::spawn_blocking(move || {
+            Self::spawn_managed_daemon_with_credentials(&user_owned, &pass_owned)
+        })
+        .await
+        .map_err(|e| format!("Daemon launcher task failed: {}", e))??;
+
+        Self::poll_until_verified(user, status_cb).await
+    }
+
+    async fn poll_until_verified<F>(username: &str, status_cb: F) -> Result<SlskdClient, String>
+    where
+        F: Fn(String),
+    {
+        let client = Self::detect_local();
+        status_cb(format!("Authenticating '{}' with Soulseek server...", username));
+
+        let mut last_state = String::from("Connecting");
+        for attempt in 0..30 {
+            match client.check_login_status().await {
+                Ok(SoulseekLoginStatus::Valid) => {
+                    status_cb(format!("Verified & connected to Soulseek as '{}'!", username));
+                    return Ok(client);
+                }
+                Ok(SoulseekLoginStatus::InvalidCredentials(reason)) => {
+                    return Err(format!("Soulseek login rejected: {}", reason));
+                }
+                Ok(SoulseekLoginStatus::Connecting) => {
+                    last_state = "Connecting to server.slsknet.org".to_string();
+                }
+                Ok(SoulseekLoginStatus::Offline) => {
+                    if let Some(auth_err) = Self::detect_recent_log_auth_error() {
+                        return Err(auth_err);
+                    }
+                    last_state = "Waiting for Soulseek server handshake".to_string();
+                }
+                Err(err) => {
+                    if err.contains("401") || err.contains("403") {
+                        return Err(format!("Local slskd API authentication failed ({})", err));
+                    }
+                    last_state = err;
+                }
+            }
+
+            if attempt == 6 || attempt == 14 || attempt == 22 {
+                status_cb(format!("Authenticating '{}' ({})...", username, last_state));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+
+        if let Some(auth_err) = Self::detect_recent_log_auth_error() {
+            return Err(auth_err);
+        }
+        Err(format!(
+            "Timed out verifying Soulseek login ({}). Check username/password or network.",
+            last_state
+        ))
     }
 
     /// Initiates a search query on the Soulseek network.
@@ -620,7 +1253,11 @@ impl SlskdClient {
 
     /// Fetches search results for an active search ID.
     pub async fn get_search_results(&self, search_id: &str) -> Result<Vec<SlskdFileResult>, String> {
-        let url = format!("{}/api/v0/searches/{}/responses", self.base_url, search_id);
+        let url = format!(
+            "{}/api/v0/searches/{}/responses",
+            self.base_url,
+            Self::percent_encode_path_segment(search_id)
+        );
         let resp = self
             .client
             .get(&url)
@@ -675,7 +1312,11 @@ impl SlskdClient {
 
     /// Deletes a search on the Soulseek network, stopping peer listening in slskd.
     pub async fn delete_search(&self, search_id: &str) -> Result<(), String> {
-        let url = format!("{}/api/v0/searches/{}", self.base_url, search_id);
+        let url = format!(
+            "{}/api/v0/searches/{}",
+            self.base_url,
+            Self::percent_encode_path_segment(search_id)
+        );
         let _ = self.client.delete(&url).send().await;
         Ok(())
     }
@@ -779,7 +1420,8 @@ impl SlskdClient {
 
     /// Queues a file for download from a Soulseek user.
     pub async fn queue_download(&self, username: &str, filename: &str, size: u64) -> Result<(), String> {
-        let url = format!("{}/api/v0/transfers/downloads/{}", self.base_url, username);
+        let enc_user = Self::percent_encode_path_segment(username);
+        let url = format!("{}/api/v0/transfers/downloads/{}", self.base_url, enc_user);
         let body = serde_json::json!([
             {
                 "filename": filename,
@@ -800,6 +1442,79 @@ impl SlskdClient {
         }
 
         Ok(())
+    }
+
+    /// Cancels an active or queued download in `slskd` by matching `(username, filename)` to its transfer ID.
+    pub async fn cancel_download(&self, username: &str, filename: &str) -> Result<(), String> {
+        let enc_user = Self::percent_encode_path_segment(username);
+        let list_url = format!("{}/api/v0/transfers/downloads/{}", self.base_url, enc_user);
+        if let Ok(resp) = self.client.get(&list_url).send().await {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(dirs) = json.get("directories").and_then(|d| d.as_array()) {
+                    for d in dirs {
+                        if let Some(files) = d.get("files").and_then(|f| f.as_array()) {
+                            for f in files {
+                                if f.get("filename").and_then(|v| v.as_str()) == Some(filename) {
+                                    if let Some(id) = f.get("id").and_then(|v| v.as_str()) {
+                                        let enc_id = Self::percent_encode_path_segment(id);
+                                        let del_url = format!(
+                                            "{}/api/v0/transfers/downloads/{}/{}?remove=true",
+                                            self.base_url, enc_user, enc_id
+                                        );
+                                        let _ = self.client.delete(&del_url).send().await;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates the `shares:` block inside `~/.config/orchestria/slskd.yml` to match Polite vs. Off.
+    pub fn apply_share_policy_to_config(share_dir: Option<&Path>) -> Result<(), String> {
+        let path = Self::canonical_config_path();
+        if !path.exists() {
+            return Ok(());
+        }
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed reading slskd.yml: {}", e))?;
+
+        let mut kept_lines = Vec::new();
+        let mut skipping_shares = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                if trimmed == "shares:" {
+                    skipping_shares = true;
+                    continue;
+                } else {
+                    skipping_shares = false;
+                }
+            }
+            if !skipping_shares {
+                kept_lines.push(line.to_string());
+            }
+        }
+
+        let mut updated = kept_lines.join("\n");
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        if let Some(dir) = share_dir {
+            if dir.is_dir() {
+                updated.push_str(&format!(
+                    "shares:\n  directories:\n    - {}\n",
+                    Self::yaml_quote(&dir.to_string_lossy())
+                ));
+            }
+        }
+
+        std::fs::write(&path, updated)
+            .map_err(|e| format!("Failed writing slskd.yml: {}", e))
     }
 
     /// Fetches all active downloads and their current transfer states.
@@ -957,16 +1672,86 @@ mod tests {
     fn test_ensure_slskd_config() {
         let temp_dir = std::env::temp_dir().join(format!("slskd_test_{}", std::process::id()));
         let temp_path = temp_dir.join("slskd.local.yml");
-        let res = SlskdClient::ensure_slskd_config_at(&temp_path, "testuser", "testpass");
+        let res = SlskdClient::ensure_slskd_config_at(&temp_path, "testuser", "p@ss:word#1");
         assert!(res.is_ok());
         let (path, key) = res.unwrap();
         assert!(path.exists());
         assert_eq!(key.len(), 64);
         let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.contains("username: testuser"));
-        assert!(content.contains("password: testpass"));
+        assert!(content.contains("username: \"testuser\""));
+        assert!(content.contains("password: \"p@ss:word#1\""));
+        assert!(content.contains("api_keys:"));
+        assert!(content.contains("role: administrator"));
         assert!(content.contains(&key));
+        assert_eq!(SlskdClient::extract_api_key_from_yaml(&content), Some(key));
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_extract_api_key_supports_modern_and_legacy_yaml() {
+        let modern = "web:\n  port: 5030\n  authentication:\n    api_keys:\n      orchestria:\n        key: \"abcdef1234567890abcdef1234567890\"\n        role: administrator\n";
+        assert_eq!(
+            SlskdClient::extract_api_key_from_yaml(modern).as_deref(),
+            Some("abcdef1234567890abcdef1234567890")
+        );
+
+        let legacy = "web:\n  authentication:\n    api_key: legacy_secret_key_123456\n";
+        assert_eq!(
+            SlskdClient::extract_api_key_from_yaml(legacy).as_deref(),
+            Some("legacy_secret_key_123456")
+        );
+    }
+
+    #[test]
+    fn test_parse_log_auth_error() {
+        let log = "[INF] Connecting to server...\n[ERR] Login rejected: INVALIDPASS\n";
+        let err = SlskdClient::parse_log_auth_error(log);
+        assert!(err.is_some());
+        assert!(err.unwrap().to_lowercase().contains("password"));
+    }
+
+    /// Live end-to-end verification (run with an isolated HOME):
+    /// downloads official `slskd`, spawns it with an auto-generated API key, verifies
+    /// HTTP 200 on `/api/v0/server` with the key and HTTP 401 without the key, then stops `slskd`.
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_slskd_bootstrap_and_api_key_auth() {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bin = crate::harvest::bootstrap::ToolBootstrapper::bootstrap_slskd(
+            |_dl, _tot| {},
+            cancel,
+        )
+        .await
+        .expect("bootstrap_slskd should download and extract slskd binary");
+        assert!(bin.is_file(), "Bootstrapped slskd binary must exist: {:?}", bin);
+
+        SlskdClient::spawn_managed_daemon_with_credentials(
+            "orchestria_smoke_probe",
+            "smoke_test_pass_123",
+        )
+        .expect("spawn_managed_daemon_with_credentials should launch slskd");
+
+        let authed_client = SlskdClient::detect_local();
+        assert!(authed_client.api_key.is_some(), "Auto-generated API key must be active");
+
+        // 1. Authenticated health check must succeed (HTTP 200 + valid JSON)
+        let health = authed_client.check_server_health().await;
+        assert!(
+            health.is_ok(),
+            "Authenticated /api/v0/server check failed (API key auth bug!): {:?}",
+            health
+        );
+
+        // 2. Unauthenticated client against the exact same URL must fail with 401
+        let unauthed_client = SlskdClient::new(&authed_client.base_url, None);
+        let unauthed = unauthed_client.check_server_health().await;
+        assert!(
+            matches!(unauthed, Err(ref e) if e.contains("401")),
+            "Unauthenticated request should return 401 Unauthorized, got: {:?}",
+            unauthed
+        );
+
+        SlskdClient::stop_managed_daemon();
     }
 
     #[test]

@@ -195,6 +195,16 @@ pub struct ArchiverTrackJob {
     pub is_previewing: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ArchiverHitboxes {
+    pub row_url: Rect,
+    pub row_path: Rect,
+    pub btn_hierarchy: Rect,
+    pub btn_quality: Rect,
+    pub btn_m3u8: Rect,
+    pub inspector_modal_rect: Rect,
+}
+
 pub struct ArchiverState {
     pub url_input: String,
     pub is_editing_url: bool,
@@ -214,6 +224,8 @@ pub struct ArchiverState {
     pub player: Option<std::sync::Arc<crate::dsp::player::TrackPlayer>>,
     pub previewing_idx: Option<usize>,
     pub preview_rx: Option<std::sync::mpsc::Receiver<Result<(usize, PathBuf), (usize, String)>>>,
+    pub track_list_area: Rect,
+    pub hitboxes: ArchiverHitboxes,
 }
 
 impl Default for ArchiverState {
@@ -246,7 +258,30 @@ impl ArchiverState {
             player: None,
             previewing_idx: None,
             preview_rx: None,
+            track_list_area: Rect::default(),
+            hitboxes: ArchiverHitboxes::default(),
         }
+    }
+
+    pub fn track_row_at(&self, col: u16, row: u16) -> Option<usize> {
+        if !crate::ui::keybinds_modal::rect_contains(self.track_list_area, col, row) {
+            return None;
+        }
+        let idx = self.track_list_state.offset() + row.saturating_sub(self.track_list_area.y) as usize;
+        if idx < self.tracks.len() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    pub fn scroll_tracks(&mut self, delta: i32) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        let next = (self.selected_track_idx as i32 + delta).clamp(0, (self.tracks.len() - 1) as i32) as usize;
+        self.selected_track_idx = next;
+        self.track_list_state.select(Some(next));
     }
 
     pub fn is_capturing_input(&self) -> bool {
@@ -792,30 +827,27 @@ impl ArchiverState {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(7), // Header, Source URL & Storage Config
-                Constraint::Min(10),   // Track Table
-                Constraint::Length(3), // Footer Hotkey Bar
+                Constraint::Length(5), // Playlist Link & Save Folder Config
+                Constraint::Min(10),   // Track List (full height — no bottom keybind wall!)
             ])
             .split(area);
 
-        // 1. Top Panel: Source & Storage Configuration
+        // 1. Top Panel: Playlist & Save Folder
         self.render_config_panel(f, chunks[0], theme);
 
-        // 2. Middle Panel: Track Table
+        // 2. Main Panel: Playlist Tracks
         self.render_tracks_panel(f, chunks[1], theme);
 
-        // 3. Footer Bar: Hotkey Help
-        self.render_footer(f, chunks[2], theme);
-
-        // 4. Modal on top if open
+        // 3. Modal on top if open
         if self.show_inspector_modal {
             self.render_inspector_modal(f, area, theme);
         }
     }
 
-    fn render_config_panel(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+    fn render_config_panel(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+        self.hitboxes = ArchiverHitboxes::default();
         let block = Block::default()
-            .title(" [1] CLOUD PLAYLIST SOURCE & LOCAL STORAGE CONFIGURATION ")
+            .title(" Playlist & Save Folder ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.primary));
         let inner = block.inner(area);
@@ -824,7 +856,7 @@ impl ArchiverState {
         let url_display = if self.is_editing_url {
             format!("{}_", self.url_input)
         } else if self.url_input.is_empty() {
-            "Press [U] to paste Spotify / Apple Music / YouTube Music playlist URL...".to_string()
+            "Click here or press [U] to paste Spotify / Apple Music / YouTube playlist URL...".to_string()
         } else {
             self.url_input.clone()
         };
@@ -847,22 +879,40 @@ impl ArchiverState {
             .map(|p| p.name.as_str())
             .unwrap_or("---");
 
+        let path_prefix_w = (" [S] Save Path:  ".chars().count() + path_display.chars().count()) as u16;
+        let hier_str = format!("  [O] Hierarchy: {}", self.folder_template.label());
+        let qual_prefix_w = (" [L] Quality:    ".chars().count() + self.global_quality.label().chars().count() + 1) as u16;
+        let m3u8_label = if self.generate_m3u8 { "[ENABLED]" } else { "[DISABLED]" };
+        let m3u8_x = inner.x + qual_prefix_w + " | ".chars().count() as u16;
+        let m3u8_w = ("[E] M3U8 Export: ".chars().count() + m3u8_label.chars().count()) as u16;
+
+        self.hitboxes.row_url = Rect::new(inner.x, inner.y, inner.width, 1);
+        self.hitboxes.row_path = Rect::new(inner.x, inner.y + 1, path_prefix_w.min(inner.width), 1);
+        self.hitboxes.btn_hierarchy = Rect::new(
+            inner.x + path_prefix_w.min(inner.width),
+            inner.y + 1,
+            (hier_str.chars().count() as u16).min(inner.width.saturating_sub(path_prefix_w)),
+            1,
+        );
+        self.hitboxes.btn_quality = Rect::new(inner.x, inner.y + 2, qual_prefix_w.min(inner.width), 1);
+        self.hitboxes.btn_m3u8 = Rect::new(m3u8_x, inner.y + 2, m3u8_w, 1);
+
         let lines = vec![
             Line::from(vec![
                 Span::styled(" [U] Source URL: ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                Span::styled(url_display, if self.is_editing_url { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) }),
+                Span::styled(url_display, if self.is_editing_url { Style::default().fg(theme.warning).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) }),
                 Span::styled(format!("  [Source: {} | Playlist: {}]", service_badge, playlist_name), Style::default().fg(theme.secondary)),
             ]),
             Line::from(vec![
                 Span::styled(" [S] Save Path:  ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                Span::styled(path_display, if self.is_editing_path { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) }),
-                Span::styled(format!("  [O] Hierarchy: {}", self.folder_template.label()), Style::default().fg(theme.primary)),
+                Span::styled(path_display, if self.is_editing_path { Style::default().fg(theme.warning).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) }),
+                Span::styled(hier_str, Style::default().fg(theme.primary)),
             ]),
             Line::from(vec![
                 Span::styled(" [L] Quality:    ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("{} ", self.global_quality.label()), Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
                 Span::styled(" | [E] M3U8 Export: ", Style::default().fg(theme.text_dim)),
-                Span::styled(if self.generate_m3u8 { "[ENABLED]" } else { "[DISABLED]" }, Style::default().fg(if self.generate_m3u8 { theme.primary } else { theme.text_dim })),
+                Span::styled(m3u8_label, Style::default().fg(if self.generate_m3u8 { theme.primary } else { theme.text_dim })),
                 Span::styled(" | Anti-Fake Spectral Audit: ", Style::default().fg(theme.text_dim)),
                 Span::styled("[ACTIVE (Strict)]", Style::default().fg(theme.success)),
             ]),
@@ -874,13 +924,14 @@ impl ArchiverState {
 
     fn render_tracks_panel(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
         let selected_count = self.tracks.iter().filter(|t| t.is_selected).count();
-        let count_str = format!(" [2] DISCOVERED PLAYLIST TRACKS ({} of {} selected) ", selected_count, self.tracks.len());
+        let count_str = format!(" Playlist Tracks ({} of {} selected) ", selected_count, self.tracks.len());
         let block = Block::default()
             .title(count_str)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.secondary));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        self.track_list_area = inner;
 
         if self.tracks.is_empty() {
             let empty_p = Paragraph::new("No playlist loaded yet. Press [U] to paste a playlist URL from Spotify, Apple Music, or YouTube Music.")
@@ -932,7 +983,7 @@ impl ArchiverState {
                 };
 
                 let title_style = if is_selected {
-                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
                 } else if job.is_selected {
                     Style::default().fg(theme.text)
                 } else {
@@ -951,13 +1002,7 @@ impl ArchiverState {
                     audition_badge,
                 ]);
 
-                let bg_style = if is_selected {
-                    Style::default().bg(Color::Rgb(30, 35, 45))
-                } else {
-                    Style::default()
-                };
-
-                ListItem::new(line).style(bg_style)
+                ListItem::new(line)
             })
             .collect();
 
@@ -965,40 +1010,9 @@ impl ArchiverState {
         f.render_stateful_widget(list_widget, inner, &mut self.track_list_state);
     }
 
-    fn render_footer(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
-        let hotkeys = Line::from(vec![
-            Span::styled(" [U] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::raw("URL "),
-            Span::styled(" [S] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::raw("Path "),
-            Span::styled(" [Space] ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
-            Span::raw("Select "),
-            Span::styled(" [P] ", Style::default().fg(Color::Rgb(255, 120, 220)).add_modifier(Modifier::BOLD)),
-            Span::raw("Preview "),
-            Span::styled(" [D] ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
-            Span::raw("Remove "),
-            Span::styled(" [A] ", Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD)),
-            Span::raw("All "),
-            Span::styled(" [B] ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::raw("Batch Ingest "),
-            Span::styled(" [O] ", Style::default().fg(theme.text_dim)),
-            Span::raw("Template "),
-            Span::styled(" [L] ", Style::default().fg(theme.text_dim)),
-            Span::raw("Quality "),
-            Span::styled(" [I] ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw("Inspect "),
-            Span::styled(" [M] ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
-            Span::raw("Mode"),
-        ]);
-
-        let p = Paragraph::new(hotkeys)
-            .alignment(Alignment::Center)
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(theme.border)));
-        f.render_widget(p, area);
-    }
-
-    fn render_inspector_modal(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+    fn render_inspector_modal(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
         let popup_area = centered_rect(94, 88, area);
+        self.hitboxes.inspector_modal_rect = popup_area;
         f.render_widget(Clear, popup_area);
 
         let Some(job) = self.tracks.get(self.selected_track_idx) else {

@@ -300,8 +300,7 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 .title_alignment(Alignment::Center)
                 .borders(Borders::ALL)
                 .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-                .style(Style::default().bg(Color::Rgb(15, 20, 28)));
+                .border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
             f.render_widget(block, modal_area);
 
             let inner = Layout::default()
@@ -366,8 +365,7 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 .title_alignment(Alignment::Center)
                 .borders(Borders::ALL)
                 .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
-                .style(Style::default().bg(Color::Rgb(15, 20, 28)));
+                .border_style(Style::default().fg(Color::Green).add_modifier(Modifier::BOLD));
             f.render_widget(block, modal_area);
 
             let inner = Layout::default()
@@ -465,8 +463,7 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 .title_alignment(Alignment::Center)
                 .borders(Borders::ALL)
                 .border_type(BorderType::Double)
-                .border_style(Style::default().fg(border_color).add_modifier(Modifier::BOLD))
-                .style(Style::default().bg(Color::Rgb(15, 20, 28)));
+                .border_style(Style::default().fg(border_color).add_modifier(Modifier::BOLD));
             f.render_widget(block, modal_area);
 
             let inner = Layout::default()

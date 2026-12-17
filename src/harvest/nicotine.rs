@@ -23,6 +23,14 @@ pub struct DiscoveredAccount {
     pub is_active: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveAccountResult {
+    /// Credentials were completely removed from Orchestria storage.
+    RemovedCompletely,
+    /// Credentials were removed from Orchestria storage, but still exist in an external client/env.
+    RemovedFromOrchestriaExternalRemains(String),
+}
+
 impl NicotineConfig {
     /// Discovers all Soulseek/Nicotine+ accounts configured on the system across all supported locations.
     pub fn discover_all_accounts() -> Vec<DiscoveredAccount> {
@@ -106,22 +114,26 @@ impl NicotineConfig {
                             in_soulseek = true;
                             continue;
                         }
-                        if in_soulseek && !line.starts_with(' ') && !line.starts_with('\t') {
+                        if in_soulseek
+                            && !line.starts_with(' ')
+                            && !line.starts_with('\t')
+                            && !trimmed.is_empty()
+                        {
                             in_soulseek = false;
                         }
                         if in_soulseek {
                             if trimmed.starts_with("username:") {
                                 if let Some((_, v)) = trimmed.split_once(':') {
-                                    let u = v.trim().trim_matches('"').trim_matches('\'');
+                                    let u = crate::harvest::slskd::SlskdClient::yaml_unquote(v);
                                     if !u.is_empty() && u != "YOUR_SOULSEEK_USERNAME" {
-                                        user_opt = Some(u.to_string());
+                                        user_opt = Some(u);
                                     }
                                 }
                             } else if trimmed.starts_with("password:") {
                                 if let Some((_, v)) = trimmed.split_once(':') {
-                                    let p = v.trim().trim_matches('"').trim_matches('\'');
+                                    let p = crate::harvest::slskd::SlskdClient::yaml_unquote(v);
                                     if !p.is_empty() && p != "CHANGE_ME" {
-                                        pass_opt = Some(p.to_string());
+                                        pass_opt = Some(p);
                                     }
                                 }
                             }
@@ -148,48 +160,8 @@ impl NicotineConfig {
         accounts
     }
 
-    /// Synchronizes active credentials across any detected Nicotine+ config files.
-    fn sync_nicotine_config(username: &str, password: Option<&str>) {
-        let mut paths = Vec::new();
-        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-            let h = PathBuf::from(&home);
-            paths.push(h.join(".config/nicotine/config"));
-        }
-        for path in paths {
-            if path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    let mut new_lines = Vec::new();
-                    let mut in_server = false;
-                    for line in content.lines() {
-                        let trimmed = line.trim();
-                        if trimmed == "[server]" {
-                            in_server = true;
-                            new_lines.push(line.to_string());
-                            continue;
-                        }
-                        if in_server && trimmed.starts_with('[') && trimmed.ends_with(']') {
-                            in_server = false;
-                        }
-                        if in_server && (trimmed.starts_with("login =") || trimmed.starts_with("login=")) {
-                            new_lines.push(format!("login = {}", username));
-                        } else if in_server && (trimmed.starts_with("passw =") || trimmed.starts_with("passw=") || trimmed.starts_with("password =") || trimmed.starts_with("password=")) {
-                            if let Some(p) = password {
-                                new_lines.push(format!("passw = {}", p));
-                            } else {
-                                new_lines.push(line.to_string());
-                            }
-                        } else {
-                            new_lines.push(line.to_string());
-                        }
-                    }
-                    let _ = std::fs::write(&path, new_lines.join("\n") + "\n");
-                }
-            }
-        }
-    }
-
-    /// Saves the selected account as the active default in ~/.config/orchestria/soulseek.ini (or %APPDATA%/orchestria/soulseek.ini).
-    pub fn save_active_account(username: &str, password: Option<&str>) -> Result<PathBuf, String> {
+    /// Returns the canonical path to Orchestria's `soulseek.ini`.
+    pub fn orchestria_ini_path() -> PathBuf {
         let config_dir = if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("orchestria")
         } else if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
@@ -197,31 +169,189 @@ impl NicotineConfig {
         } else {
             PathBuf::from(".config/orchestria")
         };
+        config_dir.join("soulseek.ini")
+    }
 
-        std::fs::create_dir_all(&config_dir)
-            .map_err(|e| format!("Failed to create orchestria config directory: {}", e))?;
+    /// Reads the persisted `SharePolicy` (`polite` default | `off`) from `path`.
+    pub fn load_share_policy_from(path: &std::path::Path) -> crate::harvest::soulseek::SharePolicy {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("share_policy") {
+                        return crate::harvest::soulseek::SharePolicy::from_ini_value(v);
+                    }
+                }
+            }
+        }
+        crate::harvest::soulseek::SharePolicy::default_polite()
+    }
 
-        let file_path = config_dir.join("soulseek.ini");
+    /// Reads the persisted `SharePolicy` from `~/.config/orchestria/soulseek.ini`.
+    pub fn load_share_policy() -> crate::harvest::soulseek::SharePolicy {
+        Self::load_share_policy_from(&Self::orchestria_ini_path())
+    }
+
+    /// Saves `policy` into `path` while preserving all existing `[server]` credentials.
+    pub fn save_share_policy_to(
+        path: &std::path::Path,
+        policy: &crate::harvest::soulseek::SharePolicy,
+    ) -> Result<PathBuf, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create orchestria config directory: {}", e))?;
+        }
+
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let mut lines: Vec<String> = Vec::new();
+        let mut replaced = false;
+        let mut has_orchestria_section = false;
+
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.eq_ignore_ascii_case("[orchestria]") {
+                has_orchestria_section = true;
+            }
+            if let Some((k, _)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("share_policy") {
+                    lines.push(format!("share_policy = {}", policy.to_ini_value()));
+                    replaced = true;
+                    continue;
+                }
+            }
+            lines.push(line.to_string());
+        }
+
+        if !replaced {
+            if !has_orchestria_section {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.push("[orchestria]".to_string());
+            }
+            lines.push(format!("share_policy = {}", policy.to_ini_value()));
+        }
+
+        let content = lines.join("\n") + "\n";
+        crate::harvest::slskd::SlskdClient::write_secret_file(path, &content)?;
+        Ok(path.to_path_buf())
+    }
+
+    /// Persists the user's `SharePolicy` (`polite` | `off`) to `~/.config/orchestria/soulseek.ini`.
+    pub fn save_share_policy(
+        policy: &crate::harvest::soulseek::SharePolicy,
+    ) -> Result<PathBuf, String> {
+        Self::save_share_policy_to(&Self::orchestria_ini_path(), policy)
+    }
+
+    /// Saves the selected account as the active default in ~/.config/orchestria/soulseek.ini (or %APPDATA%/orchestria/soulseek.ini).
+    pub fn save_active_account(username: &str, password: Option<&str>) -> Result<PathBuf, String> {
+        let file_path = Self::orchestria_ini_path();
+        if let Some(parent) = file_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create orchestria config directory: {}", e))?;
+        }
+
+        let existing_policy = Self::load_share_policy_from(&file_path);
         let pass_line = match password {
             Some(p) => format!("passw = {}\n", p),
             None => String::new(),
         };
 
         let ini_content = format!(
-            "[server]\nlogin = {}\n{}server = server.slsknet.org\nport = 2242\n",
-            username, pass_line
+            "[server]\nlogin = {}\n{}server = server.slsknet.org\nport = 2242\n\n[orchestria]\nshare_policy = {}\n",
+            username,
+            pass_line,
+            existing_policy.to_ini_value()
         );
 
-        std::fs::write(&file_path, ini_content)
-            .map_err(|e| format!("Failed to write soulseek.ini: {}", e))?;
+        crate::harvest::slskd::SlskdClient::write_secret_file(&file_path, &ini_content)?;
 
-        // Synchronize with Nicotine+ and slskd
-        Self::sync_nicotine_config(username, password);
+        // Provision Orchestria's own slskd.yml without mutating external Nicotine+ user configs
         if let Some(p) = password {
             let _ = crate::harvest::slskd::SlskdClient::ensure_slskd_config(username, p);
         }
 
         Ok(file_path)
+    }
+
+    /// Removes stored Soulseek credentials (`soulseek.ini` `[server]` section + `slskd.yml`)
+    /// inside `config_dir` ONLY when they belong to `username`, preserving `share_policy`.
+    /// Never modifies external client configs (Nicotine+, SoulseekQt, or environment variables).
+    pub fn remove_account_in_dir(
+        config_dir: &std::path::Path,
+        username: &str,
+        source: &str,
+    ) -> Result<RemoveAccountResult, String> {
+        let ini_path = config_dir.join("soulseek.ini");
+        if ini_path.exists() {
+            let matches_user = std::fs::read_to_string(&ini_path)
+                .ok()
+                .and_then(|c| Self::parse_ini_content(&c))
+                .map(|cfg| cfg.username.eq_ignore_ascii_case(username))
+                .unwrap_or(false);
+            if matches_user {
+                let policy = Self::load_share_policy_from(&ini_path);
+                let preserved = format!("[orchestria]\nshare_policy = {}\n", policy.to_ini_value());
+                crate::harvest::slskd::SlskdClient::write_secret_file(&ini_path, &preserved)?;
+            }
+        }
+
+        let slskd_path = config_dir.join("slskd.yml");
+        if slskd_path.exists() {
+            let matches_user = std::fs::read_to_string(&slskd_path)
+                .ok()
+                .and_then(|c| crate::harvest::slskd::SlskdClient::username_from_config(&c))
+                .map(|u| u.eq_ignore_ascii_case(username))
+                .unwrap_or(false);
+            if matches_user {
+                let _ = std::fs::remove_file(&slskd_path);
+            }
+        }
+
+        let lower_source = source.to_ascii_lowercase();
+        let is_external = lower_source.contains("nicotine")
+            || lower_source.contains("soulseekqt")
+            || lower_source.contains("environment");
+
+        if is_external {
+            Ok(RemoveAccountResult::RemovedFromOrchestriaExternalRemains(
+                source.to_string(),
+            ))
+        } else {
+            // Check if another external source still holds this username after Orchestria removal
+            let remaining_ext = Self::discover_all_accounts()
+                .into_iter()
+                .find(|a| a.username.eq_ignore_ascii_case(username) && !a.source.to_ascii_lowercase().contains("orchestria"));
+            if let Some(ext) = remaining_ext {
+                Ok(RemoveAccountResult::RemovedFromOrchestriaExternalRemains(
+                    ext.source,
+                ))
+            } else {
+                Ok(RemoveAccountResult::RemovedCompletely)
+            }
+        }
+    }
+
+    /// Removes stored Soulseek credentials from Orchestria's canonical config directory
+    /// (and local repo `tools/slskd/slskd.local.yml` if present for this account).
+    pub fn remove_account_from_orchestria(
+        username: &str,
+        source: &str,
+    ) -> Result<RemoveAccountResult, String> {
+        let config_dir = crate::harvest::slskd::SlskdClient::config_dir();
+        let local_slskd = PathBuf::from("tools/slskd/slskd.local.yml");
+        if local_slskd.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&local_slskd) {
+                if crate::harvest::slskd::SlskdClient::username_from_config(&content)
+                    .map(|u| u.eq_ignore_ascii_case(username))
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&local_slskd);
+                }
+            }
+        }
+        Self::remove_account_in_dir(&config_dir, username, source)
     }
 
     /// Detects and reads the user's local active Soulseek session from environment variables or standard config locations.
@@ -363,7 +493,7 @@ impl AuthenticityBadge {
             AuthenticityBadge::PlausibleLossless => "[LOSSLESS]".to_string(),
             AuthenticityBadge::SuspectTranscode(_) => "[SUSPECT FAKE]".to_string(),
             AuthenticityBadge::ProbedAuthentic(khz) => {
-                if *khz >= 44 {
+                if *khz >= 23 {
                     "[VERIFIED HI-RES]".to_string()
                 } else {
                     "[VERIFIED LOSSLESS]".to_string()
@@ -380,7 +510,7 @@ impl AuthenticityBadge {
             AuthenticityBadge::PlausibleLossless => "[LOSSLESS]",
             AuthenticityBadge::SuspectTranscode(_) => "[SUSPECT]",
             AuthenticityBadge::ProbedAuthentic(khz) => {
-                if *khz >= 44 {
+                if *khz >= 23 {
                     "[HI-RES]"
                 } else {
                     "[VERIFIED]"
@@ -409,8 +539,8 @@ impl AuthenticityBadge {
                 format!("SUSPECT FAKE: Likely lossy transcode ({})", reason)
             }
             AuthenticityBadge::ProbedAuthentic(khz) => {
-                if *khz >= 44 {
-                    "VERIFIED HI-RES: Authentic 24-bit / 96kHz+ studio master (extended ultrasonic bandwidth confirmed)".to_string()
+                if *khz >= 23 {
+                    "VERIFIED HI-RES: Authentic 24-bit / 88.2-96kHz+ studio master (extended ultrasonic bandwidth confirmed)".to_string()
                 } else {
                     "VERIFIED LOSSLESS: Authentic high-fidelity audio (no lossy compression artifacts)".to_string()
                 }
@@ -925,5 +1055,79 @@ downloaddir = /Users/test/Music/NicotineDownloads
 
         // Instant start peer must comfortably outrank congested donor-only peer
         assert!(instant_score > congested_score, "Instant start 16-bit FLAC ({}) should outrank congested 24-bit FLAC ({})", instant_score, congested_score);
+    }
+
+    #[test]
+    fn test_share_policy_persistence_polite_and_off() {
+        use crate::harvest::soulseek::SharePolicy;
+        let tmp = std::env::temp_dir().join(format!(
+            "orchestria_share_policy_{}.ini",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        // Unset file defaults to Polite
+        assert!(NicotineConfig::load_share_policy_from(&tmp).is_polite());
+
+        // Write credentials first, then toggle to Off and verify credentials remain intact
+        std::fs::write(&tmp, "[server]\nlogin = audiophile\npassw = secret123\n").unwrap();
+        NicotineConfig::save_share_policy_to(&tmp, &SharePolicy::Off).unwrap();
+        assert_eq!(NicotineConfig::load_share_policy_from(&tmp), SharePolicy::Off);
+        let parsed = NicotineConfig::parse_ini_content(&std::fs::read_to_string(&tmp).unwrap())
+            .expect("credentials must stay intact");
+        assert_eq!(parsed.username, "audiophile");
+        assert_eq!(parsed.password.as_deref(), Some("secret123"));
+
+        // Toggle back to Polite
+        NicotineConfig::save_share_policy_to(&tmp, &SharePolicy::default_polite()).unwrap();
+        assert!(NicotineConfig::load_share_policy_from(&tmp).is_polite());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_remove_account_wipes_orchestria_configs_preserving_share_policy() {
+        use crate::harvest::soulseek::SharePolicy;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "orchestria_remove_acc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let ini_path = tmp_dir.join("soulseek.ini");
+        let slskd_path = tmp_dir.join("slskd.yml");
+        std::fs::write(
+            &ini_path,
+            "[server]\nlogin = test_user\npassw = supersecret\n\n[orchestria]\nshare_policy = off\n",
+        )
+        .unwrap();
+        std::fs::write(&slskd_path, "soulseek:\n  username: test_user\n").unwrap();
+
+        let res = NicotineConfig::remove_account_in_dir(&tmp_dir, "test_user", "Orchestria Config")
+            .unwrap();
+        assert_eq!(res, RemoveAccountResult::RemovedCompletely);
+        assert!(!slskd_path.exists(), "slskd.yml must be deleted on account removal");
+
+        let remaining = std::fs::read_to_string(&ini_path).unwrap();
+        assert!(!remaining.contains("test_user"));
+        assert!(!remaining.contains("supersecret"));
+        assert_eq!(NicotineConfig::parse_ini_content(&remaining), None);
+        // SharePolicy preference must be preserved!
+        assert_eq!(NicotineConfig::load_share_policy_from(&ini_path), SharePolicy::Off);
+
+        // External account source reports external config untouched
+        let ext_res = NicotineConfig::remove_account_in_dir(
+            &tmp_dir,
+            "ext_user",
+            "Nicotine+ (Config)",
+        )
+        .unwrap();
+        assert_eq!(
+            ext_res,
+            RemoveAccountResult::RemovedFromOrchestriaExternalRemains("Nicotine+ (Config)".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

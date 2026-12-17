@@ -12,21 +12,31 @@ use crate::dsp::enhancer::{AcousticGearProfile, CrossfeedMode, MasteringPreset};
 use crate::dsp::streamer::{AudioStreamer, SyncMode};
 use crate::dsp::AudioPipeline;
 use crate::ui::archiver::ArchiverState;
-use crate::ui::downloader::DownloaderState;
+use crate::ui::context_menu::{
+    copy_to_clipboard, open_folder_in_file_manager, render_context_menu, ContextAction,
+    ContextMenuState, ContextTarget,
+};
+use crate::ui::downloader::{DownloaderState, DownloaderTab, JobPhase};
 use crate::ui::gear_modal::GearWizardModal;
+use crate::ui::keybinds_modal::{
+    rect_contains, render_keybinds_modal, KeybindsCategory, KeybindsHit, KeybindsModalState,
+};
 use crate::ui::mode_modal::{ModeModal, WorkstationMode};
 use crate::ui::nicotine_modal::{NicotineModal, NicotineModalAction};
 use crate::ui::preset_modal::{render_preset_modal, ModalKeyAction, PresetModalState};
 use crate::ui::theme::ThemePalette;
 use crate::ui::visuals::VisualsDashboard;
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Terminal;
 use std::collections::VecDeque;
 use std::io::stdout;
@@ -61,7 +71,17 @@ impl CommandBarState {
         self.cursor_pos = 0;
     }
 
+    fn char_to_byte_idx(&self, char_idx: usize) -> usize {
+        self.input
+            .char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(self.input.len())
+    }
+
     pub fn handle_key(&mut self, code: KeyCode) -> Option<String> {
+        let char_len = self.input.chars().count();
+        self.cursor_pos = self.cursor_pos.min(char_len);
         match code {
             KeyCode::Esc => {
                 self.close();
@@ -77,14 +97,16 @@ impl CommandBarState {
                 }
             }
             KeyCode::Char(c) => {
-                self.input.insert(self.cursor_pos, c);
+                let byte_idx = self.char_to_byte_idx(self.cursor_pos);
+                self.input.insert(byte_idx, c);
                 self.cursor_pos += 1;
                 None
             }
             KeyCode::Backspace => {
                 if self.cursor_pos > 0 {
                     self.cursor_pos -= 1;
-                    self.input.remove(self.cursor_pos);
+                    let byte_idx = self.char_to_byte_idx(self.cursor_pos);
+                    self.input.remove(byte_idx);
                 }
                 None
             }
@@ -95,7 +117,7 @@ impl CommandBarState {
                 None
             }
             KeyCode::Right => {
-                if self.cursor_pos < self.input.len() {
+                if self.cursor_pos < char_len {
                     self.cursor_pos += 1;
                 }
                 None
@@ -103,6 +125,30 @@ impl CommandBarState {
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HeaderHitboxes {
+    pub btn_sound_engine: Rect,
+    pub btn_dac: Rect,
+    pub btn_theme: Rect,
+    pub btn_dsp_status: Rect,
+    pub btn_update: Rect,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SystemEqHitboxes {
+    pub tabs: [Rect; 5],
+    pub eq_band_cols: [Rect; 10],
+    pub mastering_dac_card: Rect,
+    pub mastering_col_a: Rect,
+    pub mastering_col_b: Rect,
+    pub routing_sync_btns: [Rect; 4],
+    pub routing_device_area: Rect,
+    pub autoeq_gear_btn: Rect,
+    pub autoeq_preset_list: Rect,
+    pub autoeq_graph_area: Rect,
+    pub visuals_area: Rect,
 }
 
 pub struct App {
@@ -138,10 +184,19 @@ pub struct App {
     pub update_modal: crate::ui::update_modal::UpdateModalState,
     pub last_update_check: Instant,
     pub restart_requested_after_exit: bool,
+    pub quit_requested: bool,
     pub routing_peak_history: VecDeque<f32>,
     pub routing_cushion_history: VecDeque<f32>,
     pub routing_drift_history: VecDeque<f32>,
     pub last_routing_sample: Instant,
+    routing_device_cache: Option<(Instant, String, String, Vec<String>)>,
+    pub keybinds_modal: KeybindsModalState,
+    pub context_menu: Option<ContextMenuState>,
+    pub keybinds_btn_rect: Rect,
+    pub header_mode_hitboxes: Vec<(Rect, WorkstationMode)>,
+    pub header_hitboxes: HeaderHitboxes,
+    pub system_eq_hitboxes: SystemEqHitboxes,
+    pub last_click: Option<(Instant, u16, u16)>,
 }
 
 /// Puts the terminal into TUI mode and restores it on drop, so every exit path (including early `?`
@@ -151,7 +206,12 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter() -> std::io::Result<Self> {
         enable_raw_mode()?;
-        if let Err(e) = execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(e) = execute!(
+            stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
             let _ = disable_raw_mode();
             return Err(e);
         }
@@ -166,6 +226,7 @@ impl Drop for TerminalGuard {
             stdout(),
             LeaveAlternateScreen,
             DisableBracketedPaste,
+            DisableMouseCapture,
             crossterm::cursor::Show
         );
     }
@@ -290,10 +351,19 @@ impl App {
             update_modal,
             last_update_check: Instant::now(),
             restart_requested_after_exit: false,
+            quit_requested: false,
             routing_peak_history: VecDeque::from(vec![-60.0; 60]),
             routing_cushion_history: VecDeque::from(vec![0.0; 60]),
             routing_drift_history: VecDeque::from(vec![0.0; 60]),
             last_routing_sample: Instant::now(),
+            routing_device_cache: None,
+            keybinds_modal: KeybindsModalState::new(),
+            context_menu: None,
+            keybinds_btn_rect: Rect::default(),
+            header_mode_hitboxes: Vec::new(),
+            header_hitboxes: HeaderHitboxes::default(),
+            system_eq_hitboxes: SystemEqHitboxes::default(),
+            last_click: None,
         };
         app.sync_downloader_eq();
         app.sync_dsp_telemetry();
@@ -373,10 +443,19 @@ impl App {
             update_modal: crate::ui::update_modal::UpdateModalState::new(),
             last_update_check: Instant::now(),
             restart_requested_after_exit: false,
+            quit_requested: false,
             routing_peak_history: VecDeque::from(vec![-60.0; 60]),
             routing_cushion_history: VecDeque::from(vec![0.0; 60]),
             routing_drift_history: VecDeque::from(vec![0.0; 60]),
             last_routing_sample: Instant::now(),
+            routing_device_cache: None,
+            keybinds_modal: KeybindsModalState::new(),
+            context_menu: None,
+            keybinds_btn_rect: Rect::default(),
+            header_mode_hitboxes: Vec::new(),
+            header_hitboxes: HeaderHitboxes::default(),
+            system_eq_hitboxes: SystemEqHitboxes::default(),
+            last_click: None,
         };
         app.sync_downloader_eq();
         app.sync_dsp_telemetry();
@@ -388,15 +467,47 @@ impl App {
         self.status_time = Instant::now();
     }
 
+    pub fn active_keybinds_category(&self) -> KeybindsCategory {
+        if self.active_mode == WorkstationMode::Downloader && self.downloader.show_lossless_selector {
+            return KeybindsCategory::ReleasePicker;
+        }
+        match self.active_mode {
+            WorkstationMode::Downloader => KeybindsCategory::Downloads,
+            WorkstationMode::SystemEq => KeybindsCategory::SoundEq,
+            WorkstationMode::Archiver => KeybindsCategory::Playlists,
+            WorkstationMode::StreamingHub => KeybindsCategory::Streaming,
+        }
+    }
+
     pub fn is_capturing_text_input(&self) -> bool {
-        self.downloader.is_capturing_input()
-            || self.archiver.is_capturing_input()
-            || self.streaming_hub.is_editing_search
+        let workspace_capturing = match self.active_mode {
+            WorkstationMode::Downloader => self.downloader.is_capturing_input(),
+            WorkstationMode::Archiver => self.archiver.is_capturing_input(),
+            WorkstationMode::StreamingHub => {
+                self.streaming_hub.is_editing_search
+                    || self.streaming_hub.account_modal.is_open
+                    || self.streaming_hub.sort_modal_open
+            }
+            WorkstationMode::SystemEq => false,
+        };
+        workspace_capturing
+            || self.command_bar.is_open
             || self.gear_modal.is_open
             || self.preset_modal.is_active()
             || self.nicotine_modal.is_open
             || self.setup_modal.is_open
             || self.update_modal.is_visible()
+            || self.keybinds_modal.is_open
+            || self.context_menu.is_some()
+    }
+
+    fn clear_workspace_text_edit_flags(&mut self) {
+        self.downloader.is_editing_url = false;
+        self.downloader.is_filtering_lossless = false;
+        self.downloader.seed_expansion_editing_time = false;
+        self.archiver.is_editing_url = false;
+        self.archiver.is_editing_path = false;
+        self.streaming_hub.is_editing_search = false;
     }
 
     pub fn execute_command(&mut self, cmd: &str) {
@@ -477,6 +588,35 @@ impl App {
                     }
                 }
             }
+            "slsk-diag" | "slskdiag" => {
+                let summary = crate::harvest::soulseek::SoulseekOrchestrator::global()
+                    .diagnostic_summary();
+                self.set_status(&summary);
+            }
+            "slsk-engine" | "slskengine" => {
+                let orch = crate::harvest::soulseek::SoulseekOrchestrator::global();
+                if let Some(arg) = parts.get(1) {
+                    if let Some(pref) = crate::harvest::soulseek::EnginePreference::parse(arg) {
+                        orch.set_engine_preference(pref);
+                        self.set_status(&format!(
+                            "Soulseek engine preference set to '{}' (active: {}). Reconnect via [A] or [F5] to apply.",
+                            pref,
+                            orch.active_backend_kind()
+                        ));
+                    } else {
+                        self.set_status(
+                            "Usage: :slsk-engine auto|native|slskd",
+                        );
+                    }
+                } else {
+                    self.set_status(&format!(
+                        "Soulseek engine preference: {} | Active: {} | Sharing: {}",
+                        orch.engine_preference(),
+                        orch.active_backend_kind(),
+                        orch.share_policy().ui_label()
+                    ));
+                }
+            }
             "chip" | "hardware" | "codec" => {
                 let sub = parts.get(1).map(|s| *s).unwrap_or("status");
                 match sub {
@@ -537,8 +677,7 @@ impl App {
                 }
             }
             "q" | "quit" | "exit" => {
-                self.streamer.terminate();
-                std::process::exit(0);
+                self.quit_requested = true;
             }
             "help" => {
                 self.set_status("Commands: :save <name>  :gear [speaker|headphone|bookshelf|sync]  :dac [oem|ifi|ibasso|chord|schiit|cycle]  :chip [status|rescan]  :mic [on|off|toggle]  :bypass  :resync  :q");
@@ -1136,14 +1275,12 @@ impl App {
                 self.record_routing_telemetry_sample();
             }
 
-            // 3. Poll Soulseek swarm daemon health & auto-heal watchdog every 15s
+            // 3. Poll Soulseek session status every 15s (respecting Relogged halt & single-session rule)
             if last_daemon_watchdog.elapsed() >= Duration::from_secs(15) {
                 last_daemon_watchdog = Instant::now();
-                if self.downloader.active_soulseek_user.is_some() && !crate::harvest::slskd::SlskdClient::is_daemon_online() {
-                    let _ = crate::harvest::slskd::SlskdClient::ensure_daemon_running();
-                    if crate::harvest::slskd::SlskdClient::is_daemon_online() {
-                        self.set_status("Soulseek swarm daemon auto-healed and reconnected on port 5030.");
-                    }
+                let orch = crate::harvest::soulseek::SoulseekOrchestrator::global();
+                if orch.is_relogged_halted() {
+                    self.set_status("Soulseek signed in elsewhere — auto-reconnect halted. Press [A] to reconnect.");
                 }
             }
 
@@ -1155,6 +1292,15 @@ impl App {
 
             // Poll background streaming hub worker updates
             self.streaming_hub.poll_stream_worker();
+
+            // Poll Soulseek live login worker (Native primary + silent slskd fallback)
+            if let Some(NicotineModalAction::SelectAccount(acc)) = self.nicotine_modal.poll_connect_worker() {
+                self.downloader.active_soulseek_user = Some(acc.username.clone());
+                self.set_status(&format!(
+                    "Verified & connected to Soulseek as '@{}'.",
+                    acc.username
+                ));
+            }
 
             // Poll guided Setup & Sound Engine background worker
             match self.setup_modal.poll_worker() {
@@ -1223,7 +1369,7 @@ impl App {
                     .try_lock()
                     .map(|p| p.is_idle_silent())
                     .unwrap_or(false);
-            let tick_rate = if audio_idle && !self.archiver.is_batch_active {
+            let tick_rate = if audio_idle && !self.archiver.is_batch_active && !self.nicotine_modal.is_connecting {
                 idle_tick_rate
             } else {
                 active_tick_rate
@@ -1231,9 +1377,39 @@ impl App {
             last_tick = Instant::now();
             let timeout = tick_rate;
             if event::poll(timeout)? {
-                match event::read()? {
+                let mut ev = event::read()?;
+                // Coalesce bursty mouse-move events so left/right clicks and scrolls never lag
+                if matches!(ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved)) {
+                    for _ in 0..128 {
+                        if !event::poll(Duration::ZERO)? {
+                            break;
+                        }
+                        let next = event::read()?;
+                        if matches!(next, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved)) {
+                            ev = next;
+                        } else {
+                            if let Event::Mouse(hover_m) = ev {
+                                let _ = self.handle_mouse_event(hover_m);
+                            }
+                            ev = next;
+                            break;
+                        }
+                    }
+                }
+                match ev {
                     Event::Paste(text) => {
-                        if self.preset_modal.is_active() {
+                        if self.nicotine_modal.is_open && !self.nicotine_modal.is_connecting {
+                            let clean = text.trim();
+                            if self.nicotine_modal.view_mode == crate::ui::nicotine_modal::NicotineModalView::ManualEntry {
+                                if self.nicotine_modal.manual_field == 0 {
+                                    self.nicotine_modal.manual_username.push_str(clean);
+                                } else {
+                                    self.nicotine_modal.manual_password.push_str(clean);
+                                }
+                            } else if self.nicotine_modal.view_mode == crate::ui::nicotine_modal::NicotineModalView::Candidates {
+                                self.nicotine_modal.query_input.push_str(clean);
+                            }
+                        } else if self.preset_modal.is_active() {
                             self.preset_modal.paste_text(&text);
                         } else if self.active_mode == WorkstationMode::Downloader {
                             self.downloader.paste(&text);
@@ -1248,8 +1424,86 @@ impl App {
                         }
                         continue;
                     }
+                    Event::Mouse(mouse) => {
+                        if self.handle_mouse_event(mouse) {
+                            self.streamer.terminate();
+                            break;
+                        }
+                        continue;
+                    }
                     Event::Key(key) => {
                         if key.kind != KeyEventKind::Press {
+                            continue;
+                        }
+
+                        // -1. If Right-Click Context Menu is open, intercept navigation & selection
+                        if let Some(ref mut menu) = self.context_menu {
+                            match key.code {
+                                KeyCode::Esc => {
+                                    self.context_menu = None;
+                                }
+                                KeyCode::Up | KeyCode::Char('k') => {
+                                    menu.move_up();
+                                }
+                                KeyCode::Down | KeyCode::Char('j') => {
+                                    menu.move_down();
+                                }
+                                KeyCode::Enter => {
+                                    let act = menu.selected_action();
+                                    self.context_menu = None;
+                                    if let Some(action) = act {
+                                        if self.execute_context_action(action) {
+                                            self.streamer.terminate();
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.context_menu = None;
+                                }
+                            }
+                            continue;
+                        }
+
+                        // -0.5. If Keybinds Popup is open, intercept navigation & quick actions
+                        if self.keybinds_modal.is_open {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                                    self.keybinds_modal.close();
+                                }
+                                KeyCode::Up | KeyCode::Char('k') => {
+                                    self.keybinds_modal.scroll_up(1);
+                                }
+                                KeyCode::Down | KeyCode::Char('j') => {
+                                    self.keybinds_modal.scroll_down(1);
+                                }
+                                KeyCode::PageUp => {
+                                    self.keybinds_modal.scroll_up(8);
+                                }
+                                KeyCode::PageDown => {
+                                    self.keybinds_modal.scroll_down(8);
+                                }
+                                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                                    self.keybinds_modal.next_category();
+                                }
+                                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                                    self.keybinds_modal.prev_category();
+                                }
+                                KeyCode::Char('s') | KeyCode::Char('S') => {
+                                    self.keybinds_modal.close();
+                                    self.active_mode = WorkstationMode::Downloader;
+                                    self.downloader.open_search_modal();
+                                }
+                                KeyCode::Char('a') | KeyCode::Char('A') => {
+                                    self.keybinds_modal.close();
+                                    self.nicotine_modal.open_accounts();
+                                }
+                                KeyCode::Char('t') | KeyCode::Char('T') => {
+                                    self.theme.cycle();
+                                    self.set_status(&format!("Theme: {}", self.theme.name));
+                                }
+                                _ => {}
+                            }
                             continue;
                         }
 
@@ -1257,6 +1511,10 @@ impl App {
                         if self.command_bar.is_open {
                             if let Some(cmd) = self.command_bar.handle_key(key.code) {
                                 self.execute_command(&cmd);
+                                if self.quit_requested {
+                                    self.streamer.terminate();
+                                    break;
+                                }
                             }
                             continue;
                         }
@@ -1364,6 +1622,15 @@ impl App {
                                 self.streamer.terminate();
                                 break;
                             }
+                            // Allow `?` to open Keybinds modal from Release Picker when not typing filter/manual search
+                            if key.code == KeyCode::Char('?')
+                                && self.downloader.show_lossless_selector
+                                && !self.downloader.is_filtering_lossless
+                                && !self.downloader.show_manual_entry_modal
+                            {
+                                self.keybinds_modal.open(KeybindsCategory::ReleasePicker);
+                                continue;
+                            }
                             self.downloader.handle_key(key.code);
                             self.sync_downloader_eq();
                             continue;
@@ -1415,19 +1682,45 @@ impl App {
                                     }
                                     NicotineModalAction::SelectAccount(acc) => {
                                         self.downloader.active_soulseek_user = Some(acc.username.clone());
-                                        self.set_status(&format!("Activated Soulseek account: {} ({})", acc.username, acc.source));
+                                        self.set_status(&format!("Verified Soulseek account: {} ({})", acc.username, acc.source));
+                                    }
+                                    NicotineModalAction::Logout => {
+                                        crate::harvest::soulseek::SoulseekOrchestrator::global()
+                                            .logout_with_timeout(Duration::from_secs(2))
+                                            .await;
+                                        self.downloader.active_soulseek_user = None;
+                                        let msg = "Logged out of Soulseek (session disconnected).".to_string();
+                                        self.nicotine_modal.status_msg = msg.clone();
+                                        self.set_status(&msg);
+                                    }
+                                    NicotineModalAction::RemoveAccount(acc) => {
+                                        crate::harvest::soulseek::SoulseekOrchestrator::global()
+                                            .logout_with_timeout(Duration::from_secs(2))
+                                            .await;
+                                        self.downloader.active_soulseek_user = None;
+                                        let msg = match crate::harvest::nicotine::NicotineConfig::remove_account_from_orchestria(&acc.username, &acc.source) {
+                                            Ok(crate::harvest::nicotine::RemoveAccountResult::RemovedCompletely) => {
+                                                format!("Removed Soulseek account '{}' from Orchestria.", acc.username)
+                                            }
+                                            Ok(crate::harvest::nicotine::RemoveAccountResult::RemovedFromOrchestriaExternalRemains(ext)) => {
+                                                format!("Removed '{}' from Orchestria (note: still saved in external {}).", acc.username, ext)
+                                            }
+                                            Err(e) => {
+                                                format!("Failed to remove account '{}': {}", acc.username, e)
+                                            }
+                                        };
+                                        self.nicotine_modal.rescan();
+                                        self.nicotine_modal.status_msg = msg.clone();
+                                        self.set_status(&msg);
                                     }
                                     NicotineModalAction::RestartDaemon => {
-                                        self.set_status("Restarting Soulseek swarm daemon on port 5030 (bounded memory)...");
-                                        let _ = crate::harvest::slskd::SlskdClient::restart_daemon();
-                                        if crate::harvest::slskd::SlskdClient::is_daemon_online() {
-                                            self.set_status("Soulseek swarm daemon active and connected on port 5030.");
-                                            self.downloader.active_soulseek_user = crate::harvest::slskd::SlskdClient::detect_configured_username()
-                                                .or_else(|| crate::harvest::nicotine::NicotineConfig::detect_local().map(|c| c.username));
+                                        if let Some(acc) = self.nicotine_modal.accounts.get(self.nicotine_modal.selected_account_idx).cloned() {
+                                            self.set_status(&format!("Reconnecting to Soulseek as '{}'...", acc.username));
+                                            self.nicotine_modal.start_connect(acc);
                                         } else {
-                                            self.set_status("Failed to start Soulseek daemon. Check tools/slskd/slskd binary.");
+                                            self.set_status("No Soulseek account configured. Press [M] to sign in.");
+                                            self.nicotine_modal.rescan();
                                         }
-                                        self.nicotine_modal.rescan();
                                     }
                                 }
                             }
@@ -1483,12 +1776,11 @@ impl App {
                             break;
                         }
 
-                        // Global DAC Mimicker Hotkey: Shift+D / F6 / Ctrl+D (Forward), Shift+F6 / Ctrl+Shift+D (Reverse)
+                        // Global DAC Mimicker Hotkey: Ctrl+D / F6 (Forward), Ctrl+Shift+D / Shift+F6 (Reverse)
+                        // Note: bare 'D' / Shift+D is intentionally NOT intercepted here so deleting items works reliably.
                         let is_dac_hotkey = match key.code {
                             KeyCode::F(6) => true,
                             KeyCode::Char('d') | KeyCode::Char('D') if key.modifiers.contains(KeyModifiers::CONTROL) => true,
-                            KeyCode::Char('D') | KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::SHIFT) => true,
-                            KeyCode::Char('D') => true,
                             _ => false,
                         };
 
@@ -1562,6 +1854,17 @@ impl App {
                                 self.mode_modal.toggle();
                                 continue;
                             }
+                            KeyCode::Char('?')
+                                if !self.is_capturing_text_input()
+                                    || (self.active_mode == WorkstationMode::Downloader
+                                        && self.downloader.show_lossless_selector
+                                        && !self.downloader.is_filtering_lossless
+                                        && !self.downloader.show_manual_entry_modal) =>
+                            {
+                                let cat = self.active_keybinds_category();
+                                self.keybinds_modal.toggle(cat);
+                                continue;
+                            }
                             KeyCode::Char(':') if !self.is_capturing_text_input() => {
                                 self.command_bar.open();
                                 continue;
@@ -1577,14 +1880,17 @@ impl App {
                                 continue;
                             }
                             KeyCode::F(5) if !self.is_capturing_text_input() => {
-                                self.set_status("Refreshing & reconnecting Soulseek swarm daemon on port 5030...");
-                                let _ = crate::harvest::slskd::SlskdClient::restart_daemon();
-                                if crate::harvest::slskd::SlskdClient::is_daemon_online() {
-                                    self.set_status("Soulseek swarm daemon active and connected on port 5030.");
-                                    self.downloader.active_soulseek_user = crate::harvest::slskd::SlskdClient::detect_configured_username()
-                                        .or_else(|| crate::harvest::nicotine::NicotineConfig::detect_local().map(|c| c.username));
+                                self.nicotine_modal.rescan();
+                                if let Some(acc) = self
+                                    .nicotine_modal
+                                    .accounts
+                                    .get(self.nicotine_modal.selected_account_idx)
+                                    .cloned()
+                                {
+                                    self.set_status(&format!("Reconnecting to Soulseek as '{}'...", acc.username));
+                                    self.nicotine_modal.start_connect(acc);
                                 } else {
-                                    self.set_status("Failed to reconnect Soulseek daemon on port 5030.");
+                                    self.set_status("No saved Soulseek account found. Press [A] -> [M] to sign in.");
                                 }
                                 continue;
                             }
@@ -1759,9 +2065,17 @@ impl App {
         }
 
         // Clean teardown
+        crate::harvest::soulseek::SoulseekOrchestrator::global()
+            .disconnect_with_timeout(Duration::from_secs(2))
+            .await;
         self.streamer.stop();
         disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableBracketedPaste)?;
+        execute!(
+            terminal.backend_mut(),
+            LeaveAlternateScreen,
+            DisableBracketedPaste,
+            DisableMouseCapture
+        )?;
         terminal.show_cursor()?;
         drop(_terminal_guard);
 
@@ -1897,6 +2211,7 @@ impl App {
             2 => match code {
                 KeyCode::Up => {
                     let dev = self.streamer.step_output_device(-1);
+                    self.routing_device_cache = None;
                     self.sync_active_transducer_gear();
                     self.set_status(&format!(
                         "Selected Output DAC: [{}] (Acoustic Gear: {})",
@@ -1905,6 +2220,7 @@ impl App {
                 }
                 KeyCode::Down => {
                     let dev = self.streamer.step_output_device(1);
+                    self.routing_device_cache = None;
                     self.sync_active_transducer_gear();
                     self.set_status(&format!(
                         "Selected Output DAC: [{}] (Acoustic Gear: {})",
@@ -2124,10 +2440,9 @@ impl App {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Top Masthead
-                Constraint::Min(12),   // Workspace body
-                Constraint::Length(2), // Status bar
-                Constraint::Length(1), // Footer hotkeys
+                Constraint::Length(3), // Top Header with clickable workspace tabs
+                Constraint::Min(12),   // Workspace body (maximum space!)
+                Constraint::Length(1), // Minimal 1-line status bar + [ Keybinds ] button
             ])
             .split(f.area());
 
@@ -2163,6 +2478,7 @@ impl App {
                     2 => self.render_routing(f, eq_chunks[1]),
                     3 => self.render_autoeq_browser(f, eq_chunks[1]),
                     4 => {
+                        self.system_eq_hitboxes.visuals_area = eq_chunks[1];
                         let gains = self.band_gains;
                         self.visuals.render(f, eq_chunks[1], &self.theme, &spectrum, peak_l, peak_r, phase, &gains);
                     }
@@ -2171,8 +2487,7 @@ impl App {
             }
         }
 
-        self.render_status(f, chunks[2]);
-        self.render_footer(f, chunks[3]);
+        self.render_bottom_bar(f, chunks[2]);
 
         // Render Mode Modal on top if open
         if self.mode_modal.is_open {
@@ -2203,10 +2518,23 @@ impl App {
         if self.update_modal.is_visible() {
             self.update_modal.render(f, f.area());
         }
+
+        // Render Keybinds Popup above all modals if open
+        if self.keybinds_modal.is_open {
+            render_keybinds_modal(f, f.area(), &mut self.keybinds_modal, &self.theme);
+        }
+
+        // Render Floating Right-Click Context Menu on the very top layer
+        if let Some(ref mut menu) = self.context_menu {
+            render_context_menu(f, f.area(), menu, &self.theme);
+        }
     }
 
-    fn render_header(&self, f: &mut ratatui::Frame, area: Rect) {
-        let (peak_l, peak_r, phase, lufs_m, lufs_s, crest, clipping, bypass) =
+    fn render_header(&mut self, f: &mut ratatui::Frame, area: Rect) {
+        self.header_mode_hitboxes.clear();
+        self.header_hitboxes = HeaderHitboxes::default();
+
+        let (peak_l, peak_r, phase, lufs_m, lufs_s, clipping, bypass) =
             if let Ok(pipe) = self.streamer.pipeline.lock() {
                 let clip = pipe.telemetry.peak_left_db >= -0.01 || pipe.telemetry.peak_right_db >= -0.01;
                 (
@@ -2215,167 +2543,223 @@ impl App {
                     pipe.telemetry.phase_correlation,
                     pipe.telemetry.lufs_momentary,
                     pipe.telemetry.lufs_short_term,
-                    pipe.telemetry.crest_factor_db,
                     clip,
                     pipe.bypass,
                 )
             } else {
-                (-60.0, -60.0, 1.0, -70.0, -70.0, 0.0, false, false)
+                (-60.0, -60.0, 1.0, -70.0, -70.0, false, false)
             };
 
-        let is_compact = area.width < 165;
-        let is_ultra_compact = area.width < 135;
-        let mode_badge = match self.active_mode {
-            WorkstationMode::Downloader => {
-                if is_compact {
-                    Span::styled(" [DOWNLOAD] ", Style::default().fg(Color::Black).bg(self.theme.secondary).add_modifier(Modifier::BOLD))
-                } else {
-                    Span::styled(" [MODE: MP3 DOWNLOADER] ", Style::default().fg(Color::Black).bg(self.theme.secondary).add_modifier(Modifier::BOLD))
-                }
-            }
-            WorkstationMode::SystemEq => {
-                if is_compact {
-                    Span::styled(" [EQ & MASTER] ", Style::default().fg(Color::Black).bg(self.theme.primary).add_modifier(Modifier::BOLD))
-                } else {
-                    Span::styled(" [MODE: SYSTEM EQ & MASTERING] ", Style::default().fg(Color::Black).bg(self.theme.primary).add_modifier(Modifier::BOLD))
-                }
-            }
-            WorkstationMode::Archiver => {
-                if is_compact {
-                    Span::styled(" [ARCHIVER] ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD))
-                } else {
-                    Span::styled(" [MODE: CLOUD PLAYLIST ARCHIVER] ", Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD))
-                }
-            }
-            WorkstationMode::StreamingHub => {
-                if is_compact {
-                    Span::styled(" [STREAM] ", Style::default().fg(Color::Black).bg(Color::Magenta).add_modifier(Modifier::BOLD))
-                } else {
-                    Span::styled(" [MODE: CLOUD STREAMING HUB] ", Style::default().fg(Color::Black).bg(Color::Magenta).add_modifier(Modifier::BOLD))
-                }
-            }
-        };
+        // Top border: ORCHESTRIA + clickable workspace pills (transparent colored text only)
+        let mut title_spans: Vec<Span> = Vec::new();
+        title_spans.push(Span::styled(
+            " ORCHESTRIA ",
+            Style::default()
+                .fg(self.theme.primary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        title_spans.push(Span::styled("── ", Style::default().fg(self.theme.border)));
 
-        let theme_badge = if is_compact {
-            Span::styled(format!(" [{}] ", self.theme.name), Style::default().fg(self.theme.accent))
-        } else {
-            Span::styled(format!(" [THEME: {}] ", self.theme.name), Style::default().fg(self.theme.accent))
-        };
-        let sync_badge = Span::styled(format!(" [{:?}] ", self.streamer.sync_mode), Style::default().fg(Color::White));
-        let bypass_badge = if bypass {
-            Span::styled(" [BYPASS] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-        } else if is_compact {
-            Span::styled(" [DSP] ", Style::default().fg(self.theme.success))
-        } else {
-            Span::styled(" [DSP ACTIVE] ", Style::default().fg(self.theme.success))
-        };
-        let clip_badge = if clipping {
-            Span::styled(" [CLIP!] ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
-        } else if is_compact {
-            Span::styled(" [0 CLP] ", Style::default().fg(Color::DarkGray))
-        } else {
-            Span::styled(" [0 CLIPS] ", Style::default().fg(Color::DarkGray))
-        };
-        let mic_badge = if self.streamer.is_input_capture_enabled() {
-            Span::styled(" [ENGINE: SYS-EQ] ", Style::default().fg(Color::Black).bg(self.theme.success).add_modifier(Modifier::BOLD))
-        } else {
-            Span::styled(" [ENGINE: DIRECT] ", Style::default().fg(Color::Cyan))
-        };
-        let cur_dac = self.streamer.current_dac_flavor();
-        let dac_badge = match cur_dac {
-            crate::dsp::enhancer::DacHardwareFlavor::StockOemPlus => {
-                Span::styled(" [OEM+] ", Style::default().fg(self.theme.text))
-            }
-            _ => {
-                Span::styled(format!(" [{}] ", cur_dac.short_label()), Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD))
-            }
-        };
-
-        let (peak_str, phase_str, lufs_str, crest_str) = if is_ultra_compact {
-            (
-                format!("Pk: {:>4.1}dB", peak_l.max(peak_r)),
-                String::new(),
-                format!("LUFS: {:>4.1}", if lufs_m > -69.0 { lufs_m } else { lufs_s }),
-                format!("Cr: {:.1}dB", crest),
-            )
-        } else if is_compact {
-            (
-                format!("L {:>4.1} R {:>4.1}dB", peak_l, peak_r),
-                format!("Phase {:+.2}", phase),
-                format!("LUFS {:>4.1}", if lufs_m > -69.0 { lufs_m } else { lufs_s }),
-                format!("Crest: {:.1}dB", crest),
-            )
-        } else {
-            (
-                format!("L: {:>4.1}dB R: {:>4.1}dB", peak_l, peak_r),
-                format!("Phase: {:+.2}", phase),
-                format!("LUFS: {:>4.1}", if lufs_m > -69.0 { lufs_m } else { lufs_s }),
-                format!("Crest: {:.1}dB", crest),
-            )
-        };
-
-        let mut spans = vec![
-            Span::styled("ORCHESTRIA ", Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
-            mode_badge,
-            theme_badge,
-            dac_badge,
-            sync_badge,
-            bypass_badge,
-            clip_badge,
-            mic_badge,
-            Span::raw(" | "),
-            Span::styled(peak_str, Style::default().fg(self.theme.text)),
+        let mut tx = area.x + 1 + " ORCHESTRIA ── ".chars().count() as u16;
+        let modes = [
+            (WorkstationMode::Downloader, "Downloads"),
+            (WorkstationMode::SystemEq, "EQ & Sound"),
+            (WorkstationMode::Archiver, "Playlists"),
+            (WorkstationMode::StreamingHub, "Stream"),
         ];
-
-        if !phase_str.is_empty() {
-            spans.push(Span::raw(" | "));
-            spans.push(Span::styled(phase_str, Style::default().fg(if phase >= 0.5 { self.theme.success } else { self.theme.warning })));
+        for (mode, label) in modes {
+            let active = self.active_mode == mode;
+            let pill = if active {
+                format!("[▸ {}]", label)
+            } else {
+                format!(" {} ", label)
+            };
+            let w = pill.chars().count() as u16;
+            if tx + w < area.x + area.width.saturating_sub(1) {
+                self.header_mode_hitboxes.push((Rect::new(tx, area.y, w, 1), mode));
+                let style = if active {
+                    Style::default()
+                        .fg(self.theme.accent)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    Style::default().fg(self.theme.text_dim)
+                };
+                title_spans.push(Span::styled(pill, style));
+                title_spans.push(Span::raw("  "));
+                tx = tx.saturating_add(w + 2);
+            }
         }
 
-        spans.push(Span::raw(" | "));
-        spans.push(Span::styled(lufs_str, Style::default().fg(self.theme.secondary)));
-        spans.push(Span::raw(" | "));
-        spans.push(Span::styled(crest_str, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)));
+        // Inside line: clickable status controls (transparent colored text only, exact hitbox tracking)
+        let row_y = area.y.saturating_add(1);
+        let max_x = area.x.saturating_add(area.width.saturating_sub(1));
+        let mut cx = area.x.saturating_add(2); // left border + leading space
+
+        let sound_text = if self.streamer.is_input_capture_enabled() {
+            "[● Sound: System EQ]".to_string()
+        } else {
+            "[○ Sound: App Only]".to_string()
+        };
+        let sound_style = if self.streamer.is_input_capture_enabled() {
+            Style::default()
+                .fg(self.theme.success)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(self.theme.secondary)
+                .add_modifier(Modifier::BOLD)
+        };
+        let sound_w = sound_text.chars().count() as u16;
+        if cx + sound_w <= max_x {
+            self.header_hitboxes.btn_sound_engine = Rect::new(cx, row_y, sound_w, 1);
+        }
+        cx = cx.saturating_add(sound_w);
+
+        let sep = "  ·  ";
+        let sep_w = sep.chars().count() as u16;
+        cx = cx.saturating_add(sep_w);
+
+        let cur_dac = self.streamer.current_dac_flavor();
+        let dac_text = format!("[DAC: {}]", cur_dac.short_label());
+        let dac_w = dac_text.chars().count() as u16;
+        if cx + dac_w <= max_x {
+            self.header_hitboxes.btn_dac = Rect::new(cx, row_y, dac_w, 1);
+        }
+        cx = cx.saturating_add(dac_w + sep_w);
+
+        let theme_text = format!("[Theme: {}]", self.theme.name);
+        let theme_w = theme_text.chars().count() as u16;
+        if cx + theme_w <= max_x {
+            self.header_hitboxes.btn_theme = Rect::new(cx, row_y, theme_w, 1);
+        }
+        cx = cx.saturating_add(theme_w + sep_w);
+
+        let (dsp_text, dsp_style) = if bypass {
+            (
+                "[Bypass]".to_string(),
+                Style::default().fg(self.theme.warning).add_modifier(Modifier::BOLD),
+            )
+        } else if clipping {
+            (
+                "[Clipping!]".to_string(),
+                Style::default().fg(self.theme.error).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                "[Clean]".to_string(),
+                Style::default().fg(self.theme.success).add_modifier(Modifier::BOLD),
+            )
+        };
+        let dsp_w = dsp_text.chars().count() as u16;
+        if cx + dsp_w <= max_x {
+            self.header_hitboxes.btn_dsp_status = Rect::new(cx, row_y, dsp_w, 1);
+        }
+        cx = cx.saturating_add(dsp_w);
+
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(sound_text, sound_style),
+            Span::styled(sep, Style::default().fg(self.theme.text_dim)),
+            Span::styled(dac_text, Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(sep, Style::default().fg(self.theme.text_dim)),
+            Span::styled(theme_text, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(sep, Style::default().fg(self.theme.text_dim)),
+            Span::styled(dsp_text, dsp_style),
+        ];
+
+        if area.width >= 105 {
+            let lufs_val = if lufs_m > -69.0 { lufs_m } else { lufs_s };
+            let level_str = format!("Level: {:>4.1}/{:>4.1} dB", peak_l, peak_r);
+            spans.push(Span::styled(sep, Style::default().fg(self.theme.text_dim)));
+            spans.push(Span::styled(level_str.clone(), Style::default().fg(self.theme.text_dim)));
+            cx = cx.saturating_add(sep_w + level_str.chars().count() as u16);
+            if area.width >= 130 {
+                let extra_str = format!("  ·  Phase {:+.2}  ·  LUFS {:>4.1}", phase, lufs_val);
+                spans.push(Span::styled(extra_str.clone(), Style::default().fg(self.theme.text_dim)));
+                cx = cx.saturating_add(extra_str.chars().count() as u16);
+            }
+        }
 
         if self.update_modal.has_pending_badge() {
-            spans.push(Span::raw(" "));
+            let upd_text = "[↑ Update Ready]".to_string();
+            let upd_w = upd_text.chars().count() as u16;
+            spans.push(Span::raw("  "));
+            cx = cx.saturating_add(2);
+            if cx + upd_w <= max_x {
+                self.header_hitboxes.btn_update = Rect::new(cx, row_y, upd_w, 1);
+            }
             spans.push(Span::styled(
-                " [⬆ UPDATE READY • Ctrl+U] ",
+                upd_text,
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::LightGreen)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(self.theme.success)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             ));
         }
 
-        let title_line = Line::from(spans);
-
         let block = Block::default()
+            .title(Line::from(title_spans))
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.border));
-        let p = Paragraph::new(title_line).block(block).alignment(Alignment::Left);
+        let p = Paragraph::new(Line::from(spans))
+            .block(block)
+            .alignment(Alignment::Left);
         f.render_widget(p, area);
     }
 
-    fn render_tabs(&self, f: &mut ratatui::Frame, area: Rect) {
-        let titles = vec![
-            Line::from("[1] 10-Band EQ"),
-            Line::from("[2] Mastering"),
-            Line::from("[3] Routing"),
-            Line::from("[4] AutoEQ"),
-            Line::from("[5] Visual Graphs"),
+    fn render_tabs(&mut self, f: &mut ratatui::Frame, area: Rect) {
+        self.system_eq_hitboxes = SystemEqHitboxes::default();
+        let labels = [
+            "[1] 10-Band EQ",
+            "[2] Mastering",
+            "[3] Routing",
+            "[4] AutoEQ",
+            "[5] Visual Graphs",
         ];
 
-        let tabs = Tabs::new(titles)
-            .block(Block::default().borders(Borders::ALL))
-            .select(self.active_tab)
-            .style(Style::default().fg(self.theme.text))
-            .highlight_style(Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
 
-        f.render_widget(tabs, area);
+        let mut spans: Vec<Span> = Vec::new();
+        spans.push(Span::raw(" "));
+        let mut x = inner.x.saturating_add(1);
+        let max_x = inner.x.saturating_add(inner.width);
+
+        for (i, label) in labels.iter().enumerate() {
+            let active = i == self.active_tab;
+            let text = if active {
+                format!("▸ {}", label)
+            } else {
+                format!("  {}", label)
+            };
+            let w = text.chars().count() as u16;
+            if x + w <= max_x {
+                self.system_eq_hitboxes.tabs[i] = Rect::new(x, inner.y, w, 1);
+            }
+            let style = if active {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(self.theme.text_dim)
+            };
+            spans.push(Span::styled(text, style));
+            x = x.saturating_add(w);
+            if i + 1 < labels.len() {
+                let sep = "   │   ";
+                spans.push(Span::styled(sep, Style::default().fg(self.theme.border)));
+                x = x.saturating_add(sep.chars().count() as u16);
+            }
+        }
+
+        f.render_widget(Paragraph::new(Line::from(spans)), inner);
     }
 
-    fn render_graphic_eq(&self, f: &mut ratatui::Frame, area: Rect) {
+    fn render_graphic_eq(&mut self, f: &mut ratatui::Frame, area: Rect) {
         let block = Block::default()
             .title(" 10-BAND ISO GRAPHIC EQUALIZER RAILS (-12.0 dB to +12.0 dB) ")
             .borders(Borders::ALL)
@@ -2394,6 +2778,7 @@ impl App {
             .split(inner);
 
         for i in 0..10 {
+            self.system_eq_hitboxes.eq_band_cols[i] = cols[i];
             let is_sel = i == self.selected_band;
             let gain = self.band_gains[i];
             let label = labels[i];
@@ -2481,7 +2866,7 @@ impl App {
         }
     }
 
-    fn render_mastering(&self, f: &mut ratatui::Frame, area: Rect) {
+    fn render_mastering(&mut self, f: &mut ratatui::Frame, area: Rect) {
         let preset_info = if let Some(p) = self.mastering_presets.get(self.active_mastering_preset_idx) {
             format!(" PRESET [P]: < {:02}/{:02}: {} > ({}) ", self.active_mastering_preset_idx + 1, self.mastering_presets.len(), p.name, p.target)
         } else {
@@ -2501,7 +2886,6 @@ impl App {
             .constraints([
                 Constraint::Length(dac_card_height),
                 Constraint::Min(8),
-                Constraint::Length(1),
             ])
             .split(inner);
 
@@ -2525,9 +2909,9 @@ impl App {
         dac_lines.push(line1);
 
         let high_z_tag = if chip_prof.high_impedance_amp_sensing {
-            Span::styled(" [High-Z: 3.0V RMS (500Ω) Ready] ", Style::default().fg(Color::Black).bg(Color::LightGreen).add_modifier(Modifier::BOLD))
+            Span::styled(" [High-Z: 3.0V RMS (500Ω) Ready] ", Style::default().fg(self.theme.success).add_modifier(Modifier::BOLD))
         } else if chip_prof.smart_amp_excursion_protection {
-            Span::styled(" [SmartAmp Guard: Active] ", Style::default().fg(Color::Black).bg(Color::LightCyan).add_modifier(Modifier::BOLD))
+            Span::styled(" [SmartAmp Guard: Active] ", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD))
         } else {
             Span::styled(" [Direct Output: Active] ", Style::default().fg(self.theme.text_dim))
         };
@@ -2566,6 +2950,7 @@ impl App {
             .title(" AUDIOPHILE DAC/AMP HARDWARE MIMICKER & SOUND CHIP ARCHITECTURE ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(self.theme.primary));
+        self.system_eq_hitboxes.mastering_dac_card = v_chunks[0];
         let p_dac = Paragraph::new(dac_lines).block(dac_block);
         f.render_widget(p_dac, v_chunks[0]);
 
@@ -2666,6 +3051,8 @@ impl App {
                 Constraint::Percentage(50),
             ])
             .split(left_split[0]);
+        self.system_eq_hitboxes.mastering_col_a = rack_cols[0];
+        self.system_eq_hitboxes.mastering_col_b = rack_cols[1];
 
         // Render Column A
         let mut col_a_lines = Vec::new();
@@ -3146,11 +3533,6 @@ impl App {
 
         let p_tele = Paragraph::new(tele_lines);
         f.render_widget(p_tele, right_inner);
-
-        // Footer helper
-        let help = Paragraph::new(" [Ctrl+D] Cycle DAC Mimicker  [P/Shift+P] Preset  [Up/Down] Module  [Left/Right] Adjust  [Enter] Toggle  [Space] Play/Pause  [:dac / :chip] Commands")
-            .style(Style::default().fg(self.theme.accent));
-        f.render_widget(help, v_chunks[2]);
     }
 
     /// Samples instantaneous stereo peak, buffer cushion %, and PLL drift into 60-point rolling history rings.
@@ -3188,7 +3570,7 @@ impl App {
         self.routing_drift_history.push_back(drift);
     }
 
-    fn render_routing(&self, f: &mut ratatui::Frame, area: Rect) {
+    fn render_routing(&mut self, f: &mut ratatui::Frame, area: Rect) {
         let block = Block::default()
             .title(" AUDIO ROUTING, HARDWARE DAC MATRIX & REAL-TIME STREAM TELEMETRY ")
             .borders(Borders::ALL)
@@ -3267,9 +3649,8 @@ impl App {
             let (title_style, sub_style) = if is_active {
                 (
                     Style::default()
-                        .fg(Color::Black)
-                        .bg(self.theme.primary)
-                        .add_modifier(Modifier::BOLD),
+                        .fg(self.theme.accent)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                     Style::default()
                         .fg(self.theme.primary)
                         .add_modifier(Modifier::BOLD),
@@ -3287,6 +3668,7 @@ impl App {
                 Line::from(vec![Span::styled(format!("   {}", sub), sub_style)]),
             ];
             let p_btn = Paragraph::new(btn_lines).alignment(Alignment::Center);
+            self.system_eq_hitboxes.routing_sync_btns[idx] = btn_chunks[idx];
             f.render_widget(p_btn, btn_chunks[idx]);
         }
 
@@ -3295,15 +3677,29 @@ impl App {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
             .split(v_chunks[1]);
+        self.system_eq_hitboxes.routing_device_area = main_chunks[0];
 
         let system_wide_active = self.streamer.is_input_capture_enabled();
         let is_running = self.streamer.is_running.load(Ordering::SeqCst);
         let is_paused = self.streamer.is_paused();
-        let out_name = self.streamer.active_output_name();
-        let os_default_out = self.streamer.live_os_default_output_name();
+        let needs_refresh = self
+            .routing_device_cache
+            .as_ref()
+            .map(|(t, _, _, _)| t.elapsed() >= Duration::from_secs(3))
+            .unwrap_or(true);
+        if needs_refresh {
+            let out_n = self.streamer.active_output_name();
+            let os_def = self.streamer.live_os_default_output_name();
+            let avail = AudioStreamer::available_output_names();
+            self.routing_device_cache = Some((Instant::now(), out_n, os_def, avail));
+        }
+        let (out_name, os_default_out, avail_outputs) = self
+            .routing_device_cache
+            .as_ref()
+            .map(|(_, o, d, a)| (o.clone(), d.clone(), a.clone()))
+            .unwrap_or_default();
         let chip_prof = self.streamer.hardware_chip_profile();
         let capture_backend = self.streamer.active_capture_backend();
-        let avail_outputs = AudioStreamer::available_output_names();
 
         // LEFT CARD: Audio Engine & Interactive Output DAC Switcher
         let topo_block = Block::default()
@@ -3316,18 +3712,16 @@ impl App {
         let (sys_pill_style, direct_pill_style) = if system_wide_active {
             (
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(self.theme.success)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(self.theme.success)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                 Style::default().fg(self.theme.text_dim),
             )
         } else {
             (
                 Style::default().fg(self.theme.text_dim),
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(self.theme.secondary)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             )
         };
 
@@ -3652,14 +4046,13 @@ impl App {
                         " [EQ: FLAT] "
                     },
                     Style::default()
-                        .fg(Color::Black)
-                        .bg(if bypass_active { Color::Yellow } else { self.theme.success })
+                        .fg(if bypass_active { self.theme.warning } else { self.theme.success })
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
                 Span::styled(
                     format!(" [DAC: {}] ", active_dac_label),
-                    Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
                 Span::styled(
@@ -3791,8 +4184,8 @@ impl App {
         let gear_p = Paragraph::new(vec![
             Line::from(vec![
                 Span::styled(" CALIBRATED GEAR: ", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" {} ", gear_badge), Style::default().fg(self.theme.accent).bg(self.theme.surface).add_modifier(Modifier::BOLD)),
-                Span::styled("   [Press G to Calibrate / Rename Gear]", Style::default().fg(self.theme.warning).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" {} ", gear_badge), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled("   [Click or G: Calibrate / Rename Gear]", Style::default().fg(self.theme.warning).add_modifier(Modifier::BOLD)),
             ]),
         ])
         .block(
@@ -3801,6 +4194,7 @@ impl App {
                 .title(" [4] AUDIOPHILE MOOD PRESETS & GEAR-AGNOSTIC ACOUSTIC WORKBENCH ")
                 .border_style(Style::default().fg(self.theme.primary)),
         );
+        self.system_eq_hitboxes.autoeq_gear_btn = v_chunks[0];
         f.render_widget(gear_p, v_chunks[0]);
 
         // Unified Presets Browser
@@ -3826,6 +4220,7 @@ impl App {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(self.theme.border));
         let list_inner = list_block.inner(h_chunks[0]);
+        self.system_eq_hitboxes.autoeq_preset_list = list_inner;
         f.render_widget(list_block, h_chunks[0]);
 
         let col_w = h_chunks[0].width as usize;
@@ -3836,20 +4231,22 @@ impl App {
             .map(|(i, p)| {
                 let is_sel = i == self.selected_mastering_preset_idx;
                 let is_act = i == self.active_mastering_preset_idx;
-                let sel_marker = if is_sel { ">" } else { " " };
-                let act_marker = if is_act { "[*]" } else { "   " };
+                let sel_marker = if is_sel { "▸" } else { " " };
+                let act_marker = if is_act { "[●]" } else { "   " };
                 let clean_name = p.name.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
+                let clean_chars: Vec<char> = clean_name.chars().collect();
                 let max_name_len = col_w.saturating_sub(10);
-                let display_name = if clean_name.len() > max_name_len && max_name_len > 3 {
-                    format!("{}..", &clean_name[..max_name_len - 2])
+                let display_name = if clean_chars.len() > max_name_len && max_name_len > 3 {
+                    let prefix: String = clean_chars.into_iter().take(max_name_len - 2).collect();
+                    format!("{}..", prefix)
                 } else {
                     clean_name.to_string()
                 };
                 let text = format!("{} {} {:>2}. {}", sel_marker, act_marker, i + 1, display_name);
                 let style = if is_sel {
-                    Style::default().fg(self.theme.primary).bg(self.theme.surface).add_modifier(Modifier::BOLD)
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                 } else if is_act {
-                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
+                    Style::default().fg(self.theme.success).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(self.theme.text)
                 };
@@ -3858,7 +4255,7 @@ impl App {
             .collect();
 
         let list = List::new(items)
-            .highlight_style(Style::default().bg(self.theme.surface).add_modifier(Modifier::BOLD))
+            .highlight_style(Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD))
             .highlight_symbol("");
 
         self.mastering_preset_list_state.select(Some(self.selected_mastering_preset_idx));
@@ -3874,9 +4271,10 @@ impl App {
 
         // TOP RIGHT: Traditional 2D Frequency Response Cartesian Plot
         let eq_block = Block::default()
-            .title(" 10-BAND GRAPHIC EQUALIZER ACOUSTIC FREQUENCY RESPONSE CURVE [Auto-synced to Tab 1] ")
+            .title(" EQ Frequency Curve ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(self.theme.border));
+        self.system_eq_hitboxes.autoeq_graph_area = right_chunks[0];
         let eq_inner = eq_block.inner(right_chunks[0]);
         f.render_widget(eq_block, right_chunks[0]);
 
@@ -4002,7 +4400,7 @@ impl App {
                 window.push(chars[(offset + i) % tape_len]);
             }
             plot_lines.push(Line::from(vec![
-                Span::styled(" [TAPE] ", Style::default().fg(self.theme.warning).bg(self.theme.surface).add_modifier(Modifier::BOLD)),
+                Span::styled(" [TAPE] ", Style::default().fg(self.theme.warning).add_modifier(Modifier::BOLD)),
                 Span::styled(window, Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
             ]));
         }
@@ -4078,7 +4476,9 @@ impl App {
                 .iter()
                 .enumerate()
                 .min_by(|(_, a), (_, b)| {
-                    ((*a - target_f).abs()).partial_cmp(&((*b - target_f).abs())).unwrap()
+                    ((*a - target_f).abs())
+                        .partial_cmp(&((*b - target_f).abs()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map(|(i, _)| i)
                 .unwrap_or(0);
@@ -4168,47 +4568,1382 @@ impl App {
         f.render_widget(p_dsp, dsp_inner);
     }
 
-    fn render_status(&self, f: &mut ratatui::Frame, area: Rect) {
-        let p = Paragraph::new(format!(" Status: {}", self.status_message))
-            .style(Style::default().fg(self.theme.accent));
-        f.render_widget(p, area);
-    }
+    fn render_bottom_bar(&mut self, f: &mut ratatui::Frame, area: Rect) {
+        self.keybinds_btn_rect = Rect::default();
 
-    fn render_footer(&self, f: &mut ratatui::Frame, area: Rect) {
         if self.command_bar.is_open {
-            let cmd_text = format!(" :{}█  (Press [Enter] to run, [Esc] to cancel)", self.command_bar.input);
-            let p = Paragraph::new(cmd_text).style(Style::default().bg(Color::Rgb(20, 25, 35)).fg(Color::Yellow).add_modifier(Modifier::BOLD));
+            let cmd_text = format!(" :{}█   [Enter] Run · [Esc] Cancel", self.command_bar.input);
+            let p = Paragraph::new(cmd_text).style(
+                Style::default()
+                    .fg(self.theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            );
             f.render_widget(p, area);
             return;
         }
 
-        let mic_label = if self.streamer.is_input_capture_enabled() {
-            "[x] Engine: SYS-EQ"
-        } else {
-            "[x] Engine: DIRECT"
+        // Show the most relevant live status message (workspace-specific or global)
+        let status_src = match self.active_mode {
+            WorkstationMode::Downloader if self.status_time.elapsed() > Duration::from_secs(6) => {
+                self.downloader.status_message.as_str()
+            }
+            WorkstationMode::Archiver if self.status_time.elapsed() > Duration::from_secs(6) => {
+                self.archiver.status_message.as_str()
+            }
+            WorkstationMode::StreamingHub if self.status_time.elapsed() > Duration::from_secs(6) => {
+                self.streaming_hub.status_message.as_str()
+            }
+            _ => self.status_message.as_str(),
         };
-        let dac_label = format!("[Ctrl+D] DAC: {}", self.streamer.current_dac_flavor().short_label());
-        let game_label = if self.streamer.is_game_mode_enabled() {
-            "[Shift+G] Game: ON"
+
+        let keybinds_btn = " [ Keybinds ] ";
+        let kb_w = keybinds_btn.chars().count() as u16;
+        let hint = " · Right-click for actions";
+
+        let total_w = area.width as usize;
+        let avail_left = total_w.saturating_sub(kb_w as usize + 2);
+        let full_left = if avail_left > hint.len() + 18 {
+            let status_budget = avail_left.saturating_sub(hint.len() + 1);
+            format!(" {}{}", truncate_text(status_src, status_budget), hint)
         } else {
-            "[Shift+G] Game: OFF"
+            format!(" {}", truncate_text(status_src, avail_left.saturating_sub(1)))
         };
-        let help = match self.active_mode {
+
+        let left_chars = full_left.chars().count();
+        let gap = total_w.saturating_sub(left_chars + kb_w as usize + 1);
+
+        if area.width > kb_w + 1 {
+            self.keybinds_btn_rect = Rect::new(
+                area.x + area.width - kb_w - 1,
+                area.y,
+                kb_w,
+                1,
+            );
+        }
+
+        let line = Line::from(vec![
+            Span::styled(full_left, Style::default().fg(self.theme.accent)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(
+                keybinds_btn,
+                Style::default()
+                    .fg(self.theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ]);
+
+        f.render_widget(Paragraph::new(line), area);
+    }
+
+    fn is_double_click(&mut self, col: u16, row: u16) -> bool {
+        let now = Instant::now();
+        let hit = if let Some((prev_time, prev_col, prev_row)) = self.last_click {
+            now.duration_since(prev_time) <= Duration::from_millis(450)
+                && prev_col.abs_diff(col) <= 2
+                && prev_row == row
+        } else {
+            false
+        };
+        if hit {
+            self.last_click = None;
+        } else {
+            self.last_click = Some((now, col, row));
+        }
+        hit
+    }
+
+    /// Handles all mouse interactions (Left-Click, Right-Click Context Menus, Hover, Scroll Wheel).
+    /// Returns `true` if the user clicked Quit.
+    pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> bool {
+        let col = mouse.column;
+        let row = mouse.row;
+
+        // 1. Floating Right-Click Context Menu takes highest priority
+        if let Some(ref mut menu) = self.context_menu {
+            match mouse.kind {
+                MouseEventKind::Moved => {
+                    menu.update_hover(col, row);
+                    return false;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(action) = menu.hit_test(col, row) {
+                        self.context_menu = None;
+                        self.clear_workspace_text_edit_flags();
+                        return self.execute_context_action(action);
+                    }
+                    self.context_menu = None;
+                    return false;
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    // Close current menu and reopen at the newly right-clicked spot below
+                    self.context_menu = None;
+                }
+                MouseEventKind::ScrollUp => {
+                    menu.move_up();
+                    return false;
+                }
+                MouseEventKind::ScrollDown => {
+                    menu.move_down();
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+
+        // 1b. Command Bar open: any click dismisses command bar and is consumed
+        if self.command_bar.is_open {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.command_bar.close();
+            }
+            return false;
+        }
+
+        // 2. Keybinds Popup Modal
+        if self.keybinds_modal.is_open {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.keybinds_modal.scroll_up(3);
+                }
+                MouseEventKind::ScrollDown => {
+                    self.keybinds_modal.scroll_down(3);
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(hit) = self.keybinds_modal.hit_test(col, row) {
+                        match hit {
+                            KeybindsHit::SelectCategory(cat) => {
+                                self.keybinds_modal.select_category(cat);
+                            }
+                            KeybindsHit::Close => {
+                                self.keybinds_modal.close();
+                            }
+                            KeybindsHit::QuickSearch => {
+                                self.keybinds_modal.close();
+                                self.active_mode = WorkstationMode::Downloader;
+                                self.downloader.open_search_modal();
+                            }
+                            KeybindsHit::QuickSoulseek => {
+                                self.keybinds_modal.close();
+                                self.nicotine_modal.open_accounts();
+                            }
+                            KeybindsHit::QuickTheme => {
+                                self.theme.cycle();
+                                self.set_status(&format!("Theme: {}", self.theme.name));
+                            }
+                            KeybindsHit::QuickQuit => {
+                                self.keybinds_modal.close();
+                                return true;
+                            }
+                        }
+                    } else if !self.keybinds_modal.contains(col, row) {
+                        self.keybinds_modal.close();
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // 3. Global bottom `[ Keybinds ]` button click
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && rect_contains(self.keybinds_btn_rect, col, row)
+        {
+            let cat = self.active_keybinds_category();
+            self.keybinds_modal.toggle(cat);
+            return false;
+        }
+
+        // 3b. Startup Mode Modal: hover highlights, single left-click immediately launches workspace!
+        if self.mode_modal.is_open {
+            match mouse.kind {
+                MouseEventKind::Moved => {
+                    if let Some(idx) = self.mode_modal.option_at(col, row) {
+                        self.mode_modal.selected_index = idx;
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    self.mode_modal.selected_index = if self.mode_modal.selected_index == 0 {
+                        3
+                    } else {
+                        self.mode_modal.selected_index - 1
+                    };
+                }
+                MouseEventKind::ScrollDown => {
+                    self.mode_modal.selected_index = (self.mode_modal.selected_index + 1) % 4;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(idx) = self.mode_modal.option_at(col, row) {
+                        self.mode_modal.selected_index = idx;
+                        self.active_mode = self.mode_modal.current_mode();
+                        self.mode_modal.is_open = false;
+                        self.set_status(&format!("Workspace: {:?}", self.active_mode));
+                    } else if !rect_contains(self.mode_modal.modal_rect, col, row) {
+                        self.mode_modal.is_open = false;
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // 3c. Soulseek Account / Nicotine Modal: full mouse support for accounts, manual login & buttons
+        if self.nicotine_modal.is_open {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    let _ = self.nicotine_modal.handle_key(KeyCode::Up);
+                }
+                MouseEventKind::ScrollDown => {
+                    let _ = self.nicotine_modal.handle_key(KeyCode::Down);
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let dbl = self.is_double_click(col, row);
+                    if let Some(action) = self.nicotine_modal.handle_click(col, row, dbl) {
+                        match action {
+                            NicotineModalAction::Close => {}
+                            NicotineModalAction::SubmitSearch(q) => {
+                                self.set_status(&format!("Soulseek query dispatched: {}", q));
+                            }
+                            NicotineModalAction::SelectCandidate(c) => {
+                                self.set_status(&format!("Selected lossless candidate: {}", c.filename));
+                            }
+                            NicotineModalAction::SelectAccount(acc) => {
+                                self.downloader.active_soulseek_user = Some(acc.username.clone());
+                                self.set_status(&format!("Verified Soulseek account: {} ({})", acc.username, acc.source));
+                            }
+                            NicotineModalAction::Logout => {
+                                crate::harvest::soulseek::SoulseekOrchestrator::global().logout_blocking();
+                                self.downloader.active_soulseek_user = None;
+                                let msg = "Logged out of Soulseek (session disconnected).".to_string();
+                                self.nicotine_modal.status_msg = msg.clone();
+                                self.set_status(&msg);
+                            }
+                            NicotineModalAction::RemoveAccount(acc) => {
+                                crate::harvest::soulseek::SoulseekOrchestrator::global().logout_blocking();
+                                self.downloader.active_soulseek_user = None;
+                                let msg = match crate::harvest::nicotine::NicotineConfig::remove_account_from_orchestria(&acc.username, &acc.source) {
+                                    Ok(crate::harvest::nicotine::RemoveAccountResult::RemovedCompletely) => {
+                                        format!("Removed Soulseek account '{}' from Orchestria.", acc.username)
+                                    }
+                                    Ok(crate::harvest::nicotine::RemoveAccountResult::RemovedFromOrchestriaExternalRemains(ext)) => {
+                                        format!("Removed '{}' from Orchestria (still saved in external {}).", acc.username, ext)
+                                    }
+                                    Err(e) => {
+                                        format!("Failed to remove account '{}': {}", acc.username, e)
+                                    }
+                                };
+                                self.nicotine_modal.rescan();
+                                self.nicotine_modal.status_msg = msg.clone();
+                                self.set_status(&msg);
+                            }
+                            NicotineModalAction::RestartDaemon => {
+                                if let Some(acc) = self.nicotine_modal.accounts.get(self.nicotine_modal.selected_account_idx).cloned() {
+                                    self.set_status(&format!("Reconnecting to Soulseek as '{}'...", acc.username));
+                                    self.nicotine_modal.start_connect(acc);
+                                } else {
+                                    self.set_status("No Soulseek account configured. Click [M] Manual to sign in.");
+                                    self.nicotine_modal.rescan();
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // 3d. Other blocking modals (Preset / Gear / Setup / Update): scroll & right-click dismiss
+        if self.preset_modal.is_active() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    let _ = self.preset_modal.handle_key(KeyCode::Up.into());
+                }
+                MouseEventKind::ScrollDown => {
+                    let _ = self.preset_modal.handle_key(KeyCode::Down.into());
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    let _ = self.preset_modal.handle_key(KeyCode::Esc.into());
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if self.gear_modal.is_open {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    let _ = self.gear_modal.handle_key(KeyCode::Up);
+                }
+                MouseEventKind::ScrollDown => {
+                    let _ = self.gear_modal.handle_key(KeyCode::Down);
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    let _ = self.gear_modal.handle_key(KeyCode::Esc);
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if self.setup_modal.is_open {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    let _ = self.setup_modal.handle_key(KeyCode::Up);
+                }
+                MouseEventKind::ScrollDown => {
+                    let _ = self.setup_modal.handle_key(KeyCode::Down);
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    let _ = self.setup_modal.handle_key(KeyCode::Esc);
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if self.update_modal.is_visible() {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Right) => {
+                    let _ = self.update_modal.handle_key(KeyCode::Esc.into());
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // 4. Unified Search & Download Modal (Picture 4)
+        if self.active_mode == WorkstationMode::Downloader && self.downloader.show_advanced_search_modal {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let hb = self.downloader.hitboxes.clone();
+                    if rect_contains(hb.search_keybinds_btn, col, row) {
+                        self.keybinds_modal.open(KeybindsCategory::Downloads);
+                    } else if rect_contains(hb.search_field_link, col, row) {
+                        self.downloader.adv_search_focused_field = 0;
+                    } else if rect_contains(hb.search_field_artist, col, row) {
+                        self.downloader.adv_search_focused_field = 1;
+                    } else if rect_contains(hb.search_field_track, col, row) {
+                        self.downloader.adv_search_focused_field = 2;
+                    } else if rect_contains(hb.search_field_album, col, row) {
+                        self.downloader.adv_search_focused_field = 3;
+                    } else if rect_contains(hb.search_mode_lossless, col, row) {
+                        self.downloader.adv_search_focused_field = 4;
+                        self.downloader.adv_search_target_engine = crate::ui::AcquisitionPolicy::LosslessOnly;
+                    } else if rect_contains(hb.search_mode_fallback, col, row) {
+                        self.downloader.adv_search_focused_field = 4;
+                        self.downloader.adv_search_target_engine = crate::ui::AcquisitionPolicy::Fallback;
+                    } else if rect_contains(hb.search_mode_mp3, col, row) {
+                        self.downloader.adv_search_focused_field = 4;
+                        self.downloader.adv_search_target_engine = crate::ui::AcquisitionPolicy::StandardMp3;
+                    } else if rect_contains(hb.search_format_prev, col, row) {
+                        self.downloader.adv_search_focused_field = 5;
+                        self.downloader.selected_quality = self.downloader.selected_quality.prev();
+                    } else if rect_contains(hb.search_format_next, col, row) {
+                        self.downloader.adv_search_focused_field = 5;
+                        self.downloader.selected_quality = self.downloader.selected_quality.next();
+                    } else if rect_contains(hb.search_lyrics_toggle, col, row) {
+                        self.downloader.adv_search_focused_field = 5;
+                        self.downloader.download_lyrics = !self.downloader.download_lyrics;
+                    } else if rect_contains(hb.search_submit_btn, col, row) {
+                        self.downloader.submit_unified_search_modal();
+                    } else if rect_contains(hb.search_cancel_btn, col, row)
+                        || !rect_contains(hb.search_modal_rect, col, row)
+                    {
+                        self.downloader.show_advanced_search_modal = false;
+                        self.set_status("Closed Search & Download.");
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // 5. Release Picker Modal (Picture 1 -> Pick a Download) & Manual Entry overlay
+        if self.active_mode == WorkstationMode::Downloader && self.downloader.show_lossless_selector {
+            let hb = self.downloader.hitboxes.clone();
+            if self.downloader.show_manual_entry_modal {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    for (idx, field_rect) in hb.manual_fields.iter().enumerate() {
+                        if rect_contains(*field_rect, col, row) {
+                            self.downloader.manual_entry_focused_field = idx;
+                            return false;
+                        }
+                    }
+                    if !rect_contains(hb.manual_modal_rect, col, row) {
+                        self.downloader.show_manual_entry_modal = false;
+                    }
+                } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                    self.downloader.show_manual_entry_modal = false;
+                }
+                return false;
+            }
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.downloader.scroll_lossless_picker(-3);
+                }
+                MouseEventKind::ScrollDown => {
+                    self.downloader.scroll_lossless_picker(3);
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if rect_contains(hb.picker_keybinds_btn, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.keybinds_modal.open(KeybindsCategory::ReleasePicker);
+                    } else if rect_contains(hb.picker_scope_single, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.download_entire_album = false;
+                        self.downloader.selected_lossless_idx = 0;
+                        self.downloader.lossless_list_state.select(Some(0));
+                    } else if rect_contains(hb.picker_scope_album, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.download_entire_album = true;
+                        self.downloader.selected_lossless_idx = 0;
+                        self.downloader.lossless_list_state.select(Some(0));
+                    } else if rect_contains(hb.picker_sort_btn, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.handle_key(KeyCode::Char('s'));
+                    } else if rect_contains(hb.picker_filter_btn, col, row) {
+                        self.downloader.is_filtering_lossless = true;
+                    } else if rect_contains(hb.picker_download_btn, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.confirm_lossless_selection();
+                    } else if rect_contains(hb.picker_fast_web_btn, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.trigger_direct_cdn_ingest();
+                    } else if let Some(idx) = self.downloader.picker_row_at(col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.bypass_fake_warning = false;
+                        self.downloader.selected_lossless_idx = idx;
+                        self.downloader.lossless_list_state.select(Some(idx));
+                        if self.is_double_click(col, row) {
+                            self.downloader.confirm_lossless_selection();
+                        }
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.downloader.is_filtering_lossless = false;
+                    if let Some(idx) = self.downloader.picker_row_at(col, row) {
+                        self.downloader.selected_lossless_idx = idx;
+                        self.downloader.lossless_list_state.select(Some(idx));
+                        self.context_menu = Some(ContextMenuState::open(
+                            ContextTarget::ReleaseCandidate(idx),
+                            col,
+                            row,
+                        ));
+                    } else {
+                        let idx = self.downloader.selected_lossless_idx;
+                        self.context_menu = Some(ContextMenuState::open(
+                            ContextTarget::ReleaseCandidate(idx),
+                            col,
+                            row,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // 5b. Intercept Workspace Secondary Modals BEFORE Top Header so clicks never leak or strand modals
+        if self.active_mode == WorkstationMode::Downloader && self.downloader.show_seed_expansion_modal {
+            let hb = self.downloader.hitboxes.clone();
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.downloader.seed_expansion_editing_time = false;
+                if rect_contains(hb.seed_btn_expand, col, row) {
+                    self.downloader.handle_key(KeyCode::Char('p'));
+                } else if rect_contains(hb.seed_btn_use, col, row) {
+                    self.downloader.handle_key(KeyCode::Char('u'));
+                } else if rect_contains(hb.seed_btn_cancel, col, row)
+                    || !rect_contains(hb.seed_modal_rect, col, row)
+                {
+                    self.downloader.handle_key(KeyCode::Esc);
+                }
+            } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                self.downloader.seed_expansion_editing_time = false;
+                self.downloader.handle_key(KeyCode::Esc);
+            }
+            return false;
+        }
+        if self.active_mode == WorkstationMode::Downloader && self.downloader.show_query_override_modal {
+            let hb = self.downloader.hitboxes.clone();
+            if (matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && !rect_contains(hb.query_override_rect, col, row))
+                || matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
+            {
+                self.downloader.handle_key(KeyCode::Esc);
+            }
+            return false;
+        }
+        if self.active_mode == WorkstationMode::Archiver && self.archiver.show_inspector_modal {
+            let ahb = self.archiver.hitboxes.clone();
+            if (matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && !rect_contains(ahb.inspector_modal_rect, col, row))
+                || matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
+            {
+                self.archiver.handle_key(KeyCode::Esc);
+            }
+            return false;
+        }
+        if self.active_mode == WorkstationMode::StreamingHub && self.streaming_hub.account_modal.is_open {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.streaming_hub.handle_key(KeyCode::Up);
+                }
+                MouseEventKind::ScrollDown => {
+                    self.streaming_hub.handle_key(KeyCode::Down);
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.streaming_hub.handle_key(KeyCode::Esc);
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if self.active_mode == WorkstationMode::StreamingHub && self.streaming_hub.sort_modal_open {
+            let shb = self.streaming_hub.hitboxes.clone();
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                for (idx, r) in shb.sort_mode_rows.iter().enumerate() {
+                    if rect_contains(*r, col, row) {
+                        self.streaming_hub.sort_modal_selected_idx = idx;
+                        self.streaming_hub.handle_key(KeyCode::Enter);
+                        return false;
+                    }
+                }
+                if !rect_contains(shb.sort_modal_rect, col, row) {
+                    self.streaming_hub.sort_modal_open = false;
+                }
+            } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                self.streaming_hub.sort_modal_open = false;
+            }
+            return false;
+        }
+
+        // 6. Top Header Workspace Pills & Interactive Status Controls (Sound / DAC / Theme / DSP / Update)
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                for &(rect, mode) in &self.header_mode_hitboxes {
+                    if rect_contains(rect, col, row) {
+                        self.clear_workspace_text_edit_flags();
+                        self.active_mode = mode;
+                        self.set_status(&format!("Switched to {:?}", mode));
+                        return false;
+                    }
+                }
+                if rect_contains(self.header_hitboxes.btn_sound_engine, col, row) {
+                    let (_, msg) = self.streamer.toggle_input_capture();
+                    self.set_status(&msg);
+                    return false;
+                }
+                if rect_contains(self.header_hitboxes.btn_dac, col, row) {
+                    let new_flavor = self.streamer.cycle_dac_flavor();
+                    self.set_status(&format!("DAC: {}", new_flavor.label()));
+                    return false;
+                }
+                if rect_contains(self.header_hitboxes.btn_theme, col, row) {
+                    self.theme.cycle();
+                    self.set_status(&format!("Theme: {}", self.theme.name));
+                    return false;
+                }
+                if rect_contains(self.header_hitboxes.btn_dsp_status, col, row) {
+                    let toggled = if let Ok(mut pipe) = self.streamer.pipeline.lock() {
+                        pipe.bypass = !pipe.bypass;
+                        Some(pipe.bypass)
+                    } else {
+                        None
+                    };
+                    if let Some(bypassed) = toggled {
+                        self.set_status(if bypassed {
+                            "DSP Bypass: ON (Clean Pass-Through)"
+                        } else {
+                            "DSP Bypass: OFF (Active)"
+                        });
+                    }
+                    return false;
+                }
+                if rect_contains(self.header_hitboxes.btn_update, col, row) {
+                    let _ = self.update_modal.open_or_check_now();
+                    return false;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if rect_contains(self.header_hitboxes.btn_dac, col, row) {
+                    let new_flavor = self.streamer.cycle_dac_flavor_reverse();
+                    self.set_status(&format!("DAC: {}", new_flavor.label()));
+                    return false;
+                }
+                if rect_contains(self.header_hitboxes.btn_theme, col, row) {
+                    self.theme.cycle_reverse();
+                    self.set_status(&format!("Theme: {}", self.theme.name));
+                    return false;
+                }
+            }
+            _ => {}
+        }
+
+        // 7. Workspace-Specific Mouse Interactions & Right-Click Context Menus
+        match self.active_mode {
             WorkstationMode::Downloader => {
-                format!(" [m] Mode  {}  {}  {}  [:] Command  [N] Nicotine+  [T] Theme  [Enter] Download  [Tab] Inputs  [Q] Quit", mic_label, dac_label, game_label)
+                let hb = self.downloader.hitboxes.clone();
+                // Secondary Downloader Modals (Seed Expansion & Query Override)
+                if self.downloader.show_seed_expansion_modal {
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        if rect_contains(hb.seed_btn_expand, col, row) {
+                            self.downloader.handle_key(KeyCode::Char('p'));
+                        } else if rect_contains(hb.seed_btn_use, col, row) {
+                            self.downloader.handle_key(KeyCode::Char('u'));
+                        } else if rect_contains(hb.seed_btn_cancel, col, row)
+                            || !rect_contains(hb.seed_modal_rect, col, row)
+                        {
+                            self.downloader.handle_key(KeyCode::Esc);
+                        }
+                    }
+                    return false;
+                }
+                if self.downloader.show_query_override_modal {
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                        && !rect_contains(hb.query_override_rect, col, row)
+                    {
+                        self.downloader.handle_key(KeyCode::Esc);
+                    }
+                    return false;
+                }
+
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => match self.downloader.active_tab {
+                        DownloaderTab::Queue => {
+                            self.downloader.scroll_queue(-2);
+                        }
+                        DownloaderTab::Eq => {
+                            for (i, band_rect) in hb.eq_band_cols.iter().enumerate() {
+                                if rect_contains(*band_rect, col, row) {
+                                    self.downloader.selected_band = i;
+                                    break;
+                                }
+                            }
+                            self.downloader.handle_key(KeyCode::Up);
+                            self.sync_downloader_eq();
+                        }
+                        DownloaderTab::Visuals => {
+                            self.downloader.handle_key(KeyCode::Up);
+                        }
+                    },
+                    MouseEventKind::ScrollDown => match self.downloader.active_tab {
+                        DownloaderTab::Queue => {
+                            self.downloader.scroll_queue(2);
+                        }
+                        DownloaderTab::Eq => {
+                            for (i, band_rect) in hb.eq_band_cols.iter().enumerate() {
+                                if rect_contains(*band_rect, col, row) {
+                                    self.downloader.selected_band = i;
+                                    break;
+                                }
+                            }
+                            self.downloader.handle_key(KeyCode::Down);
+                            self.sync_downloader_eq();
+                        }
+                        DownloaderTab::Visuals => {
+                            self.downloader.handle_key(KeyCode::Down);
+                        }
+                    },
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if rect_contains(hb.tab_queue, col, row) {
+                            self.downloader.active_tab = DownloaderTab::Queue;
+                        } else if rect_contains(hb.tab_eq, col, row) {
+                            self.downloader.active_tab = DownloaderTab::Eq;
+                        } else if rect_contains(hb.tab_visuals, col, row) {
+                            self.downloader.active_tab = DownloaderTab::Visuals;
+                            self.downloader.load_selected_track_into_player();
+                        } else if rect_contains(hb.btn_search_download, col, row) {
+                            self.downloader.open_search_modal();
+                        } else if rect_contains(hb.btn_soulseek_account, col, row) {
+                            self.nicotine_modal.open_accounts();
+                            self.set_status("Opened Soulseek Account & Sharing settings.");
+                        } else {
+                            match self.downloader.active_tab {
+                                DownloaderTab::Queue => {
+                                    if let Some(idx) = self.downloader.queue_row_at(col, row) {
+                                        self.downloader.selected_job_idx = idx;
+                                        self.downloader.job_list_state.select(Some(idx));
+                                        if self.is_double_click(col, row) {
+                                            if let Some(job) = self.downloader.jobs.get(idx) {
+                                                match &job.phase {
+                                                    JobPhase::AwaitingSelection(_, _) => {
+                                                        self.downloader.open_picker_for_job(idx);
+                                                    }
+                                                    JobPhase::Completed => {
+                                                        self.downloader.active_tab = DownloaderTab::Visuals;
+                                                        self.downloader.load_selected_track_into_player();
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                DownloaderTab::Eq => {
+                                    if rect_contains(hb.eq_bypass_btn, col, row) {
+                                        self.downloader.handle_key(KeyCode::Char('b'));
+                                        self.sync_downloader_eq();
+                                    } else if rect_contains(hb.eq_hpf_btn, col, row) {
+                                        self.downloader.handle_key(KeyCode::Char('h'));
+                                        self.sync_downloader_eq();
+                                    } else if rect_contains(hb.eq_air_btn, col, row) {
+                                        self.downloader.handle_key(KeyCode::Char('a'));
+                                        self.sync_downloader_eq();
+                                    } else {
+                                        for (i, band_rect) in hb.eq_band_cols.iter().enumerate() {
+                                            if rect_contains(*band_rect, col, row) {
+                                                self.downloader.selected_band = i;
+                                                let track_top = band_rect.y.saturating_add(2);
+                                                let track_bottom = band_rect.y.saturating_add(band_rect.height.saturating_sub(2));
+                                                if row >= track_top && track_bottom > track_top {
+                                                    let norm = 1.0 - ((row - track_top) as f32 / (track_bottom - track_top) as f32).clamp(0.0, 1.0);
+                                                    let raw_db = -12.0 + norm * 24.0;
+                                                    let snapped = (raw_db * 2.0).round() / 2.0;
+                                                    self.downloader.band_gains[i] = snapped.clamp(-12.0, 12.0);
+                                                    self.sync_downloader_eq();
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                DownloaderTab::Visuals => {
+                                    if rect_contains(hb.player_state_btn, col, row) {
+                                        self.downloader.handle_key(KeyCode::Char(' '));
+                                    } else if rect_contains(hb.player_vol_btn, col, row) {
+                                        self.downloader.handle_key(KeyCode::Char('m'));
+                                    } else if rect_contains(hb.player_seek_bar, col, row) && hb.player_seek_bar.width > 2 {
+                                        let rel = col.saturating_sub(hb.player_seek_bar.x + 1) as f32
+                                            / (hb.player_seek_bar.width - 2).max(1) as f32;
+                                        let (cur, total) = self.downloader.player.position();
+                                        if total > 0.0 {
+                                            let target = rel.clamp(0.0, 1.0) * total;
+                                            self.downloader.player.seek_by(target - cur);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        if let Some(idx) = self.downloader.queue_row_at(col, row) {
+                            self.downloader.selected_job_idx = idx;
+                            self.downloader.job_list_state.select(Some(idx));
+                            self.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::DownloadJob(idx),
+                                col,
+                                row,
+                            ));
+                        } else {
+                            self.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::DownloaderCanvas,
+                                col,
+                                row,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
             WorkstationMode::SystemEq => {
-                format!(" [m] Mode  {}  {}  {}  [:] Command  [T] Theme  [V] Visuals  [Shift+S] Save  [Shift+R] Reset  [Space] Play  [Q] Quit", mic_label, dac_label, game_label)
+                let eq_hb = self.system_eq_hitboxes.clone();
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        // Sub-tabs [1]..[5]
+                        for (i, tab_rect) in eq_hb.tabs.iter().enumerate() {
+                            if rect_contains(*tab_rect, col, row) {
+                                self.active_tab = i;
+                                return false;
+                            }
+                        }
+
+                        match self.active_tab {
+                            0 => {
+                                // 10-Band EQ: click a band column to select & set gain from vertical position
+                                for (i, band_rect) in eq_hb.eq_band_cols.iter().enumerate() {
+                                    if rect_contains(*band_rect, col, row) {
+                                        self.selected_band = i;
+                                        let track_top = band_rect.y.saturating_add(2);
+                                        let track_bottom = band_rect.y.saturating_add(band_rect.height.saturating_sub(2));
+                                        if row >= track_top && track_bottom > track_top {
+                                            let norm = 1.0 - ((row - track_top) as f32 / (track_bottom - track_top) as f32).clamp(0.0, 1.0);
+                                            let raw_db = -12.0 + norm * 24.0;
+                                            let snapped = (raw_db * 2.0).round() / 2.0;
+                                            self.band_gains[i] = snapped.clamp(-12.0, 12.0);
+                                            self.sync_graphic_eq();
+                                        }
+                                        return false;
+                                    }
+                                }
+                            }
+                            1 => {
+                                // Mastering: DAC card cycles DAC; clicking module selects or toggles/steps
+                                if rect_contains(eq_hb.mastering_dac_card, col, row) {
+                                    let new_flavor = self.streamer.cycle_dac_flavor();
+                                    self.set_status(&format!("DAC: {}", new_flavor.label()));
+                                } else if rect_contains(eq_hb.mastering_col_a, col, row) {
+                                    let idx = row.saturating_sub(eq_hb.mastering_col_a.y) as usize;
+                                    if idx < 10 {
+                                        let already = self.selected_mastering_idx == idx;
+                                        self.selected_mastering_idx = idx;
+                                        if already || self.is_double_click(col, row) {
+                                            self.cycle_mastering_control(true);
+                                        }
+                                    }
+                                } else if rect_contains(eq_hb.mastering_col_b, col, row) {
+                                    let idx = 10 + row.saturating_sub(eq_hb.mastering_col_b.y) as usize;
+                                    if idx < 20 {
+                                        let already = self.selected_mastering_idx == idx;
+                                        self.selected_mastering_idx = idx;
+                                        if already || self.is_double_click(col, row) {
+                                            self.cycle_mastering_control(true);
+                                        }
+                                    }
+                                }
+                            }
+                            2 => {
+                                // Routing: 4 Sync Mode preset buttons + output device switcher
+                                let target_modes = [
+                                    SyncMode::Extreme,
+                                    SyncMode::Ultra,
+                                    SyncMode::Balanced,
+                                    SyncMode::Stable,
+                                ];
+                                for (idx, btn) in eq_hb.routing_sync_btns.iter().enumerate() {
+                                    if rect_contains(*btn, col, row) {
+                                        let target = target_modes[idx];
+                                        for _ in 0..4 {
+                                            if self.streamer.sync_mode == target {
+                                                break;
+                                            }
+                                            let (_, msg) = self.streamer.cycle_sync_mode(true);
+                                            self.set_status(&msg);
+                                        }
+                                        return false;
+                                    }
+                                }
+                                if rect_contains(eq_hb.routing_device_area, col, row) {
+                                    let dev = self.streamer.step_output_device(1);
+                                    self.routing_device_cache = None;
+                                    self.sync_active_transducer_gear();
+                                    self.set_status(&format!("Selected Output DAC: [{}]", dev));
+                                }
+                            }
+                            3 => {
+                                // AutoEQ & Presets Library
+                                if rect_contains(eq_hb.autoeq_gear_btn, col, row) {
+                                    self.gear_modal.open(&self.gear_profile);
+                                } else if rect_contains(eq_hb.autoeq_preset_list, col, row) {
+                                    let rel_y = row.saturating_sub(eq_hb.autoeq_preset_list.y) as usize;
+                                    let idx = self.mastering_preset_list_state.offset() + rel_y;
+                                    if idx < self.mastering_presets.len() {
+                                        self.selected_mastering_preset_idx = idx;
+                                        self.mastering_preset_list_state.select(Some(idx));
+                                        if self.is_double_click(col, row) {
+                                            self.apply_mastering_preset_index(idx);
+                                        }
+                                    }
+                                } else if rect_contains(eq_hb.autoeq_graph_area, col, row) {
+                                    self.handle_tab_key(KeyCode::Char('v'));
+                                }
+                            }
+                            4 => {
+                                if rect_contains(eq_hb.visuals_area, col, row) {
+                                    self.visuals.handle_key(KeyCode::Tab);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    MouseEventKind::ScrollUp => match self.active_tab {
+                        0 => {
+                            for (i, band_rect) in eq_hb.eq_band_cols.iter().enumerate() {
+                                if rect_contains(*band_rect, col, row) {
+                                    self.selected_band = i;
+                                    break;
+                                }
+                            }
+                            self.band_gains[self.selected_band] =
+                                (self.band_gains[self.selected_band] + 0.5).min(12.0);
+                            self.sync_graphic_eq();
+                        }
+                        1 => {
+                            if rect_contains(eq_hb.mastering_col_a, col, row)
+                                || rect_contains(eq_hb.mastering_col_b, col, row)
+                            {
+                                self.cycle_mastering_control(true);
+                            } else {
+                                self.selected_mastering_idx =
+                                    self.selected_mastering_idx.saturating_sub(1);
+                            }
+                        }
+                        2 => {
+                            let dev = self.streamer.step_output_device(-1);
+                            self.sync_active_transducer_gear();
+                            self.set_status(&format!("Selected Output DAC: [{}]", dev));
+                        }
+                        3 => {
+                            self.selected_mastering_preset_idx =
+                                self.selected_mastering_preset_idx.saturating_sub(2);
+                            self.mastering_preset_list_state
+                                .select(Some(self.selected_mastering_preset_idx));
+                        }
+                        4 => {
+                            self.visuals.handle_key(KeyCode::Left);
+                        }
+                        _ => {}
+                    },
+                    MouseEventKind::ScrollDown => match self.active_tab {
+                        0 => {
+                            for (i, band_rect) in eq_hb.eq_band_cols.iter().enumerate() {
+                                if rect_contains(*band_rect, col, row) {
+                                    self.selected_band = i;
+                                    break;
+                                }
+                            }
+                            self.band_gains[self.selected_band] =
+                                (self.band_gains[self.selected_band] - 0.5).max(-12.0);
+                            self.sync_graphic_eq();
+                        }
+                        1 => {
+                            if rect_contains(eq_hb.mastering_col_a, col, row)
+                                || rect_contains(eq_hb.mastering_col_b, col, row)
+                            {
+                                self.cycle_mastering_control(false);
+                            } else if self.selected_mastering_idx < 19 {
+                                self.selected_mastering_idx += 1;
+                            }
+                        }
+                        2 => {
+                            let dev = self.streamer.step_output_device(1);
+                            self.sync_active_transducer_gear();
+                            self.set_status(&format!("Selected Output DAC: [{}]", dev));
+                        }
+                        3 => {
+                            if !self.mastering_presets.is_empty() {
+                                self.selected_mastering_preset_idx =
+                                    (self.selected_mastering_preset_idx + 2)
+                                        .min(self.mastering_presets.len() - 1);
+                                self.mastering_preset_list_state
+                                    .select(Some(self.selected_mastering_preset_idx));
+                            }
+                        }
+                        4 => {
+                            self.visuals.handle_key(KeyCode::Right);
+                        }
+                        _ => {}
+                    },
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        self.context_menu = Some(ContextMenuState::open(
+                            ContextTarget::SystemEqCanvas,
+                            col,
+                            row,
+                        ));
+                    }
+                    _ => {}
+                }
             }
             WorkstationMode::Archiver => {
-                format!(" [m] Mode  {}  {}  {}  [:] Command  [U] URL  [S] Path  [Space] Select  [P] Preview  [D] Remove  [Q] Quit", mic_label, dac_label, game_label)
+                let ahb = self.archiver.hitboxes.clone();
+                if self.archiver.show_inspector_modal {
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                        && !rect_contains(ahb.inspector_modal_rect, col, row)
+                    {
+                        self.archiver.handle_key(KeyCode::Esc);
+                    }
+                    return false;
+                }
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.archiver.scroll_tracks(-3);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.archiver.scroll_tracks(3);
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if rect_contains(ahb.row_url, col, row) {
+                            self.archiver.is_editing_url = true;
+                            self.archiver.is_editing_path = false;
+                        } else if rect_contains(ahb.btn_hierarchy, col, row) {
+                            self.archiver.is_editing_url = false;
+                            self.archiver.is_editing_path = false;
+                            self.archiver.handle_key(KeyCode::Char('o'));
+                        } else if rect_contains(ahb.row_path, col, row) {
+                            self.archiver.is_editing_path = true;
+                            self.archiver.is_editing_url = false;
+                        } else if rect_contains(ahb.btn_quality, col, row) {
+                            self.archiver.is_editing_url = false;
+                            self.archiver.is_editing_path = false;
+                            self.archiver.handle_key(KeyCode::Char('l'));
+                        } else if rect_contains(ahb.btn_m3u8, col, row) {
+                            self.archiver.is_editing_url = false;
+                            self.archiver.is_editing_path = false;
+                            self.archiver.handle_key(KeyCode::Char('e'));
+                        } else if let Some(idx) = self.archiver.track_row_at(col, row) {
+                            self.archiver.is_editing_url = false;
+                            self.archiver.is_editing_path = false;
+                            self.archiver.selected_track_idx = idx;
+                            self.archiver.track_list_state.select(Some(idx));
+                            if self.is_double_click(col, row) {
+                                self.archiver.handle_key(KeyCode::Char(' '));
+                            }
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        if let Some(idx) = self.archiver.track_row_at(col, row) {
+                            self.archiver.selected_track_idx = idx;
+                            self.archiver.track_list_state.select(Some(idx));
+                            self.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::ArchiverTrack(idx),
+                                col,
+                                row,
+                            ));
+                        } else {
+                            self.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::ArchiverCanvas,
+                                col,
+                                row,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
             WorkstationMode::StreamingHub => {
-                format!(" [m] Mode  {}  {}  {}  [:] Command  [S] Search  [L] Accounts  [Enter] Play  [Space] Pause  [+/-] Vol  [Q] Quit", mic_label, dac_label, game_label)
+                let shb = self.streaming_hub.hitboxes.clone();
+                if self.streaming_hub.sort_modal_open {
+                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                        for (idx, r) in shb.sort_mode_rows.iter().enumerate() {
+                            if rect_contains(*r, col, row) {
+                                self.streaming_hub.sort_modal_selected_idx = idx;
+                                self.streaming_hub.handle_key(KeyCode::Enter);
+                                return false;
+                            }
+                        }
+                        if !rect_contains(shb.sort_modal_rect, col, row) {
+                            self.streaming_hub.sort_modal_open = false;
+                        }
+                    }
+                    return false;
+                }
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        if rect_contains(shb.vol_bar, col, row) {
+                            if let Some(ref p) = self.streaming_hub.player {
+                                let v = p.adjust_volume_pct(5);
+                                self.set_status(&format!("Stream Volume: {}%", v));
+                            }
+                        } else {
+                            self.streaming_hub.scroll_queue(-3);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if rect_contains(shb.vol_bar, col, row) {
+                            if let Some(ref p) = self.streaming_hub.player {
+                                let v = p.adjust_volume_pct(-5);
+                                self.set_status(&format!("Stream Volume: {}%", v));
+                            }
+                        } else {
+                            self.streaming_hub.scroll_queue(3);
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if rect_contains(shb.search_bar, col, row) {
+                            self.streaming_hub.is_editing_search = true;
+                        } else if rect_contains(shb.btn_play_pause, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.handle_key(KeyCode::Char(' '));
+                        } else if rect_contains(shb.btn_shuffle, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.handle_key(KeyCode::Char('z'));
+                        } else if rect_contains(shb.btn_loop, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.handle_key(KeyCode::Char('r'));
+                        } else if rect_contains(shb.vol_bar, col, row) && shb.vol_bar.width > 6 {
+                            self.streaming_hub.is_editing_search = false;
+                            let rel = col.saturating_sub(shb.vol_bar.x + 5) as f32
+                                / (shb.vol_bar.width.saturating_sub(6)).max(1) as f32;
+                            let pct = (rel.clamp(0.0, 1.0) * 100.0).round() as u32;
+                            if let Some(ref p) = self.streaming_hub.player {
+                                p.set_volume_pct(pct.min(100) as usize);
+                                self.set_status(&format!("Stream Volume: {}%", pct.min(100)));
+                            }
+                        } else if rect_contains(shb.progress_bar, col, row) && shb.progress_bar.width > 2 {
+                            self.streaming_hub.is_editing_search = false;
+                            let rel = col.saturating_sub(shb.progress_bar.x + 1) as f32
+                                / (shb.progress_bar.width - 2).max(1) as f32;
+                            if let Some(ref p) = self.streaming_hub.player {
+                                let (cur, total) = p.position();
+                                if total > 0.0 {
+                                    let target = rel.clamp(0.0, 1.0) * total;
+                                    p.seek_by(target - cur);
+                                }
+                            }
+                        } else if let Some(idx) = self.streaming_hub.queue_row_at(col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.selected_idx = idx;
+                            self.streaming_hub.queue_list_state.select(Some(idx));
+                            if self.is_double_click(col, row) {
+                                self.streaming_hub.handle_key(KeyCode::Enter);
+                            }
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        if let Some(idx) = self.streaming_hub.queue_row_at(col, row) {
+                            self.streaming_hub.selected_idx = idx;
+                            self.streaming_hub.queue_list_state.select(Some(idx));
+                            self.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::StreamingTrack(idx),
+                                col,
+                                row,
+                            ));
+                        } else {
+                            self.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::StreamingCanvas,
+                                col,
+                                row,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
-        };
-        let p = Paragraph::new(help).style(Style::default().bg(self.theme.surface).fg(self.theme.text));
-        f.render_widget(p, area);
+        }
+
+        false
+    }
+
+    /// Executes a chosen right-click context menu action. Returns `true` if Quit requested.
+    pub fn execute_context_action(&mut self, action: ContextAction) -> bool {
+        match action {
+            // Release Picker (Picture 1)
+            ContextAction::ReleaseDownloadTrack => {
+                self.downloader.download_entire_album = false;
+                self.downloader.confirm_lossless_selection();
+            }
+            ContextAction::ReleaseDownloadAlbum => {
+                self.downloader.download_entire_album = true;
+                self.downloader.confirm_lossless_selection();
+            }
+            ContextAction::ReleaseCheckQuality => {
+                self.downloader.handle_key(KeyCode::Char('v'));
+            }
+            ContextAction::ReleaseFastWebDownload => {
+                self.downloader.trigger_direct_cdn_ingest();
+            }
+            ContextAction::ReleaseCopyFileName => {
+                if let Some((filename, _)) = self.downloader.selected_lossless_info() {
+                    let clean = filename.replace('\\', "/");
+                    let leaf = clean.rsplit_once('/').map(|(_, f)| f).unwrap_or(&clean);
+                    match copy_to_clipboard(leaf) {
+                        Ok(()) => self.set_status(&format!("Copied file name: {}", leaf)),
+                        Err(e) => self.set_status(&e),
+                    }
+                }
+            }
+            ContextAction::ReleaseCopyFullPath => {
+                if let Some((filename, _)) = self.downloader.selected_lossless_info() {
+                    match copy_to_clipboard(&filename) {
+                        Ok(()) => self.set_status("Copied full file path to clipboard."),
+                        Err(e) => self.set_status(&e),
+                    }
+                }
+            }
+            ContextAction::ReleaseCopyPeerUsername => {
+                if let Some((_, username)) = self.downloader.selected_lossless_info() {
+                    match copy_to_clipboard(&username) {
+                        Ok(()) => self.set_status(&format!("Copied peer username: @{}", username)),
+                        Err(e) => self.set_status(&e),
+                    }
+                }
+            }
+            ContextAction::ReleaseBlockPeer => {
+                if let Some(peer) = self.downloader.block_selected_lossless_peer() {
+                    self.set_status(&format!("Blocked peer @{} and hid their files.", peer));
+                }
+            }
+            ContextAction::ReleaseCycleSort => {
+                self.downloader.handle_key(KeyCode::Char('s'));
+            }
+            ContextAction::ReleaseFilter => {
+                self.downloader.is_filtering_lossless = true;
+            }
+            ContextAction::ReleaseEditSearch => {
+                self.downloader.handle_key(KeyCode::F(2));
+            }
+
+            // Download Queue (Picture 2)
+            ContextAction::JobPlayTrack(idx) => {
+                if idx < self.downloader.jobs.len() {
+                    self.downloader.selected_job_idx = idx;
+                    self.downloader.job_list_state.select(Some(idx));
+                    self.downloader.active_tab = DownloaderTab::Visuals;
+                    self.downloader.load_selected_track_into_player();
+                }
+            }
+            ContextAction::JobOpenReleasePicker(idx) => {
+                if !self.downloader.open_picker_for_job(idx) {
+                    if let Some(job) = self.downloader.jobs.get(idx) {
+                        let name = job.display_name.clone();
+                        self.downloader.open_search_modal_with_text(&name);
+                        self.set_status("No cached picker list — opened Search & Download for this track.");
+                    }
+                }
+            }
+            ContextAction::JobEnhanceQuality(idx) => {
+                if idx < self.downloader.jobs.len() {
+                    self.downloader.selected_job_idx = idx;
+                    self.downloader.job_list_state.select(Some(idx));
+                    self.downloader.trigger_enhancement();
+                }
+            }
+            ContextAction::JobSearchSameTrackAgain(idx) => {
+                if let Some(job) = self.downloader.jobs.get(idx) {
+                    let query = job.display_name.clone();
+                    self.downloader.open_search_modal_with_text(&query);
+                }
+            }
+            ContextAction::JobCopyTrackTitle(idx) => {
+                if let Some(job) = self.downloader.jobs.get(idx) {
+                    let name = job.display_name.clone();
+                    match copy_to_clipboard(&name) {
+                        Ok(()) => self.set_status(&format!("Copied: {}", name)),
+                        Err(e) => self.set_status(&e),
+                    }
+                }
+            }
+            ContextAction::JobOpenDownloadsFolder | ContextAction::OpenDownloadsFolder => {
+                let dir = DownloaderState::downloads_directory();
+                match open_folder_in_file_manager(&dir) {
+                    Ok(()) => self.set_status(&format!("Opened {}", dir.display())),
+                    Err(e) => self.set_status(&e),
+                }
+            }
+            ContextAction::JobRemoveFromQueue(idx) => {
+                self.downloader.delete_job_at(idx);
+                self.set_status("Removed track from queue.");
+            }
+
+            // Downloader Canvas
+            ContextAction::OpenSearchModal => {
+                self.active_mode = WorkstationMode::Downloader;
+                self.downloader.open_search_modal();
+            }
+            ContextAction::OpenSoulseekAccount => {
+                self.nicotine_modal.open_accounts();
+                self.set_status("Opened Soulseek Account & Sharing settings.");
+            }
+            ContextAction::ReconnectSoulseek => {
+                self.downloader.trigger_soulseek_reconnect();
+                self.set_status("Reconnecting to Soulseek...");
+            }
+
+            // System EQ & Sound
+            ContextAction::ToggleSystemEq => {
+                let (_, msg) = self.streamer.toggle_input_capture();
+                self.set_status(&msg);
+            }
+            ContextAction::SwitchDac => {
+                let new_flavor = self.streamer.cycle_dac_flavor();
+                self.set_status(&format!("DAC Sound: {}", new_flavor.label()));
+            }
+            ContextAction::ToggleGameMode => {
+                let (_, msg) = self.streamer.toggle_game_mode();
+                self.set_status(&msg);
+            }
+            ContextAction::ToggleTestSound => {
+                let active = self.streamer.toggle_test_tone();
+                self.set_status(if active { "Test sound ON." } else { "Test sound OFF." });
+            }
+            ContextAction::SavePreset => {
+                self.preset_modal = PresetModalState::new_save_current();
+            }
+            ContextAction::ResetEq => {
+                self.reset_all_settings();
+            }
+
+            // Playlists / Archiver
+            ContextAction::ArchiverPreviewTrack(idx) => {
+                if idx < self.archiver.tracks.len() {
+                    self.archiver.selected_track_idx = idx;
+                    self.archiver.handle_key(KeyCode::Char('p'));
+                }
+            }
+            ContextAction::ArchiverToggleSelect(idx) => {
+                if idx < self.archiver.tracks.len() {
+                    self.archiver.selected_track_idx = idx;
+                    self.archiver.handle_key(KeyCode::Char(' '));
+                }
+            }
+            ContextAction::ArchiverSelectAll => {
+                self.archiver.handle_key(KeyCode::Char('a'));
+            }
+            ContextAction::ArchiverDownloadSelected => {
+                self.archiver.handle_key(KeyCode::Char('b'));
+            }
+            ContextAction::ArchiverPastePlaylistLink => {
+                self.archiver.handle_key(KeyCode::Char('u'));
+            }
+            ContextAction::ArchiverOpenSaveFolder => {
+                let dir = self.archiver.storage_path.clone();
+                match open_folder_in_file_manager(&dir) {
+                    Ok(()) => self.set_status(&format!("Opened {}", dir.display())),
+                    Err(e) => self.set_status(&e),
+                }
+            }
+            ContextAction::ArchiverRemoveTrack(idx) => {
+                if idx < self.archiver.tracks.len() {
+                    self.archiver.selected_track_idx = idx;
+                    self.archiver.handle_key(KeyCode::Char('d'));
+                }
+            }
+
+            // Streaming Hub
+            ContextAction::StreamingPlayTrack(idx) => {
+                if idx < self.streaming_hub.queue.len() {
+                    self.streaming_hub.selected_idx = idx;
+                    self.streaming_hub.handle_key(KeyCode::Enter);
+                }
+            }
+            ContextAction::StreamingTogglePause => {
+                self.streaming_hub.handle_key(KeyCode::Char(' '));
+            }
+            ContextAction::StreamingNextTrack => {
+                self.streaming_hub.handle_key(KeyCode::Char('n'));
+            }
+            ContextAction::StreamingPrevTrack => {
+                self.streaming_hub.handle_key(KeyCode::Char('p'));
+            }
+            ContextAction::StreamingToggleShuffle => {
+                self.streaming_hub.handle_key(KeyCode::Char('z'));
+            }
+            ContextAction::StreamingToggleLoop => {
+                self.streaming_hub.handle_key(KeyCode::Char('r'));
+            }
+            ContextAction::StreamingOpenSearch => {
+                self.streaming_hub.handle_key(KeyCode::Char('s'));
+            }
+            ContextAction::StreamingOpenAccounts => {
+                self.streaming_hub.handle_key(KeyCode::Char('l'));
+            }
+            ContextAction::StreamingRemoveTrack(idx) => {
+                if idx < self.streaming_hub.queue.len() {
+                    self.streaming_hub.selected_idx = idx;
+                    self.streaming_hub.handle_key(KeyCode::Char('d'));
+                }
+            }
+
+            // Shared / Global
+            ContextAction::SwitchWorkspace => {
+                self.mode_modal.toggle();
+            }
+            ContextAction::CycleTheme => {
+                self.theme.cycle();
+                self.set_status(&format!("Theme: {}", self.theme.name));
+            }
+            ContextAction::OpenKeybinds => {
+                let cat = self.active_keybinds_category();
+                self.keybinds_modal.open(cat);
+            }
+        }
+        false
     }
 }
 
@@ -4387,13 +6122,14 @@ mod tests {
         app.active_mode = WorkstationMode::Downloader;
         app.mode_modal.is_open = false;
 
-        // Paste a YouTube link containing 'm'
+        // Paste a YouTube link containing 'm' — opens unified Search & Download modal
         app.downloader.paste("https://music.youtube.com/watch?v=dQw4w9WgXcQ");
-        assert!(app.downloader.is_editing_url);
+        assert!(app.downloader.show_advanced_search_modal);
+        assert!(app.downloader.is_capturing_input());
         assert!(!app.mode_modal.is_open);
 
-        // Typing 'm' while editing URL should type into input, NOT open mode modal
-        if app.downloader.is_editing_url {
+        // Typing 'm' while modal is open should type into link field, NOT open mode modal
+        if app.downloader.is_capturing_input() {
             app.downloader.handle_key(KeyCode::Char('m'));
         }
         assert!(!app.mode_modal.is_open);
@@ -4429,7 +6165,7 @@ mod tests {
         let mut app = App::new_test();
         app.active_mode = WorkstationMode::Downloader;
         app.downloader.show_advanced_search_modal = true;
-        app.downloader.adv_search_focused_field = 0;
+        app.downloader.adv_search_focused_field = 1; // Artist field
         app.downloader.adv_search_artist.clear();
         app.nicotine_modal.is_open = false;
         app.mode_modal.is_open = false;
@@ -5207,6 +6943,633 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_ui_redesign_all_workspaces_render_with_keybinds_button_and_workspace_pills() {
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+
+        for mode in [
+            WorkstationMode::Downloader,
+            WorkstationMode::SystemEq,
+            WorkstationMode::Archiver,
+            WorkstationMode::StreamingHub,
+        ] {
+            app.active_mode = mode;
+            for (w, h) in [(140u16, 40u16), (90u16, 26u16)] {
+                let backend = ratatui::backend::TestBackend::new(w, h);
+                let mut terminal = ratatui::Terminal::new(backend).unwrap();
+                terminal.draw(|f| app.render(f)).unwrap();
+
+                assert!(
+                    app.keybinds_btn_rect.width > 0,
+                    "[ Keybinds ] button hitbox missing for {:?} at {}x{}",
+                    mode,
+                    w,
+                    h
+                );
+                assert!(
+                    app.header_mode_hitboxes.len() == 4,
+                    "Expected 4 clickable workspace pills for {:?} at {}x{}",
+                    mode,
+                    w,
+                    h
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_ui_redesign_mouse_click_keybinds_and_search_modal_controls() {
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::Downloader;
+
+        let backend = ratatui::backend::TestBackend::new(140, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        // 1. Left-click bottom `[ Keybinds ]` button opens Keybinds popup on Downloads tab
+        let kb_rect = app.keybinds_btn_rect;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: kb_rect.x + 1,
+            row: kb_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.keybinds_modal.is_open);
+        assert_eq!(app.keybinds_modal.category, KeybindsCategory::Downloads);
+
+        // Render modal to populate Close button hitbox, then click Close
+        terminal.draw(|f| app.render(f)).unwrap();
+        let close_rect = app
+            .keybinds_modal
+            .hitboxes
+            .iter()
+            .find(|(_, h)| *h == KeybindsHit::Close)
+            .map(|(r, _)| *r)
+            .expect("Close button hitbox must exist");
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: close_rect.x + 1,
+            row: close_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.keybinds_modal.is_open);
+
+        // 2. Click `[ + Search & Download (S) ]` button opens unified modal
+        let search_btn = app.downloader.hitboxes.btn_search_download;
+        assert!(search_btn.width > 0);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: search_btn.x + 1,
+            row: search_btn.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.downloader.show_advanced_search_modal);
+
+        // Render unified modal and click Format Next, Source Mode Lossless, Lyrics Toggle
+        terminal.draw(|f| app.render(f)).unwrap();
+        let initial_quality = app.downloader.selected_quality;
+        let initial_lyrics = app.downloader.download_lyrics;
+        let fmt_next = app.downloader.hitboxes.search_format_next;
+        let mode_lossless = app.downloader.hitboxes.search_mode_lossless;
+        let lyr_btn = app.downloader.hitboxes.search_lyrics_toggle;
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: fmt_next.x + 1,
+            row: fmt_next.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.downloader.selected_quality, initial_quality.next());
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: mode_lossless.x + 1,
+            row: mode_lossless.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.downloader.adv_search_target_engine,
+            crate::ui::AcquisitionPolicy::LosslessOnly
+        );
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: lyr_btn.x + 1,
+            row: lyr_btn.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.downloader.download_lyrics, !initial_lyrics);
+    }
+
+    #[test]
+    fn test_ui_redesign_right_click_context_menus_on_downloader_and_release_picker() {
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::Downloader;
+
+        let backend = ratatui::backend::TestBackend::new(140, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        // 1. Right-click empty Downloader canvas -> opens DownloaderCanvas menu
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 30,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.context_menu.is_some());
+
+        // Render context menu and left-click "New Search & Download"
+        terminal.draw(|f| app.render(f)).unwrap();
+        let search_item_rect = app
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .hitboxes
+            .iter()
+            .find(|(_, _, act)| *act == ContextAction::OpenSearchModal)
+            .map(|(r, _, _)| *r)
+            .expect("OpenSearchModal context action must exist");
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: search_item_rect.x + 1,
+            row: search_item_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.context_menu.is_none());
+        assert!(app.downloader.show_advanced_search_modal);
+
+        // 2. Open Release Picker with 2 peers, right-click row 0, click "Block This Peer"
+        app.downloader.show_advanced_search_modal = false;
+        app.downloader.lossless_candidates = vec![
+            crate::harvest::nicotine::NicotineCandidate {
+                username: "bad_fake_peer".to_string(),
+                filename: "Music/Album/01 Track.flac".to_string(),
+                size_bytes: 35_000_000,
+                bitrate_kbps: Some(1411),
+                sample_rate: Some(44100),
+                bit_depth: Some(16),
+                speed_kbps: Some(2500.0),
+                in_queue: 0,
+                score: 95.0,
+                probed_verdict: None,
+            },
+            crate::harvest::nicotine::NicotineCandidate {
+                username: "good_peer".to_string(),
+                filename: "Music/Album/01 Track.flac".to_string(),
+                size_bytes: 38_000_000,
+                bitrate_kbps: Some(1411),
+                sample_rate: Some(44100),
+                bit_depth: Some(16),
+                speed_kbps: Some(1500.0),
+                in_queue: 0,
+                score: 90.0,
+                probed_verdict: None,
+            },
+        ];
+        app.downloader.show_lossless_selector = true;
+        app.downloader.selected_lossless_idx = 0;
+
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert!(app.downloader.hitboxes.picker_keybinds_btn.width > 0);
+        let list_area = app.downloader.hitboxes.picker_list_area;
+
+        // Right-click first row of Release Picker
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: list_area.x + 2,
+            row: list_area.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.context_menu.is_some());
+
+        terminal.draw(|f| app.render(f)).unwrap();
+        let block_rect = app
+            .context_menu
+            .as_ref()
+            .unwrap()
+            .hitboxes
+            .iter()
+            .find(|(_, _, act)| *act == ContextAction::ReleaseBlockPeer)
+            .map(|(r, _, _)| *r)
+            .expect("Block This Peer context action must exist");
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: block_rect.x + 1,
+            row: block_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.context_menu.is_none());
+        assert_eq!(app.downloader.lossless_candidates.len(), 1);
+        assert_eq!(app.downloader.lossless_candidates[0].username, "good_peer");
+    }
+
+    fn read_buffer_rect(buf: &ratatui::buffer::Buffer, rect: Rect) -> String {
+        let mut s = String::new();
+        for x in rect.x..rect.x.saturating_add(rect.width) {
+            if let Some(cell) = buf.cell((x, rect.y)) {
+                s.push_str(cell.symbol());
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn test_buffer_cell_hitbox_alignment_across_header_and_workspaces() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::Downloader;
+
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let sound_txt = read_buffer_rect(buf, app.header_hitboxes.btn_sound_engine);
+        let dac_txt = read_buffer_rect(buf, app.header_hitboxes.btn_dac);
+        let theme_txt = read_buffer_rect(buf, app.header_hitboxes.btn_theme);
+        let dsp_txt = read_buffer_rect(buf, app.header_hitboxes.btn_dsp_status);
+        let kb_txt = read_buffer_rect(buf, app.keybinds_btn_rect);
+        let search_txt = read_buffer_rect(buf, app.downloader.hitboxes.btn_search_download);
+
+        assert!(sound_txt.contains("Sound:"), "Expected Sound hitbox text, got {:?}", sound_txt);
+        assert!(dac_txt.contains("DAC:"), "Expected DAC hitbox text, got {:?}", dac_txt);
+        assert!(theme_txt.contains("Theme:"), "Expected Theme hitbox text, got {:?}", theme_txt);
+        assert!(dsp_txt.contains("Clean") || dsp_txt.contains("Bypass"), "Expected DSP hitbox text, got {:?}", dsp_txt);
+        assert!(kb_txt.contains("Keybinds"), "Expected Keybinds hitbox text, got {:?}", kb_txt);
+        assert!(search_txt.contains("Search & Download"), "Expected Search button text, got {:?}", search_txt);
+
+        // Verify SystemEq sub-tab hitboxes match their exact rendered text
+        app.active_mode = WorkstationMode::SystemEq;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[0]).contains("[1] 10-Band EQ"));
+        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[1]).contains("[2] Mastering"));
+        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[2]).contains("[3] Routing"));
+        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[3]).contains("[4] AutoEQ"));
+        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[4]).contains("[5] Visual Graphs"));
+    }
+
+    #[test]
+    fn test_header_mouse_clicks_dac_theme_sound_and_dsp() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        // 1. Click DAC left (forward) and right (reverse)
+        let dac_before = app.streamer.current_dac_flavor();
+        let dac_rect = app.header_hitboxes.btn_dac;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: dac_rect.x + 2,
+            row: dac_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_ne!(app.streamer.current_dac_flavor(), dac_before);
+
+        terminal.draw(|f| app.render(f)).unwrap();
+        let dac_rect = app.header_hitboxes.btn_dac;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: dac_rect.x + 2,
+            row: dac_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.streamer.current_dac_flavor(), dac_before);
+
+        // 2. Click Theme left (forward) and right (reverse)
+        let theme_before = app.theme.kind;
+        let theme_rect = app.header_hitboxes.btn_theme;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: theme_rect.x + 2,
+            row: theme_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_ne!(app.theme.kind, theme_before);
+
+        terminal.draw(|f| app.render(f)).unwrap();
+        let theme_rect = app.header_hitboxes.btn_theme;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: theme_rect.x + 2,
+            row: theme_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.theme.kind, theme_before);
+
+        // 3. Click DSP Clean/Bypass
+        let dsp_rect = app.header_hitboxes.btn_dsp_status;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: dsp_rect.x + 1,
+            row: dsp_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.streamer.pipeline.lock().unwrap().bypass);
+    }
+
+    #[test]
+    fn test_mode_modal_single_click_and_nicotine_modal_mouse_support() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new_test();
+        assert!(app.mode_modal.is_open);
+
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        // Single left-click on option #2 (EQ & Sound) launches it immediately
+        let eq_opt = app.mode_modal.option_rects[1];
+        assert!(eq_opt.width > 0);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: eq_opt.x + 3,
+            row: eq_opt.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.mode_modal.is_open);
+        assert_eq!(app.active_mode, WorkstationMode::SystemEq);
+
+        // NicotineModal mouse interaction: open, click [M] Manual, click Password field, click Back
+        app.nicotine_modal.open_accounts();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let manual_btn = app.nicotine_modal.hitboxes.btn_manual;
+        assert!(manual_btn.width > 0);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: manual_btn.x + 1,
+            row: manual_btn.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.nicotine_modal.view_mode,
+            crate::ui::nicotine_modal::NicotineModalView::ManualEntry
+        );
+
+        terminal.draw(|f| app.render(f)).unwrap();
+        let pass_rect = app.nicotine_modal.hitboxes.manual_pass_rect;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: pass_rect.x + 2,
+            row: pass_rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.nicotine_modal.manual_field, 1);
+    }
+
+    #[test]
+    fn test_full_mouse_support_on_all_four_workspaces_and_delete_job_cleanup() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // 1. SystemEq: click sub-tabs & EQ slider
+        app.active_mode = WorkstationMode::SystemEq;
+        app.active_tab = 0;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let band3 = app.system_eq_hitboxes.eq_band_cols[3];
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: band3.x + 2,
+            row: band3.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.selected_band, 3);
+        assert!(app.band_gains[3] > 0.0);
+
+        let tab3 = app.system_eq_hitboxes.tabs[3];
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: tab3.x + 2,
+            row: tab3.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.active_tab, 3);
+
+        // 2. Archiver (Playlists): click URL bar, Quality & M3U8
+        app.active_mode = WorkstationMode::Archiver;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let url_r = app.archiver.hitboxes.row_url;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: url_r.x + 2,
+            row: url_r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.archiver.is_editing_url);
+
+        let m3u8_before = app.archiver.generate_m3u8;
+        let m3u8_r = app.archiver.hitboxes.btn_m3u8;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: m3u8_r.x + 2,
+            row: m3u8_r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_ne!(app.archiver.generate_m3u8, m3u8_before);
+
+        // 3. StreamingHub: click Search bar, Shuffle & Loop
+        app.active_mode = WorkstationMode::StreamingHub;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let search_r = app.streaming_hub.hitboxes.search_bar;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: search_r.x + 4,
+            row: search_r.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.streaming_hub.is_editing_search);
+
+        let shuf_r = app.streaming_hub.hitboxes.btn_shuffle;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shuf_r.x + 2,
+            row: shuf_r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.streaming_hub.shuffle);
+
+        // 4. Downloader: deleting job after closing Release Picker cleans stale candidates cleanly
+        app.active_mode = WorkstationMode::Downloader;
+        app.downloader.jobs.push(crate::ui::downloader::DownloadJob {
+            id: 42,
+            source: "soulseek://test".to_string(),
+            display_name: "Test Track".to_string(),
+            quality: crate::ui::Mp3Quality::FlacLossless,
+            policy: crate::ui::AcquisitionPolicy::LosslessOnly,
+            phase: crate::ui::downloader::JobPhase::AwaitingSelection(Vec::new(), Vec::new()),
+            progress: 0.0,
+            speed: "-".to_string(),
+            eta: "-".to_string(),
+            output_path: None,
+            spectral_verdict: None,
+        });
+        app.downloader.selected_job_idx = 0;
+        app.downloader.pending_job_id = Some(42);
+        app.downloader.lossless_candidates.push(crate::harvest::nicotine::NicotineCandidate {
+            username: "peer1".to_string(),
+            filename: "01.flac".to_string(),
+            size_bytes: 30_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(1200.0),
+            in_queue: 0,
+            score: 90.0,
+            probed_verdict: None,
+        });
+        app.downloader.delete_selected_job();
+        assert!(app.downloader.jobs.is_empty());
+        assert!(app.downloader.pending_job_id.is_none());
+        assert!(app.downloader.lossless_candidates.is_empty());
+    }
+
+    #[test]
+    fn test_zero_colored_backgrounds_across_all_screens_and_popups() {
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Color;
+        use ratatui::Terminal;
+
+        let mut app = App::new_test();
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let assert_transparent = |term: &Terminal<TestBackend>, label: &str| {
+            let buf = term.backend().buffer();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    if let Some(cell) = buf.cell((x, y)) {
+                        assert_eq!(
+                            cell.bg,
+                            Color::Reset,
+                            "Found non-transparent background {:?} at ({},{}) symbol {:?} in {}",
+                            cell.bg,
+                            x,
+                            y,
+                            cell.symbol(),
+                            label
+                        );
+                    }
+                }
+            }
+        };
+
+        // Startup ModeModal
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, "ModeModal");
+        app.mode_modal.is_open = false;
+
+        // Downloader + Search & Download modal + Keybinds + Context Menu
+        app.active_mode = WorkstationMode::Downloader;
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, "Downloader");
+
+        app.downloader.open_search_modal();
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, "Search & Download Modal");
+        app.downloader.show_advanced_search_modal = false;
+
+        app.keybinds_modal.open(KeybindsCategory::Downloads);
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, "KeybindsModal");
+        app.keybinds_modal.close();
+
+        app.context_menu = Some(ContextMenuState::open(ContextTarget::DownloaderCanvas, 10, 10));
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, "ContextMenu");
+        app.context_menu = None;
+
+        // NicotineModal
+        app.nicotine_modal.open_accounts();
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, "NicotineModal");
+        app.nicotine_modal.is_open = false;
+
+        // SystemEq all 5 tabs
+        app.active_mode = WorkstationMode::SystemEq;
+        for tab in 0..5 {
+            app.active_tab = tab;
+            terminal.draw(|f| app.render(f)).unwrap();
+            assert_transparent(&terminal, &format!("SystemEq Tab {}", tab));
+        }
+
+        // Archiver & StreamingHub
+        app.active_mode = WorkstationMode::Archiver;
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, "Archiver");
+
+        app.active_mode = WorkstationMode::StreamingHub;
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, "StreamingHub");
+    }
+
+    #[test]
+    fn test_audit_regressions_utf8_command_bar_clean_quit_and_modal_isolation() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        // 1. UTF-8 multi-byte editing in CommandBar must never panic
+        let mut bar = CommandBarState::new();
+        bar.open();
+        bar.handle_key(KeyCode::Char('é'));
+        bar.handle_key(KeyCode::Char('🎵'));
+        bar.handle_key(KeyCode::Left);
+        bar.handle_key(KeyCode::Char('a'));
+        bar.handle_key(KeyCode::Backspace);
+        assert_eq!(bar.input, "é🎵");
+        let submitted = bar.handle_key(KeyCode::Enter);
+        assert_eq!(submitted.as_deref(), Some("é🎵"));
+
+        // 2. `:q` must request clean exit instead of calling process::exit(0)
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        assert!(!app.quit_requested);
+        app.execute_command("q");
+        assert!(app.quit_requested);
+
+        // 3. UTF-8 wrap_text_to_chunks must never panic on long non-ASCII words
+        let wrapped = crate::ui::downloader::wrap_text_to_chunks("あいうえおかきくけこさしすせそ", 10);
+        assert_eq!(wrapped.len(), 2);
+
+        // 4. Open StreamingHub account_modal must block clicks to Top Header pills
+        app.quit_requested = false;
+        app.active_mode = WorkstationMode::StreamingHub;
+        app.streaming_hub.account_modal.is_open = true;
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let dl_pill = app.header_mode_hitboxes[0].0;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: dl_pill.x + 1,
+            row: dl_pill.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.active_mode, WorkstationMode::StreamingHub);
     }
 }
 

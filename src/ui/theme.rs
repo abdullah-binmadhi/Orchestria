@@ -155,6 +155,19 @@ impl ThemePalette {
         };
         *self = Self::for_kind(next_kind);
     }
+
+    pub fn cycle_reverse(&mut self) {
+        let prev_kind = match self.kind {
+            ThemeKind::CyberpunkNeon => ThemeKind::AmberCrt,
+            ThemeKind::TokyoNight => ThemeKind::CyberpunkNeon,
+            ThemeKind::MonokaiPro => ThemeKind::TokyoNight,
+            ThemeKind::MatrixGreen => ThemeKind::MonokaiPro,
+            ThemeKind::NordicFrost => ThemeKind::MatrixGreen,
+            ThemeKind::DraculaNight => ThemeKind::NordicFrost,
+            ThemeKind::AmberCrt => ThemeKind::DraculaNight,
+        };
+        *self = Self::for_kind(prev_kind);
+    }
 }
 
 impl Default for ThemePalette {

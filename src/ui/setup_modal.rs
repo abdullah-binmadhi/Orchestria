@@ -712,8 +712,7 @@ impl SetupModalState {
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(border_color).add_modifier(Modifier::BOLD))
-            .style(Style::default().bg(Color::Rgb(15, 20, 28)));
+            .border_style(Style::default().fg(border_color).add_modifier(Modifier::BOLD));
         f.render_widget(block, popup_area);
 
         let inner = popup_area.inner(ratatui::layout::Margin {
@@ -932,7 +931,7 @@ impl SetupModalState {
                         .borders(Borders::ALL)
                         .title(format!(" {} {} ", spin, self.download_tool)),
                 )
-                .gauge_style(Style::default().fg(Color::Magenta).bg(Color::Rgb(25, 30, 45)))
+                .gauge_style(Style::default().fg(Color::Magenta))
                 .percent(self.download_progress_pct)
                 .label(format!("{}% - {}", self.download_progress_pct, self.download_status));
             f.render_widget(gauge, chunks[2]);

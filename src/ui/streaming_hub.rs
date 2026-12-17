@@ -158,6 +158,18 @@ impl LoopMode {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct StreamingHubHitboxes {
+    pub search_bar: Rect,
+    pub btn_play_pause: Rect,
+    pub btn_shuffle: Rect,
+    pub btn_loop: Rect,
+    pub progress_bar: Rect,
+    pub vol_bar: Rect,
+    pub sort_modal_rect: Rect,
+    pub sort_mode_rows: [Rect; 9],
+}
+
 pub struct StreamingHubState {
     pub search_input: String,
     pub is_editing_search: bool,
@@ -183,6 +195,9 @@ pub struct StreamingHubState {
     pub divider_platform_priority: DividerPlatformPriority,
     pub divider_sub_sort: DividerSubSort,
     pub platform_color_mode: PlatformColorMode,
+    pub queue_list_area: Rect,
+    pub queue_row_rects: Vec<(Rect, usize)>,
+    pub hitboxes: StreamingHubHitboxes,
 }
 
 impl Default for StreamingHubState {
@@ -227,7 +242,39 @@ impl StreamingHubState {
             divider_platform_priority: cfg.divider_platform_priority,
             divider_sub_sort: cfg.divider_sub_sort,
             platform_color_mode: cfg.platform_color_mode,
+            queue_list_area: Rect::default(),
+            queue_row_rects: Vec::new(),
+            hitboxes: StreamingHubHitboxes::default(),
         }
+    }
+
+    pub fn queue_row_at(&self, col: u16, row: u16) -> Option<usize> {
+        if !self.queue_row_rects.is_empty() {
+            for &(rect, idx) in &self.queue_row_rects {
+                if crate::ui::keybinds_modal::rect_contains(rect, col, row) {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
+        if !crate::ui::keybinds_modal::rect_contains(self.queue_list_area, col, row) {
+            return None;
+        }
+        let idx = self.queue_list_state.offset() + row.saturating_sub(self.queue_list_area.y) as usize;
+        if idx < self.queue.len() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    pub fn scroll_queue(&mut self, delta: i32) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let next = (self.selected_idx as i32 + delta).clamp(0, (self.queue.len() - 1) as i32) as usize;
+        self.selected_idx = next;
+        self.queue_list_state.select(Some(next));
     }
 
     pub fn is_capturing_input(&self) -> bool {
@@ -1247,41 +1294,39 @@ impl StreamingHubState {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(4), // Search Bar & Platform Status
-                Constraint::Min(10),   // Split Queue / Player
-                Constraint::Length(4), // Hotkey Bar (2 Lines)
+                Constraint::Min(10),   // Split Queue / Player (full height — no bottom keybind wall!)
             ])
             .split(area);
 
         // 1. Search Bar
         self.render_search_bar(f, v_chunks[0], theme);
 
-        // 2. Middle area: Split horizontally (Queue Left, Player/Visuals Right)
+        // 2. Main area: Split horizontally (Queue Left, Player/Visuals Right)
         let mid_chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Percentage(62), // Queue list (expanded for song titles and artists)
-                Constraint::Percentage(38), // Now Playing card & live telemetry (expanded)
+                Constraint::Percentage(62),
+                Constraint::Percentage(38),
             ])
             .split(v_chunks[1]);
 
         self.render_queue_panel(f, mid_chunks[0], theme);
         self.render_now_playing_panel(f, mid_chunks[1], theme);
 
-        // 3. Footer hotkeys
-        self.render_footer(f, v_chunks[2], theme);
-
-        // 4. Account Linking & Library Sync Modal (Overlay)
+        // 3. Account Linking & Library Sync Modal (Overlay)
         self.account_modal.render(f, area, theme);
 
-        // 5. Interactive Queue Sort Modal (Overlay)
+        // 4. Interactive Queue Sort Modal (Overlay)
         if self.sort_modal_open {
             self.render_sort_modal(f, area, theme);
         }
     }
 
-    fn render_search_bar(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+    fn render_search_bar(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+        self.hitboxes = StreamingHubHitboxes::default();
+        self.hitboxes.search_bar = area;
         let block = Block::default()
-            .title(" [1] CLOUD STREAM SEARCH & CROSS-PLATFORM URL INGESTION ")
+            .title(" Search & Stream ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.primary));
         let inner = block.inner(area);
@@ -1290,7 +1335,7 @@ impl StreamingHubState {
         let input_text = if self.is_editing_search {
             format!("{}_", self.search_input)
         } else if self.search_input.is_empty() {
-            "Press [S] to enter song search query or paste Spotify, Apple Music, or YouTube URL...".to_string()
+            "Click here or press [S] to search or paste Spotify, Apple Music, or YouTube URL...".to_string()
         } else {
             self.search_input.clone()
         };
@@ -1318,13 +1363,14 @@ impl StreamingHubState {
     }
 
     fn render_queue_panel(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
-        let title_str = format!(" [2] UNIFIED STREAMING QUEUE ({} tracks) - [O] Sort: {} ", self.queue.len(), self.sort_mode.label());
+        let title_str = format!(" Play Queue ({} tracks) · Sort: {} ", self.queue.len(), self.sort_mode.label());
         let block = Block::default()
             .title(title_str)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.secondary));
         let inner = block.inner(area);
         f.render_widget(block, area);
+        self.queue_list_area = inner;
 
         if self.queue.is_empty() {
             let empty_p = Paragraph::new("Queue is empty. Press [S] to search any song or paste a playlist link.")
@@ -1415,7 +1461,7 @@ impl StreamingHubState {
                         };
                         let a_style = Style::default().fg(theme.text_dim);
                         let i_style = if is_selected {
-                            Style::default().fg(Color::Black).bg(platform_color).add_modifier(Modifier::BOLD)
+                            Style::default().fg(platform_color).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
                         } else {
                             Style::default().fg(platform_color).add_modifier(Modifier::BOLD)
                         };
@@ -1455,7 +1501,7 @@ impl StreamingHubState {
                 ]);
 
                 let bg_style = if is_selected {
-                    Style::default().bg(Color::Rgb(30, 35, 45))
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
                 };
@@ -1508,9 +1554,29 @@ impl StreamingHubState {
 
         let list_widget = List::new(items).highlight_style(Style::default().add_modifier(Modifier::BOLD));
         f.render_stateful_widget(list_widget, inner, &mut self.queue_list_state);
+
+        // Record exact visible row rectangles (accounting for 2-row Platform Divider items)
+        self.queue_row_rects.clear();
+        let offset = self.queue_list_state.offset();
+        let mut cur_y = inner.y;
+        let max_y = inner.y.saturating_add(inner.height);
+        for (idx, item) in self.queue.iter().enumerate().skip(offset) {
+            if cur_y >= max_y {
+                break;
+            }
+            let is_section_start = is_divider_mode
+                && (idx == 0
+                    || item.service != self.queue[idx - 1].service
+                    || item.library_name != self.queue[idx - 1].library_name);
+            let h: u16 = if is_section_start { 2 } else { 1 };
+            let clipped = h.min(max_y.saturating_sub(cur_y));
+            self.queue_row_rects
+                .push((Rect::new(inner.x, cur_y, inner.width, clipped), idx));
+            cur_y = cur_y.saturating_add(h);
+        }
     }
 
-    fn render_now_playing_panel(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+    fn render_now_playing_panel(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
         let block = Block::default()
             .title(" [3] UNIVERSAL PLAYBACK & LIVE DSP TELEMETRY ")
             .borders(Borders::ALL)
@@ -1588,12 +1654,32 @@ impl StreamingHubState {
         lines.push(Line::from(vec![
             Span::styled("─── PLAYBACK TRANSPORT & GAUGES ───", Style::default().fg(theme.border).add_modifier(Modifier::BOLD)),
         ]));
+        let state_text = format!(" {} ", status_str);
+        let shuffle_text = if self.shuffle { "[SHUFFLE: ON]" } else { "[SHUFFLE: OFF]" };
+        let loop_text = format!("[LOOP: {}]", self.loop_mode.label());
+        let state_row_y = inner.y + lines.len() as u16;
+        let state_x = inner.x + " State:      ".chars().count() as u16;
+        let state_w = state_text.chars().count() as u16;
+        let shuf_x = state_x + state_w + 2;
+        let shuf_w = shuffle_text.chars().count() as u16;
+        let loop_x = shuf_x + shuf_w + 1;
+        let loop_w = loop_text.chars().count() as u16;
+        self.hitboxes.btn_play_pause = Rect::new(state_x, state_row_y, state_w, 1);
+        self.hitboxes.btn_shuffle = Rect::new(shuf_x, state_row_y, shuf_w, 1);
+        self.hitboxes.btn_loop = Rect::new(loop_x, state_row_y, loop_w, 1);
+
         lines.push(Line::from(vec![
             Span::styled(" State:      ", Style::default().fg(theme.text_dim)),
-            Span::styled(format!(" {} ", status_str), Style::default().fg(Color::Black).bg(if status_str.contains("PLAYING") { Color::Green } else { Color::Yellow }).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                state_text,
+                Style::default()
+                    .fg(if status_str.contains("PLAYING") { theme.success } else { theme.warning })
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("  "),
-            Span::styled(if self.shuffle { "[SHUFFLE: ON] " } else { "[SHUFFLE: OFF] " }, Style::default().fg(if self.shuffle { Color::Green } else { theme.text_dim })),
-            Span::styled(format!("[LOOP: {}]", self.loop_mode.label()), Style::default().fg(match self.loop_mode { LoopMode::Off => theme.text_dim, LoopMode::Single => Color::Magenta, LoopMode::All => Color::Cyan })),
+            Span::styled(shuffle_text, Style::default().fg(if self.shuffle { theme.success } else { theme.text_dim }).add_modifier(if self.shuffle { Modifier::BOLD } else { Modifier::empty() })),
+            Span::raw(" "),
+            Span::styled(loop_text, Style::default().fg(match self.loop_mode { LoopMode::Off => theme.text_dim, LoopMode::Single => Color::Magenta, LoopMode::All => Color::Cyan })),
         ]));
 
         // Dynamic progress bar scaled to panel width
@@ -1601,6 +1687,9 @@ impl StreamingHubState {
         let filled = (progress_pct * bar_width as f32).round() as usize;
         let empty = bar_width.saturating_sub(filled);
         let progress_bar = format!("[{}{}]", "█".repeat(filled), "░".repeat(empty));
+        let prog_row_y = inner.y + lines.len() as u16;
+        let prog_x = inner.x + " Progress:   ".chars().count() as u16;
+        self.hitboxes.progress_bar = Rect::new(prog_x, prog_row_y, (bar_width + 2) as u16, 1);
 
         lines.push(Line::from(vec![
             Span::styled(" Progress:   ", Style::default().fg(theme.text_dim)),
@@ -1613,6 +1702,9 @@ impl StreamingHubState {
         let vol_filled = ((vol_pct as f32 / 100.0) * vol_bar_width as f32).round() as usize;
         let vol_empty = vol_bar_width.saturating_sub(vol_filled);
         let vol_bar = format!("[{}{}]", "■".repeat(vol_filled), "·".repeat(vol_empty));
+        let vol_row_y = inner.y + lines.len() as u16;
+        let vol_x = inner.x + " Master Vol: ".chars().count() as u16;
+        self.hitboxes.vol_bar = Rect::new(vol_x, vol_row_y, (vol_bar_width + 7) as u16, 1);
 
         lines.push(Line::from(vec![
             Span::styled(" Master Vol: ", Style::default().fg(theme.text_dim)),
@@ -1693,54 +1785,7 @@ impl StreamingHubState {
         f.render_widget(p, inner);
     }
 
-    fn render_footer(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
-        let line1 = Line::from(vec![
-            Span::styled(" [S] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::raw("Search/Paste  "),
-            Span::styled(" [L] ", Style::default().fg(Color::Rgb(255, 140, 200)).add_modifier(Modifier::BOLD)),
-            Span::raw("Accounts & Sync  "),
-            Span::styled(" [Enter] ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
-            Span::raw("Play  "),
-            Span::styled(" [Space] ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
-            Span::raw("Pause  "),
-            Span::styled(" [N] ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw("Next  "),
-            Span::styled(" [P] ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw("Prev  "),
-            Span::styled(" [PgUp/Dn] ", Style::default().fg(Color::Rgb(100, 200, 255)).add_modifier(Modifier::BOLD)),
-            Span::raw("±10 Track  "),
-            Span::styled(" [0-9] ", Style::default().fg(Color::Rgb(255, 215, 0)).add_modifier(Modifier::BOLD)),
-            Span::raw("Go to #"),
-        ]);
-
-        let line2 = Line::from(vec![
-            Span::styled(" [+/-] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::raw("Master Vol  "),
-            Span::styled(" [Z] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::raw("Shuffle  "),
-            Span::styled(" [R] ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-            Span::raw("Loop  "),
-            Span::styled(" [O] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::styled("Sort: Dividers  ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(" [E] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::raw("EQ Preset  "),
-            Span::styled(" [D] ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
-            Span::raw("Remove Track  "),
-            Span::styled(" [C] ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
-            Span::raw("Clear  "),
-            Span::styled(" [m] ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
-            Span::raw("Mode  "),
-            Span::styled(" [:] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::raw("Command"),
-        ]);
-
-        let p = Paragraph::new(vec![line1, line2])
-            .alignment(Alignment::Center)
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(theme.border)));
-        f.render_widget(p, area);
-    }
-
-    fn render_sort_modal(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+    fn render_sort_modal(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
         let popup_w = 84.min(area.width.saturating_sub(4));
         let popup_h = 28.min(area.height.saturating_sub(2));
 
@@ -1763,6 +1808,7 @@ impl StreamingHubState {
             .split(v_chunks[1]);
 
         let modal_area = h_chunks[1];
+        self.hitboxes.sort_modal_rect = modal_area;
         f.render_widget(Clear, modal_area);
 
         let block = Block::default()
@@ -1791,13 +1837,15 @@ impl StreamingHubState {
         lines.push(Line::from(""));
 
         for (idx, (mode, label, desc)) in modes.iter().enumerate() {
+            let row_y = inner.y + lines.len() as u16;
+            self.hitboxes.sort_mode_rows[idx] = Rect::new(inner.x, row_y, inner.width, 1);
             let is_sel = idx == self.sort_modal_selected_idx;
             let is_active = *mode == self.sort_mode;
-            let indicator = if is_sel { "> " } else { "  " };
-            let active_mark = if is_active { " [*ACTIVE*]" } else { "" };
+            let indicator = if is_sel { "▸ " } else { "  " };
+            let active_mark = if is_active { " [ACTIVE]" } else { "" };
 
             let row_style = if is_sel {
-                Style::default().fg(Color::Black).bg(theme.accent).add_modifier(Modifier::BOLD)
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
             } else if is_active {
                 Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
             } else {
@@ -1807,7 +1855,7 @@ impl StreamingHubState {
             lines.push(Line::from(vec![
                 Span::styled(indicator, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("{:<23}", label), row_style),
-                Span::styled(format!(" - {}{}", desc, active_mark), if is_sel { Style::default().fg(Color::Black).bg(theme.accent) } else if is_active { Style::default().fg(theme.success) } else { Style::default().fg(theme.text_dim) }),
+                Span::styled(format!(" - {}{}", desc, active_mark), if is_sel { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else if is_active { Style::default().fg(theme.success) } else { Style::default().fg(theme.text_dim) }),
             ]));
         }
 
@@ -1842,8 +1890,8 @@ impl StreamingHubState {
             Span::styled(" [C] Platform Colors: ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {} ", self.platform_color_mode.label()), match self.platform_color_mode {
                 PlatformColorMode::None => Style::default().fg(theme.text_dim),
-                PlatformColorMode::Accent => Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
-                PlatformColorMode::Full => Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD),
+                PlatformColorMode::Accent => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                PlatformColorMode::Full => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             }),
         ]));
         lines.push(Line::from(vec![

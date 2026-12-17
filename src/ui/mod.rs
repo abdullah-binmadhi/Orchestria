@@ -3,8 +3,10 @@
 pub mod account_modal;
 pub mod app;
 pub mod archiver;
+pub mod context_menu;
 pub mod downloader;
 pub mod gear_modal;
+pub mod keybinds_modal;
 pub mod link_bank_modal;
 pub mod mode_modal;
 pub mod nicotine_modal;
@@ -19,8 +21,15 @@ pub use account_modal::{AccountModalAction, AccountSyncModal};
 
 pub use app::App;
 pub use archiver::{ArchiverState, FolderTemplate, TargetQuality};
+pub use context_menu::{
+    copy_to_clipboard, open_folder_in_file_manager, render_context_menu, ContextAction,
+    ContextMenuState, ContextTarget,
+};
 pub use downloader::{AcquisitionPolicy, DownloaderState, Mp3Quality};
 pub use gear_modal::GearWizardModal;
+pub use keybinds_modal::{
+    render_keybinds_modal, KeybindsCategory, KeybindsHit, KeybindsModalState,
+};
 pub use link_bank_modal::{LinkBankInputMode, LinkBankModal};
 pub use mode_modal::{ModeModal, WorkstationMode};
 pub use nicotine_modal::{NicotineModal, NicotineModalAction};
