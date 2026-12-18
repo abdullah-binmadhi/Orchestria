@@ -179,6 +179,8 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
         r.push(HelpRow::Binding("V", "Check audio quality (verify authentic lossless)"));
         r.push(HelpRow::Binding("T", "Use Fast Web Download instead"));
         r.push(HelpRow::Binding("S", "Change sort order (Fastest, Best Quality, Smallest)"));
+        r.push(HelpRow::Binding("D", "Pick multi-swarm search depth (1, 2, 3, 5, or 8 swarms)"));
+        r.push(HelpRow::Binding("M", "Search More across swarms (or stop active deep search)"));
         r.push(HelpRow::Binding("/", "Filter results by artist, title, or format"));
         r.push(HelpRow::Binding("F2 / E", "Edit search query"));
         r.push(HelpRow::Binding("Esc", "Close picker and return to Downloads"));
@@ -206,7 +208,8 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
         r.push(HelpRow::Binding("N / P", "Next or previous track"));
         r.push(HelpRow::Binding("Z / R", "Toggle Shuffle or Repeat"));
         r.push(HelpRow::Binding("V / Click Viz", "Switch visualizer style (Wave, Bars, Mirror)"));
-        r.push(HelpRow::Binding("L", "Manage connected accounts & saved links"));
+        r.push(HelpRow::Binding("O / [ Sort ▾ ]", "Open Sort & Partition dropdown (Platform & Playlist groups)"));
+        r.push(HelpRow::Binding("L", "Manage saved playlists (check multiple to mix!)"));
         r.push(HelpRow::Binding("C", "Clear play queue"));
         r.push(HelpRow::Binding("D / Delete", "Remove track from queue"));
         r.push(HelpRow::Binding("Right-Click", "Open playback actions menu"));

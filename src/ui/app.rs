@@ -1221,6 +1221,12 @@ impl App {
         }
     }
 
+    /// Returns `true` only when an overlay that highlights items on pointer hover is open.
+    /// When `false`, idle `MouseEventKind::Moved` events are drained without forcing extra redraws.
+    pub fn has_mouse_hover_target(&self) -> bool {
+        self.context_menu.is_some() || self.mode_modal.is_open
+    }
+
     pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         // Restores the terminal on every exit path, including early `?` returns from the loop below.
         let _terminal_guard = TerminalGuard::enter()?;
@@ -1367,10 +1373,16 @@ impl App {
                 active_tick_rate
             };
             last_tick = Instant::now();
-            let timeout = tick_rate;
-            if event::poll(timeout)? {
+            let poll_deadline = last_tick + tick_rate;
+            let mut next_event: Option<Event> = None;
+            while let Some(remaining) = poll_deadline.checked_duration_since(Instant::now()) {
+                if !event::poll(remaining)? {
+                    break;
+                }
                 let mut ev = event::read()?;
-                // Coalesce bursty mouse-move events so left/right clicks and scrolls never lag
+                // Coalesce bursty mouse-move events so left/right clicks and scrolls never lag,
+                // and drop idle pointer moves when no hover overlay is open so moving the mouse
+                // never forces extra redraws or speeds up animations.
                 if matches!(ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved)) {
                     for _ in 0..128 {
                         if !event::poll(Duration::ZERO)? {
@@ -1380,14 +1392,25 @@ impl App {
                         if matches!(next, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved)) {
                             ev = next;
                         } else {
-                            if let Event::Mouse(hover_m) = ev {
-                                let _ = self.handle_mouse_event(hover_m);
+                            if self.has_mouse_hover_target() {
+                                if let Event::Mouse(hover_m) = ev {
+                                    let _ = self.handle_mouse_event(hover_m);
+                                }
                             }
                             ev = next;
                             break;
                         }
                     }
+                    if matches!(ev, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved))
+                        && !self.has_mouse_hover_target()
+                    {
+                        continue;
+                    }
                 }
+                next_event = Some(ev);
+                break;
+            }
+            if let Some(ev) = next_event {
                 match ev {
                     Event::Paste(text) => {
                         if self.nicotine_modal.is_open && !self.nicotine_modal.is_connecting {
@@ -5197,6 +5220,33 @@ impl App {
         // 5. Release Picker Modal (Picture 1 -> Pick a Download) & Manual Entry overlay
         if self.active_mode == WorkstationMode::Downloader && self.downloader.show_lossless_selector {
             let hb = self.downloader.hitboxes.clone();
+            if self.downloader.show_swarm_dropdown {
+                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    if rect_contains(hb.picker_swarm_dropdown_btn, col, row) {
+                        self.downloader.show_swarm_dropdown = false;
+                        return false;
+                    }
+                    let presets = crate::ui::downloader::SwarmDepthPreset::all();
+                    for (idx, opt_rect) in hb.picker_swarm_option_rects.iter().enumerate() {
+                        if rect_contains(*opt_rect, col, row) {
+                            let chosen = presets[idx];
+                            self.downloader.deep_search_swarm_count = chosen.count();
+                            self.downloader.show_swarm_dropdown = false;
+                            self.downloader.status_message = format!(
+                                "Swarm depth set to {} — click [ + Search More ] to scan deeper.",
+                                chosen.short_label()
+                            );
+                            return false;
+                        }
+                    }
+                    if !rect_contains(hb.picker_swarm_dropdown_rect, col, row) {
+                        self.downloader.show_swarm_dropdown = false;
+                    }
+                } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+                    self.downloader.show_swarm_dropdown = false;
+                }
+                return false;
+            }
             if self.downloader.show_manual_entry_modal {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                     for (idx, field_rect) in hb.manual_fields.iter().enumerate() {
@@ -5239,8 +5289,19 @@ impl App {
                         self.downloader.handle_key(KeyCode::Char('s'));
                     } else if rect_contains(hb.picker_filter_btn, col, row) {
                         self.downloader.is_filtering_lossless = true;
+                    } else if rect_contains(hb.picker_swarm_dropdown_btn, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.show_swarm_dropdown = !self.downloader.show_swarm_dropdown;
+                    } else if rect_contains(hb.picker_search_more_btn, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        if !self.downloader.deep_search_running {
+                            self.downloader.start_deep_swarm_search();
+                        }
+                    } else if rect_contains(hb.picker_stop_search_btn, col, row) {
+                        self.downloader.stop_deep_swarm_search();
                     } else if rect_contains(hb.picker_download_btn, col, row) {
                         self.downloader.is_filtering_lossless = false;
+                        self.downloader.stop_deep_swarm_search();
                         self.downloader.confirm_lossless_selection();
                     } else if rect_contains(hb.picker_fast_web_btn, col, row) {
                         self.downloader.is_filtering_lossless = false;
@@ -5375,6 +5436,10 @@ impl App {
                         self.streaming_hub.account_modal.sync_all_saved_playlists();
                     } else if rect_contains(ahb.btn_browser_sync, col, row) {
                         self.streaming_hub.account_modal.auto_detect();
+                    } else if rect_contains(ahb.btn_playlists_all, col, row) {
+                        self.streaming_hub.account_modal.set_all_collections_checked(true);
+                    } else if rect_contains(ahb.btn_playlists_none, col, row) {
+                        self.streaming_hub.account_modal.set_all_collections_checked(false);
                     } else if rect_contains(ahb.btn_resync, col, row) {
                         self.streaming_hub.account_modal.resync_selected_playlist();
                     } else if rect_contains(ahb.btn_remove, col, row) {
@@ -5394,6 +5459,8 @@ impl App {
                         if let Some(action) = self.streaming_hub.account_modal.trigger_add_to_queue() {
                             self.streaming_hub.apply_account_modal_action(action);
                         }
+                    } else if let Some((_, idx)) = ahb.playlist_checkbox_rects.iter().find(|(r, _)| rect_contains(*r, col, row)) {
+                        self.streaming_hub.account_modal.toggle_collection_checked(*idx);
                     } else if let Some((_, idx)) = ahb.playlist_rows.iter().find(|(r, _)| rect_contains(*r, col, row)) {
                         let idx = *idx;
                         self.streaming_hub.account_modal.select_collection(idx);
@@ -5416,10 +5483,50 @@ impl App {
         if self.active_mode == WorkstationMode::StreamingHub && self.streaming_hub.sort_modal_open {
             let shb = self.streaming_hub.hitboxes.clone();
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                if rect_contains(shb.btn_queue_sort, col, row) {
+                    self.streaming_hub.sort_modal_open = false;
+                    return false;
+                }
                 for (idx, r) in shb.sort_mode_rows.iter().enumerate() {
                     if rect_contains(*r, col, row) {
                         self.streaming_hub.sort_modal_selected_idx = idx;
                         self.streaming_hub.handle_key(KeyCode::Enter);
+                        return false;
+                    }
+                }
+                let priorities = [
+                    crate::harvest::library_sync::DividerPlatformPriority::SpotifyFirst,
+                    crate::harvest::library_sync::DividerPlatformPriority::AppleMusicFirst,
+                    crate::harvest::library_sync::DividerPlatformPriority::YouTubeFirst,
+                ];
+                for (idx, r) in shb.sort_platform_pills.iter().enumerate() {
+                    if rect_contains(*r, col, row) {
+                        self.streaming_hub.set_divider_platform_priority(priorities[idx]);
+                        return false;
+                    }
+                }
+                let subsorts = [
+                    crate::harvest::library_sync::DividerSubSort::LatestAdded,
+                    crate::harvest::library_sync::DividerSubSort::OldestAdded,
+                    crate::harvest::library_sync::DividerSubSort::ArtistAZ,
+                    crate::harvest::library_sync::DividerSubSort::TitleAZ,
+                    crate::harvest::library_sync::DividerSubSort::DurationShortest,
+                    crate::harvest::library_sync::DividerSubSort::DurationLongest,
+                ];
+                for (idx, r) in shb.sort_subsort_pills.iter().enumerate() {
+                    if rect_contains(*r, col, row) {
+                        self.streaming_hub.set_divider_sub_sort(subsorts[idx]);
+                        return false;
+                    }
+                }
+                let colors = [
+                    crate::harvest::library_sync::PlatformColorMode::None,
+                    crate::harvest::library_sync::PlatformColorMode::Accent,
+                    crate::harvest::library_sync::PlatformColorMode::Full,
+                ];
+                for (idx, r) in shb.sort_color_pills.iter().enumerate() {
+                    if rect_contains(*r, col, row) {
+                        self.streaming_hub.set_platform_color_mode(colors[idx]);
                         return false;
                     }
                 }
@@ -5987,6 +6094,9 @@ impl App {
                         } else if rect_contains(shb.btn_saved_playlists, col, row) {
                             self.streaming_hub.is_editing_search = false;
                             self.streaming_hub.account_modal.open_saved_playlists();
+                        } else if rect_contains(shb.btn_queue_sort, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.sort_modal_open = !self.streaming_hub.sort_modal_open;
                         } else if rect_contains(shb.search_bar, col, row) {
                             self.streaming_hub.is_editing_search = true;
                         } else if rect_contains(shb.viz_area, col, row) {
@@ -8435,7 +8545,7 @@ mod tests {
                 service: StreamingService::AppleMusic,
                 track_count: 1,
                 url: "https://music.apple.com/us/playlist/gym/pl.u-123".to_string(),
-                is_selected: true,
+                is_selected: false,
             },
         ];
         let pl1_tracks = vec![
@@ -8478,7 +8588,7 @@ mod tests {
         assert!(full.contains("Late Night Drive"));
         assert!(full.contains("Gym Energy Mix"));
         assert!(full.contains("Backseat Girl"));
-        assert!(full.contains("[ ▶ Play This Playlist ]"));
+        assert!(full.contains("[ ▶ Play Playlist (2 songs) ]"));
         assert!(full.contains("[ + Add to Queue ]"));
 
         // Verify zero colored backgrounds & zero underlines on the modal
@@ -8491,7 +8601,7 @@ mod tests {
             }
         }
 
-        // 4. Click track row 1 to uncheck "Lips", then click [ ▶ Play This Playlist ] -> loads only "Backseat Girl"!
+        // 4. Click track row 1 to uncheck "Lips", then click Play -> loads only "Backseat Girl"!
         let ahb = app.streaming_hub.account_modal.hitboxes.clone();
         assert_eq!(ahb.track_rows.len(), 2);
         app.handle_mouse_event(MouseEvent {
@@ -8511,6 +8621,487 @@ mod tests {
         assert!(!app.streaming_hub.account_modal.is_open);
         assert_eq!(app.streaming_hub.queue.len(), 1);
         assert_eq!(app.streaming_hub.queue[0].title, "Backseat Girl");
+    }
+
+    #[test]
+    fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
+        use crate::harvest::nicotine::NicotineCandidate;
+        use crate::harvest::slskd::SlskdFileResult;
+        use crate::ui::downloader::{build_deep_swarm_queries, JobPhase};
+
+        // 1. Query generator builds up to 8 distinct normalized queries
+        let q8 = build_deep_swarm_queries("Jane Remover", "Cage Girl", "Census Designated", 8);
+        assert_eq!(q8.len(), 8);
+        let uniq: std::collections::HashSet<String> = q8.iter().map(|s| s.to_lowercase()).collect();
+        assert_eq!(uniq.len(), 8, "All 8 swarm queries must be unique: {:?}", q8);
+        assert!(q8.iter().any(|q| q.contains("flac")));
+        assert!(q8.iter().any(|q| q.contains("24bit")));
+        assert!(q8.iter().any(|q| q.contains("Census Designated")));
+
+        // 2. Render Pick a Download, click [ Swarms: 3 ▾ ], pick 5 Swarms, verify zero bg / underline
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::Downloader;
+        app.downloader.show_lossless_selector = true;
+        app.downloader.target_search_artist = "Jane Remover".to_string();
+        app.downloader.target_search_title = "Cage Girl".to_string();
+        let c1 = NicotineCandidate {
+            username: "peer_a".to_string(),
+            filename: "/Music/Census Designated/01 Cage Girl.flac".to_string(),
+            size_bytes: 45_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(5000.0),
+            in_queue: 0,
+            score: 100.0,
+            probed_verdict: None,
+        };
+        app.downloader.lossless_candidates = vec![c1.clone()];
+        app.downloader.all_peer_files = vec![SlskdFileResult {
+            username: "peer_a".to_string(),
+            filename: c1.filename.clone(),
+            size: c1.size_bytes,
+            bitrate: c1.bitrate_kbps,
+            sample_rate: c1.sample_rate,
+            bit_depth: c1.bit_depth,
+            upload_speed: Some(5000 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        }];
+        app.downloader.pending_job_id = Some(42);
+        app.downloader.jobs.push(crate::ui::downloader::DownloadJob {
+            id: 42,
+            display_name: "Jane Remover - Cage Girl".to_string(),
+            source: "Jane Remover - Cage Girl".to_string(),
+            quality: crate::ui::downloader::Mp3Quality::FlacLossless,
+            policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
+            phase: JobPhase::AwaitingSelection(
+                app.downloader.lossless_candidates.clone(),
+                app.downloader.all_peer_files.clone(),
+            ),
+            progress: 25.0,
+            speed: "Select".to_string(),
+            eta: "--:--".to_string(),
+            output_path: None,
+            spectral_verdict: None,
+        });
+
+        let backend = ratatui::backend::TestBackend::new(140, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let hb = app.downloader.hitboxes.clone();
+        assert!(hb.picker_swarm_dropdown_btn.width > 0);
+        assert!(hb.picker_search_more_btn.width > 0);
+        assert_eq!(app.downloader.deep_search_swarm_count, 3);
+
+        // Click [ Swarms: 3 ▾ ] -> opens Swarm Depth dropdown
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hb.picker_swarm_dropdown_btn.x + 1,
+            row: hb.picker_swarm_dropdown_btn.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.downloader.show_swarm_dropdown);
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..36 {
+            for x in 0..140 {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.bg, ratatui::style::Color::Reset);
+                assert!(!cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
+                screen.push_str(cell.symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("Swarm Depth"));
+        assert!(screen.contains("5 Swarms"));
+
+        // Click option 3 ("5 Swarms") -> updates deep_search_swarm_count and closes dropdown
+        let hb2 = app.downloader.hitboxes.clone();
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hb2.picker_swarm_option_rects[3].x + 2,
+            row: hb2.picker_swarm_option_rects[3].y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.downloader.show_swarm_dropdown);
+        assert_eq!(app.downloader.deep_search_swarm_count, 5);
+
+        // 3. Merge new candidates with 1 duplicate + 1 new Hi-Res file -> deduplicates cleanly
+        let c_dup = c1.clone();
+        let c_new = NicotineCandidate {
+            username: "peer_b".to_string(),
+            filename: "/HiRes/Census Designated/01 Cage Girl (24bit).flac".to_string(),
+            size_bytes: 82_000_000,
+            bitrate_kbps: Some(2800),
+            sample_rate: Some(96000),
+            bit_depth: Some(24),
+            speed_kbps: Some(9000.0),
+            in_queue: 0,
+            score: 0.0,
+            probed_verdict: None,
+        };
+        let added = app.downloader.merge_deep_search_results(
+            vec![c_dup, c_new.clone()],
+            vec![SlskdFileResult {
+                username: "peer_b".to_string(),
+                filename: c_new.filename.clone(),
+                size: c_new.size_bytes,
+                bitrate: c_new.bitrate_kbps,
+                sample_rate: c_new.sample_rate,
+                bit_depth: c_new.bit_depth,
+                upload_speed: Some(9000 * 1024),
+                queue_length: 0,
+                probed_verdict: None,
+            }],
+        );
+        assert_eq!(added, 1);
+        assert_eq!(app.downloader.lossless_candidates.len(), 2);
+        assert_eq!(app.downloader.all_peer_files.len(), 2);
+        assert!(app.downloader.show_lossless_selector);
+
+        // 4. Test active Deep Search banner & clickable [ Stop ] button
+        app.downloader.deep_search_running = true;
+        app.downloader.deep_search_progress = "Swarm 2 of 5 · +12 new".to_string();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let hb3 = app.downloader.hitboxes.clone();
+        assert!(hb3.picker_stop_search_btn.width > 0);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hb3.picker_stop_search_btn.x + 1,
+            row: hb3.picker_stop_search_btn.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.downloader.deep_search_running);
+    }
+
+    #[test]
+    fn test_v1_2_multi_playlist_checkboxes_combined_queue_and_all_none() {
+        use crate::harvest::library_sync::{DiscoveredCollection, DiscoveredTrackItem};
+        use crate::harvest::playlist_parser::StreamingService;
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::StreamingHub;
+        app.streaming_hub.account_modal.is_open = true;
+        app.streaming_hub.account_modal.discovered_collections = vec![
+            DiscoveredCollection {
+                id: "pl_sp".to_string(),
+                title: "My Spotify Mix".to_string(),
+                service: StreamingService::Spotify,
+                track_count: 2,
+                url: "https://open.spotify.com/playlist/sp1".to_string(),
+                is_selected: true,
+            },
+            DiscoveredCollection {
+                id: "pl_am".to_string(),
+                title: "Apple Chill".to_string(),
+                service: StreamingService::AppleMusic,
+                track_count: 1,
+                url: "https://music.apple.com/us/playlist/am1/pl.u-1".to_string(),
+                is_selected: true,
+            },
+            DiscoveredCollection {
+                id: "pl_yt".to_string(),
+                title: "YouTube OSTs".to_string(),
+                service: StreamingService::YouTubeMusic,
+                track_count: 1,
+                url: "https://www.youtube.com/playlist?list=PL123".to_string(),
+                is_selected: true,
+            },
+        ];
+
+        let sp_tracks = vec![
+            DiscoveredTrackItem {
+                id: "sp1".to_string(),
+                title: "Song Alpha".to_string(),
+                artist: "Artist One".to_string(),
+                album: "Album A".to_string(),
+                duration_secs: Some(200),
+                is_selected: true,
+                library_name: "My Spotify Mix".to_string(),
+                service: StreamingService::Spotify,
+                added_order: 1,
+            },
+            DiscoveredTrackItem {
+                id: "sp2".to_string(),
+                title: "Song Skip Me".to_string(),
+                artist: "Artist One".to_string(),
+                album: "Album A".to_string(),
+                duration_secs: Some(180),
+                is_selected: false, // Unchecked song must stay excluded!
+                library_name: "My Spotify Mix".to_string(),
+                service: StreamingService::Spotify,
+                added_order: 2,
+            },
+        ];
+        let am_tracks = vec![DiscoveredTrackItem {
+            id: "am1".to_string(),
+            title: "Apple Anthem".to_string(),
+            artist: "Apple Artist".to_string(),
+            album: "Album B".to_string(),
+            duration_secs: Some(210),
+            is_selected: true,
+            library_name: "Apple Chill".to_string(),
+            service: StreamingService::AppleMusic,
+            added_order: 1,
+        }];
+        let yt_tracks = vec![DiscoveredTrackItem {
+            id: "yt1".to_string(),
+            title: "YouTube Theme".to_string(),
+            artist: "YT Composer".to_string(),
+            album: "OST".to_string(),
+            duration_secs: Some(240),
+            is_selected: true,
+            library_name: "YouTube OSTs".to_string(),
+            service: StreamingService::YouTubeMusic,
+            added_order: 1,
+        }];
+        app.streaming_hub.account_modal.tracks_cache.insert("pl_sp".to_string(), sp_tracks.clone());
+        app.streaming_hub.account_modal.tracks_cache.insert("pl_am".to_string(), am_tracks);
+        app.streaming_hub.account_modal.tracks_cache.insert("pl_yt".to_string(), yt_tracks);
+        app.streaming_hub.account_modal.current_tracks = sp_tracks;
+        app.streaming_hub.account_modal.selected_collection_idx = 0;
+
+        let backend = ratatui::backend::TestBackend::new(140, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let mut screen = String::new();
+        for y in 0..36 {
+            for x in 0..140 {
+                screen.push_str(terminal.backend().buffer()[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("Saved Playlists (3 of 3 selected)"));
+        assert!(screen.contains("[ ▶ Play 3 Playlists (3 songs) ]"));
+        assert!(screen.contains("[ + Add 3 Playlists ]"));
+
+        let ahb = app.streaming_hub.account_modal.hitboxes.clone();
+        assert_eq!(ahb.playlist_checkbox_rects.len(), 3);
+
+        // 1. Click [None] -> unchecks all 3 playlists
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ahb.btn_playlists_none.x + 1,
+            row: ahb.btn_playlists_none.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.streaming_hub.account_modal.checked_collections_summary().0, 0);
+
+        // 2. Click [All] -> checks all 3 playlists back on
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ahb.btn_playlists_all.x + 1,
+            row: ahb.btn_playlists_all.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.streaming_hub.account_modal.checked_collections_summary().0, 3);
+
+        // 3. Click [✓] on playlist #1 (Apple Chill) to uncheck it without changing preview (still #0)
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ahb.playlist_checkbox_rects[1].0.x + 2,
+            row: ahb.playlist_checkbox_rects[1].0.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.streaming_hub.account_modal.discovered_collections[1].is_selected);
+        assert_eq!(app.streaming_hub.account_modal.selected_collection_idx, 0);
+        assert_eq!(app.streaming_hub.account_modal.checked_collections_summary(), (2, 2));
+
+        // 4. Click Play -> combines Spotify (Song Alpha only) + YouTube (YouTube Theme), preserving platforms!
+        terminal.draw(|f| app.render(f)).unwrap();
+        let ahb2 = app.streaming_hub.account_modal.hitboxes.clone();
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ahb2.btn_play_selected.x + 2,
+            row: ahb2.btn_play_selected.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.streaming_hub.account_modal.is_open);
+        assert_eq!(app.streaming_hub.queue.len(), 2);
+        assert!(app.streaming_hub.queue.iter().any(|t| t.title == "Song Alpha" && t.service == StreamingService::Spotify && t.library_name == "My Spotify Mix"));
+        assert!(app.streaming_hub.queue.iter().any(|t| t.title == "YouTube Theme" && t.service == StreamingService::YouTubeMusic && t.library_name == "YouTube OSTs"));
+        assert!(!app.streaming_hub.queue.iter().any(|t| t.title == "Song Skip Me"));
+        assert!(!app.streaming_hub.queue.iter().any(|t| t.title == "Apple Anthem"));
+    }
+
+    #[test]
+    fn test_v1_2_play_queue_sort_and_partition_dropdown_mouse() {
+        use crate::harvest::library_sync::{
+            DividerPlatformPriority, DividerSubSort, PlatformColorMode, TrackSortMode,
+        };
+        use crate::harvest::playlist_parser::StreamingService;
+        use crate::harvest::stream_resolver::AudioQualityTier;
+        use crate::ui::streaming_hub::{StreamItemStatus, StreamQueueItem};
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::StreamingHub;
+        app.streaming_hub.queue = vec![
+            StreamQueueItem {
+                title: "YT Song".to_string(),
+                artist: "Zed".to_string(),
+                album: "OST".to_string(),
+                duration_secs: Some(210),
+                quality_tier: AudioQualityTier::CloudOpus160,
+                service: StreamingService::YouTubeMusic,
+                source_query: "yt".to_string(),
+                status: StreamItemStatus::Queued,
+                audio_file_path: None,
+                library_name: "YT Mix".to_string(),
+                added_order: 1,
+            },
+            StreamQueueItem {
+                title: "Apple Song".to_string(),
+                artist: "Alpha".to_string(),
+                album: "EP".to_string(),
+                duration_secs: Some(180),
+                quality_tier: AudioQualityTier::CloudOpus160,
+                service: StreamingService::AppleMusic,
+                source_query: "am".to_string(),
+                status: StreamItemStatus::Queued,
+                audio_file_path: None,
+                library_name: "Apple Favs".to_string(),
+                added_order: 2,
+            },
+            StreamQueueItem {
+                title: "Spotify Song".to_string(),
+                artist: "Beta".to_string(),
+                album: "LP".to_string(),
+                duration_secs: Some(200),
+                quality_tier: AudioQualityTier::CloudOpus160,
+                service: StreamingService::Spotify,
+                source_query: "sp".to_string(),
+                status: StreamItemStatus::Queued,
+                audio_file_path: None,
+                library_name: "Spotify Top".to_string(),
+                added_order: 3,
+            },
+        ];
+
+        let backend = ratatui::backend::TestBackend::new(140, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let shb = app.streaming_hub.hitboxes.clone();
+        assert!(shb.btn_queue_sort.width > 0, "[ Sort: ... ▾ ] hitbox must be populated");
+
+        // 1. Click [ Sort: ... ▾ ] on Play Queue top border -> opens anchored Sort & Partition dropdown
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shb.btn_queue_sort.x + 2,
+            row: shb.btn_queue_sort.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.streaming_hub.sort_modal_open);
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..36 {
+            for x in 0..140 {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.bg, ratatui::style::Color::Reset);
+                assert!(!cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
+                screen.push_str(cell.symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("Sort & Partition Queue"));
+        assert!(screen.contains("Partition by Platform & Playlist"));
+
+        // 2. Click Partition by Platform & Playlist (canonical row index 8)
+        let shb2 = app.streaming_hub.hitboxes.clone();
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shb2.sort_mode_rows[8].x + 2,
+            row: shb2.sort_mode_rows[8].y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.streaming_hub.sort_modal_open);
+        assert_eq!(app.streaming_hub.sort_mode, TrackSortMode::PlatformDividers);
+
+        // 3. Re-open dropdown, click [Apple] platform pill, [Artist] inside pill, and [Accent] color pill!
+        terminal.draw(|f| app.render(f)).unwrap();
+        let shb3 = app.streaming_hub.hitboxes.clone();
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shb3.btn_queue_sort.x + 2,
+            row: shb3.btn_queue_sort.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        terminal.draw(|f| app.render(f)).unwrap();
+        let shb4 = app.streaming_hub.hitboxes.clone();
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shb4.sort_platform_pills[1].x + 1,
+            row: shb4.sort_platform_pills[1].y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.streaming_hub.divider_platform_priority, DividerPlatformPriority::AppleMusicFirst);
+        assert_eq!(app.streaming_hub.queue[0].service, StreamingService::AppleMusic);
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shb4.sort_subsort_pills[2].x + 1,
+            row: shb4.sort_subsort_pills[2].y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.streaming_hub.divider_sub_sort, DividerSubSort::ArtistAZ);
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shb4.sort_color_pills[1].x + 1,
+            row: shb4.sort_color_pills[1].y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.streaming_hub.platform_color_mode, PlatformColorMode::Accent);
+    }
+
+    #[test]
+    fn test_v1_2_stream_visualizer_wall_clock_invariance_and_hover_guard() {
+        let mut app = App::new_test();
+        app.active_mode = WorkstationMode::StreamingHub;
+        app.mode_modal.is_open = false;
+        app.context_menu = None;
+        assert!(
+            !app.has_mouse_hover_target(),
+            "Normal Stream view must not trigger extra redraws on idle MouseEventKind::Moved"
+        );
+        app.mode_modal.is_open = true;
+        assert!(app.has_mouse_hover_target());
+        app.mode_modal.is_open = false;
+
+        let backend = ratatui::backend::TestBackend::new(140, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        // Render once to sync viz_last_tick, then burst-render 300 times rapidly (simulating frantic mouse motion)
+        terminal.draw(|f| app.render(f)).unwrap();
+        let phase_start = app.streaming_hub.viz_phase_rad;
+        let t0 = std::time::Instant::now();
+        for _ in 0..300 {
+            terminal.draw(|f| app.render(f)).unwrap();
+        }
+        let elapsed_secs = t0.elapsed().as_secs_f32();
+        let phase_delta = app.streaming_hub.viz_phase_rad - phase_start;
+
+        // Under the old frame-counted bug, 300 renders advanced phase by 300 * 0.14 = 42.0 rad!
+        // With wall-clock timing (0.9 rad/s idle, 2.8 rad/s playing), delta must stay tightly bounded by real elapsed time.
+        let max_allowed = (elapsed_secs * 3.0) + 0.35;
+        assert!(
+            phase_delta <= max_allowed,
+            "Visualizer phase accelerated with render count! delta={:.3}, elapsed={:.3}s, max_allowed={:.3}",
+            phase_delta,
+            elapsed_secs,
+            max_allowed
+        );
     }
 }
 

@@ -19,6 +19,8 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
     ScrollbarOrientation, ScrollbarState,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +287,11 @@ pub struct DownloaderHitboxes {
     pub picker_scope_album: Rect,
     pub picker_sort_btn: Rect,
     pub picker_filter_btn: Rect,
+    pub picker_swarm_dropdown_btn: Rect,
+    pub picker_search_more_btn: Rect,
+    pub picker_stop_search_btn: Rect,
+    pub picker_swarm_dropdown_rect: Rect,
+    pub picker_swarm_option_rects: [Rect; 5],
     pub picker_download_btn: Rect,
     pub picker_fast_web_btn: Rect,
     pub picker_check_quality_btn: Rect,
@@ -575,6 +582,178 @@ pub fn clean_album_track_title(filename: &str, album_dir: &str) -> String {
     }
 }
 
+/// Selectable multi-swarm depth presets for `[ + Search More ]` in the Download Picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwarmDepthPreset {
+    One,
+    Two,
+    Three,
+    Five,
+    Eight,
+}
+
+impl SwarmDepthPreset {
+    pub fn all() -> [SwarmDepthPreset; 5] {
+        [
+            SwarmDepthPreset::One,
+            SwarmDepthPreset::Two,
+            SwarmDepthPreset::Three,
+            SwarmDepthPreset::Five,
+            SwarmDepthPreset::Eight,
+        ]
+    }
+
+    pub fn count(&self) -> usize {
+        match self {
+            SwarmDepthPreset::One => 1,
+            SwarmDepthPreset::Two => 2,
+            SwarmDepthPreset::Three => 3,
+            SwarmDepthPreset::Five => 5,
+            SwarmDepthPreset::Eight => 8,
+        }
+    }
+
+    pub fn from_count(n: usize) -> Self {
+        match n {
+            1 => SwarmDepthPreset::One,
+            2 => SwarmDepthPreset::Two,
+            5 => SwarmDepthPreset::Five,
+            8 => SwarmDepthPreset::Eight,
+            _ => SwarmDepthPreset::Three,
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            SwarmDepthPreset::One => "1 Swarm",
+            SwarmDepthPreset::Two => "2 Swarms",
+            SwarmDepthPreset::Three => "3 Swarms",
+            SwarmDepthPreset::Five => "5 Swarms",
+            SwarmDepthPreset::Eight => "8 Swarms",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            SwarmDepthPreset::One => "Quick      (~12s)",
+            SwarmDepthPreset::Two => "Standard   (~20s)",
+            SwarmDepthPreset::Three => "Deep       (~30s)",
+            SwarmDepthPreset::Five => "Ultra Deep (~45s)",
+            SwarmDepthPreset::Eight => "Maximum    (~65s)",
+        }
+    }
+}
+
+/// Non-blocking updates streamed from `[ + Search More ]` multi-swarm searches into the open picker.
+#[derive(Debug, Clone)]
+pub enum DeepSearchUpdate {
+    Progress {
+        swarm_idx: usize,
+        total_swarms: usize,
+        query: String,
+        new_files: usize,
+    },
+    MergedBatch {
+        candidates: Vec<NicotineCandidate>,
+        peer_files: Vec<crate::harvest::slskd::SlskdFileResult>,
+    },
+    Done {
+        total_added: usize,
+        cancelled: bool,
+    },
+    Error(String),
+}
+
+/// Builds up to `count` distinct, smartly varied Soulseek swarm queries so deeper scans
+/// uncover alternate tags, full albums, 24-bit Hi-Res masters, and WAV rips.
+pub fn build_deep_swarm_queries(artist: &str, title: &str, album: &str, count: usize) -> Vec<String> {
+    let target_n = count.clamp(1, 8);
+    let clean_piece = |s: &str| -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let a = clean_piece(artist);
+    let t = clean_piece(title);
+    let al = clean_piece(album);
+
+    let base = match (!a.is_empty(), !t.is_empty()) {
+        (true, true) => format!("{} {}", a, t),
+        (true, false) => a.clone(),
+        (false, true) => t.clone(),
+        (false, false) => al.clone(),
+    };
+    if base.is_empty() {
+        return Vec::new();
+    }
+
+    let mut raw_candidates: Vec<String> = Vec::with_capacity(12);
+    // 1. Primary extended listen pass
+    raw_candidates.push(base.clone());
+    // 2. Explicit FLAC tag pass
+    raw_candidates.push(format!("{} flac", base));
+    // 3. Album-focused sweep (uncovers full albums & alternate track numbering)
+    if !a.is_empty() && !al.is_empty() {
+        raw_candidates.push(format!("{} {}", a, al));
+    } else if !al.is_empty() {
+        raw_candidates.push(al.clone());
+    } else {
+        raw_candidates.push(format!("{} lossless", base));
+    }
+    // 4. Title-focused FLAC sweep (catches collaborations / compilation folders)
+    if !t.is_empty() {
+        raw_candidates.push(format!("{} flac", t));
+    } else {
+        raw_candidates.push(format!("{} lossless", base));
+    }
+    // 5. Hi-Res 24-bit master sweep
+    if !a.is_empty() {
+        raw_candidates.push(format!("{} 24bit", a));
+    } else {
+        raw_candidates.push(format!("{} 24bit", base));
+    }
+    // 6. Broad artist sweep
+    if !a.is_empty() {
+        raw_candidates.push(a.clone());
+    } else {
+        raw_candidates.push(format!("{} 24 96", base));
+    }
+    // 7. Album FLAC / Studio master sweep
+    if !al.is_empty() {
+        raw_candidates.push(format!("{} flac", al));
+    } else if !t.is_empty() {
+        raw_candidates.push(format!("{} 24bit", t));
+    } else {
+        raw_candidates.push(format!("{} cd", base));
+    }
+    // 8. Uncompressed WAV / alternate lossless sweep
+    if !t.is_empty() {
+        raw_candidates.push(format!("{} wav", t));
+    } else {
+        raw_candidates.push(format!("{} wav", base));
+    }
+    // Safety extras so distinct count can still reach 8 when artist or album is omitted
+    raw_candidates.push(format!("{} wav", base));
+    raw_candidates.push(format!("{} 16bit", base));
+    raw_candidates.push(format!("{} 24-96", base));
+    raw_candidates.push(format!("{} album", base));
+
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(target_n);
+    for q in raw_candidates {
+        let normalized = clean_piece(&q);
+        if normalized.is_empty() {
+            continue;
+        }
+        let key = normalized.to_lowercase();
+        if seen.insert(key) {
+            out.push(normalized);
+            if out.len() >= target_n {
+                break;
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AlbumSortMode {
     #[default]
@@ -778,6 +957,14 @@ pub struct DownloaderState {
     pub target_search_artist: String,
     pub target_search_title: String,
     pub pending_job_id: Option<usize>,
+    // In-Picker Multi-Swarm Deep Search State (`[ Swarms: N ▾ ]` + `[ + Search More ]`)
+    pub deep_search_swarm_count: usize,
+    pub show_swarm_dropdown: bool,
+    pub deep_search_running: bool,
+    pub deep_search_progress: String,
+    pub deep_search_added_total: usize,
+    pub deep_search_cancel: Option<Arc<AtomicBool>>,
+    pub deep_search_rx: Option<std::sync::mpsc::Receiver<DeepSearchUpdate>>,
     // Interactive Soulseek Query Override Modal State
     pub show_query_override_modal: bool,
     pub query_override_input: String,
@@ -858,6 +1045,13 @@ impl DownloaderState {
             target_search_artist: String::new(),
             target_search_title: String::new(),
             pending_job_id: None,
+            deep_search_swarm_count: 3,
+            show_swarm_dropdown: false,
+            deep_search_running: false,
+            deep_search_progress: String::new(),
+            deep_search_added_total: 0,
+            deep_search_cancel: None,
+            deep_search_rx: None,
             show_query_override_modal: false,
             query_override_input: String::new(),
             query_override_job_id: None,
@@ -905,6 +1099,84 @@ impl DownloaderState {
     }
 
     pub fn poll_updates(&mut self) {
+        // 0. Drain live multi-swarm `[ + Search More ]` updates without closing the picker
+        let mut pending_deep_updates = Vec::new();
+        if let Some(ref rx) = self.deep_search_rx {
+            while let Ok(upd) = rx.try_recv() {
+                pending_deep_updates.push(upd);
+            }
+        }
+        let mut clear_deep_rx = false;
+        for upd in pending_deep_updates {
+            match upd {
+                DeepSearchUpdate::Progress {
+                    swarm_idx,
+                    total_swarms,
+                    query,
+                    new_files,
+                } => {
+                    self.deep_search_progress = format!(
+                        "Swarm {} of {} (\"{}\") · +{} new ({} total)",
+                        swarm_idx,
+                        total_swarms,
+                        safe_truncate(&query, 24),
+                        self.deep_search_added_total + new_files,
+                        self.lossless_candidates.len()
+                    );
+                }
+                DeepSearchUpdate::MergedBatch {
+                    candidates,
+                    peer_files,
+                } => {
+                    let added = self.merge_deep_search_results(candidates, peer_files);
+                    self.deep_search_added_total = self.deep_search_added_total.saturating_add(added);
+                    self.status_message = format!(
+                        "Deep Search merged +{} new lossless file(s) ({} total found).",
+                        added,
+                        self.lossless_candidates.len()
+                    );
+                }
+                DeepSearchUpdate::Done {
+                    total_added,
+                    cancelled,
+                } => {
+                    self.deep_search_running = false;
+                    self.deep_search_cancel = None;
+                    clear_deep_rx = true;
+                    let final_added = self.deep_search_added_total.max(total_added);
+                    self.deep_search_progress.clear();
+                    self.status_message = if cancelled {
+                        format!(
+                            "Deep Search stopped · +{} new file(s) merged ({} total).",
+                            final_added,
+                            self.lossless_candidates.len()
+                        )
+                    } else if final_added > 0 {
+                        format!(
+                            "Deep Search complete · +{} new file(s) found ({} total)!",
+                            final_added,
+                            self.lossless_candidates.len()
+                        )
+                    } else {
+                        format!(
+                            "Deep Search complete · No additional unique lossless files found ({} total).",
+                            self.lossless_candidates.len()
+                        )
+                    };
+                }
+                DeepSearchUpdate::Error(err) => {
+                    self.deep_search_running = false;
+                    self.deep_search_cancel = None;
+                    clear_deep_rx = true;
+                    self.deep_search_progress.clear();
+                    self.status_message = format!("Deep Search notice: {}", err);
+                }
+            }
+        }
+        if clear_deep_rx {
+            self.deep_search_rx = None;
+        }
+
         while let Ok((id, phase, prog, speed, eta, verdict)) = self.rx.try_recv() {
             // Daemon lifecycle control events dispatched with job id 0
             if id == 0 {
@@ -3317,6 +3589,298 @@ impl DownloaderState {
         self.status_message = "Triggered Direct Line-Rate CDN Ingest (Full Speed Streaming)".to_string();
     }
 
+    /// Merges newly discovered Soulseek candidates and peer files into the currently open picker,
+    /// deduplicating strictly by `(username, filename)` while preserving the user's current row.
+    pub fn merge_deep_search_results(
+        &mut self,
+        new_candidates: Vec<NicotineCandidate>,
+        new_files: Vec<crate::harvest::slskd::SlskdFileResult>,
+    ) -> usize {
+        let selected_key = self
+            .filtered_lossless_indices()
+            .get(self.selected_lossless_idx)
+            .and_then(|&real_idx| self.lossless_candidates.get(real_idx))
+            .map(|c| (c.username.to_lowercase(), c.filename.to_lowercase()));
+
+        let mut seen_cand: std::collections::HashSet<(String, String)> = self
+            .lossless_candidates
+            .iter()
+            .map(|c| (c.username.to_lowercase(), c.filename.to_lowercase()))
+            .collect();
+
+        let mut added_candidates = 0usize;
+        for mut c in new_candidates {
+            let lower_fn = c.filename.to_lowercase();
+            if !(c.is_flac() || lower_fn.ends_with(".flac") || lower_fn.ends_with(".wav")) {
+                continue;
+            }
+            let key = (c.username.to_lowercase(), lower_fn);
+            if seen_cand.insert(key) {
+                c.score = score_candidate(&c);
+                self.lossless_candidates.push(c);
+                added_candidates += 1;
+            }
+        }
+
+        if added_candidates > 0 {
+            self.lossless_candidates.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+
+        let mut seen_files: std::collections::HashSet<(String, String)> = self
+            .all_peer_files
+            .iter()
+            .map(|f| (f.username.to_lowercase(), f.filename.to_lowercase()))
+            .collect();
+        for f in new_files {
+            let key = (f.username.to_lowercase(), f.filename.to_lowercase());
+            if seen_files.insert(key) {
+                self.all_peer_files.push(f);
+            }
+        }
+
+        // Sync updated candidate pool back into the active AwaitingSelection job
+        if let Some(pid) = self.pending_job_id {
+            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == pid) {
+                if matches!(j.phase, JobPhase::AwaitingSelection(_, _)) {
+                    j.phase = JobPhase::AwaitingSelection(
+                        self.lossless_candidates.clone(),
+                        self.all_peer_files.clone(),
+                    );
+                }
+            }
+        }
+
+        // Restore cursor onto the song the user was already inspecting (when in Single Track mode)
+        if !self.download_entire_album {
+            if let Some(sel_key) = selected_key {
+                let filtered = self.filtered_lossless_indices();
+                if let Some(new_disp_idx) = filtered.iter().position(|&real_idx| {
+                    let c = &self.lossless_candidates[real_idx];
+                    (c.username.to_lowercase(), c.filename.to_lowercase()) == sel_key
+                }) {
+                    self.selected_lossless_idx = new_disp_idx;
+                    self.lossless_list_state.select(Some(new_disp_idx));
+                }
+            }
+        }
+
+        added_candidates
+    }
+
+    /// Cancels any active in-picker multi-swarm deep search immediately.
+    pub fn stop_deep_swarm_search(&mut self) {
+        if let Some(ref flag) = self.deep_search_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if self.deep_search_running {
+            self.deep_search_running = false;
+            self.deep_search_progress.clear();
+            self.status_message = format!(
+                "Stopped Deep Search ({} lossless files ready).",
+                self.lossless_candidates.len()
+            );
+        }
+        self.deep_search_cancel = None;
+        self.deep_search_rx = None;
+    }
+
+    /// Launches a non-blocking multi-swarm Soulseek deep search (`1 | 2 | 3 | 5 | 8` swarms)
+    /// that merges and deduplicates new results live into the currently open Download Picker.
+    pub fn start_deep_swarm_search(&mut self) {
+        self.show_swarm_dropdown = false;
+        self.stop_deep_swarm_search();
+
+        let mut artist = self.target_search_artist.trim().to_string();
+        let mut title = self.target_search_title.trim().to_string();
+        let mut album = if !self.manual_entry_album.trim().is_empty() {
+            self.manual_entry_album.trim().to_string()
+        } else {
+            self.adv_search_album.trim().to_string()
+        };
+
+        if artist.is_empty() && title.is_empty() {
+            if let Some(pid) = self.pending_job_id {
+                if let Some(j) = self.jobs.iter().find(|j| j.id == pid) {
+                    let cleaned = clean_title(&j.display_name);
+                    if let Some(a) = cleaned.artist {
+                        artist = a;
+                    }
+                    title = cleaned.title;
+                }
+            }
+        }
+        if artist.is_empty() && title.is_empty() {
+            if let Some(first) = self.lossless_candidates.first() {
+                let dir = first.directory_name();
+                title = clean_album_track_title(&first.filename, &dir);
+                if album.is_empty() {
+                    album = dir;
+                }
+            }
+        }
+
+        let swarm_count = self.deep_search_swarm_count.clamp(1, 8);
+        let queries = build_deep_swarm_queries(&artist, &title, &album, swarm_count);
+        if queries.is_empty() {
+            self.status_message = "No active song or artist query to search deeper.".to_string();
+            return;
+        }
+
+        let total_swarms = queries.len();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<DeepSearchUpdate>();
+
+        self.deep_search_running = true;
+        self.deep_search_added_total = 0;
+        self.deep_search_cancel = Some(cancel_flag.clone());
+        self.deep_search_rx = Some(rx);
+        self.deep_search_progress = format!(
+            "Swarm 1 of {} (\"{}\") · searching...",
+            total_swarms,
+            safe_truncate(&queries[0], 24)
+        );
+        self.status_message = format!(
+            "Deep Search started across {} swarm(s) — keep browsing while new results merge in!",
+            total_swarms
+        );
+
+        let per_swarm_secs: u64 = match total_swarms {
+            1 => 11,
+            2..=3 => 9,
+            _ => 7,
+        };
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+
+        handle.spawn(async move {
+            let slsk = SoulseekOrchestrator::global();
+            if !slsk.is_online()
+                && !slsk.is_relogged_halted()
+                && !slsk.is_explicitly_logged_out()
+            {
+                if let Some(cfg) = crate::harvest::nicotine::NicotineConfig::detect_local() {
+                    if let Some(pass) = cfg.password.filter(|p| !p.trim().is_empty()) {
+                        let _ = slsk.connect_and_verify(&cfg.username, &pass, |_| {}).await;
+                    }
+                }
+            }
+
+            let mut total_added = 0usize;
+            for (idx, query) in queries.into_iter().enumerate() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    let _ = tx.send(DeepSearchUpdate::Done {
+                        total_added,
+                        cancelled: true,
+                    });
+                    return;
+                }
+
+                let swarm_num = idx + 1;
+                let _ = tx.send(DeepSearchUpdate::Progress {
+                    swarm_idx: swarm_num,
+                    total_swarms,
+                    query: query.clone(),
+                    new_files: 0,
+                });
+
+                match slsk.start_search(&query).await {
+                    Ok(search_id) => {
+                        let mut results = Vec::new();
+                        let mut last_count = 0usize;
+                        let mut plateau_ticks = 0usize;
+                        for attempt in 1..=per_swarm_secs {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Ok(current_results) = slsk.get_search_results(&search_id).await {
+                                results = current_results;
+                                let lossless_count = results
+                                    .iter()
+                                    .filter(|r| {
+                                        let low = r.filename.to_lowercase();
+                                        low.ends_with(".flac") || low.ends_with(".wav")
+                                    })
+                                    .count();
+                                if lossless_count == last_count && lossless_count > 0 {
+                                    plateau_ticks += 1;
+                                } else {
+                                    plateau_ticks = 0;
+                                }
+                                last_count = lossless_count;
+
+                                let _ = tx.send(DeepSearchUpdate::Progress {
+                                    swarm_idx: swarm_num,
+                                    total_swarms,
+                                    query: query.clone(),
+                                    new_files: lossless_count,
+                                });
+
+                                if total_swarms > 1 && attempt >= 5 && lossless_count >= 1 && plateau_ticks >= 2 {
+                                    break;
+                                }
+                            }
+                        }
+
+                        let _ = slsk.delete_search(&search_id).await;
+                        let _ = slsk.record_search_completed(results.len()).await;
+
+                        let candidates: Vec<NicotineCandidate> = results
+                            .iter()
+                            .filter(|r| {
+                                let low = r.filename.to_lowercase();
+                                low.ends_with(".flac") || low.ends_with(".wav")
+                            })
+                            .map(|r| {
+                                let mut c = NicotineCandidate {
+                                    username: r.username.clone(),
+                                    filename: r.filename.clone(),
+                                    size_bytes: r.size,
+                                    bitrate_kbps: r.bitrate,
+                                    sample_rate: r.sample_rate,
+                                    bit_depth: r.bit_depth,
+                                    speed_kbps: r.upload_speed.map(|s| (s as f32) / 1024.0),
+                                    in_queue: r.queue_length as usize,
+                                    score: 0.0,
+                                    probed_verdict: None,
+                                };
+                                c.score = score_candidate(&c);
+                                c
+                            })
+                            .collect();
+
+                        total_added = total_added.saturating_add(candidates.len());
+                        let _ = tx.send(DeepSearchUpdate::MergedBatch {
+                            candidates,
+                            peer_files: results,
+                        });
+                    }
+                    Err(err) => {
+                        if swarm_num == 1 && total_swarms == 1 {
+                            let _ = tx.send(DeepSearchUpdate::Error(err.to_string()));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let cancelled = cancel_flag.load(Ordering::Relaxed);
+            let _ = tx.send(DeepSearchUpdate::Done {
+                total_added,
+                cancelled,
+            });
+        });
+    }
+
     /// Re-hunts the Soulseek swarm with a custom user-supplied search query.
     pub fn rehunt_soulseek(&mut self, job_id: usize, custom_query: String) {
         let tx = self.tx.clone();
@@ -3970,6 +4534,35 @@ impl DownloaderState {
         }
 
         if self.show_lossless_selector {
+            if self.show_swarm_dropdown {
+                let presets = SwarmDepthPreset::all();
+                let cur_idx = presets
+                    .iter()
+                    .position(|p| p.count() == self.deep_search_swarm_count)
+                    .unwrap_or(2);
+                match code {
+                    KeyCode::Esc => {
+                        self.show_swarm_dropdown = false;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        let prev = if cur_idx == 0 { presets.len() - 1 } else { cur_idx - 1 };
+                        self.deep_search_swarm_count = presets[prev].count();
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let next = (cur_idx + 1) % presets.len();
+                        self.deep_search_swarm_count = presets[next].count();
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        self.show_swarm_dropdown = false;
+                        self.status_message = format!(
+                            "Swarm depth set to {} — click [ + Search More ] to scan deeper.",
+                            SwarmDepthPreset::from_count(self.deep_search_swarm_count).short_label()
+                        );
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if self.show_manual_entry_modal {
                 match code {
                     KeyCode::Esc => {
@@ -4184,7 +4777,18 @@ impl DownloaderState {
                 KeyCode::Char('t') | KeyCode::Char('T') => {
                     self.trigger_direct_cdn_ingest();
                 }
+                KeyCode::Char('m') | KeyCode::Char('M') => {
+                    if self.deep_search_running {
+                        self.stop_deep_swarm_search();
+                    } else {
+                        self.start_deep_swarm_search();
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.show_swarm_dropdown = !self.show_swarm_dropdown;
+                }
                 KeyCode::Enter => {
+                    self.stop_deep_swarm_search();
                     self.confirm_lossless_selection();
                 }
                 KeyCode::Esc => {
@@ -4194,6 +4798,8 @@ impl DownloaderState {
                         self.selected_lossless_idx = 0;
                         self.lossless_list_state.select(Some(0));
                     } else {
+                        self.stop_deep_swarm_search();
+                        self.show_swarm_dropdown = false;
                         self.show_lossless_selector = false;
                         self.status_message = "Cancelled lossless version selection.".to_string();
                     }
@@ -4682,30 +5288,47 @@ impl DownloaderState {
         f.render_widget(modal_block, popup_area);
 
         let has_filter_bar = self.is_filtering_lossless || !self.lossless_filter_text.is_empty();
-        let (scope_chunk, filter_chunk, list_chunk, footer_chunk) = if has_filter_bar {
+        let needs_two_row_toolbar = inner_area.width < 118;
+        let toolbar_h: u16 = if needs_two_row_toolbar { 2 } else { 1 };
+        let deep_banner_h: u16 = if self.deep_search_running { 1 } else { 0 };
+        let (scope_chunk, deep_banner_chunk, filter_chunk, list_chunk, footer_chunk) = if has_filter_bar {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(1), // Compact scope + sort + filter controls
-                    Constraint::Length(3), // In-modal Filter Bar
-                    Constraint::Min(6),    // Candidates list
-                    Constraint::Length(1), // Clean action buttons bar
+                    Constraint::Length(toolbar_h),     // Scope + sort + filter + swarm controls
+                    Constraint::Length(deep_banner_h), // Live Deep Search progress banner (when running)
+                    Constraint::Length(3),             // In-modal Filter Bar
+                    Constraint::Min(6),                // Candidates list
+                    Constraint::Length(1),             // Clean action buttons bar
                 ])
                 .split(inner_area);
-            (chunks[0], Some(chunks[1]), chunks[2], chunks[3])
+            (
+                chunks[0],
+                if deep_banner_h > 0 { Some(chunks[1]) } else { None },
+                Some(chunks[2]),
+                chunks[3],
+                chunks[4],
+            )
         } else {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(1), // Compact scope + sort + filter controls
-                    Constraint::Min(6),    // Candidates list
-                    Constraint::Length(1), // Clean action buttons bar
+                    Constraint::Length(toolbar_h),     // Scope + sort + filter + swarm controls
+                    Constraint::Length(deep_banner_h), // Live Deep Search progress banner (when running)
+                    Constraint::Min(6),                // Candidates list
+                    Constraint::Length(1),             // Clean action buttons bar
                 ])
                 .split(inner_area);
-            (chunks[0], None, chunks[1], chunks[2])
+            (
+                chunks[0],
+                if deep_banner_h > 0 { Some(chunks[1]) } else { None },
+                None,
+                chunks[2],
+                chunks[3],
+            )
         };
 
-        // 1. Clean 1-Line Scope, Sort & Filter Controls (all clickable!)
+        // 1. Clean Scope, Sort, Filter & Multi-Swarm Search More Controls (all clickable!)
         let single_style = if !self.download_entire_album {
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
         } else {
@@ -4720,12 +5343,23 @@ impl DownloaderState {
         // Clear dynamic picker hitboxes before painting
         self.hitboxes.picker_check_quality_btn = Rect::default();
         self.hitboxes.picker_view_album_btn = Rect::default();
+        self.hitboxes.picker_swarm_dropdown_btn = Rect::default();
+        self.hitboxes.picker_search_more_btn = Rect::default();
+        self.hitboxes.picker_stop_search_btn = Rect::default();
+        self.hitboxes.picker_swarm_dropdown_rect = Rect::default();
+        self.hitboxes.picker_swarm_option_rects = [Rect::default(); 5];
         self.hitboxes.picker_album_track_rows.clear();
 
         let single_lbl = if !self.download_entire_album { "(●) Single Track" } else { "( ) Single Track" };
         let album_lbl = if self.download_entire_album { "(●) Full Album" } else { "( ) Full Album" };
         let sort_lbl = format!("[ Sort: {} ▾ ]", friendly_sort_label(self.album_sort_mode));
         let filter_lbl = "[ Filter ]";
+        let swarm_lbl = format!("[ Swarms: {} ▾ ]", self.deep_search_swarm_count);
+        let search_more_lbl = if self.deep_search_running {
+            "[ ◌ Searching... ]"
+        } else {
+            "[ + Search More ]"
+        };
 
         let mut sx = scope_chunk.x;
         let prefix = " Scope: ";
@@ -4745,19 +5379,97 @@ impl DownloaderState {
 
         let filter_w = filter_lbl.chars().count() as u16;
         self.hitboxes.picker_filter_btn = Rect::new(sx, scope_chunk.y, filter_w, 1);
+        sx = sx.saturating_add(filter_w + 2);
 
-        let scope_spans = vec![
-            Span::styled(prefix, Style::default().fg(theme.text_dim)),
-            Span::styled(single_lbl, single_style),
-            Span::raw("   "),
-            Span::styled(album_lbl, album_style),
-            Span::styled("  │  ", Style::default().fg(theme.text_dim)),
-            Span::styled(sort_lbl, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
-            Span::raw("  "),
-            Span::styled(filter_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-        ];
+        let swarm_w = swarm_lbl.chars().count() as u16;
+        let more_w = search_more_lbl.chars().count() as u16;
+        let swarm_style = if self.show_swarm_dropdown {
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+        };
+        let more_style = if self.deep_search_running {
+            Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+        };
 
-        f.render_widget(Paragraph::new(Line::from(scope_spans)), scope_chunk);
+        if !needs_two_row_toolbar {
+            self.hitboxes.picker_swarm_dropdown_btn = Rect::new(sx, scope_chunk.y, swarm_w, 1);
+            sx = sx.saturating_add(swarm_w + 2);
+            self.hitboxes.picker_search_more_btn = Rect::new(sx, scope_chunk.y, more_w, 1);
+
+            let scope_spans = vec![
+                Span::styled(prefix, Style::default().fg(theme.text_dim)),
+                Span::styled(single_lbl, single_style),
+                Span::raw("   "),
+                Span::styled(album_lbl, album_style),
+                Span::styled("  │  ", Style::default().fg(theme.text_dim)),
+                Span::styled(sort_lbl, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+                Span::raw("  "),
+                Span::styled(filter_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::raw("  "),
+                Span::styled(swarm_lbl, swarm_style),
+                Span::raw("  "),
+                Span::styled(search_more_lbl, more_style),
+            ];
+            f.render_widget(Paragraph::new(Line::from(scope_spans)), scope_chunk);
+        } else {
+            let row2_y = scope_chunk.y.saturating_add(1);
+            let mut r2x = scope_chunk.x.saturating_add(1);
+            let depth_prefix = "Deep Search: ";
+            r2x = r2x.saturating_add(depth_prefix.chars().count() as u16);
+            self.hitboxes.picker_swarm_dropdown_btn = Rect::new(r2x, row2_y, swarm_w, 1);
+            r2x = r2x.saturating_add(swarm_w + 2);
+            self.hitboxes.picker_search_more_btn = Rect::new(r2x, row2_y, more_w, 1);
+
+            let toolbar_lines = vec![
+                Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(theme.text_dim)),
+                    Span::styled(single_lbl, single_style),
+                    Span::raw("   "),
+                    Span::styled(album_lbl, album_style),
+                    Span::styled("  │  ", Style::default().fg(theme.text_dim)),
+                    Span::styled(sort_lbl, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+                    Span::raw("  "),
+                    Span::styled(filter_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                ]),
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(depth_prefix, Style::default().fg(theme.text_dim)),
+                    Span::styled(swarm_lbl, swarm_style),
+                    Span::raw("  "),
+                    Span::styled(search_more_lbl, more_style),
+                ]),
+            ];
+            f.render_widget(Paragraph::new(toolbar_lines), scope_chunk);
+        }
+
+        // 1B. Live Non-Blocking Multi-Swarm Progress Banner + Clickable [ Stop ]
+        if let Some(banner_area) = deep_banner_chunk {
+            let stop_lbl = "[ Stop ]";
+            let stop_w = stop_lbl.chars().count() as u16;
+            let stop_x = banner_area
+                .x
+                .saturating_add(banner_area.width)
+                .saturating_sub(stop_w + 1);
+            if stop_x > banner_area.x.saturating_add(10) {
+                self.hitboxes.picker_stop_search_btn = Rect::new(stop_x, banner_area.y, stop_w, 1);
+            }
+            let max_msg_w = (banner_area.width as usize)
+                .saturating_sub(stop_w as usize + 18)
+                .max(12);
+            let prog_txt = safe_truncate(&self.deep_search_progress, max_msg_w);
+            let pad_spaces = (banner_area.width as usize)
+                .saturating_sub(15 + prog_txt.chars().count() + stop_w as usize + 1);
+            let banner_line = Line::from(vec![
+                Span::styled(" ◌ Deep Search: ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
+                Span::styled(prog_txt, Style::default().fg(theme.text)),
+                Span::raw(" ".repeat(pad_spaces.max(1))),
+                Span::styled(stop_lbl, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+            ]);
+            f.render_widget(Paragraph::new(banner_line), banner_area);
+        }
 
         // 2. In-Modal Filter Bar (when active)
         if let Some(f_chunk) = filter_chunk {
@@ -5343,6 +6055,66 @@ impl DownloaderState {
 
         footer_spans.push(Span::styled(hint_lbl, Style::default().fg(theme.text_dim)));
         f.render_widget(Paragraph::new(Line::from(footer_spans)), footer_chunk);
+
+        // 4B. Anchored Swarm Depth Dropdown Overlay (floats cleanly below [ Swarms: N ▾ ])
+        if self.show_swarm_dropdown {
+            let dd_w = 34u16.min(inner_area.width.saturating_sub(2));
+            let dd_h = 7u16.min(inner_area.height.saturating_sub(2));
+            let anchor = self.hitboxes.picker_swarm_dropdown_btn;
+            let max_x = popup_area.x.saturating_add(popup_area.width).saturating_sub(dd_w + 1);
+            let max_y = popup_area.y.saturating_add(popup_area.height).saturating_sub(dd_h + 1);
+            let dd_x = if anchor.width > 0 {
+                anchor.x.max(popup_area.x + 1).min(max_x)
+            } else {
+                popup_area.x.saturating_add(popup_area.width.saturating_sub(dd_w) / 2)
+            };
+            let dd_y = if anchor.width > 0 {
+                anchor.y.saturating_add(1).max(popup_area.y + 1).min(max_y)
+            } else {
+                popup_area.y.saturating_add(3)
+            };
+
+            let dd_area = Rect::new(dd_x, dd_y, dd_w, dd_h);
+            self.hitboxes.picker_swarm_dropdown_rect = dd_area;
+            f.render_widget(Clear, dd_area);
+
+            let dd_block = Block::default()
+                .title(Span::styled(
+                    " Swarm Depth ",
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.accent));
+            let dd_inner = dd_block.inner(dd_area);
+            f.render_widget(dd_block, dd_area);
+
+            let mut dd_lines = Vec::with_capacity(5);
+            for (i, preset) in SwarmDepthPreset::all().iter().enumerate() {
+                let row_y = dd_inner.y.saturating_add(i as u16);
+                if row_y < dd_inner.y.saturating_add(dd_inner.height) {
+                    self.hitboxes.picker_swarm_option_rects[i] = Rect::new(dd_inner.x, row_y, dd_inner.width, 1);
+                }
+                let is_active = preset.count() == self.deep_search_swarm_count;
+                let cursor = if is_active { "▸ ● " } else { "    " };
+                let lbl_style = if is_active {
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                let desc_style = if is_active {
+                    Style::default().fg(theme.success)
+                } else {
+                    Style::default().fg(theme.text_dim)
+                };
+                dd_lines.push(Line::from(vec![
+                    Span::styled(cursor, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("{:<9}", preset.short_label()), lbl_style),
+                    Span::styled(preset.description(), desc_style),
+                ]));
+            }
+            f.render_widget(Paragraph::new(dd_lines), dd_inner);
+        }
 
         // 5. Tri-Field Manual Entry & Re-Hunt Overlay Modal
         if self.show_manual_entry_modal {

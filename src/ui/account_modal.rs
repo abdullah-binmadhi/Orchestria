@@ -26,7 +26,10 @@ pub struct AccountModalHitboxes {
     pub btn_sync_all: Rect,
     pub btn_browser_sync: Rect,
     pub playlist_list_area: Rect,
+    pub playlist_checkbox_rects: Vec<(Rect, usize)>,
     pub playlist_rows: Vec<(Rect, usize)>,
+    pub btn_playlists_all: Rect,
+    pub btn_playlists_none: Rect,
     pub btn_resync: Rect,
     pub btn_remove: Rect,
     pub track_list_area: Rect,
@@ -390,38 +393,138 @@ impl AccountSyncModal {
         self.status_message = format!("Removed '{}' from Saved Playlists.", removed.title);
     }
 
-    /// Collects the checked tracks of the currently previewed playlist (falling back to all tracks in it).
-    pub fn collect_active_playlist_tracks(&mut self) -> Vec<DiscoveredTrackItem> {
-        let mut tracks_to_use = Vec::new();
-        let col = self.discovered_collections.get(self.selected_collection_idx).cloned();
-        if let Some(ref c) = col {
-            if !self.current_tracks.is_empty() {
-                self.tracks_cache.insert(c.id.clone(), self.current_tracks.clone());
-            }
-            let source_tracks = if !self.current_tracks.is_empty() {
-                self.current_tracks.clone()
-            } else if let Some(cached) = self.tracks_cache.get(&c.id) {
-                cached.clone()
-            } else {
-                Vec::new()
-            };
+    /// Toggles the multi-playlist checkbox for saved playlist `idx` without changing the active preview.
+    pub fn toggle_collection_checked(&mut self, idx: usize) {
+        if let Some(col) = self.discovered_collections.get_mut(idx) {
+            col.is_selected = !col.is_selected;
+            self.focused_field = 6;
+            let (checked_count, checked_songs) = self.checked_collections_summary();
+            self.status_message = format!(
+                "{} of {} playlists checked ({} songs) · Click a playlist name to preview",
+                checked_count,
+                self.discovered_collections.len(),
+                checked_songs
+            );
+        }
+    }
 
-            let selected: Vec<DiscoveredTrackItem> = source_tracks
-                .iter()
-                .filter(|t| t.is_selected)
-                .cloned()
-                .collect();
-            let raw = if selected.is_empty() { source_tracks } else { selected };
-            let n = raw.len();
-            for (idx, mut t) in raw.into_iter().enumerate() {
-                t.library_name = c.title.clone();
-                t.service = c.service;
-                t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
-                tracks_to_use.push(t);
+    /// Checks or unchecks every saved playlist in one click.
+    pub fn set_all_collections_checked(&mut self, checked: bool) {
+        for col in &mut self.discovered_collections {
+            col.is_selected = checked;
+        }
+        let (checked_count, checked_songs) = self.checked_collections_summary();
+        self.status_message = if checked {
+            format!(
+                "Selected all {} playlists ({} songs) for combined playback.",
+                checked_count, checked_songs
+            )
+        } else {
+            "Cleared playlist checkboxes. Click [✓] to select playlists or play the previewed one.".to_string()
+        };
+    }
+
+    /// Returns `(checked_playlist_count, estimated_selected_songs)` across all checked playlists.
+    pub fn checked_collections_summary(&self) -> (usize, usize) {
+        let mut checked_playlists = 0usize;
+        let mut total_songs = 0usize;
+        for (idx, col) in self.discovered_collections.iter().enumerate() {
+            if !col.is_selected {
+                continue;
+            }
+            checked_playlists += 1;
+            if idx == self.selected_collection_idx && !self.current_tracks.is_empty() {
+                total_songs += self.current_tracks.iter().filter(|t| t.is_selected).count();
+            } else if let Some(cached) = self.tracks_cache.get(&col.id) {
+                total_songs += cached.iter().filter(|t| t.is_selected).count();
+            } else {
+                total_songs += col.track_count;
             }
         }
+        (checked_playlists, total_songs)
+    }
+
+    /// Collects tracks from ALL checked saved playlists (preserving each playlist's platform & title
+    /// for Queue Partitioning, honoring unchecked individual songs, and falling back to the
+    /// currently previewed playlist when 0 playlists are checked).
+    pub fn collect_selected_playlists_tracks(&mut self) -> Vec<DiscoveredTrackItem> {
+        // Persist any individual song checkbox edits from the active preview pane first
+        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+            if !self.current_tracks.is_empty() {
+                self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+            }
+        }
+
+        let mut tracks_to_use = Vec::new();
+        let checked_cols: Vec<DiscoveredCollection> = self
+            .discovered_collections
+            .iter()
+            .filter(|c| c.is_selected)
+            .cloned()
+            .collect();
+
+        if !checked_cols.is_empty() {
+            for c in &checked_cols {
+                let source_tracks = if let Some(cached) = self.tracks_cache.get(&c.id) {
+                    cached.clone()
+                } else {
+                    let fetched = LibrarySyncEngine::fetch_track_items_for_collection(c, &self.youtube_browser);
+                    if !fetched.is_empty() {
+                        self.tracks_cache.insert(c.id.clone(), fetched.clone());
+                    }
+                    fetched
+                };
+
+                let selected: Vec<DiscoveredTrackItem> = source_tracks
+                    .iter()
+                    .filter(|t| t.is_selected)
+                    .cloned()
+                    .collect();
+                let n = selected.len();
+                for (idx, mut t) in selected.into_iter().enumerate() {
+                    t.library_name = c.title.clone();
+                    t.service = c.service;
+                    t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
+                    tracks_to_use.push(t);
+                }
+            }
+        }
+
+        // Graceful fallback: if 0 playlists were checked (or all checked playlists yielded 0 selected songs),
+        // use the currently previewed playlist.
+        if tracks_to_use.is_empty() {
+            if let Some(c) = self.discovered_collections.get(self.selected_collection_idx).cloned() {
+                let source_tracks = if !self.current_tracks.is_empty() {
+                    self.current_tracks.clone()
+                } else if let Some(cached) = self.tracks_cache.get(&c.id) {
+                    cached.clone()
+                } else {
+                    Vec::new()
+                };
+
+                let selected: Vec<DiscoveredTrackItem> = source_tracks
+                    .iter()
+                    .filter(|t| t.is_selected)
+                    .cloned()
+                    .collect();
+                let raw = if selected.is_empty() { source_tracks } else { selected };
+                let n = raw.len();
+                for (idx, mut t) in raw.into_iter().enumerate() {
+                    t.library_name = c.title.clone();
+                    t.service = c.service;
+                    t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
+                    tracks_to_use.push(t);
+                }
+            }
+        }
+
         LibrarySyncEngine::sort_track_items(&mut tracks_to_use, self.sort_mode);
         tracks_to_use
+    }
+
+    /// Backwards-compatible alias for `collect_selected_playlists_tracks`.
+    pub fn collect_active_playlist_tracks(&mut self) -> Vec<DiscoveredTrackItem> {
+        self.collect_selected_playlists_tracks()
     }
 
     /// Plays the currently previewed playlist immediately (replaces Play Queue).
@@ -1321,11 +1424,21 @@ impl AccountSyncModal {
             ])
             .split(sections[2]);
 
-        // 3A. Left Pane: Saved Playlists
+        // 3A. Left Pane: Saved Playlists (with multi-select checkboxes!)
         let is_left_focused = focus_field == 6;
+        let (checked_playlists_count, checked_songs_count) = self.checked_collections_summary();
+        let left_title = if self.discovered_collections.is_empty() {
+            " Saved Playlists (0) ".to_string()
+        } else {
+            format!(
+                " Saved Playlists ({} of {} selected) ",
+                checked_playlists_count,
+                self.discovered_collections.len()
+            )
+        };
         let col_block = Block::default()
             .title(Span::styled(
-                format!(" Saved Playlists ({}) ", self.discovered_collections.len()),
+                left_title,
                 Style::default().fg(if is_left_focused { theme.accent } else { theme.primary }).add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
@@ -1360,6 +1473,7 @@ impl AccountSyncModal {
             let visible_h = left_chunks[0].height as usize;
             let items: Vec<ListItem> = self.discovered_collections.iter().enumerate().map(|(idx, col)| {
                 let is_sel = idx == self.selected_collection_idx;
+                let chk = if col.is_selected { "[✓] " } else { "[ ] " };
                 let (badge, badge_color) = match col.service {
                     StreamingService::YouTubeMusic => ("[YT] ", Color::LightRed),
                     StreamingService::AppleMusic => ("[AM] ", Color::Rgb(255, 80, 100)),
@@ -1386,9 +1500,10 @@ impl AccountSyncModal {
                     "○ Ready".to_string()
                 };
                 let status_w = status_str.chars().count();
+                // Account for "▸ " (2) + "[✓] " (4) + "[SP] " (5) + " " (1) + status_w
                 let max_name_len = (left_chunks[0].width as usize)
-                    .saturating_sub(2 + 5 + status_w + 2)
-                    .max(8);
+                    .saturating_sub(2 + 4 + 5 + status_w + 2)
+                    .max(6);
                 let display_title = pad_display_str(clean_title, max_name_len);
 
                 let status_style = if is_fetching {
@@ -1404,13 +1519,21 @@ impl AccountSyncModal {
                         if is_sel { "▸ " } else { "  " },
                         Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled(
+                        chk,
+                        Style::default()
+                            .fg(if col.is_selected { theme.success } else { theme.text_dim })
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(badge, Style::default().fg(badge_color).add_modifier(Modifier::BOLD)),
                     Span::styled(
                         display_title,
                         if is_sel {
                             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                        } else {
+                        } else if col.is_selected {
                             Style::default().fg(theme.text)
+                        } else {
+                            Style::default().fg(theme.text_dim)
                         },
                     ),
                     Span::raw(" "),
@@ -1419,16 +1542,17 @@ impl AccountSyncModal {
                 ListItem::new(line)
             }).collect();
 
+            let chk_hit_w = 6u16.min(left_chunks[0].width);
             for row_offset in 0..visible_h {
                 let real_idx = offset + row_offset;
                 if real_idx < self.discovered_collections.len() {
+                    let row_y = left_chunks[0].y + row_offset as u16;
+                    self.hitboxes.playlist_checkbox_rects.push((
+                        Rect::new(left_chunks[0].x, row_y, chk_hit_w, 1),
+                        real_idx,
+                    ));
                     self.hitboxes.playlist_rows.push((
-                        Rect::new(
-                            left_chunks[0].x,
-                            left_chunks[0].y + row_offset as u16,
-                            left_chunks[0].width,
-                            1,
-                        ),
+                        Rect::new(left_chunks[0].x, row_y, left_chunks[0].width, 1),
                         real_idx,
                     ));
                 }
@@ -1437,26 +1561,49 @@ impl AccountSyncModal {
             f.render_stateful_widget(List::new(items), left_chunks[0], &mut self.collection_list_state);
         }
 
-        // Left Pane Bottom Mini-Toolbar: [ ↻ Re-Sync ]  [ ✕ Remove ]  [ Browser ]
-        let resync_lbl = "[ ↻ Re-Sync ]";
-        let remove_lbl = "[ ✕ Remove ]";
-        let browser_lbl = "[ Browser ]";
-        let mut lx = left_chunks[1].x + 1;
+        // Left Pane Bottom Mini-Toolbar: [All] [None] [↻ Sync] [✕ Del] [Browser]
+        let all_lbl = "[All]";
+        let none_lbl = "[None]";
+        let resync_lbl = "[↻ Sync]";
+        let remove_lbl = "[✕ Del]";
+        let browser_lbl = "[Browser]";
+        let max_lx = left_chunks[1].x.saturating_add(left_chunks[1].width);
+        let mut lx = left_chunks[1].x.saturating_add(1);
+        let all_w = all_lbl.chars().count() as u16;
+        if lx.saturating_add(all_w) <= max_lx {
+            self.hitboxes.btn_playlists_all = Rect::new(lx, left_chunks[1].y, all_w, 1);
+        }
+        lx = lx.saturating_add(all_w + 1);
+        let none_w = none_lbl.chars().count() as u16;
+        if lx.saturating_add(none_w) <= max_lx {
+            self.hitboxes.btn_playlists_none = Rect::new(lx, left_chunks[1].y, none_w, 1);
+        }
+        lx = lx.saturating_add(none_w + 1);
         let rw = resync_lbl.chars().count() as u16;
-        self.hitboxes.btn_resync = Rect::new(lx, left_chunks[1].y, rw, 1);
-        lx = lx.saturating_add(rw + 2);
+        if lx.saturating_add(rw) <= max_lx {
+            self.hitboxes.btn_resync = Rect::new(lx, left_chunks[1].y, rw, 1);
+        }
+        lx = lx.saturating_add(rw + 1);
         let rmw = remove_lbl.chars().count() as u16;
-        self.hitboxes.btn_remove = Rect::new(lx, left_chunks[1].y, rmw, 1);
-        lx = lx.saturating_add(rmw + 2);
+        if lx.saturating_add(rmw) <= max_lx {
+            self.hitboxes.btn_remove = Rect::new(lx, left_chunks[1].y, rmw, 1);
+        }
+        lx = lx.saturating_add(rmw + 1);
         let bw = browser_lbl.chars().count() as u16;
-        self.hitboxes.btn_browser_sync = Rect::new(lx, left_chunks[1].y, bw, 1);
+        if lx.saturating_add(bw) <= max_lx {
+            self.hitboxes.btn_browser_sync = Rect::new(lx, left_chunks[1].y, bw, 1);
+        }
 
         let left_toolbar = Line::from(vec![
             Span::raw(" "),
+            Span::styled(all_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+            Span::styled(none_lbl, Style::default().fg(theme.text_dim)),
+            Span::raw(" "),
             Span::styled(resync_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::raw("  "),
+            Span::raw(" "),
             Span::styled(remove_lbl, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
-            Span::raw("  "),
+            Span::raw(" "),
             Span::styled(browser_lbl, Style::default().fg(theme.text_dim)),
         ]);
         f.render_widget(Paragraph::new(left_toolbar), left_chunks[1]);
@@ -1612,13 +1759,26 @@ impl AccountSyncModal {
         ]);
         f.render_widget(Paragraph::new(right_toolbar), right_chunks[1]);
 
-        // 4. Footer: [ ▶ Play This Playlist ]  [ + Add to Queue ]  + Status Line
-        let play_lbl = "[ ▶ Play This Playlist ]";
-        let queue_lbl = "[ + Add to Queue ]";
+        // 4. Footer: Dynamic [ ▶ Play N Playlists (X songs) ]  [ + Add N Playlists ]  + Status Line
+        let (play_lbl, queue_lbl) = if checked_playlists_count > 1 {
+            (
+                format!("[ ▶ Play {} Playlists ({} songs) ]", checked_playlists_count, checked_songs_count),
+                format!("[ + Add {} Playlists ]", checked_playlists_count),
+            )
+        } else if checked_playlists_count == 1 {
+            let p_lbl = if checked_songs_count > 0 {
+                format!("[ ▶ Play Playlist ({} songs) ]", checked_songs_count)
+            } else {
+                "[ ▶ Play This Playlist ]".to_string()
+            };
+            (p_lbl, "[ + Add to Queue ]".to_string())
+        } else {
+            ("[ ▶ Play Preview ]".to_string(), "[ + Add Preview ]".to_string())
+        };
         let mut fx = sections[3].x + 1;
         let pw = play_lbl.chars().count() as u16;
         self.hitboxes.btn_play_selected = Rect::new(fx, sections[3].y, pw, 1);
-        fx = fx.saturating_add(pw + 3);
+        fx = fx.saturating_add(pw + 2);
         let qw = queue_lbl.chars().count() as u16;
         self.hitboxes.btn_add_queue = Rect::new(fx, sections[3].y, qw, 1);
 
@@ -1628,10 +1788,10 @@ impl AccountSyncModal {
             Line::from(vec![
                 Span::raw(" "),
                 Span::styled(play_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
-                Span::raw("   "),
+                Span::raw("  "),
                 Span::styled(queue_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    "    Click any playlist to preview · Click a song to toggle",
+                    "   Click [✓] to mix playlists · Click name to preview",
                     Style::default().fg(theme.text_dim),
                 ),
             ]),
