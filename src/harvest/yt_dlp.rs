@@ -1,10 +1,156 @@
 //! Asynchronous yt-dlp Audio Downloader for Orchestria.
 //! Wraps system yt-dlp to download high-resolution audio (FLAC / OPUS) with real-time progress parsing.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+
+static LAST_TMP_SWEEP_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns Orchestria's persistent cache root directory across Linux, macOS, and Windows.
+/// Avoids volatile `/tmp` tmpfs mounts so large PyInstaller extractions and stream caches don't fill RAM/tmp.
+pub fn orchestria_cache_root() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local_app_data);
+            if !p.as_os_str().is_empty() {
+                return p.join("orchestria");
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let p = PathBuf::from(profile);
+            if !p.as_os_str().is_empty() {
+                return p.join("AppData").join("Local").join("orchestria");
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("orchestria");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join(".cache").join("orchestria");
+            }
+        }
+    }
+    std::env::temp_dir().join("orchestria")
+}
+
+/// Returns the isolated temporary directory dedicated to `yt-dlp` PyInstaller extractions (`_MEI*`).
+pub fn orchestria_ytdlp_tmp_dir() -> PathBuf {
+    let dir = orchestria_cache_root().join("ytdlp_tmp");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Sweeps stale orphaned `_MEI*` / `yt-dlp*` extraction directories inside `dir` older than `max_age`.
+pub fn sweep_stale_ytdlp_tmp_dirs_in(dir: &Path, max_age: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_ytdlp_temp = name_str.starts_with("_MEI") || name_str.starts_with("yt-dlp");
+        if !is_ytdlp_temp {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+        if age >= max_age {
+            let ok = if meta.is_dir() {
+                std::fs::remove_dir_all(&path).is_ok()
+            } else {
+                std::fs::remove_file(&path).is_ok()
+            };
+            if ok {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Throttled periodic sweep of stale `yt-dlp` temp extractions in `orchestria_ytdlp_tmp_dir()`.
+pub fn sweep_stale_ytdlp_tmp_dirs() {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = LAST_TMP_SWEEP_SECS.load(Ordering::Relaxed);
+    if now_secs.saturating_sub(prev) < 120 {
+        return;
+    }
+    if LAST_TMP_SWEEP_SECS
+        .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        let dir = orchestria_ytdlp_tmp_dir();
+        let _ = sweep_stale_ytdlp_tmp_dirs_in(&dir, Duration::from_secs(10 * 60));
+    }
+}
+
+/// Configures a `std::process::Command` to use Orchestria's isolated `yt-dlp` temp directory.
+pub fn configure_std_command(cmd: &mut std::process::Command) {
+    sweep_stale_ytdlp_tmp_dirs();
+    let tmp = orchestria_ytdlp_tmp_dir();
+    cmd.env("TMPDIR", &tmp)
+        .env("TEMP", &tmp)
+        .env("TMP", &tmp);
+}
+
+/// Configures a `tokio::process::Command` to use Orchestria's isolated `yt-dlp` temp directory.
+pub fn configure_tokio_command(cmd: &mut Command) {
+    sweep_stale_ytdlp_tmp_dirs();
+    let tmp = orchestria_ytdlp_tmp_dir();
+    cmd.env("TMPDIR", &tmp)
+        .env("TEMP", &tmp)
+        .env("TMP", &tmp);
+}
+
+/// Builds a `std::process::Command` for `yt-dlp` with isolated `TMPDIR`/`TEMP`/`TMP`.
+pub fn build_ytdlp_command() -> std::process::Command {
+    let bin = get_yt_dlp_bin().unwrap_or_else(|_| {
+        if cfg!(target_os = "windows") {
+            "yt-dlp.exe".to_string()
+        } else {
+            "yt-dlp".to_string()
+        }
+    });
+    let mut cmd = std::process::Command::new(bin);
+    configure_std_command(&mut cmd);
+    cmd
+}
+
+/// Builds a `tokio::process::Command` for `yt-dlp` with isolated `TMPDIR`/`TEMP`/`TMP`.
+pub fn build_ytdlp_tokio_command() -> Command {
+    let bin = get_yt_dlp_bin().unwrap_or_else(|_| {
+        if cfg!(target_os = "windows") {
+            "yt-dlp.exe".to_string()
+        } else {
+            "yt-dlp".to_string()
+        }
+    });
+    let mut cmd = Command::new(bin);
+    configure_tokio_command(&mut cmd);
+    cmd
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioFormat {
@@ -53,7 +199,10 @@ pub fn get_yt_dlp_bin() -> Result<String, String> {
 
     let binary_name = if cfg!(target_os = "windows") { "yt-dlp.exe" } else { "yt-dlp" };
 
-    if let Ok(output) = std::process::Command::new(binary_name).arg("--version").output() {
+    let mut probe = std::process::Command::new(binary_name);
+    probe.arg("--version");
+    configure_std_command(&mut probe);
+    if let Ok(output) = probe.output() {
         if output.status.success() {
             return Ok(binary_name.to_string());
         }
@@ -85,7 +234,9 @@ pub fn get_yt_dlp_bin() -> Result<String, String> {
 /// Checks if yt-dlp is available in PATH and returns its version string.
 pub async fn check_installed() -> Result<String, String> {
     let bin = get_yt_dlp_bin()?;
-    let output = Command::new(&bin)
+    let mut cmd = Command::new(&bin);
+    configure_tokio_command(&mut cmd);
+    let output = cmd
         .arg("--version")
         .output()
         .await
@@ -202,7 +353,9 @@ pub fn get_album_track_path<P: AsRef<Path>>(
 /// Expands a YouTube Music album or playlist into individual track metadata using yt-dlp.
 pub async fn expand_album_tracks(url: &str) -> Result<AlbumInfo, String> {
     let bin = get_yt_dlp_bin()?;
-    let output = Command::new(&bin)
+    let mut cmd = Command::new(&bin);
+    configure_tokio_command(&mut cmd);
+    let output = cmd
         .arg("--flat-playlist")
         .arg("-J")
         .arg(url)
@@ -285,7 +438,9 @@ pub async fn expand_album_tracks(url: &str) -> Result<AlbumInfo, String> {
 /// Fetches the raw title of a video or audio stream using yt-dlp.
 pub async fn fetch_video_title(url: &str) -> Result<String, String> {
     let bin = get_yt_dlp_bin()?;
-    let output = Command::new(&bin)
+    let mut cmd = Command::new(&bin);
+    configure_tokio_command(&mut cmd);
+    let output = cmd
         .arg("--print")
         .arg("%(title)s")
         .arg("--no-warnings")
@@ -333,6 +488,7 @@ async fn download_with_template(
 ) -> Result<String, String> {
     let bin = get_yt_dlp_bin()?;
     let mut cmd = Command::new(&bin);
+    configure_tokio_command(&mut cmd);
     cmd.arg("-x")
         .arg("--audio-format")
         .arg(format.yt_audio_format())
@@ -450,5 +606,43 @@ mod tests {
         assert_eq!(AudioFormat::Opus.as_str(), "opus");
 
         assert_eq!(AudioFormat::Aac.yt_audio_format(), "aac");
+    }
+
+    #[test]
+    fn test_v1_2_1_isolated_ytdlp_tmpdir_and_sweeper() {
+        let tmp_dir = orchestria_ytdlp_tmp_dir();
+        assert!(tmp_dir.ends_with("ytdlp_tmp"));
+        assert!(tmp_dir.exists());
+
+        let cmd = build_ytdlp_command();
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("TMPDIR").map(String::as_str), Some(tmp_dir.to_string_lossy().as_ref()));
+        assert_eq!(envs.get("TEMP").map(String::as_str), Some(tmp_dir.to_string_lossy().as_ref()));
+        assert_eq!(envs.get("TMP").map(String::as_str), Some(tmp_dir.to_string_lossy().as_ref()));
+
+        // Verify sweeper removes matching _MEI* dirs older than max_age=0 while keeping unrelated entries
+        let unique = format!(
+            "orchestria_sweep_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let test_root = std::env::temp_dir().join(unique);
+        let mei_dir = test_root.join("_MEI999999");
+        let keep_dir = test_root.join("unrelated_dir");
+        std::fs::create_dir_all(&mei_dir).unwrap();
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        std::fs::write(mei_dir.join("dummy.so"), b"x").unwrap();
+
+        let removed = sweep_stale_ytdlp_tmp_dirs_in(&test_root, Duration::ZERO);
+        assert_eq!(removed, 1);
+        assert!(!mei_dir.exists(), "Stale _MEI* dir must be swept");
+        assert!(keep_dir.exists(), "Unrelated dir must not be touched");
+
+        let _ = std::fs::remove_dir_all(&test_root);
     }
 }

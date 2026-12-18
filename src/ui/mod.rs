@@ -4,6 +4,7 @@ pub mod account_modal;
 pub mod app;
 pub mod context_menu;
 pub mod downloader;
+pub mod exit_modal;
 pub mod gear_modal;
 pub mod keybinds_modal;
 pub mod link_bank_modal;
@@ -24,6 +25,7 @@ pub use context_menu::{
     ContextMenuState, ContextTarget,
 };
 pub use downloader::{AcquisitionPolicy, DownloaderState, Mp3Quality};
+pub use exit_modal::{ExitConfirmAction, ExitConfirmContext, ExitConfirmState};
 pub use gear_modal::GearWizardModal;
 pub use keybinds_modal::{
     render_keybinds_modal, KeybindsCategory, KeybindsHit, KeybindsModalState,

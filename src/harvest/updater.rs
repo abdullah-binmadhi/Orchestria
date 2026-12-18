@@ -171,11 +171,9 @@ pub fn save_auto_update_mode_to(path: &Path, mode: AutoUpdateMode) -> std::io::R
 /// Curated, jargon-free release highlights for the current Orchestria build.
 /// Also read by `.github/workflows/release.yml` to publish clean GitHub Release notes.
 pub const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
-    "[NEW] Orchestria v1.2 — Multi-Swarm [ + Search More ] & Selectable Swarm Depth: Pick 1, 2, 3 (Deep), 5 (Ultra Deep), or 8 (Maximum) swarms right inside Pick a Download / Pick an Album via the new [ Swarms: N ▾ ] dropdown, then click [ + Search More ] to scan deeper queries and live-merge deduplicated lossless results straight into your open picker with a clickable [ Stop ] button.",
-    "[NEW] Multi-Playlist Selection Checkboxes in Saved Playlists: Check 2, 3, or ALL saved Spotify, Apple Music, and YouTube playlists together via [✓]/[ ] checkboxes and [All]/[None] quick buttons, preview any playlist without losing your checkboxes, and launch combined playback with dynamic [ ▶ Play N Playlists (X songs) ] & [ + Add N Playlists ] controls.",
-    "[NEW] Clickable Play Queue [ Sort: ... ▾ ] Dropdown With First-Class Partitioning: Click [ Sort: ... ▾ ] right on the Play Queue border to open an anchored Sort & Partition dropdown featuring 1-click Partition by Platform & Playlist at the top plus clickable pills for Platform Order (Spotify / Apple / YouTube), Order Inside Each Group, and Row Colors.",
-    "[FIXED] Stream Live Visualizer Mouse-Speedup Bug: Visualizer wave, bars, and mirror animations are now strictly wall-clock time-driven and idle mouse movement no longer forces extra full-screen redraws — keeping animations smooth and steady no matter how fast you move the cursor.",
-    "[IMPROVED] Zero-App Streaming Scrapers & Song-First Pickers: Preserves instant/queue/donor badges, zero colored backgrounds, zero selection underlines, and 100% mouse + keyboard parity across every workspace.",
+    "[FIXED] YouTube Music Scraping & Stream Helper Temp Isolation: Isolated all yt-dlp runs to ~/.cache/orchestria/ytdlp_tmp/ with automatic stale _MEI* cleanup so a full /tmp never breaks scraping or triggers [PYI-... crashes, moved cached streams to ~/.cache/orchestria/streams/ (500 MB LRU cap), and added multi-renderer YTM + Innertube browse fallback.",
+    "[FIXED] Play Button & Double-Click Playback State: Guarded the audio player against empty-buffer fake playback, made [ ▶ Play ] / Space automatically resolve or retry unloaded and failed tracks instead of sticking at 00:00 / 00:00, and cleaned up failed track status badges.",
+    "[NEW] Exit Confirmation Popup on Quit (q / Q): Pressing q now opens a centered ◈ EXIT ORCHESTRIA? dialog with active-playback/download warnings, safe Cancel · Stay default, full mouse & keyboard support, and zero colored backgrounds.",
 ];
 
 /// Returns curated plain-English release notes for the currently running Orchestria build.

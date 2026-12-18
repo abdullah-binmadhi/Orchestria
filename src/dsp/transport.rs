@@ -637,7 +637,8 @@ pub fn run_stream_cli(url: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     // No shell is involved: each tool gets its arguments as separate argv entries, so the URL cannot be
     // read as shell syntax.
-    let mut yt_dlp = Command::new("yt-dlp")
+    let mut yt_dlp = crate::harvest::yt_dlp::build_ytdlp_command();
+    let mut yt_dlp = yt_dlp
         .args(["-f", "bestaudio", "-o", "-", "--", url])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

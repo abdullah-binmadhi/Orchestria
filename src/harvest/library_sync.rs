@@ -899,7 +899,7 @@ impl LibrarySyncEngine {
                     trimmed.to_string()
                 };
 
-                let mut cmd = Command::new("yt-dlp");
+                let mut cmd = crate::harvest::yt_dlp::build_ytdlp_command();
                 cmd.args(["--flat-playlist", "-J", "--no-warnings"]);
                 if browser == "zen" {
                     if let Some(zen_profile) = Self::detect_zen_browser_profiles() {
@@ -938,7 +938,7 @@ impl LibrarySyncEngine {
         }
 
         // 3. Query user feed/playlists with cookies to extract custom music playlists
-        let mut cmd = Command::new("yt-dlp");
+        let mut cmd = crate::harvest::yt_dlp::build_ytdlp_command();
         cmd.args([
             "--flat-playlist",
             "-J",
@@ -1342,7 +1342,7 @@ impl LibrarySyncEngine {
 
             // Direct yt-dlp flat playlist extraction: anonymous first for public playlists, cookies only for private feeds or fallback
             let execute_ytdlp = |with_cookies: bool| -> Result<std::process::Output, String> {
-                let mut cmd = Command::new("yt-dlp");
+                let mut cmd = crate::harvest::yt_dlp::build_ytdlp_command();
                 cmd.args([
                     "--flat-playlist",
                     "-J",

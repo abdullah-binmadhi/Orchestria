@@ -207,6 +207,7 @@ pub struct App {
     pub last_routing_sample: Instant,
     routing_device_cache: Option<(Instant, String, String, Vec<String>)>,
     pub keybinds_modal: KeybindsModalState,
+    pub exit_confirm: crate::ui::exit_modal::ExitConfirmState,
     pub context_menu: Option<ContextMenuState>,
     pub keybinds_btn_rect: Rect,
     pub header_mode_hitboxes: Vec<(Rect, WorkstationMode)>,
@@ -430,6 +431,7 @@ impl App {
             last_routing_sample: Instant::now(),
             routing_device_cache: None,
             keybinds_modal: KeybindsModalState::new(),
+            exit_confirm: crate::ui::exit_modal::ExitConfirmState::new(),
             context_menu: None,
             keybinds_btn_rect: Rect::default(),
             header_mode_hitboxes: Vec::new(),
@@ -519,6 +521,7 @@ impl App {
             last_routing_sample: Instant::now(),
             routing_device_cache: None,
             keybinds_modal: KeybindsModalState::new(),
+            exit_confirm: crate::ui::exit_modal::ExitConfirmState::new(),
             context_menu: None,
             keybinds_btn_rect: Rect::default(),
             header_mode_hitboxes: Vec::new(),
@@ -565,6 +568,7 @@ impl App {
             || self.setup_modal.is_open
             || self.update_modal.is_visible()
             || self.keybinds_modal.is_open
+            || self.exit_confirm.is_open
             || self.context_menu.is_some()
     }
 
@@ -1221,10 +1225,45 @@ impl App {
         }
     }
 
+    pub fn open_exit_confirm(&mut self) {
+        let audio_playing = self.downloader.player.is_playing()
+            || self
+                .streaming_hub
+                .player
+                .as_ref()
+                .map(|p| p.is_playing())
+                .unwrap_or(false);
+        let active_downloads = self
+            .downloader
+            .jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.phase,
+                    crate::ui::downloader::JobPhase::Queued
+                        | crate::ui::downloader::JobPhase::Downloading
+                        | crate::ui::downloader::JobPhase::Auditing
+                )
+            })
+            .count();
+        let system_eq_active = self
+            .streamer
+            .pipeline
+            .lock()
+            .map(|p| !p.bypass)
+            .unwrap_or(false);
+        self.exit_confirm
+            .open(crate::ui::exit_modal::ExitConfirmContext {
+                audio_playing,
+                active_downloads,
+                system_eq_active,
+            });
+    }
+
     /// Returns `true` only when an overlay that highlights items on pointer hover is open.
     /// When `false`, idle `MouseEventKind::Moved` events are drained without forcing extra redraws.
     pub fn has_mouse_hover_target(&self) -> bool {
-        self.context_menu.is_some() || self.mode_modal.is_open
+        self.context_menu.is_some() || self.mode_modal.is_open || self.exit_confirm.is_open
     }
 
     pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -1457,6 +1496,19 @@ impl App {
                         {
                             let _ = terminal.clear();
                             self.set_status("Screen refreshed.");
+                            continue;
+                        }
+
+                        // -2. If Exit Confirmation Modal is open, intercept all keys
+                        if self.exit_confirm.is_open {
+                            match self.exit_confirm.handle_key(key.code, key.modifiers) {
+                                crate::ui::exit_modal::ExitConfirmAction::ConfirmExit => {
+                                    self.streamer.terminate();
+                                    break;
+                                }
+                                crate::ui::exit_modal::ExitConfirmAction::Cancel
+                                | crate::ui::exit_modal::ExitConfirmAction::None => {}
+                            }
                             continue;
                         }
 
@@ -1771,7 +1823,9 @@ impl App {
                                 KeyCode::Esc => {
                                     self.mode_modal.is_open = false;
                                 }
-                                KeyCode::Char('q') | KeyCode::Char('Q') => break,
+                                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                                    self.open_exit_confirm();
+                                }
                                 KeyCode::Char('c') | KeyCode::Char('C') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                                 _ => {}
                             }
@@ -1834,8 +1888,8 @@ impl App {
                         }
                         match key.code {
                             KeyCode::Char('q') | KeyCode::Char('Q') => {
-                                self.streamer.terminate();
-                                break;
+                                self.open_exit_confirm();
+                                continue;
                             }
                             KeyCode::Char('x') | KeyCode::Char('X') if !self.is_capturing_text_input() => {
                                 let (_, msg) = self.streamer.toggle_input_capture();
@@ -2575,9 +2629,14 @@ impl App {
             render_keybinds_modal(f, f.area(), &mut self.keybinds_modal, &self.theme);
         }
 
-        // Render Floating Right-Click Context Menu on the very top layer
+        // Render Floating Right-Click Context Menu
         if let Some(ref mut menu) = self.context_menu {
             render_context_menu(f, f.area(), menu, &self.theme);
+        }
+
+        // Render Exit Confirmation Modal on the very top layer
+        if self.exit_confirm.is_open {
+            self.exit_confirm.render(f, f.area(), &self.theme);
         }
     }
 
@@ -4920,6 +4979,14 @@ impl App {
     pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> bool {
         let col = mouse.column;
         let row = mouse.row;
+
+        // 0. Exit Confirmation Modal takes highest priority
+        if self.exit_confirm.is_open {
+            return matches!(
+                self.exit_confirm.handle_mouse(col, row, mouse.kind),
+                crate::ui::exit_modal::ExitConfirmAction::ConfirmExit
+            );
+        }
 
         // 1. Floating Right-Click Context Menu takes highest priority
         if let Some(ref mut menu) = self.context_menu {

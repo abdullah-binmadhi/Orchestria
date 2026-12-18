@@ -786,6 +786,10 @@ impl StreamingHubState {
                 }
             }
             KeyCode::Char(' ') => {
+                if self.queue.is_empty() {
+                    self.status_message = "Play Queue is empty. Add or import a playlist first.".to_string();
+                    return;
+                }
                 if let Some(idx) = self.currently_playing_idx {
                     if let Some(item) = self.queue.get(idx) {
                         if item.status == StreamItemStatus::Resolving {
@@ -793,6 +797,16 @@ impl StreamingHubState {
                             return;
                         }
                     }
+                }
+                let has_loaded_audio = self.player.as_ref().map(|p| p.has_loaded_audio()).unwrap_or(false);
+                let needs_resolve = match self.currently_playing_idx.and_then(|i| self.queue.get(i)) {
+                    None => true,
+                    Some(item) => matches!(item.status, StreamItemStatus::Failed(_) | StreamItemStatus::Queued) || !has_loaded_audio,
+                };
+                if needs_resolve {
+                    let target_idx = self.currently_playing_idx.unwrap_or(self.selected_idx).min(self.queue.len().saturating_sub(1));
+                    self.play_track_at_index(target_idx);
+                    return;
                 }
                 if let Some(ref p) = self.player {
                     let is_active = p.toggle();
@@ -1226,8 +1240,10 @@ impl StreamingHubState {
         if let Some(prev) = self.currently_playing_idx {
             if prev != idx {
                 if let Some(item) = self.queue.get_mut(prev) {
-                    if item.status == StreamItemStatus::Playing || item.status == StreamItemStatus::Resolving {
+                    if item.status == StreamItemStatus::Playing {
                         item.status = StreamItemStatus::Paused;
+                    } else if item.status == StreamItemStatus::Resolving {
+                        item.status = StreamItemStatus::Queued;
                     }
                 }
             }
@@ -1704,7 +1720,7 @@ impl StreamingHubState {
                     StreamItemStatus::Playing => "[PLAYING ♫]".to_string(),
                     StreamItemStatus::Paused => "[PAUSED]".to_string(),
                     StreamItemStatus::Resolving => "[RESOLVING]".to_string(),
-                    StreamItemStatus::Failed(err) => format!("[FAIL: {}]", truncate_display_str(err, 4)),
+                    StreamItemStatus::Failed(_) => "[FAILED]".to_string(),
                     _ => item.status.label(),
                 };
                 let disp_status = pad_display_str(&raw_status, status_w);
@@ -3047,7 +3063,7 @@ mod tests {
         // Instantly switch to track 1
         state.play_track_at_index(1);
         assert_eq!(state.currently_playing_idx, Some(1));
-        assert_eq!(state.queue[0].status, StreamItemStatus::Paused);
+        assert_eq!(state.queue[0].status, StreamItemStatus::Queued);
         assert_eq!(state.queue[1].status, StreamItemStatus::Resolving);
         let req_2 = state.stream_request_id;
         assert_eq!(req_2, 2);
@@ -3822,5 +3838,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_v1_2_1_space_play_resolves_instead_of_fake_playing() {
+        use std::sync::Arc;
+
+        let mut state = StreamingHubState::new();
+        let player = Arc::new(crate::dsp::player::TrackPlayer::new(48000.0));
+        state.player = Some(Arc::clone(&player));
+
+        state.queue.push(StreamQueueItem {
+            title: "Track One".to_string(),
+            artist: "Artist A".to_string(),
+            album: "Album".to_string(),
+            duration_secs: Some(180),
+            service: StreamingService::Spotify,
+            library_name: "Test Library".to_string(),
+            added_order: 1,
+            source_query: "Artist A - Track One".to_string(),
+            quality_tier: AudioQualityTier::CloudOpus160,
+            status: StreamItemStatus::Failed("Stream error".to_string()),
+            audio_file_path: None,
+        });
+        state.queue.push(StreamQueueItem {
+            title: "Track Two".to_string(),
+            artist: "Artist B".to_string(),
+            album: "Album".to_string(),
+            duration_secs: Some(200),
+            service: StreamingService::YouTubeMusic,
+            library_name: "Test Library".to_string(),
+            added_order: 2,
+            source_query: "Artist B - Track Two".to_string(),
+            quality_tier: AudioQualityTier::CloudOpus160,
+            status: StreamItemStatus::Queued,
+            audio_file_path: None,
+        });
+        state.currently_playing_idx = Some(0);
+        state.selected_idx = 0;
+
+        // Pressing Space on a Failed / unloaded track must NOT flip to Playing with empty buffer;
+        // it should initiate resolution.
+        state.handle_key(KeyCode::Char(' '));
+        assert!(!player.is_playing(), "Empty player must remain paused during resolution");
+        assert_eq!(state.queue[0].status, StreamItemStatus::Resolving);
+
+        // Switching to Track Two while Track One is Resolving resets Track One back to Queued (not Paused).
+        state.play_track_at_index(1);
+        assert_eq!(state.queue[0].status, StreamItemStatus::Queued);
+        assert_eq!(state.queue[1].status, StreamItemStatus::Resolving);
     }
 }

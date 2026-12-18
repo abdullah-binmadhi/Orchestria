@@ -9,8 +9,62 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+const STREAM_CACHE_MAX_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Returns the persistent stream cache directory (`~/.cache/orchestria/streams/` on Unix,
+/// `%LOCALAPPDATA%/orchestria/streams/` on Windows).
+pub fn stream_cache_dir() -> PathBuf {
+    let dir = crate::harvest::yt_dlp::orchestria_cache_root().join("streams");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Evicts oldest `orchestria_stream_*` files in `dir` until total size is within `max_bytes`.
+pub fn prune_stream_cache_in(dir: &Path, max_bytes: u64) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("orchestria_stream_") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((path, len, mtime));
+    }
+
+    if total_bytes <= max_bytes {
+        return 0;
+    }
+
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut removed = 0usize;
+    for (path, len, _) in files {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AudioQualityTier {
@@ -213,50 +267,52 @@ impl StreamResolver {
             query.to_string()
         };
 
-        let temp_dir = std::env::temp_dir();
+        let cache_dir = stream_cache_dir();
+        let legacy_temp_dir = std::env::temp_dir();
         let safe_name = crate::harvest::yt_dlp::sanitize_filename(&query_key);
+        let probe_dirs = [&cache_dir, &legacy_temp_dir];
 
-        // Tier 1 & 2 Probe: Check local stream cache or downloads for verified FLAC
-        let flac_file = temp_dir.join(format!("orchestria_stream_{}.flac", safe_name));
-        if flac_file.exists() {
-            if let Ok(meta) = fs::metadata(&flac_file) {
-                if meta.len() > 500_000 {
-                    // Check if 24-bit Hi-Res based on file size threshold or return CD FLAC
-                    let tier = if meta.len() > 30_000_000 {
-                        AudioQualityTier::HiResFlac24
-                    } else {
-                        AudioQualityTier::CdFlac16
-                    };
-                    return Ok((flac_file, tier, format!("{} (Lossless Cache)", tier.label())));
-                }
-            }
-        }
-
-        // Tier 3 Probe: Check for local 320k MP3
-        let mp3_file = temp_dir.join(format!("orchestria_stream_{}.mp3", safe_name));
-        if mp3_file.exists() {
-            if let Ok(meta) = fs::metadata(&mp3_file) {
-                if meta.len() > 200_000 {
-                    return Ok((mp3_file, AudioQualityTier::StudioLossy320, "320K STUDIO MP3 (Local Cache)".to_string()));
-                }
-            }
-        }
-
-        // Tier 4 Probe: Check for cached 160k Opus / M4A stream
-        // Check for cached native streams (opus, webm, m4a, mp3, flac)
-        for ext in &["opus", "webm", "m4a", "mp3", "flac"] {
-            let cached_file = temp_dir.join(format!("orchestria_stream_{}.{}", safe_name, ext));
-            if cached_file.exists() {
-                if let Ok(meta) = fs::metadata(&cached_file) {
-                    if meta.len() > 100_000 {
-                        let tier = if *ext == "flac" {
-                            if meta.len() > 30_000_000 { AudioQualityTier::HiResFlac24 } else { AudioQualityTier::CdFlac16 }
-                        } else if meta.len() > 6_000_000 {
-                            AudioQualityTier::StudioLossy320
+        for probe_dir in probe_dirs {
+            // Tier 1 & 2 Probe: Check local stream cache for verified FLAC
+            let flac_file = probe_dir.join(format!("orchestria_stream_{}.flac", safe_name));
+            if flac_file.exists() {
+                if let Ok(meta) = fs::metadata(&flac_file) {
+                    if meta.len() > 500_000 {
+                        let tier = if meta.len() > 30_000_000 {
+                            AudioQualityTier::HiResFlac24
                         } else {
-                            AudioQualityTier::CloudOpus160
+                            AudioQualityTier::CdFlac16
                         };
-                        return Ok((cached_file, tier, format!("{} (Cached Stream)", tier.label())));
+                        return Ok((flac_file, tier, format!("{} (Lossless Cache)", tier.label())));
+                    }
+                }
+            }
+
+            // Tier 3 Probe: Check for local 320k MP3
+            let mp3_file = probe_dir.join(format!("orchestria_stream_{}.mp3", safe_name));
+            if mp3_file.exists() {
+                if let Ok(meta) = fs::metadata(&mp3_file) {
+                    if meta.len() > 200_000 {
+                        return Ok((mp3_file, AudioQualityTier::StudioLossy320, "320K STUDIO MP3 (Local Cache)".to_string()));
+                    }
+                }
+            }
+
+            // Tier 4 Probe: Check for cached native streams (opus, webm, m4a, mp3, flac)
+            for ext in &["opus", "webm", "m4a", "mp3", "flac"] {
+                let cached_file = probe_dir.join(format!("orchestria_stream_{}.{}", safe_name, ext));
+                if cached_file.exists() {
+                    if let Ok(meta) = fs::metadata(&cached_file) {
+                        if meta.len() > 100_000 {
+                            let tier = if *ext == "flac" {
+                                if meta.len() > 30_000_000 { AudioQualityTier::HiResFlac24 } else { AudioQualityTier::CdFlac16 }
+                            } else if meta.len() > 6_000_000 {
+                                AudioQualityTier::StudioLossy320
+                            } else {
+                                AudioQualityTier::CloudOpus160
+                            };
+                            return Ok((cached_file, tier, format!("{} (Cached Stream)", tier.label())));
+                        }
                     }
                 }
             }
@@ -286,35 +342,54 @@ impl StreamResolver {
             format!("ytsearch1:{}", query.trim())
         };
 
-        let output_template = temp_dir.join(format!("orchestria_stream_{}.%(ext)s", safe_name));
+        let output_template = cache_dir.join(format!("orchestria_stream_{}.%(ext)s", safe_name));
 
-        let execute_ytdlp = |q: &str| -> Result<std::process::Output, String> {
-            let mut cmd = Command::new("yt-dlp");
+        let execute_ytdlp = |q: &str, with_cookies: bool| -> Result<std::process::Output, String> {
+            let mut cmd = crate::harvest::yt_dlp::build_ytdlp_command();
             cmd.args([
                 "-f", "bestaudio[acodec=opus]/bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio",
                 "--no-playlist",
+                "--no-warnings",
+                "--no-part",
                 "-N", "16",
                 "--concurrent-fragments", "16",
                 "--buffer-size", "64K",
-                "-o", output_template.to_str().unwrap_or("/tmp/orchestria_stream.%(ext)s"),
+                "-o", output_template.to_string_lossy().as_ref(),
             ]);
-            if let Some(zen_profile) = crate::harvest::library_sync::LibrarySyncEngine::detect_zen_browser_profiles() {
-                cmd.args(["--cookies-from-browser", &format!("firefox:{}", zen_profile.to_string_lossy())]);
+            if with_cookies {
+                if let Some(zen_profile) = crate::harvest::library_sync::LibrarySyncEngine::detect_zen_browser_profiles() {
+                    cmd.args(["--cookies-from-browser", &format!("firefox:{}", zen_profile.to_string_lossy())]);
+                }
             }
             cmd.arg(q);
             cmd.output().map_err(|e| format!("yt-dlp execution failed: {}", e))
         };
 
-        let output = match execute_ytdlp(&primary_query) {
+        let run_with_cookie_fallback = |q: &str| -> Result<std::process::Output, String> {
+            let anon_out = execute_ytdlp(q, false)?;
+            if anon_out.status.success() {
+                return Ok(anon_out);
+            }
+            if crate::harvest::library_sync::LibrarySyncEngine::detect_zen_browser_profiles().is_some() {
+                if let Ok(cookie_out) = execute_ytdlp(q, true) {
+                    if cookie_out.status.success() {
+                        return Ok(cookie_out);
+                    }
+                }
+            }
+            Ok(anon_out)
+        };
+
+        let output = match run_with_cookie_fallback(&primary_query) {
             Ok(out) if out.status.success() => out,
             Ok(failed_out) => {
                 // If primary query failed and was a direct URL or specific query, attempt clean fallback search
                 if is_direct_streamable_url && !clean_artist.is_empty() && !is_various && !clean_title.is_empty() {
                     let fallback_q = format!("ytsearch1:{} - {}", clean_artist, clean_title);
-                    execute_ytdlp(&fallback_q).unwrap_or(failed_out)
+                    run_with_cookie_fallback(&fallback_q).unwrap_or(failed_out)
                 } else if is_direct_streamable_url && !clean_title.is_empty() {
                     let fallback_q = format!("ytsearch1:{}", clean_title);
-                    execute_ytdlp(&fallback_q).unwrap_or(failed_out)
+                    run_with_cookie_fallback(&fallback_q).unwrap_or(failed_out)
                 } else {
                     failed_out
                 }
@@ -324,7 +399,7 @@ impl StreamResolver {
 
         let mut resolved_file = None;
         for ext in &["opus", "webm", "m4a", "ogg", "mp3", "flac"] {
-            let candidate = temp_dir.join(format!("orchestria_stream_{}.{}", safe_name, ext));
+            let candidate = cache_dir.join(format!("orchestria_stream_{}.{}", safe_name, ext));
             if candidate.exists() {
                 if let Ok(meta) = fs::metadata(&candidate) {
                     if meta.len() > 50_000 {
@@ -335,12 +410,23 @@ impl StreamResolver {
             }
         }
 
+        let _ = prune_stream_cache_in(&cache_dir, STREAM_CACHE_MAX_BYTES);
+
         let final_path = match resolved_file {
             Some(p) => p,
             None => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                let first_line = stderr.lines().next().unwrap_or("Stream download error");
-                return Err(first_line.to_string());
+                let first_line = stderr
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("Stream download error")
+                    .trim();
+                let clean_err = if first_line.contains("[PYI-") || first_line.contains("Failed to extract") {
+                    "Stream helper temp extraction failed — retry or check disk space".to_string()
+                } else {
+                    first_line.to_string()
+                };
+                return Err(clean_err);
             }
         };
 
@@ -424,5 +510,40 @@ mod tests {
         assert!(AudioQualityTier::HiResFlac24 < AudioQualityTier::CdFlac16);
         assert!(AudioQualityTier::CdFlac16 < AudioQualityTier::StudioLossy320);
         assert!(AudioQualityTier::StudioLossy320 < AudioQualityTier::CloudOpus160);
+    }
+
+    #[test]
+    fn test_v1_2_1_stream_cache_dir_and_lru_prune() {
+        let dir = stream_cache_dir();
+        assert!(dir.ends_with("streams"));
+        assert!(dir.exists());
+
+        let unique = format!(
+            "orchestria_lru_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let test_dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&test_dir).unwrap();
+
+        let f1 = test_dir.join("orchestria_stream_old.opus");
+        let f2 = test_dir.join("orchestria_stream_mid.opus");
+        let f3 = test_dir.join("orchestria_stream_new.opus");
+        fs::write(&f1, vec![1u8; 60]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&f2, vec![2u8; 60]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&f3, vec![3u8; 60]).unwrap();
+
+        // Total = 180 bytes, max = 120 bytes -> oldest (f1) must be evicted
+        let evicted = prune_stream_cache_in(&test_dir, 120);
+        assert_eq!(evicted, 1);
+        assert!(!f1.exists());
+        assert!(f2.exists());
+        assert!(f3.exists());
+
+        let _ = fs::remove_dir_all(&test_dir);
     }
 }

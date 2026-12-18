@@ -8666,6 +8666,9 @@ mod tests {
             spectral_verdict: None,
         });
 
+        // Load mock audio samples so Space toggle has real audio frames to play
+        state.player.load_test_samples(vec![[0.1, 0.1]; 48000 * 10]);
+
         // 1. Switch to Tab 3 (Audio Player) via '3'
         state.handle_key(KeyCode::Char('3'));
         assert_eq!(state.active_tab, DownloaderTab::Visuals);

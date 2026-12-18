@@ -250,7 +250,25 @@ impl TrackPlayer {
         Ok(info)
     }
 
+    /// Returns true if decoded audio samples are currently loaded into memory.
+    pub fn has_loaded_audio(&self) -> bool {
+        self.samples.lock().map(|s| !s.is_empty()).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub fn load_test_samples(&self, samples: Vec<[f32; 2]>) {
+        if let Ok(mut s) = self.samples.lock() {
+            *s = samples;
+        }
+        self.position.store(0, Ordering::SeqCst);
+        self.has_finished.store(false, Ordering::SeqCst);
+    }
+
     pub fn play(&self) {
+        if !self.has_loaded_audio() {
+            self.is_playing.store(false, Ordering::SeqCst);
+            return;
+        }
         self.has_finished.store(false, Ordering::SeqCst);
         self.is_playing.store(true, Ordering::SeqCst);
     }
@@ -279,6 +297,10 @@ impl TrackPlayer {
     }
 
     pub fn toggle(&self) -> bool {
+        if !self.has_loaded_audio() {
+            self.is_playing.store(false, Ordering::SeqCst);
+            return false;
+        }
         let current = self.is_playing.load(Ordering::SeqCst);
         self.is_playing.store(!current, Ordering::SeqCst);
         !current
@@ -623,5 +645,19 @@ mod tests {
             assert!(info.duration_secs > 400.0);
             assert_eq!(info.channels, 2);
         }
+    }
+
+    #[test]
+    fn test_v1_2_1_empty_player_cannot_fake_play_or_toggle() {
+        let player = TrackPlayer::new(48000.0);
+        assert!(!player.has_loaded_audio());
+        assert!(!player.is_playing());
+
+        player.play();
+        assert!(!player.is_playing(), "Empty TrackPlayer::play() must not fake-play");
+
+        let toggled = player.toggle();
+        assert!(!toggled, "Empty TrackPlayer::toggle() must return false");
+        assert!(!player.is_playing(), "Empty TrackPlayer::toggle() must keep is_playing=false");
     }
 }
