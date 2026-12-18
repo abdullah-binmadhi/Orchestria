@@ -41,6 +41,12 @@ pub struct AccountModalHitboxes {
     pub btn_add_queue: Rect,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingPlaylistAction {
+    PlayNow,
+    AddToQueue,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AccountModalAction {
     ImportCollections(Vec<DiscoveredCollection>, bool, TrackSortMode),
@@ -84,6 +90,9 @@ pub struct AccountSyncModal {
     pub spotify_status: String,
     pub sync_progress_pct: u16,
     pub active_fetches: HashSet<String>,
+    /// Deferred multi-playlist action waiting for background web scrapers to finish (zero UI freeze).
+    pub pending_auto_action: Option<PendingPlaylistAction>,
+    pub pending_wait_ids: HashSet<String>,
 }
 
 impl Default for AccountSyncModal {
@@ -148,6 +157,8 @@ impl AccountSyncModal {
             spotify_status: "Ready".to_string(),
             sync_progress_pct: 0,
             active_fetches: HashSet::new(),
+            pending_auto_action: None,
+            pending_wait_ids: HashSet::new(),
             link_bank_modal: crate::ui::link_bank_modal::LinkBankModal::new(),
             hitboxes: AccountModalHitboxes::default(),
         };
@@ -444,11 +455,46 @@ impl AccountSyncModal {
         (checked_playlists, total_songs)
     }
 
-    /// Collects tracks from ALL checked saved playlists (preserving each playlist's platform & title
+    /// Spawns non-blocking background scrapers for any checked playlists not yet in `tracks_cache`,
+    /// returning the collection IDs still loading so callers never freeze the TUI thread.
+    pub fn enqueue_missing_checked_fetches(&mut self) -> Vec<String> {
+        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+            if !self.current_tracks.is_empty() {
+                self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+            }
+        }
+        let mut waiting = Vec::new();
+        let to_fetch: Vec<DiscoveredCollection> = self
+            .discovered_collections
+            .iter()
+            .filter(|c| c.is_selected && !self.tracks_cache.contains_key(&c.id))
+            .cloned()
+            .collect();
+
+        for col in to_fetch {
+            waiting.push(col.id.clone());
+            if !self.active_fetches.contains(&col.id) {
+                self.active_fetches.insert(col.id.clone());
+                if let Some(tx) = &self.track_loader_tx {
+                    let tx_clone = tx.clone();
+                    let browser = self.youtube_browser.clone();
+                    let col_id = col.id.clone();
+                    std::thread::spawn(move || {
+                        let items = LibrarySyncEngine::fetch_track_items_for_collection(&col, &browser);
+                        let _ = tx_clone.send((col_id, items));
+                    });
+                }
+            }
+        }
+        waiting
+    }
+
+    /// Collects tracks from ALL checked saved playlists strictly from in-memory cache/preview
+    /// (100% non-blocking on the TUI thread, preserving each playlist's `service` and `library_name`
     /// for Queue Partitioning, honoring unchecked individual songs, and falling back to the
     /// currently previewed playlist when 0 playlists are checked).
     pub fn collect_selected_playlists_tracks(&mut self) -> Vec<DiscoveredTrackItem> {
-        // Persist any individual song checkbox edits from the active preview pane first
+        // Persist any individual song checkbox edits from the active preview pane first (never cache empty!)
         if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
             if !self.current_tracks.is_empty() {
                 self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
@@ -465,17 +511,10 @@ impl AccountSyncModal {
 
         if !checked_cols.is_empty() {
             for c in &checked_cols {
-                let source_tracks = if let Some(cached) = self.tracks_cache.get(&c.id) {
-                    cached.clone()
-                } else {
-                    let fetched = LibrarySyncEngine::fetch_track_items_for_collection(c, &self.youtube_browser);
-                    if !fetched.is_empty() {
-                        self.tracks_cache.insert(c.id.clone(), fetched.clone());
-                    }
-                    fetched
+                let Some(cached) = self.tracks_cache.get(&c.id) else {
+                    continue;
                 };
-
-                let selected: Vec<DiscoveredTrackItem> = source_tracks
+                let selected: Vec<DiscoveredTrackItem> = cached
                     .iter()
                     .filter(|t| t.is_selected)
                     .cloned()
@@ -490,9 +529,8 @@ impl AccountSyncModal {
             }
         }
 
-        // Graceful fallback: if 0 playlists were checked (or all checked playlists yielded 0 selected songs),
-        // use the currently previewed playlist.
-        if tracks_to_use.is_empty() {
+        // Graceful fallback: if 0 playlists were checked, use the currently previewed playlist.
+        if tracks_to_use.is_empty() && checked_cols.is_empty() {
             if let Some(c) = self.discovered_collections.get(self.selected_collection_idx).cloned() {
                 let source_tracks = if !self.current_tracks.is_empty() {
                     self.current_tracks.clone()
@@ -527,26 +565,90 @@ impl AccountSyncModal {
         self.collect_selected_playlists_tracks()
     }
 
-    /// Plays the currently previewed playlist immediately (replaces Play Queue).
+    /// Plays all checked playlists immediately (replaces Play Queue), scraping any uncached ones
+    /// asynchronously in the background without freezing the UI.
     pub fn trigger_play_selected(&mut self) -> Option<AccountModalAction> {
-        let tracks = self.collect_active_playlist_tracks();
+        let missing = self.enqueue_missing_checked_fetches();
+        if !missing.is_empty() {
+            self.pending_auto_action = Some(PendingPlaylistAction::PlayNow);
+            self.pending_wait_ids = missing.into_iter().collect();
+            self.status_message = format!(
+                "◌ Scraping {} remaining playlist(s) in background — playback starts automatically...",
+                self.pending_wait_ids.len()
+            );
+            return None;
+        }
+        let tracks = self.collect_selected_playlists_tracks();
         if tracks.is_empty() {
             self.status_message = "Wait for scraping to finish or select a playlist with songs first.".to_string();
             return None;
         }
+        self.pending_auto_action = None;
+        self.pending_wait_ids.clear();
         self.is_open = false;
         Some(AccountModalAction::PlayTracksNow(tracks, self.deduplicate, self.sort_mode))
     }
 
-    /// Appends the currently previewed playlist's selected songs into the Play Queue.
+    /// Appends all checked playlists' selected songs into the Play Queue (non-blocking).
     pub fn trigger_add_to_queue(&mut self) -> Option<AccountModalAction> {
-        let tracks = self.collect_active_playlist_tracks();
+        let missing = self.enqueue_missing_checked_fetches();
+        if !missing.is_empty() {
+            self.pending_auto_action = Some(PendingPlaylistAction::AddToQueue);
+            self.pending_wait_ids = missing.into_iter().collect();
+            self.status_message = format!(
+                "◌ Scraping {} remaining playlist(s) in background — adding to queue automatically...",
+                self.pending_wait_ids.len()
+            );
+            return None;
+        }
+        let tracks = self.collect_selected_playlists_tracks();
         if tracks.is_empty() {
             self.status_message = "Wait for scraping to finish or select a playlist with songs first.".to_string();
             return None;
         }
+        self.pending_auto_action = None;
+        self.pending_wait_ids.clear();
         self.is_open = false;
         Some(AccountModalAction::ImportTracks(tracks, self.deduplicate, self.sort_mode))
+    }
+
+    /// Plays the specific playlist at `idx` cleanly (used when double-clicking a playlist row).
+    pub fn trigger_play_single_collection(&mut self, idx: usize) -> Option<AccountModalAction> {
+        let Some(col) = self.discovered_collections.get(idx).cloned() else {
+            return None;
+        };
+        if let Some(cached) = self.tracks_cache.get(&col.id).cloned() {
+            let selected: Vec<DiscoveredTrackItem> = cached.iter().filter(|t| t.is_selected).cloned().collect();
+            let raw = if selected.is_empty() { cached } else { selected };
+            if !raw.is_empty() {
+                let n = raw.len();
+                let mut tracks: Vec<DiscoveredTrackItem> = raw
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, mut t)| {
+                        t.library_name = col.title.clone();
+                        t.service = col.service;
+                        t.added_order = if n > 0 { ((i as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
+                        t
+                    })
+                    .collect();
+                LibrarySyncEngine::sort_track_items(&mut tracks, self.sort_mode);
+                self.pending_auto_action = None;
+                self.pending_wait_ids.clear();
+                self.is_open = false;
+                return Some(AccountModalAction::PlayTracksNow(tracks, self.deduplicate, self.sort_mode));
+            }
+        }
+        // Not cached yet: ensure it is checked and wait non-blockingly for its background scrape
+        if let Some(c) = self.discovered_collections.get_mut(idx) {
+            c.is_selected = true;
+        }
+        self.select_collection(idx);
+        self.pending_auto_action = Some(PendingPlaylistAction::PlayNow);
+        self.pending_wait_ids.clear();
+        self.pending_wait_ids.insert(col.id);
+        self.status_message = format!("◌ Scraping '{}' — playback will start automatically...", col.title);
+        None
     }
 
     pub fn selected_browser(&self) -> String {
@@ -706,6 +808,7 @@ impl AccountSyncModal {
                     }
                     LibrarySyncProgress::TracksLoaded { collection_id, tracks } => {
                         self.active_fetches.remove(&collection_id);
+                        self.pending_wait_ids.remove(&collection_id);
                         if !tracks.is_empty() {
                             self.tracks_cache.insert(collection_id.clone(), tracks.clone());
                             if let Some(col) = self.discovered_collections.iter_mut().find(|c| c.id == collection_id) {
@@ -728,6 +831,7 @@ impl AccountSyncModal {
                         self.is_syncing = false;
                         self.is_loading_tracks = false;
                         self.active_fetches.clear();
+                        self.pending_wait_ids.clear();
                         self.sync_progress_pct = 100;
                         self.status_message = msg;
                     }
@@ -748,6 +852,7 @@ impl AccountSyncModal {
         if let Some(rx) = &self.track_loader_rx {
             while let Ok((col_id, items)) = rx.try_recv() {
                 self.active_fetches.remove(&col_id);
+                self.pending_wait_ids.remove(&col_id);
                 if !items.is_empty() {
                     self.tracks_cache.insert(col_id.clone(), items.clone());
                     if let Some(col) = self.discovered_collections.iter_mut().find(|c| c.id == col_id) {
@@ -773,6 +878,31 @@ impl AccountSyncModal {
                         self.track_list_state.select(if self.current_tracks.is_empty() { None } else { Some(0) });
                     }
                 }
+            }
+        }
+    }
+
+    /// Polls background scraping and automatically completes any deferred Play/Add multi-playlist action
+    /// once all waited playlists finish loading.
+    pub fn poll_background_sync_action(&mut self) -> Option<AccountModalAction> {
+        self.poll_background_sync();
+        let pending_kind = self.pending_auto_action?;
+        if !self.pending_wait_ids.is_empty() {
+            return None;
+        }
+        self.pending_auto_action = None;
+        let tracks = self.collect_selected_playlists_tracks();
+        if tracks.is_empty() {
+            self.status_message = "No playable tracks could be scraped from the selected playlists.".to_string();
+            return None;
+        }
+        self.is_open = false;
+        match pending_kind {
+            PendingPlaylistAction::PlayNow => {
+                Some(AccountModalAction::PlayTracksNow(tracks, self.deduplicate, self.sort_mode))
+            }
+            PendingPlaylistAction::AddToQueue => {
+                Some(AccountModalAction::ImportTracks(tracks, self.deduplicate, self.sort_mode))
             }
         }
     }
@@ -988,6 +1118,8 @@ impl AccountSyncModal {
                 }
             }
             KeyCode::Esc => {
+                self.pending_auto_action = None;
+                self.pending_wait_ids.clear();
                 self.is_open = false;
                 return Some(AccountModalAction::Close);
             }
@@ -1020,48 +1152,7 @@ impl AccountSyncModal {
                         self.load_tracks_for_selected_collection();
                     }
                 } else if self.focused_field == 7 && !self.current_tracks.is_empty() {
-                    let mut tracks_to_import = Vec::new();
-                    if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-                        self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
-                    }
-                    for col in &self.discovered_collections {
-                        if col.is_selected {
-                            let col_tracks: Vec<DiscoveredTrackItem> = if let Some(cached) = self.tracks_cache.get(&col.id) {
-                                cached.iter().filter(|t| t.is_selected).cloned().collect()
-                            } else {
-                                let items = LibrarySyncEngine::fetch_track_items_for_collection(col, &self.youtube_browser);
-                                self.tracks_cache.insert(col.id.clone(), items.clone());
-                                items.into_iter().filter(|t| t.is_selected).collect()
-                            };
-                            let n = col_tracks.len();
-                            for (idx, mut t) in col_tracks.into_iter().enumerate() {
-                                t.library_name = col.title.clone();
-                                t.service = col.service;
-                                t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
-                                tracks_to_import.push(t);
-                            }
-                        }
-                    }
-                    if tracks_to_import.is_empty() && !self.current_tracks.is_empty() {
-                        let col = self.discovered_collections.get(self.selected_collection_idx);
-                        let lib_title = col.map(|c| c.title.clone()).unwrap_or_else(|| "Imported Library".to_string());
-                        let lib_service = col.map(|c| c.service).unwrap_or(StreamingService::Unknown);
-
-                        let selected: Vec<DiscoveredTrackItem> = self.current_tracks.iter().filter(|t| t.is_selected).cloned().collect();
-                        let raw = if selected.is_empty() { self.current_tracks.clone() } else { selected };
-                        let n = raw.len();
-                        for (idx, mut t) in raw.into_iter().enumerate() {
-                            t.library_name = lib_title.clone();
-                            t.service = lib_service;
-                            t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
-                            tracks_to_import.push(t);
-                        }
-                    }
-                    LibrarySyncEngine::sort_track_items(&mut tracks_to_import, self.sort_mode);
-                    if !tracks_to_import.is_empty() {
-                        self.is_open = false;
-                        return Some(AccountModalAction::ImportTracks(tracks_to_import, self.deduplicate, self.sort_mode));
-                    }
+                    return self.trigger_add_to_queue();
                 }
             }
             KeyCode::Tab => {
@@ -1111,63 +1202,8 @@ impl AccountSyncModal {
                 }
             }
             KeyCode::Char('i') | KeyCode::Char('I') if self.focused_field >= 3 => {
-                // Collect all selected tracks from cache and active view
-                let mut tracks_to_import = Vec::new();
-
-                // Save active tracks to cache
-                if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-                    self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
-                }
-
-                for col in &self.discovered_collections {
-                    if col.is_selected {
-                        let col_tracks: Vec<DiscoveredTrackItem> = if let Some(cached) = self.tracks_cache.get(&col.id) {
-                            cached.iter().filter(|t| t.is_selected).cloned().collect()
-                        } else {
-                            // If collection was checked but never drilled down into, load its tracks
-                            let items = LibrarySyncEngine::fetch_track_items_for_collection(col, &self.youtube_browser);
-                            self.tracks_cache.insert(col.id.clone(), items.clone());
-                            items.into_iter().filter(|t| t.is_selected).collect()
-                        };
-                        let n = col_tracks.len();
-                        for (idx, mut t) in col_tracks.into_iter().enumerate() {
-                            t.library_name = col.title.clone();
-                            t.service = col.service;
-                            t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
-                            tracks_to_import.push(t);
-                        }
-                    }
-                }
-
-                // Fallback: If no collection checkbox was ticked, but user is viewing tracks in the right pane
-                if tracks_to_import.is_empty() && !self.current_tracks.is_empty() {
-                    let col = self.discovered_collections.get(self.selected_collection_idx);
-                    let lib_title = col.map(|c| c.title.clone()).unwrap_or_else(|| "Imported Library".to_string());
-                    let lib_service = col.map(|c| c.service).unwrap_or(StreamingService::Unknown);
-
-                    let selected: Vec<DiscoveredTrackItem> = self.current_tracks.iter().filter(|t| t.is_selected).cloned().collect();
-                    let raw = if selected.is_empty() {
-                        self.current_tracks.clone()
-                    } else {
-                        selected
-                    };
-                    let n = raw.len();
-                    for (idx, mut t) in raw.into_iter().enumerate() {
-                        t.library_name = lib_title.clone();
-                        t.service = lib_service;
-                        t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
-                        tracks_to_import.push(t);
-                    }
-                }
-
-                // Explicitly sort tracks_to_import using the chosen sort_mode
-                LibrarySyncEngine::sort_track_items(&mut tracks_to_import, self.sort_mode);
-
-                if !tracks_to_import.is_empty() {
-                    self.is_open = false;
-                    return Some(AccountModalAction::ImportTracks(tracks_to_import, self.deduplicate, self.sort_mode));
-                } else {
-                    self.status_message = "No tracks selected! Check at least one song or collection.".to_string();
+                if let Some(action) = self.trigger_add_to_queue() {
+                    return Some(action);
                 }
             }
             KeyCode::Char('o') | KeyCode::Char('O') if self.focused_field >= 3 => {
@@ -1186,15 +1222,15 @@ impl AccountSyncModal {
                     self.status_message = format!("Track sort mode: {}", self.sort_mode.label());
                     self.save_config();
                 } else if self.focused_field == 6 && !self.discovered_collections.is_empty() {
-                    if let Some(col) = self.discovered_collections.get_mut(self.selected_collection_idx) {
-                        col.is_selected = !col.is_selected;
-                    }
+                    self.toggle_collection_checked(self.selected_collection_idx);
                 } else if self.focused_field == 7 && !self.current_tracks.is_empty() {
                     if let Some(t) = self.current_tracks.get_mut(self.selected_track_idx) {
                         t.is_selected = !t.is_selected;
                     }
                     if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-                        self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                        if !self.current_tracks.is_empty() {
+                            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                        }
                     }
                 } else if self.focused_field == 3 {
                     // Cycle browser: zen -> chrome -> safari -> edge -> brave -> firefox -> opera -> zen
@@ -1212,9 +1248,11 @@ impl AccountSyncModal {
             }
             KeyCode::Up => {
                 if self.focused_field == 6 && self.selected_collection_idx > 0 {
-                    // Save active tracks before changing collection
-                    if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-                        self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                    // Save active tracks before changing collection (never poison cache with empty Vec!)
+                    if !self.current_tracks.is_empty() {
+                        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+                            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                        }
                     }
                     self.selected_collection_idx -= 1;
                     self.collection_list_state.select(Some(self.selected_collection_idx));
@@ -1226,9 +1264,11 @@ impl AccountSyncModal {
             }
             KeyCode::Down => {
                 if self.focused_field == 6 && self.selected_collection_idx + 1 < self.discovered_collections.len() {
-                    // Save active tracks before changing collection
-                    if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-                        self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                    // Save active tracks before changing collection (never poison cache with empty Vec!)
+                    if !self.current_tracks.is_empty() {
+                        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+                            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                        }
                     }
                     self.selected_collection_idx += 1;
                     self.collection_list_state.select(Some(self.selected_collection_idx));
@@ -1394,12 +1434,17 @@ impl AccountSyncModal {
         let mode_lbl = format!("[ Paste: {} ▾ ]", self.playlist_paste_mode.short_label());
         let sync_all_lbl = "[ ↻ Sync All ]";
         let services_left = " Services: ● Spotify  ● Apple Music  ● YouTube Music  │  ";
+        let max_s1_x = sections[1].x.saturating_add(sections[1].width);
         let mut rx = sections[1].x.saturating_add(services_left.chars().count() as u16);
         let mode_w = mode_lbl.chars().count() as u16;
-        self.hitboxes.btn_paste_mode = Rect::new(rx, sections[1].y, mode_w, 1);
+        if rx.saturating_add(mode_w) <= max_s1_x {
+            self.hitboxes.btn_paste_mode = Rect::new(rx, sections[1].y, mode_w, 1);
+        }
         rx = rx.saturating_add(mode_w + 2);
         let sync_w = sync_all_lbl.chars().count() as u16;
-        self.hitboxes.btn_sync_all = Rect::new(rx, sections[1].y, sync_w, 1);
+        if rx.saturating_add(sync_w) <= max_s1_x {
+            self.hitboxes.btn_sync_all = Rect::new(rx, sections[1].y, sync_w, 1);
+        }
 
         let bar_line = Line::from(vec![
             Span::styled(" Services: ", Style::default().fg(theme.text_dim)),
@@ -1469,7 +1514,6 @@ impl AccountSyncModal {
                 left_chunks[0],
             );
         } else {
-            let offset = self.collection_list_state.offset();
             let visible_h = left_chunks[0].height as usize;
             let items: Vec<ListItem> = self.discovered_collections.iter().enumerate().map(|(idx, col)| {
                 let is_sel = idx == self.selected_collection_idx;
@@ -1542,9 +1586,13 @@ impl AccountSyncModal {
                 ListItem::new(line)
             }).collect();
 
+            f.render_stateful_widget(List::new(items), left_chunks[0], &mut self.collection_list_state);
+
+            // Record exact hitboxes AFTER render_stateful_widget so ListState::offset() is up-to-date!
+            let post_offset = self.collection_list_state.offset();
             let chk_hit_w = 6u16.min(left_chunks[0].width);
             for row_offset in 0..visible_h {
-                let real_idx = offset + row_offset;
+                let real_idx = post_offset + row_offset;
                 if real_idx < self.discovered_collections.len() {
                     let row_y = left_chunks[0].y + row_offset as u16;
                     self.hitboxes.playlist_checkbox_rects.push((
@@ -1557,8 +1605,6 @@ impl AccountSyncModal {
                     ));
                 }
             }
-
-            f.render_stateful_widget(List::new(items), left_chunks[0], &mut self.collection_list_state);
         }
 
         // Left Pane Bottom Mini-Toolbar: [All] [None] [↻ Sync] [✕ Del] [Browser]
@@ -1680,7 +1726,6 @@ impl AccountSyncModal {
             let title_w = if rem_w >= 16 { (rem_w * 58) / 100 } else { rem_w / 2 };
             let artist_w = rem_w.saturating_sub(title_w);
 
-            let offset = self.track_list_state.offset();
             let visible_h = right_chunks[0].height as usize;
 
             let track_items: Vec<ListItem> = self.current_tracks.iter().enumerate().map(|(idx, t)| {
@@ -1717,8 +1762,12 @@ impl AccountSyncModal {
                 ListItem::new(line)
             }).collect();
 
+            f.render_stateful_widget(List::new(track_items), right_chunks[0], &mut self.track_list_state);
+
+            // Record exact track row hitboxes AFTER render_stateful_widget so offset() matches painted rows!
+            let post_track_offset = self.track_list_state.offset();
             for row_offset in 0..visible_h {
-                let real_idx = offset + row_offset;
+                let real_idx = post_track_offset + row_offset;
                 if real_idx < self.current_tracks.len() {
                     self.hitboxes.track_rows.push((
                         Rect::new(
@@ -1731,23 +1780,28 @@ impl AccountSyncModal {
                     ));
                 }
             }
-
-            f.render_stateful_widget(List::new(track_items), right_chunks[0], &mut self.track_list_state);
         }
 
         // Right Pane Bottom Mini-Toolbar: [ Select All ]  [ Clear ]  [ Sort: ... ▾ ]
         let sel_all_lbl = "[ Select All ]";
         let clear_lbl = "[ Clear ]";
         let sort_lbl = format!("[ Sort: {} ▾ ]", self.sort_mode.short_label());
+        let max_tx = right_chunks[1].x.saturating_add(right_chunks[1].width);
         let mut tx = right_chunks[1].x + 1;
         let saw = sel_all_lbl.chars().count() as u16;
-        self.hitboxes.btn_select_all = Rect::new(tx, right_chunks[1].y, saw, 1);
+        if tx.saturating_add(saw) <= max_tx {
+            self.hitboxes.btn_select_all = Rect::new(tx, right_chunks[1].y, saw, 1);
+        }
         tx = tx.saturating_add(saw + 2);
         let cw = clear_lbl.chars().count() as u16;
-        self.hitboxes.btn_clear_sel = Rect::new(tx, right_chunks[1].y, cw, 1);
+        if tx.saturating_add(cw) <= max_tx {
+            self.hitboxes.btn_clear_sel = Rect::new(tx, right_chunks[1].y, cw, 1);
+        }
         tx = tx.saturating_add(cw + 2);
         let sw = sort_lbl.chars().count() as u16;
-        self.hitboxes.btn_sort = Rect::new(tx, right_chunks[1].y, sw, 1);
+        if tx.saturating_add(sw) <= max_tx {
+            self.hitboxes.btn_sort = Rect::new(tx, right_chunks[1].y, sw, 1);
+        }
 
         let right_toolbar = Line::from(vec![
             Span::raw(" "),
@@ -1775,12 +1829,17 @@ impl AccountSyncModal {
         } else {
             ("[ ▶ Play Preview ]".to_string(), "[ + Add Preview ]".to_string())
         };
+        let max_fx = sections[3].x.saturating_add(sections[3].width);
         let mut fx = sections[3].x + 1;
         let pw = play_lbl.chars().count() as u16;
-        self.hitboxes.btn_play_selected = Rect::new(fx, sections[3].y, pw, 1);
+        if fx < max_fx {
+            self.hitboxes.btn_play_selected = Rect::new(fx, sections[3].y, pw.min(max_fx.saturating_sub(fx)), 1);
+        }
         fx = fx.saturating_add(pw + 2);
         let qw = queue_lbl.chars().count() as u16;
-        self.hitboxes.btn_add_queue = Rect::new(fx, sections[3].y, qw, 1);
+        if fx < max_fx {
+            self.hitboxes.btn_add_queue = Rect::new(fx, sections[3].y, qw.min(max_fx.saturating_sub(fx)), 1);
+        }
 
         let max_status_len = (inner.width as usize).saturating_sub(12).max(20);
         let status_disp = truncate_str(&self.status_message, max_status_len);

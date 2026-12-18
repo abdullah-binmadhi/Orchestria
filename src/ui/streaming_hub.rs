@@ -319,18 +319,52 @@ impl StreamingHubState {
 
     /// Advances the visualizer animation phase strictly by real wall-clock time
     /// so rapid terminal redraws (e.g. mouse movement) can never speed up the animation.
+    /// Clamps `dt` to 0.25s (safely above `idle_tick_rate = 200ms` so idle cadence never halves speed)
+    /// and wraps modulo `TAU * 100.0` so harmonics like `phase * 0.7` stay phase-continuous.
     pub fn advance_viz_clock(&mut self, is_playing: bool) {
         let now = Instant::now();
-        let dt = now.saturating_duration_since(self.viz_last_tick).as_secs_f32().min(0.1);
+        let dt = now.saturating_duration_since(self.viz_last_tick).as_secs_f32().min(0.25);
         self.viz_last_tick = now;
         let speed_rad_per_sec = if is_playing { 2.8 } else { 0.9 };
-        self.viz_phase_rad = (self.viz_phase_rad + dt * speed_rad_per_sec) % (std::f32::consts::TAU * 64.0);
+        self.viz_phase_rad = (self.viz_phase_rad + dt * speed_rad_per_sec) % (std::f32::consts::TAU * 100.0);
+    }
+
+    pub fn is_actively_playing(&self) -> bool {
+        self.player.as_ref().map(|p| p.is_playing()).unwrap_or(false)
+            || self
+                .currently_playing_idx
+                .and_then(|idx| self.queue.get(idx))
+                .map(|item| matches!(item.status, StreamItemStatus::Playing | StreamItemStatus::Resolving))
+                .unwrap_or(false)
+    }
+
+    pub fn toggle_sort_modal(&mut self) {
+        if self.sort_modal_open {
+            self.sort_modal_open = false;
+            return;
+        }
+        let modes = [
+            TrackSortMode::LatestAdded,
+            TrackSortMode::OldestAdded,
+            TrackSortMode::TitleAZ,
+            TrackSortMode::TitleZA,
+            TrackSortMode::ArtistAZ,
+            TrackSortMode::ArtistZA,
+            TrackSortMode::DurationShortest,
+            TrackSortMode::DurationLongest,
+            TrackSortMode::PlatformDividers,
+        ];
+        self.sort_modal_open = true;
+        self.sort_modal_selected_idx = modes.iter().position(|&m| m == self.sort_mode).unwrap_or(0);
     }
 
     pub fn queue_row_at(&self, col: u16, row: u16) -> Option<usize> {
+        if self.queue.is_empty() {
+            return None;
+        }
         if !self.queue_row_rects.is_empty() {
             for &(rect, idx) in &self.queue_row_rects {
-                if crate::ui::keybinds_modal::rect_contains(rect, col, row) {
+                if idx < self.queue.len() && crate::ui::keybinds_modal::rect_contains(rect, col, row) {
                     return Some(idx);
                 }
             }
@@ -426,6 +460,7 @@ impl StreamingHubState {
 
     pub fn apply_sort_mode(&mut self, mode: TrackSortMode) {
         self.sort_mode = mode;
+        self.account_modal.sort_mode = mode;
         let mut cfg = LinkedAccountsConfig::load();
         if cfg.deduplicate && !self.queue.is_empty() {
             self.deduplicate_queue();
@@ -818,20 +853,9 @@ impl StreamingHubState {
                 self.cycle_viz_mode();
             }
             KeyCode::Char('o') | KeyCode::Char('O') => {
-                let modes = [
-                    TrackSortMode::LatestAdded,
-                    TrackSortMode::OldestAdded,
-                    TrackSortMode::TitleAZ,
-                    TrackSortMode::TitleZA,
-                    TrackSortMode::ArtistAZ,
-                    TrackSortMode::ArtistZA,
-                    TrackSortMode::DurationShortest,
-                    TrackSortMode::DurationLongest,
-                    TrackSortMode::PlatformDividers,
-                ];
-                self.sort_modal_open = true;
-                self.sort_modal_selected_idx = modes.iter().position(|&m| m == self.sort_mode).unwrap_or(0);
-                self.status_message = format!("Unified Queue Sorting: Select [1-9], [Up/Down]+Enter, or [O] to cycle (Current: {})", self.sort_mode.label());
+                self.sort_modal_open = false;
+                self.toggle_sort_modal();
+                self.status_message = format!("Sort & Partition Queue (Current: {})", self.sort_mode.label());
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if !self.queue.is_empty() && self.selected_idx < self.queue.len() {
@@ -1314,7 +1338,9 @@ impl StreamingHubState {
     }
 
     pub fn poll_stream_worker(&mut self) {
-        self.account_modal.poll_background_sync();
+        if let Some(action) = self.account_modal.poll_background_sync_action() {
+            self.apply_account_modal_action(action);
+        }
 
         // Drain non-blocking Auto-Play playlist scrape results
         while let Ok(scrape_res) = self.playlist_scrape_rx.try_recv() {
@@ -1584,6 +1610,7 @@ impl StreamingHubState {
     }
 
     fn render_queue_panel(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+        self.queue_row_rects.clear();
         let left_title = format!(" Play Queue ({} tracks) ", self.queue.len());
         let short_sort = match self.sort_mode {
             TrackSortMode::PlatformDividers => "Partitioned",
@@ -1612,7 +1639,7 @@ impl StreamingHubState {
         // Compute exact hitbox for the clickable top-border [ Sort: ... ▾ ] button
         let btn_w = sort_btn_text.chars().count() as u16;
         let right_edge = area.x.saturating_add(area.width).saturating_sub(2);
-        let min_left = area.x.saturating_add(14);
+        let min_left = area.x.saturating_add((left_title.chars().count() as u16).min(24) + 1);
         if right_edge > min_left.saturating_add(btn_w) {
             let btn_x = right_edge.saturating_sub(btn_w);
             self.hitboxes.btn_queue_sort = Rect::new(btn_x, area.y, btn_w, 1);

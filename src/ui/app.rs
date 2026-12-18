@@ -1360,14 +1360,20 @@ impl App {
 
             terminal.draw(|f| self.render(f))?;
 
-            let audio_idle = self.streamer.is_paused()
+            let audio_idle = (self.streamer.is_paused()
                 || self
                     .streamer
                     .pipeline
                     .try_lock()
                     .map(|p| p.is_idle_silent())
-                    .unwrap_or(false);
-            let tick_rate = if audio_idle && !self.nicotine_modal.is_connecting {
+                    .unwrap_or(false))
+                && !self.streamer.player.is_playing()
+                && !self.streaming_hub.is_actively_playing();
+            let worker_busy = self.nicotine_modal.is_connecting
+                || self.downloader.deep_search_running
+                || self.streaming_hub.account_modal.is_syncing
+                || !self.streaming_hub.account_modal.active_fetches.is_empty();
+            let tick_rate = if audio_idle && !worker_busy {
                 idle_tick_rate
             } else {
                 active_tick_rate
@@ -5419,6 +5425,8 @@ impl App {
                     if rect_contains(ahb.btn_close, col, row)
                         || (ahb.modal_rect.width > 0 && !rect_contains(ahb.modal_rect, col, row))
                     {
+                        self.streaming_hub.account_modal.pending_auto_action = None;
+                        self.streaming_hub.account_modal.pending_wait_ids.clear();
                         self.streaming_hub.account_modal.is_open = false;
                         self.set_status("Closed Saved Playlists.");
                     } else if rect_contains(ahb.btn_add_scrape, col, row) {
@@ -5463,17 +5471,20 @@ impl App {
                         self.streaming_hub.account_modal.toggle_collection_checked(*idx);
                     } else if let Some((_, idx)) = ahb.playlist_rows.iter().find(|(r, _)| rect_contains(*r, col, row)) {
                         let idx = *idx;
-                        self.streaming_hub.account_modal.select_collection(idx);
                         if self.is_double_click(col, row) {
-                            if let Some(action) = self.streaming_hub.account_modal.trigger_play_selected() {
+                            if let Some(action) = self.streaming_hub.account_modal.trigger_play_single_collection(idx) {
                                 self.streaming_hub.apply_account_modal_action(action);
                             }
+                        } else {
+                            self.streaming_hub.account_modal.select_collection(idx);
                         }
                     } else if let Some((_, idx)) = ahb.track_rows.iter().find(|(r, _)| rect_contains(*r, col, row)) {
                         self.streaming_hub.account_modal.toggle_track_selection(*idx);
                     }
                 }
                 MouseEventKind::Down(MouseButton::Right) => {
+                    self.streaming_hub.account_modal.pending_auto_action = None;
+                    self.streaming_hub.account_modal.pending_wait_ids.clear();
                     self.streaming_hub.account_modal.is_open = false;
                 }
                 _ => {}
@@ -6037,21 +6048,6 @@ impl App {
             }
             WorkstationMode::StreamingHub => {
                 let shb = self.streaming_hub.hitboxes.clone();
-                if self.streaming_hub.sort_modal_open {
-                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                        for (idx, r) in shb.sort_mode_rows.iter().enumerate() {
-                            if rect_contains(*r, col, row) {
-                                self.streaming_hub.sort_modal_selected_idx = idx;
-                                self.streaming_hub.handle_key(KeyCode::Enter);
-                                return false;
-                            }
-                        }
-                        if !rect_contains(shb.sort_modal_rect, col, row) {
-                            self.streaming_hub.sort_modal_open = false;
-                        }
-                    }
-                    return false;
-                }
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
                         if rect_contains(shb.vol_bar, col, row)
@@ -6096,7 +6092,7 @@ impl App {
                             self.streaming_hub.account_modal.open_saved_playlists();
                         } else if rect_contains(shb.btn_queue_sort, col, row) {
                             self.streaming_hub.is_editing_search = false;
-                            self.streaming_hub.sort_modal_open = !self.streaming_hub.sort_modal_open;
+                            self.streaming_hub.toggle_sort_modal();
                         } else if rect_contains(shb.search_bar, col, row) {
                             self.streaming_hub.is_editing_search = true;
                         } else if rect_contains(shb.viz_area, col, row) {
@@ -8049,8 +8045,8 @@ mod tests {
         use ratatui::Terminal;
 
         let mut app = App::new_test();
-        let backend = TestBackend::new(140, 36);
-        let mut terminal = Terminal::new(backend).unwrap();
+        let backend = ratatui::backend::TestBackend::new(140, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
 
         let assert_transparent = |term: &Terminal<TestBackend>, label: &str| {
             let buf = term.backend().buffer();
@@ -8207,8 +8203,8 @@ mod tests {
         }
 
         // Interactive mouse click checks at standard 140x36 size
-        let backend = TestBackend::new(140, 36);
-        let mut terminal = Terminal::new(backend).unwrap();
+        let backend = ratatui::backend::TestBackend::new(140, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
 
         let click = |app: &mut App, r: Rect| {
@@ -8450,8 +8446,8 @@ mod tests {
         }
 
         // Clicking [ View Full Album ▸ ] switches cleanly to Full Album view!
-        let backend = TestBackend::new(140, 36);
-        let mut terminal = Terminal::new(backend).unwrap();
+        let backend = ratatui::backend::TestBackend::new(140, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
         let view_alb = app.downloader.hitboxes.picker_view_album_btn;
         app.handle_mouse_event(MouseEvent {
@@ -9102,6 +9098,334 @@ mod tests {
             elapsed_secs,
             max_allowed
         );
+    }
+
+    #[test]
+    fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
+        use crate::harvest::nicotine::NicotineCandidate;
+        use crate::harvest::slskd::SlskdFileResult;
+        use crate::ui::downloader::{DeepSearchUpdate, DownloadJob, JobPhase};
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::Downloader;
+
+        let c_job1 = NicotineCandidate {
+            username: "peer_a".to_string(),
+            filename: "/Music/AlbumA/01 TrackA.flac".to_string(),
+            size_bytes: 40_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(2000.0),
+            in_queue: 0,
+            score: 100.0,
+            probed_verdict: None,
+        };
+        let c_job2 = NicotineCandidate {
+            username: "peer_b".to_string(),
+            filename: "/Music/AlbumB/01 Time.flac".to_string(),
+            size_bytes: 45_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(3000.0),
+            in_queue: 0,
+            score: 100.0,
+            probed_verdict: None,
+        };
+        app.downloader.jobs.push(DownloadJob {
+            id: 1,
+            display_name: "Radiohead - Creep".to_string(),
+            source: "Radiohead - Creep".to_string(),
+            quality: crate::ui::downloader::Mp3Quality::FlacLossless,
+            policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
+            phase: JobPhase::AwaitingSelection(vec![c_job1.clone()], vec![]),
+            progress: 25.0,
+            speed: "Select".to_string(),
+            eta: "--:--".to_string(),
+            output_path: None,
+            spectral_verdict: None,
+        });
+        app.downloader.jobs.push(DownloadJob {
+            id: 2,
+            display_name: "Pink Floyd - Time".to_string(),
+            source: "Pink Floyd - Time".to_string(),
+            quality: crate::ui::downloader::Mp3Quality::FlacLossless,
+            policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
+            phase: JobPhase::AwaitingSelection(vec![c_job2.clone()], vec![]),
+            progress: 25.0,
+            speed: "Select".to_string(),
+            eta: "--:--".to_string(),
+            output_path: None,
+            spectral_verdict: None,
+        });
+
+        // 1. Opening job 1 then switching to job 2 refreshes target_search_artist/title!
+        assert!(app.downloader.open_picker_for_job(0));
+        assert_eq!(app.downloader.target_search_artist, "Radiohead");
+        assert_eq!(app.downloader.target_search_title, "Creep");
+
+        assert!(app.downloader.open_picker_for_job(1));
+        assert_eq!(app.downloader.target_search_artist, "Pink Floyd");
+        assert_eq!(app.downloader.target_search_title, "Time");
+        assert_eq!(app.downloader.pending_job_id, Some(2));
+
+        // 2. Stale gen / wrong job_id batches are strictly rejected; dropped sender resets deep_search_running!
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.downloader.deep_search_running = true;
+        app.downloader.deep_search_rx = Some(rx);
+        let cur_gen = app.downloader.deep_search_gen;
+        let _ = tx.send(DeepSearchUpdate::MergedBatch {
+            gen: cur_gen.wrapping_sub(1),
+            job_id: Some(2),
+            candidates: vec![c_job1.clone()],
+            peer_files: vec![],
+        });
+        let _ = tx.send(DeepSearchUpdate::MergedBatch {
+            gen: cur_gen,
+            job_id: Some(1), // wrong job!
+            candidates: vec![c_job1.clone()],
+            peer_files: vec![],
+        });
+        drop(tx);
+        app.downloader.poll_updates();
+        assert_eq!(app.downloader.lossless_candidates.len(), 1, "Stale updates must not merge into Job 2");
+        assert!(!app.downloader.deep_search_running, "Disconnected sender must reset deep_search_running");
+
+        // 3. Duplicate-only Done reports 0 new (never inflated by raw swarm hits)
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        app.downloader.deep_search_running = true;
+        app.downloader.deep_search_added_total = 0;
+        app.downloader.deep_search_rx = Some(rx2);
+        let _ = tx2.send(DeepSearchUpdate::MergedBatch {
+            gen: cur_gen,
+            job_id: Some(2),
+            candidates: vec![c_job2.clone()], // exact duplicate
+            peer_files: vec![],
+        });
+        let _ = tx2.send(DeepSearchUpdate::Done {
+            gen: cur_gen,
+            job_id: Some(2),
+            cancelled: false,
+        });
+        app.downloader.poll_updates();
+        assert!(app.downloader.status_message.contains("No additional unique lossless files"));
+
+        // 4. Wide CJK query in Deep Search banner keeps `[ Stop ]` hitbox aligned 1:1 with rendered cells!
+        app.downloader.deep_search_running = true;
+        app.downloader.deep_search_progress = "Swarm 2 of 3 (\"澤野弘之 アルバム名テスト\") · 12 hits · +3 new".to_string();
+        let backend = ratatui::backend::TestBackend::new(120, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let stop_rect = app.downloader.hitboxes.picker_stop_search_btn;
+        assert_eq!(stop_rect.width, 8);
+        let mut rendered_stop = String::new();
+        for x in stop_rect.x..(stop_rect.x + stop_rect.width) {
+            rendered_stop.push_str(terminal.backend().buffer()[(x, stop_rect.y)].symbol());
+        }
+        assert_eq!(rendered_stop, "[ Stop ]", "Stop button hitbox must match exact rendered cells even with wide CJK query");
+
+        // 5. Full Album mode cursor preservation during live deep-search merge
+        app.downloader.selected_policy = crate::ui::downloader::AcquisitionPolicy::LosslessOnly;
+        app.downloader.download_entire_album = true;
+        app.downloader.all_peer_files = vec![
+            SlskdFileResult {
+                username: "peer_slow".to_string(),
+                filename: "/Music/TargetAlbum/01 Song.flac".to_string(),
+                size: 30_000_000,
+                bitrate: Some(1411),
+                sample_rate: Some(44100),
+                bit_depth: Some(16),
+                upload_speed: Some(100 * 1024),
+                queue_length: 0,
+                probed_verdict: None,
+            },
+            SlskdFileResult {
+                username: "peer_slow".to_string(),
+                filename: "/Music/TargetAlbum/02 Song.flac".to_string(),
+                size: 30_000_000,
+                bitrate: Some(1411),
+                sample_rate: Some(44100),
+                bit_depth: Some(16),
+                upload_speed: Some(100 * 1024),
+                queue_length: 0,
+                probed_verdict: None,
+            },
+        ];
+        app.downloader.selected_lossless_idx = 0;
+        app.downloader.merge_deep_search_results(
+            vec![],
+            vec![
+                SlskdFileResult {
+                    username: "peer_fast".to_string(),
+                    filename: "/Music/FasterAlbum/01 Faster.flac".to_string(),
+                    size: 30_000_000,
+                    bitrate: Some(1411),
+                    sample_rate: Some(44100),
+                    bit_depth: Some(16),
+                    upload_speed: Some(9000 * 1024),
+                    queue_length: 0,
+                    probed_verdict: None,
+                },
+                SlskdFileResult {
+                    username: "peer_fast".to_string(),
+                    filename: "/Music/FasterAlbum/02 Faster.flac".to_string(),
+                    size: 30_000_000,
+                    bitrate: Some(1411),
+                    sample_rate: Some(44100),
+                    bit_depth: Some(16),
+                    upload_speed: Some(9000 * 1024),
+                    queue_length: 0,
+                    probed_verdict: None,
+                },
+            ],
+        );
+        let clusters = app.downloader.album_release_clusters();
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(
+            clusters[app.downloader.selected_lossless_idx].directory,
+            "TargetAlbum",
+            "Full Album mode cursor must stay on the album user was viewing after live merge"
+        );
+    }
+
+    #[test]
+    fn test_v1_2_audit_nonblocking_multi_playlist_deferred_auto_play_and_no_cache_poison() {
+        use crate::harvest::library_sync::{DiscoveredCollection, DiscoveredTrackItem, TrackSortMode};
+        use crate::harvest::StreamingService;
+        use crate::ui::account_modal::PendingPlaylistAction;
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::StreamingHub;
+
+        // Enable Partition mode on queue -> must stay synced into account_modal.sort_mode!
+        app.streaming_hub.apply_sort_mode(TrackSortMode::PlatformDividers);
+        assert_eq!(app.streaming_hub.account_modal.sort_mode, TrackSortMode::PlatformDividers);
+
+        app.streaming_hub.account_modal.is_open = true;
+        app.streaming_hub.account_modal.focused_field = 6;
+        app.streaming_hub.account_modal.discovered_collections = vec![
+            DiscoveredCollection {
+                id: "pl_cached".to_string(),
+                title: "Spotify Cached".to_string(),
+                service: StreamingService::Spotify,
+                track_count: 1,
+                url: "https://open.spotify.com/playlist/cached1".to_string(),
+                is_selected: true,
+            },
+            DiscoveredCollection {
+                id: "pl_loading".to_string(),
+                title: "Apple Loading".to_string(),
+                service: StreamingService::AppleMusic,
+                track_count: 1,
+                url: "https://music.apple.com/us/playlist/loading/pl.u-999".to_string(),
+                is_selected: true,
+            },
+        ];
+
+        // 1. Pressing Down while current_tracks is empty must NOT poison tracks_cache with empty Vec!
+        app.streaming_hub.account_modal.selected_collection_idx = 0;
+        app.streaming_hub.account_modal.current_tracks.clear();
+        app.streaming_hub.account_modal.active_fetches.insert("pl_loading".to_string());
+        app.streaming_hub.account_modal.handle_key(KeyCode::Down);
+        assert!(!app.streaming_hub.account_modal.tracks_cache.contains_key("pl_cached"));
+
+        // 2. Cache playlist #1, leave #2 in active_fetches -> trigger_play_selected must NOT block!
+        app.streaming_hub.account_modal.tracks_cache.insert(
+            "pl_cached".to_string(),
+            vec![DiscoveredTrackItem {
+                id: "t_sp".to_string(),
+                title: "Spotify Track".to_string(),
+                artist: "SP Artist".to_string(),
+                album: "SP Album".to_string(),
+                duration_secs: Some(180),
+                is_selected: true,
+                library_name: "Spotify Cached".to_string(),
+                service: StreamingService::Spotify,
+                added_order: 1,
+            }],
+        );
+        let immediate = app.streaming_hub.account_modal.trigger_play_selected();
+        assert!(immediate.is_none(), "Must defer asynchronously instead of blocking TUI thread");
+        assert_eq!(app.streaming_hub.account_modal.pending_auto_action, Some(PendingPlaylistAction::PlayNow));
+        assert!(app.streaming_hub.account_modal.pending_wait_ids.contains("pl_loading"));
+
+        // 3. Simulate background scraper finishing pl_loading -> poll_stream_worker auto-plays BOTH & preserves Partition mode!
+        if let Some(ref tx) = app.streaming_hub.account_modal.track_loader_tx {
+            let _ = tx.send((
+                "pl_loading".to_string(),
+                vec![DiscoveredTrackItem {
+                    id: "t_am".to_string(),
+                    title: "Apple Track".to_string(),
+                    artist: "AM Artist".to_string(),
+                    album: "AM Album".to_string(),
+                    duration_secs: Some(200),
+                    is_selected: true,
+                    library_name: "Apple Loading".to_string(),
+                    service: StreamingService::AppleMusic,
+                    added_order: 1,
+                }],
+            ));
+        }
+        app.streaming_hub.poll_stream_worker();
+        assert!(!app.streaming_hub.account_modal.is_open);
+        assert_eq!(app.streaming_hub.queue.len(), 2);
+        assert_eq!(app.streaming_hub.sort_mode, TrackSortMode::PlatformDividers, "Deferred play must preserve Partition sort mode!");
+    }
+
+    #[test]
+    fn test_v1_2_audit_empty_queue_clears_ghost_row_hitboxes_and_sort_idx_sync() {
+        use crate::harvest::library_sync::TrackSortMode;
+        use crate::harvest::StreamingService;
+        use crate::harvest::stream_resolver::AudioQualityTier;
+        use crate::ui::streaming_hub::{StreamItemStatus, StreamQueueItem};
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::StreamingHub;
+        app.streaming_hub.queue.push(StreamQueueItem {
+            title: "Ghost Track".to_string(),
+            artist: "Ghost Artist".to_string(),
+            album: "Ghost Album".to_string(),
+            duration_secs: Some(180),
+            quality_tier: AudioQualityTier::CloudOpus160,
+            service: StreamingService::Spotify,
+            source_query: "ghost".to_string(),
+            status: StreamItemStatus::Queued,
+            audio_file_path: None,
+            library_name: "Mix".to_string(),
+            added_order: 1,
+        });
+
+        let backend = ratatui::backend::TestBackend::new(140, 36);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert!(!app.streaming_hub.queue_row_rects.is_empty());
+        let first_rect = app.streaming_hub.queue_row_rects[0].0;
+        assert_eq!(app.streaming_hub.queue_row_at(first_rect.x + 2, first_rect.y), Some(0));
+
+        // Clear queue & re-render -> ghost row hitboxes must be cleared!
+        app.streaming_hub.queue.clear();
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert!(app.streaming_hub.queue_row_rects.is_empty());
+        assert_eq!(app.streaming_hub.queue_row_at(first_rect.x + 2, first_rect.y), None);
+
+        // Clicking [ Sort: Partitioned ▾ ] must sync sort_modal_selected_idx to active sort_mode (8)!
+        app.streaming_hub.apply_sort_mode(TrackSortMode::PlatformDividers);
+        app.streaming_hub.sort_modal_selected_idx = 0; // stale
+        terminal.draw(|f| app.render(f)).unwrap();
+        let sort_btn = app.streaming_hub.hitboxes.btn_queue_sort;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sort_btn.x + 2,
+            row: sort_btn.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.streaming_hub.sort_modal_open);
+        assert_eq!(app.streaming_hub.sort_modal_selected_idx, 8);
     }
 }
 
