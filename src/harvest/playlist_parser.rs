@@ -1669,6 +1669,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "live network test hitting open.spotify.com (subject to CI datacenter IP rate limits)"]
     async fn test_spotify_playlist_pathfinder_full_pagination() {
         let parser = PlaylistParser::new();
         let url = "https://open.spotify.com/playlist/3xxIH8OGgk1aBQgUmlJVqZ?si=7a4f531d8d1f4622";
