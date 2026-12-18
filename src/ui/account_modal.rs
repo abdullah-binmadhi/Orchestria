@@ -1,4 +1,7 @@
-use crate::harvest::library_sync::{DiscoveredCollection, DiscoveredTrackItem, LibrarySyncEngine, LibrarySyncProgress, LinkedAccountsConfig, TrackSortMode};
+use crate::harvest::library_sync::{
+    DiscoveredCollection, DiscoveredTrackItem, LibrarySyncEngine, LibrarySyncProgress,
+    LinkedAccountsConfig, PlaylistPasteMode, TrackSortMode,
+};
 use crate::harvest::StreamingService;
 use crate::ui::streaming_hub::{pad_display_str, truncate_display_str};
 use crate::ui::theme::ThemePalette;
@@ -6,23 +9,49 @@ use crossterm::event::KeyCode;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph};
 use std::collections::{HashMap, HashSet};
 
 fn truncate_str(s: &str, max_len: usize) -> String {
     truncate_display_str(s, max_len)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AccountModalHitboxes {
+    pub modal_rect: Rect,
+    pub btn_close: Rect,
+    pub url_input: Rect,
+    pub btn_add_scrape: Rect,
+    pub btn_paste_mode: Rect,
+    pub btn_sync_all: Rect,
+    pub btn_browser_sync: Rect,
+    pub playlist_list_area: Rect,
+    pub playlist_rows: Vec<(Rect, usize)>,
+    pub btn_resync: Rect,
+    pub btn_remove: Rect,
+    pub track_list_area: Rect,
+    pub track_rows: Vec<(Rect, usize)>,
+    pub btn_select_all: Rect,
+    pub btn_clear_sel: Rect,
+    pub btn_sort: Rect,
+    pub btn_play_selected: Rect,
+    pub btn_add_queue: Rect,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AccountModalAction {
     ImportCollections(Vec<DiscoveredCollection>, bool, TrackSortMode),
     ImportTracks(Vec<DiscoveredTrackItem>, bool, TrackSortMode),
+    /// Replaces the Play Queue with the chosen playlist's tracks and starts playing immediately.
+    PlayTracksNow(Vec<DiscoveredTrackItem>, bool, TrackSortMode),
     Close,
 }
 
 pub struct AccountSyncModal {
     pub is_open: bool,
-    pub focused_field: usize, // 0: Spotify, 1: Apple, 2: YouTube, 3: Browser, 4: Dedup, 5: Sort, 6: Collections (Left), 7: Tracks (Right)
+    pub focused_field: usize, // 0: Spotify, 1: Apple, 2: YouTube, 3: Browser, 4: Dedup, 5: Sort, 6: Collections (Left), 7: Tracks (Right), 8: Universal Paste URL Input
+    pub paste_url_input: String,
+    pub playlist_paste_mode: PlaylistPasteMode,
     pub spotify_input: String,
     pub apple_input: String,
     pub youtube_input: String,
@@ -39,6 +68,7 @@ pub struct AccountSyncModal {
     pub is_scanning: bool,
     pub status_message: String,
     pub link_bank_modal: crate::ui::link_bank_modal::LinkBankModal,
+    pub hitboxes: AccountModalHitboxes,
 
     // Real-time asynchronous synchronization channels and telemetry
     pub sync_rx: Option<std::sync::mpsc::Receiver<LibrarySyncProgress>>,
@@ -88,6 +118,8 @@ impl AccountSyncModal {
         let modal = Self {
             is_open: false,
             focused_field: 0,
+            paste_url_input: String::new(),
+            playlist_paste_mode: cfg.playlist_paste_mode,
             spotify_input,
             apple_input: cfg.apple_profile,
             youtube_input: cfg.youtube_profile,
@@ -102,28 +134,316 @@ impl AccountSyncModal {
             track_list_state: ListState::default(),
             selected_track_idx: 0,
             is_scanning: false,
-            status_message: "Press [A] to Auto-Detect All accounts or paste custom profile links.".to_string(),
+            status_message: "Paste any Spotify, Apple Music, or YouTube playlist link above (no apps needed).".to_string(),
             sync_rx: None,
             track_loader_tx: Some(loader_tx),
             track_loader_rx: Some(loader_rx),
             is_syncing: false,
             is_loading_tracks: false,
-            apple_status: "Idle".to_string(),
-            yt_status: "Idle".to_string(),
-            spotify_status: "Idle".to_string(),
+            apple_status: "Ready".to_string(),
+            yt_status: "Ready".to_string(),
+            spotify_status: "Ready".to_string(),
             sync_progress_pct: 0,
             active_fetches: HashSet::new(),
             link_bank_modal: crate::ui::link_bank_modal::LinkBankModal::new(),
+            hitboxes: AccountModalHitboxes::default(),
         };
 
         modal
     }
 
+    pub fn saved_playlists_count(&self) -> usize {
+        self.discovered_collections
+            .len()
+            .max(self.link_bank_modal.store.active_entries().len())
+    }
+
     pub fn toggle(&mut self) {
         self.is_open = !self.is_open;
-        if self.is_open && self.discovered_collections.is_empty() {
+        if self.is_open {
+            if self.discovered_collections.is_empty() {
+                self.scan_accounts();
+            }
+            if self.discovered_collections.is_empty() {
+                self.focused_field = 8;
+            } else {
+                self.focused_field = 6;
+            }
+        }
+    }
+
+    /// Opens the modal with the universal Paste Link input focused for instant pasting.
+    pub fn open_for_import(&mut self) {
+        self.is_open = true;
+        if self.discovered_collections.is_empty() {
             self.scan_accounts();
         }
+        self.focused_field = 8;
+        self.status_message = "Paste any Spotify, Apple Music, or YouTube playlist link and press Enter.".to_string();
+    }
+
+    /// Opens the modal focused on the Saved Playlists browser.
+    pub fn open_saved_playlists(&mut self) {
+        self.is_open = true;
+        if self.discovered_collections.is_empty() {
+            self.scan_accounts();
+        }
+        self.focused_field = if self.discovered_collections.is_empty() { 8 } else { 6 };
+    }
+
+    /// Toggles Preview vs Auto-Play paste behavior and persists to accounts.json.
+    pub fn toggle_paste_mode(&mut self) -> PlaylistPasteMode {
+        self.playlist_paste_mode = self.playlist_paste_mode.toggle();
+        self.save_config();
+        self.status_message = format!(
+            "Paste mode: {} ({})",
+            self.playlist_paste_mode.short_label(),
+            self.playlist_paste_mode.description()
+        );
+        self.playlist_paste_mode
+    }
+
+    /// Adds a URL to Saved Playlists, opens the preview modal focused on it, and starts scraping immediately.
+    pub fn open_and_scrape_url(&mut self, url: &str) {
+        self.is_open = true;
+        self.add_and_scrape_url(url);
+    }
+
+    /// Saves a playlist URL into LinkBankStore, adds/focuses it in Saved Playlists, and kicks off background scraping.
+    pub fn add_and_scrape_url(&mut self, raw_url: &str) {
+        let clean = raw_url.trim();
+        if clean.is_empty() {
+            self.status_message = "Paste a Spotify, Apple Music, or YouTube playlist link first.".to_string();
+            return;
+        }
+
+        let service = StreamingService::detect(clean);
+        if service == StreamingService::Unknown {
+            self.status_message = "Unsupported link. Paste a Spotify, Apple Music, or YouTube playlist URL.".to_string();
+            return;
+        }
+
+        let entry = self.link_bank_modal.store.add_link(clean, None, None);
+        let _ = self.link_bank_modal.store.save();
+
+        // Populate existing saved collections if not loaded yet
+        if self.discovered_collections.is_empty() {
+            let saved = LibrarySyncEngine::load_saved_playlists();
+            self.discovered_collections = saved;
+        }
+
+        let col_idx = if let Some(pos) = self
+            .discovered_collections
+            .iter()
+            .position(|c| c.url.trim().eq_ignore_ascii_case(clean))
+        {
+            pos
+        } else {
+            let prefix = match service {
+                StreamingService::Spotify => "linkbank_sp",
+                StreamingService::AppleMusic => "linkbank_apple",
+                StreamingService::YouTubeMusic => "linkbank_yt",
+                StreamingService::LocalM3u => "linkbank_m3u",
+                StreamingService::Unknown => "linkbank_other",
+            };
+            let col = DiscoveredCollection {
+                id: format!("{}_{}", prefix, entry.id),
+                title: entry.title.clone(),
+                service,
+                track_count: entry.track_count,
+                url: clean.to_string(),
+                is_selected: true,
+            };
+            self.discovered_collections.insert(0, col);
+            0
+        };
+
+        let col_id = self.discovered_collections[col_idx].id.clone();
+        self.tracks_cache.remove(&col_id);
+        self.active_fetches.remove(&col_id);
+        self.selected_collection_idx = col_idx;
+        self.collection_list_state.select(Some(col_idx));
+        self.focused_field = 6;
+        self.status_message = format!("Scraping {} playlist in background...", service.label());
+        self.load_tracks_for_selected_collection();
+    }
+
+    /// Submits whatever URL is currently typed/pasted in the universal Paste Link input box.
+    pub fn submit_paste_url(&mut self) {
+        let url = self.paste_url_input.trim().to_string();
+        if url.is_empty() {
+            self.status_message = "Paste a Spotify, Apple Music, or YouTube playlist link first.".to_string();
+            return;
+        }
+        self.paste_url_input.clear();
+        self.add_and_scrape_url(&url);
+    }
+
+    /// Scrapes ALL saved playlists reliably in the background and caches their tracklists for preview.
+    pub fn sync_all_saved_playlists(&mut self) {
+        if self.discovered_collections.is_empty() {
+            self.discovered_collections = LibrarySyncEngine::load_saved_playlists();
+        }
+        if self.discovered_collections.is_empty() {
+            self.status_message = "No saved playlists yet. Paste any Spotify, Apple Music, or YouTube link above!".to_string();
+            return;
+        }
+        self.is_syncing = true;
+        self.sync_progress_pct = 5;
+        let cols = self.discovered_collections.clone();
+        for c in &cols {
+            self.active_fetches.insert(c.id.clone());
+        }
+        let browser = self.youtube_browser.clone();
+        self.status_message = format!("Scraping all {} saved playlists in background...", cols.len());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.sync_rx = Some(rx);
+        std::thread::spawn(move || {
+            LibrarySyncEngine::sync_all_saved_playlists_async(cols, browser, tx);
+        });
+    }
+
+    /// Selects playlist at `idx` on the left pane and previews its scraped tracks on the right pane.
+    pub fn select_collection(&mut self, idx: usize) {
+        if idx >= self.discovered_collections.len() {
+            return;
+        }
+        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+            if !self.current_tracks.is_empty() {
+                self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+            }
+        }
+        self.selected_collection_idx = idx;
+        self.collection_list_state.select(Some(idx));
+        self.focused_field = 6;
+        self.load_tracks_for_selected_collection();
+    }
+
+    /// Toggles checkbox selection for a track in the right-hand preview pane.
+    pub fn toggle_track_selection(&mut self, idx: usize) {
+        if let Some(t) = self.current_tracks.get_mut(idx) {
+            t.is_selected = !t.is_selected;
+            self.selected_track_idx = idx;
+            self.track_list_state.select(Some(idx));
+            self.focused_field = 7;
+        }
+        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+        }
+    }
+
+    /// Checks or unchecks every track in the currently previewed playlist.
+    pub fn select_all_current_tracks(&mut self, selected: bool) {
+        for t in &mut self.current_tracks {
+            t.is_selected = selected;
+        }
+        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+        }
+        self.status_message = if selected {
+            format!("Selected all {} songs.", self.current_tracks.len())
+        } else {
+            "Cleared song selection.".to_string()
+        };
+    }
+
+    /// Re-scrapes the currently highlighted saved playlist fresh from the web.
+    pub fn resync_selected_playlist(&mut self) {
+        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+            let col_id = col.id.clone();
+            let col_title = col.title.clone();
+            self.tracks_cache.remove(&col_id);
+            self.active_fetches.remove(&col_id);
+            self.load_tracks_for_selected_collection();
+            self.status_message = format!("Re-scraping '{}'...", col_title);
+        }
+    }
+
+    /// Removes the currently highlighted playlist from Saved Playlists and LinkBankStore.
+    pub fn remove_selected_playlist(&mut self) {
+        if self.selected_collection_idx >= self.discovered_collections.len() {
+            return;
+        }
+        let removed = self.discovered_collections.remove(self.selected_collection_idx);
+        self.tracks_cache.remove(&removed.id);
+        self.active_fetches.remove(&removed.id);
+
+        let url_lower = removed.url.trim().to_lowercase();
+        self.link_bank_modal
+            .store
+            .entries
+            .retain(|e| e.url.trim().to_lowercase() != url_lower);
+        let _ = self.link_bank_modal.store.save();
+
+        if self.discovered_collections.is_empty() {
+            self.selected_collection_idx = 0;
+            self.collection_list_state.select(None);
+            self.current_tracks.clear();
+            self.track_list_state.select(None);
+        } else {
+            self.selected_collection_idx = self
+                .selected_collection_idx
+                .min(self.discovered_collections.len() - 1);
+            self.collection_list_state.select(Some(self.selected_collection_idx));
+            self.load_tracks_for_selected_collection();
+        }
+        self.status_message = format!("Removed '{}' from Saved Playlists.", removed.title);
+    }
+
+    /// Collects the checked tracks of the currently previewed playlist (falling back to all tracks in it).
+    pub fn collect_active_playlist_tracks(&mut self) -> Vec<DiscoveredTrackItem> {
+        let mut tracks_to_use = Vec::new();
+        let col = self.discovered_collections.get(self.selected_collection_idx).cloned();
+        if let Some(ref c) = col {
+            if !self.current_tracks.is_empty() {
+                self.tracks_cache.insert(c.id.clone(), self.current_tracks.clone());
+            }
+            let source_tracks = if !self.current_tracks.is_empty() {
+                self.current_tracks.clone()
+            } else if let Some(cached) = self.tracks_cache.get(&c.id) {
+                cached.clone()
+            } else {
+                Vec::new()
+            };
+
+            let selected: Vec<DiscoveredTrackItem> = source_tracks
+                .iter()
+                .filter(|t| t.is_selected)
+                .cloned()
+                .collect();
+            let raw = if selected.is_empty() { source_tracks } else { selected };
+            let n = raw.len();
+            for (idx, mut t) in raw.into_iter().enumerate() {
+                t.library_name = c.title.clone();
+                t.service = c.service;
+                t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
+                tracks_to_use.push(t);
+            }
+        }
+        LibrarySyncEngine::sort_track_items(&mut tracks_to_use, self.sort_mode);
+        tracks_to_use
+    }
+
+    /// Plays the currently previewed playlist immediately (replaces Play Queue).
+    pub fn trigger_play_selected(&mut self) -> Option<AccountModalAction> {
+        let tracks = self.collect_active_playlist_tracks();
+        if tracks.is_empty() {
+            self.status_message = "Wait for scraping to finish or select a playlist with songs first.".to_string();
+            return None;
+        }
+        self.is_open = false;
+        Some(AccountModalAction::PlayTracksNow(tracks, self.deduplicate, self.sort_mode))
+    }
+
+    /// Appends the currently previewed playlist's selected songs into the Play Queue.
+    pub fn trigger_add_to_queue(&mut self) -> Option<AccountModalAction> {
+        let tracks = self.collect_active_playlist_tracks();
+        if tracks.is_empty() {
+            self.status_message = "Wait for scraping to finish or select a playlist with songs first.".to_string();
+            return None;
+        }
+        self.is_open = false;
+        Some(AccountModalAction::ImportTracks(tracks, self.deduplicate, self.sort_mode))
     }
 
     pub fn selected_browser(&self) -> String {
@@ -152,20 +472,16 @@ impl AccountSyncModal {
                 self.youtube_input = clean.to_string();
                 self.status_message = format!("Pasted YouTube URL: {}", clean);
             }
+            8 => {
+                self.paste_url_input = clean.to_string();
+                self.add_and_scrape_url(clean);
+                self.paste_url_input.clear();
+                return;
+            }
             _ => {
-                if clean.contains("spotify.com") || clean.starts_with("spotify:") {
-                    if !self.spotify_input.trim().is_empty() && !self.spotify_input.contains(clean) {
-                        self.spotify_input = format!("{}, {}", self.spotify_input.trim(), clean);
-                    } else {
-                        self.spotify_input = clean.to_string();
-                    }
-                    self.status_message = format!("Pasted Spotify URL: {}", clean);
-                } else if clean.contains("apple.com") || clean.contains("itunes.apple.com") {
-                    self.apple_input = clean.to_string();
-                    self.status_message = format!("Pasted Apple Music URL: {}", clean);
-                } else if clean.contains("youtube.com") || clean.contains("youtu.be") {
-                    self.youtube_input = clean.to_string();
-                    self.status_message = format!("Pasted YouTube URL: {}", clean);
+                if StreamingService::detect(clean) != StreamingService::Unknown {
+                    self.add_and_scrape_url(clean);
+                    return;
                 }
             }
         }
@@ -199,6 +515,7 @@ impl AccountSyncModal {
             divider_platform_priority: existing.divider_platform_priority,
             divider_sub_sort: existing.divider_sub_sort,
             platform_color_mode: existing.platform_color_mode,
+            playlist_paste_mode: self.playlist_paste_mode,
         };
         cfg.save();
     }
@@ -274,6 +591,15 @@ impl AccountSyncModal {
                             self.discovered_collections.push(col);
                             got_new_collection = true;
                         }
+                    }
+                    LibrarySyncProgress::CollectionMetadataUpdated { collection_id, title, track_count } => {
+                        if let Some(col) = self.discovered_collections.iter_mut().find(|c| c.id == collection_id) {
+                            if !title.trim().is_empty() {
+                                col.title = title;
+                            }
+                            col.track_count = track_count;
+                        }
+                        self.link_bank_modal.store.reload();
                     }
                     LibrarySyncProgress::TracksLoaded { collection_id, tracks } => {
                         self.active_fetches.remove(&collection_id);
@@ -498,6 +824,43 @@ impl AccountSyncModal {
                 self.scan_accounts();
             }
             return None;
+        }
+
+        // Universal Paste Link input mode (focused_field == 8): allow typing any URL characters freely!
+        if self.focused_field == 8 {
+            match code {
+                KeyCode::Esc => {
+                    self.is_open = false;
+                    return Some(AccountModalAction::Close);
+                }
+                KeyCode::Enter => {
+                    self.submit_paste_url();
+                    return None;
+                }
+                KeyCode::Tab => {
+                    self.focused_field = 6;
+                    return None;
+                }
+                KeyCode::BackTab => {
+                    self.focused_field = 7;
+                    return None;
+                }
+                KeyCode::Down => {
+                    if !self.discovered_collections.is_empty() {
+                        self.focused_field = 6;
+                    }
+                    return None;
+                }
+                KeyCode::Backspace => {
+                    self.paste_url_input.pop();
+                    return None;
+                }
+                KeyCode::Char(c) => {
+                    self.paste_url_input.push(c);
+                    return None;
+                }
+                _ => return None,
+            }
         }
 
         match code {
@@ -785,12 +1148,13 @@ impl AccountSyncModal {
         None
     }
 
-    pub fn render(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+    pub fn render(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+        self.hitboxes = AccountModalHitboxes::default();
         if !self.is_open {
             return;
         }
 
-        let popup_width = 120.min(area.width.saturating_sub(4));
+        let popup_width = 118.min(area.width.saturating_sub(4));
         let popup_height = 32.min(area.height.saturating_sub(2));
 
         let v_chunks = Layout::default()
@@ -812,272 +1176,465 @@ impl AccountSyncModal {
             .split(v_chunks[1]);
 
         let modal_area = h_chunks[1];
+        self.hitboxes.modal_rect = modal_area;
         f.render_widget(Clear, modal_area);
 
+        let close_lbl = " [ Esc ] ";
         let block = Block::default()
-            .title(" [L] ZERO-TOUCH MUSIC HUB & 2-PANE LIBRARY INSPECTOR ")
+            .title(Span::styled(
+                " ♫ Import & Saved Playlists (Zero-App Web Scraper) ",
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ))
+            .title_top(
+                Line::from(Span::styled(
+                    close_lbl,
+                    Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD),
+                ))
+                .right_aligned(),
+            )
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.primary));
+
+        let close_w = close_lbl.chars().count() as u16;
+        if modal_area.width > close_w + 2 {
+            self.hitboxes.btn_close = Rect::new(
+                modal_area.x + modal_area.width - close_w - 1,
+                modal_area.y,
+                close_w,
+                1,
+            );
+        }
+
         let inner = block.inner(modal_area);
         f.render_widget(block, modal_area);
 
         let sections = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Settings bar & Auto-Detect trigger + [B] LINK BANK
-                Constraint::Length(3), // Real-time Service Status & Progress Strip
-                Constraint::Min(14),   // 2-Pane Split: Left Playlists (45%), Right Tracklist (55%)
-                Constraint::Length(3), // Footer buttons & Status
+                Constraint::Length(3), // 0: Universal Paste Link Input + [ + Add & Scrape ]
+                Constraint::Length(1), // 1: Services pills + [ Paste: Preview/Auto-Play ] + [ ↻ Sync All ]
+                Constraint::Min(10),   // 2: 2-Pane Split: Left Saved Playlists (44%), Right Preview Tracks (56%)
+                Constraint::Length(2), // 3: Primary Action Buttons + Status line
             ])
             .split(inner);
 
         let focus_field = self.focused_field;
 
-        // 1. Settings Bar & Link Bank Access
-        let browser_style = if focus_field == 3 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.accent) };
-        let dedup_style = if focus_field == 4 { Style::default().fg(theme.success).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.success) };
-        let sort_style = if focus_field == 5 { Style::default().fg(theme.primary).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.primary) };
+        // 1. Universal Paste Link Box + Clickable [ + Add & Scrape ]
+        let is_paste_focused = focus_field == 8;
+        let add_lbl = "[ + Add & Scrape ]";
+        let add_w = add_lbl.chars().count() as u16;
+        let paste_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(if is_paste_focused { theme.accent } else { theme.border }));
+        let paste_inner = paste_block.inner(sections[0]);
+        f.render_widget(paste_block, sections[0]);
 
-        let bank_total = self.link_bank_modal.store.entries.len();
-        let bank_active = self.link_bank_modal.store.active_entries().len();
-        let sort_label = self.sort_mode.short_label();
+        self.hitboxes.url_input = Rect::new(
+            paste_inner.x,
+            paste_inner.y,
+            paste_inner.width.saturating_sub(add_w + 2),
+            1,
+        );
+        if paste_inner.width > add_w + 1 {
+            self.hitboxes.btn_add_scrape = Rect::new(
+                paste_inner.x + paste_inner.width - add_w - 1,
+                paste_inner.y,
+                add_w,
+                1,
+            );
+        }
 
-        let settings_line = Line::from(vec![
-            Span::styled(" [A] AUTO-DETECT ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::raw("  "),
-            Span::styled(
-                format!(" [B] LINK BANK ({}/{}) ", bank_active, bank_total),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(format!(" [Browser: {}] ", self.youtube_browser.to_uppercase()), browser_style.add_modifier(Modifier::BOLD)),
-            Span::raw("  "),
-            Span::styled(format!(" [{}] Dedup ", if self.deduplicate { "X" } else { " " }), dedup_style.add_modifier(Modifier::BOLD)),
-            Span::raw("  "),
-            Span::styled(format!(" [Sort: {}] ", sort_label), sort_style.add_modifier(Modifier::BOLD)),
-        ]);
-        f.render_widget(Paragraph::new(settings_line), sections[0]);
-
-        // 2. Real-Time Service Status & Progress Indicators
-        let progress_width = 18;
-        let filled_chars = ((self.sync_progress_pct as usize) * progress_width) / 100;
-        let bar_filled: String = "=".repeat(filled_chars);
-        let bar_empty: String = " ".repeat(progress_width.saturating_sub(filled_chars));
-        let progress_bar = format!("[{}{}] {}%", bar_filled, bar_empty, self.sync_progress_pct);
-
-        let service_status_line = Line::from(vec![
-            Span::styled(" [AM] ", Style::default().fg(Color::Rgb(255, 80, 100)).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{:<20}", truncate_str(&self.apple_status, 20)), Style::default().fg(Color::White)),
-            Span::styled(" | [YT] ", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{:<24}", truncate_str(&self.yt_status, 24)), Style::default().fg(Color::White)),
-            Span::styled(" | [SP] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{:<20}", truncate_str(&self.spotify_status, 20)), Style::default().fg(Color::White)),
-        ]);
-
-        let activity_text = if self.is_syncing {
-            "Syncing streaming accounts..."
-        } else if self.is_loading_tracks {
-            "Prefetching tracks in background..."
+        let prefix = " Paste Link: ";
+        let input_budget = (paste_inner.width as usize)
+            .saturating_sub(prefix.chars().count() + add_w as usize + 3)
+            .max(12);
+        let input_display = if self.paste_url_input.is_empty() {
+            if is_paste_focused {
+                "Paste Spotify, Apple Music, or YouTube playlist URL..._".to_string()
+            } else {
+                "Click here to paste any Spotify, Apple Music, or YouTube playlist link...".to_string()
+            }
+        } else if is_paste_focused {
+            format!("{}_", truncate_str(&self.paste_url_input, input_budget.saturating_sub(1)))
         } else {
-            "Idle / Ready."
+            truncate_str(&self.paste_url_input, input_budget)
+        };
+        let padded_input = pad_display_str(&input_display, input_budget);
+        let input_style = if self.paste_url_input.is_empty() {
+            Style::default().fg(theme.text_dim)
+        } else if is_paste_focused {
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text)
         };
 
-        let progress_line = Line::from(vec![
-            Span::styled(" Sync Progress: ", Style::default().fg(theme.text_dim)),
-            Span::styled(progress_bar, Style::default().fg(if self.sync_progress_pct == 100 { theme.success } else { theme.accent }).add_modifier(Modifier::BOLD)),
-            Span::raw("   "),
-            Span::styled(activity_text, Style::default().fg(theme.secondary)),
+        let paste_line = Line::from(vec![
+            Span::styled(prefix, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(padded_input, input_style),
+            Span::raw("  "),
+            Span::styled(add_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
         ]);
+        f.render_widget(Paragraph::new(paste_line), paste_inner);
 
-        let status_block = Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(theme.border));
-        let status_inner = status_block.inner(sections[1]);
-        f.render_widget(status_block, sections[1]);
-        f.render_widget(Paragraph::new(vec![service_status_line, progress_line]), status_inner);
+        // 2. Services Pills + [ Paste: Preview/Auto-Play ] + [ ↻ Sync All ]
+        let mode_lbl = format!("[ Paste: {} ▾ ]", self.playlist_paste_mode.short_label());
+        let sync_all_lbl = "[ ↻ Sync All ]";
+        let services_left = " Services: ● Spotify  ● Apple Music  ● YouTube Music  │  ";
+        let mut rx = sections[1].x.saturating_add(services_left.chars().count() as u16);
+        let mode_w = mode_lbl.chars().count() as u16;
+        self.hitboxes.btn_paste_mode = Rect::new(rx, sections[1].y, mode_w, 1);
+        rx = rx.saturating_add(mode_w + 2);
+        let sync_w = sync_all_lbl.chars().count() as u16;
+        self.hitboxes.btn_sync_all = Rect::new(rx, sections[1].y, sync_w, 1);
 
-        // 3. Middle 2-Pane Layout (Left Playlists 45%, Right Tracks 55%)
+        let bar_line = Line::from(vec![
+            Span::styled(" Services: ", Style::default().fg(theme.text_dim)),
+            Span::styled("● Spotify", Style::default().fg(Color::Green)),
+            Span::raw("  "),
+            Span::styled("● Apple Music", Style::default().fg(Color::Rgb(255, 80, 100))),
+            Span::raw("  "),
+            Span::styled("● YouTube Music", Style::default().fg(Color::LightRed)),
+            Span::styled("  │  ", Style::default().fg(theme.text_dim)),
+            Span::styled(mode_lbl, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+            Span::styled(sync_all_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+        ]);
+        f.render_widget(Paragraph::new(bar_line), sections[1]);
+
+        // 3. Middle 2-Pane Layout (Left: Saved Playlists 44% | Right: Track Preview 56%)
         let middle_split = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Percentage(45),
-                Constraint::Percentage(55),
+                Constraint::Percentage(44),
+                Constraint::Percentage(56),
             ])
             .split(sections[2]);
 
-        // 4A. Left Pane: Playlists & Collections
+        // 3A. Left Pane: Saved Playlists
         let is_left_focused = focus_field == 6;
         let col_block = Block::default()
-            .title(format!(" [1] PLAYLISTS ({}) ", self.discovered_collections.len()))
+            .title(Span::styled(
+                format!(" Saved Playlists ({}) ", self.discovered_collections.len()),
+                Style::default().fg(if is_left_focused { theme.accent } else { theme.primary }).add_modifier(Modifier::BOLD),
+            ))
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(if is_left_focused { theme.accent } else { theme.text_dim }));
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(if is_left_focused { theme.accent } else { theme.border }));
         let col_inner = col_block.inner(middle_split[0]);
         f.render_widget(col_block, middle_split[0]);
 
+        let left_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(4),
+                Constraint::Length(1),
+            ])
+            .split(col_inner);
+        self.hitboxes.playlist_list_area = left_chunks[0];
+
         if self.discovered_collections.is_empty() {
-            let msg = if self.is_scanning { "Auto-detecting libraries in background..." } else { "Press [A] to Auto-Detect or [S] to Scan." };
-            f.render_widget(Paragraph::new(msg).style(Style::default().fg(theme.text_dim)).alignment(Alignment::Center), col_inner);
+            let msg = if self.is_scanning || self.is_syncing {
+                "Scraping playlists in background..."
+            } else {
+                "No saved playlists yet.\nPaste any Spotify, Apple Music,\nor YouTube playlist link above!"
+            };
+            f.render_widget(
+                Paragraph::new(msg)
+                    .style(Style::default().fg(theme.text_dim))
+                    .alignment(Alignment::Center),
+                left_chunks[0],
+            );
         } else {
+            let offset = self.collection_list_state.offset();
+            let visible_h = left_chunks[0].height as usize;
             let items: Vec<ListItem> = self.discovered_collections.iter().enumerate().map(|(idx, col)| {
                 let is_sel = idx == self.selected_collection_idx;
-                let chk = if col.is_selected { "[X]" } else { "[ ]" };
                 let (badge, badge_color) = match col.service {
-                    crate::harvest::StreamingService::YouTubeMusic => ("[YT] ", Color::LightRed),
-                    crate::harvest::StreamingService::AppleMusic => ("[AM] ", Color::Rgb(255, 80, 100)),
-                    crate::harvest::StreamingService::Spotify => ("[SP] ", Color::Green),
-                    _ => ("[--] ", theme.text_dim),
+                    StreamingService::YouTubeMusic => ("[YT] ", Color::LightRed),
+                    StreamingService::AppleMusic => ("[AM] ", Color::Rgb(255, 80, 100)),
+                    StreamingService::Spotify => ("[SP] ", Color::Green),
+                    _ => ("[PL] ", theme.text_dim),
                 };
-                let raw_title = col.title
-                    .replace("Spotify Target Playlist", "Playlist")
-                    .replace("Spotify Target Album", "Album")
+                let raw_title = col
+                    .title
+                    .replace("Spotify Target Playlist", "Spotify Playlist")
+                    .replace("Spotify Target Album", "Spotify Album")
                     .replace("Spotify Collection: ", "")
-                    .replace("YouTube Custom Playlist", "Playlist")
-                    .replace("Apple Music Shared Collection", "Shared Library")
+                    .replace("YouTube Custom Playlist", "YouTube Playlist")
+                    .replace("Apple Music Shared Collection", "Apple Music Playlist")
                     .replace("YT Music: ", "")
                     .replace("Music.app: ", "");
                 let clean_title = raw_title.trim();
-                let max_name_len = (col_inner.width as usize).saturating_sub(18).max(6);
-                let display_title = pad_display_str(clean_title, max_name_len);
+
                 let is_fetching = self.active_fetches.contains(&col.id);
-                let count_or_loading = if is_fetching {
-                    Span::styled(" [Loading...]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+                let status_str = if is_fetching {
+                    "◌ Scraping..".to_string()
+                } else if col.track_count > 0 {
+                    format!("● {} songs", col.track_count)
                 } else {
-                    Span::styled(format!("({})", col.track_count), Style::default().fg(theme.text_dim))
+                    "○ Ready".to_string()
                 };
+                let status_w = status_str.chars().count();
+                let max_name_len = (left_chunks[0].width as usize)
+                    .saturating_sub(2 + 5 + status_w + 2)
+                    .max(8);
+                let display_title = pad_display_str(clean_title, max_name_len);
+
+                let status_style = if is_fetching {
+                    Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)
+                } else if col.track_count > 0 {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(theme.text_dim)
+                };
+
                 let line = Line::from(vec![
-                    Span::styled(if is_sel { "> " } else { "  " }, Style::default().fg(theme.accent)),
-                    Span::styled(format!("{} ", chk), Style::default().fg(if col.is_selected { theme.success } else { theme.text_dim })),
+                    Span::styled(
+                        if is_sel { "▸ " } else { "  " },
+                        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(badge, Style::default().fg(badge_color).add_modifier(Modifier::BOLD)),
-                    Span::styled(display_title, if is_sel && is_left_focused { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) }),
+                    Span::styled(
+                        display_title,
+                        if is_sel {
+                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text)
+                        },
+                    ),
                     Span::raw(" "),
-                    count_or_loading,
+                    Span::styled(status_str, status_style),
                 ]);
                 ListItem::new(line)
             }).collect();
-            f.render_stateful_widget(List::new(items), col_inner, &mut self.collection_list_state.clone());
+
+            for row_offset in 0..visible_h {
+                let real_idx = offset + row_offset;
+                if real_idx < self.discovered_collections.len() {
+                    self.hitboxes.playlist_rows.push((
+                        Rect::new(
+                            left_chunks[0].x,
+                            left_chunks[0].y + row_offset as u16,
+                            left_chunks[0].width,
+                            1,
+                        ),
+                        real_idx,
+                    ));
+                }
+            }
+
+            f.render_stateful_widget(List::new(items), left_chunks[0], &mut self.collection_list_state);
         }
 
-        // 4B. Right Pane: Track Inspector
+        // Left Pane Bottom Mini-Toolbar: [ ↻ Re-Sync ]  [ ✕ Remove ]  [ Browser ]
+        let resync_lbl = "[ ↻ Re-Sync ]";
+        let remove_lbl = "[ ✕ Remove ]";
+        let browser_lbl = "[ Browser ]";
+        let mut lx = left_chunks[1].x + 1;
+        let rw = resync_lbl.chars().count() as u16;
+        self.hitboxes.btn_resync = Rect::new(lx, left_chunks[1].y, rw, 1);
+        lx = lx.saturating_add(rw + 2);
+        let rmw = remove_lbl.chars().count() as u16;
+        self.hitboxes.btn_remove = Rect::new(lx, left_chunks[1].y, rmw, 1);
+        lx = lx.saturating_add(rmw + 2);
+        let bw = browser_lbl.chars().count() as u16;
+        self.hitboxes.btn_browser_sync = Rect::new(lx, left_chunks[1].y, bw, 1);
+
+        let left_toolbar = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(resync_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+            Span::styled(remove_lbl, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+            Span::styled(browser_lbl, Style::default().fg(theme.text_dim)),
+        ]);
+        f.render_widget(Paragraph::new(left_toolbar), left_chunks[1]);
+
+        // 3B. Right Pane: Live Playlist Track Preview (Non-Disruptive!)
         let is_right_focused = focus_field == 7;
         let selected_track_count = self.current_tracks.iter().filter(|t| t.is_selected).count();
+        let active_name = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+            .map(|c| truncate_str(&c.title, 26))
+            .unwrap_or_else(|| "Select a Playlist".to_string());
+        let right_title = if self.current_tracks.is_empty() {
+            format!(" Preview: {} ", active_name)
+        } else {
+            format!(" Preview: {} ({}/{} selected) ", active_name, selected_track_count, self.current_tracks.len())
+        };
+
         let track_block = Block::default()
-            .title(format!(" [2] TRACKS ([{}/{}] selected) - [Space] Check, [A] All ", selected_track_count, self.current_tracks.len()))
+            .title(Span::styled(
+                right_title,
+                Style::default().fg(if is_right_focused { theme.accent } else { theme.secondary }).add_modifier(Modifier::BOLD),
+            ))
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(if is_right_focused { theme.accent } else { theme.text_dim }));
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(if is_right_focused { theme.accent } else { theme.border }));
         let track_inner = track_block.inner(middle_split[1]);
         f.render_widget(track_block, middle_split[1]);
 
-        let is_current_fetching = self.discovered_collections
+        let right_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(4),
+                Constraint::Length(1),
+            ])
+            .split(track_inner);
+        self.hitboxes.track_list_area = right_chunks[0];
+
+        let is_current_fetching = self
+            .discovered_collections
             .get(self.selected_collection_idx)
             .map(|c| self.active_fetches.contains(&c.id))
             .unwrap_or(false);
 
-        if self.is_loading_tracks || is_current_fetching {
+        if (self.is_loading_tracks && self.current_tracks.is_empty()) || is_current_fetching {
             let loading_lines = vec![
-                Line::from(vec![
-                    Span::styled("[=== Loading tracks from cloud in background... ===]", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                ]),
-                Line::from(vec![
-                    Span::styled("Extracting full tracklist from streaming provider without blocking UI.", Style::default().fg(theme.text_dim)),
-                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "◌ Scraping songs from the web...",
+                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    "No streaming app or login needed — tracks will appear here automatically.",
+                    Style::default().fg(theme.text_dim),
+                )),
             ];
-            f.render_widget(Paragraph::new(loading_lines).style(Style::default().fg(theme.text_dim)).alignment(Alignment::Center), track_inner);
+            f.render_widget(Paragraph::new(loading_lines).alignment(Alignment::Center), right_chunks[0]);
         } else if self.current_tracks.is_empty() {
-            let selected_col = self.discovered_collections.get(self.selected_collection_idx);
-            let is_private_spotify_profile = selected_col.map(|c| {
-                (c.service == crate::harvest::StreamingService::Spotify || c.url.contains("spotify.com"))
-                    && (c.url.contains("/user/") || c.url.contains("/collection/tracks"))
-            }).unwrap_or(false);
-
-            if is_private_spotify_profile {
-                let instructions = vec![
-                    Line::from(vec![
-                        Span::styled("[!] Spotify Private Collection / Profile Detected", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                    ]),
-                    Line::from(""),
-                    Line::from(vec![
-                        Span::styled("Spotify user profiles and Liked Songs are private DRM-protected libraries.", Style::default().fg(theme.text)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("To import all your 700+ Liked Songs into Orchestria:", Style::default().fg(theme.secondary)),
-                    ]),
-                    Line::from(""),
-                    Line::from(vec![
-                        Span::styled(" 1. In Spotify Desktop: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled("Go to 'Liked Songs' and press ", Style::default().fg(theme.text)),
-                        Span::styled("Cmd+A", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(" 2. Right-Click: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled("Select 'Add to playlist' -> 'New playlist'", Style::default().fg(theme.text)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(" 3. Copy Link: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled("Right-click playlist -> 'Share' -> 'Copy link to playlist'", Style::default().fg(theme.text)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(" 4. Paste: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        Span::styled("Press [Tab] to Spotify input field above and paste URL", Style::default().fg(theme.text)),
-                    ]),
-                    Line::from(""),
-                    Line::from(vec![
-                        Span::styled("Orchestria will immediately parse and stream all ~700 tracks with Studio EQ!", Style::default().fg(Color::Green)),
-                    ]),
-                ];
-                f.render_widget(Paragraph::new(instructions).style(Style::default().fg(theme.text_dim)).alignment(Alignment::Left), track_inner);
+            let msg = if self.discovered_collections.is_empty() {
+                "Paste any playlist URL above to scrape & preview its songs."
             } else {
-                let msg = "No tracks loaded. Select a playlist or press [R] to Reload.";
-                f.render_widget(Paragraph::new(msg).style(Style::default().fg(theme.text_dim)).alignment(Alignment::Center), track_inner);
-            }
+                "No songs scraped yet. Click [ ↻ Re-Sync ] or check that the playlist is Public / Unlisted."
+            };
+            f.render_widget(
+                Paragraph::new(msg)
+                    .style(Style::default().fg(theme.text_dim))
+                    .alignment(Alignment::Center),
+                right_chunks[0],
+            );
         } else {
-            let total_w = track_inner.width as usize;
-            let fixed_w = 17; // pointer (2) + chk (4) + sep1 (3) + sep2 (3) + dur (5)
+            let total_w = right_chunks[0].width as usize;
+            let fixed_w = 15; // "▸ [✓] " (6) + "  " (2) + "  04:12" (7)
             let rem_w = total_w.saturating_sub(fixed_w);
-            let title_w = if rem_w >= 16 { (rem_w * 55) / 100 } else { rem_w / 2 };
+            let title_w = if rem_w >= 16 { (rem_w * 58) / 100 } else { rem_w / 2 };
             let artist_w = rem_w.saturating_sub(title_w);
+
+            let offset = self.track_list_state.offset();
+            let visible_h = right_chunks[0].height as usize;
 
             let track_items: Vec<ListItem> = self.current_tracks.iter().enumerate().map(|(idx, t)| {
                 let is_sel = idx == self.selected_track_idx;
-                let chk = if t.is_selected { "[X]" } else { "[ ]" };
-                let dur_str = t.duration_secs.map(|d| format!("{:02}:{:02}", d / 60, d % 60)).unwrap_or_else(|| "--:--".to_string());
+                let chk = if t.is_selected { "[✓]" } else { "[ ]" };
+                let dur_str = t
+                    .duration_secs
+                    .map(|d| format!("{:02}:{:02}", d / 60, d % 60))
+                    .unwrap_or_else(|| "--:--".to_string());
                 let disp_title = pad_display_str(&t.title, title_w);
                 let disp_artist = pad_display_str(&t.artist, artist_w);
 
                 let line = Line::from(vec![
-                    Span::styled(if is_sel { "> " } else { "  " }, Style::default().fg(theme.accent)),
-                    Span::styled(format!("{} ", chk), Style::default().fg(if t.is_selected { theme.success } else { theme.text_dim }).add_modifier(Modifier::BOLD)),
-                    Span::styled(disp_title, if is_sel && is_right_focused { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) }),
-                    Span::styled(" | ", Style::default().fg(theme.border)),
+                    Span::styled(if is_sel { "▸ " } else { "  " }, Style::default().fg(theme.accent)),
+                    Span::styled(
+                        format!("{} ", chk),
+                        Style::default()
+                            .fg(if t.is_selected { theme.success } else { theme.text_dim })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        disp_title,
+                        if is_sel && is_right_focused {
+                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text)
+                        },
+                    ),
+                    Span::raw("  "),
                     Span::styled(disp_artist, Style::default().fg(theme.text_dim)),
-                    Span::styled(" | ", Style::default().fg(theme.border)),
-                    Span::styled(dur_str, Style::default().fg(theme.accent)),
+                    Span::raw("  "),
+                    Span::styled(dur_str, Style::default().fg(theme.primary)),
                 ]);
                 ListItem::new(line)
             }).collect();
-            f.render_stateful_widget(List::new(track_items), track_inner, &mut self.track_list_state.clone());
+
+            for row_offset in 0..visible_h {
+                let real_idx = offset + row_offset;
+                if real_idx < self.current_tracks.len() {
+                    self.hitboxes.track_rows.push((
+                        Rect::new(
+                            right_chunks[0].x,
+                            right_chunks[0].y + row_offset as u16,
+                            right_chunks[0].width,
+                            1,
+                        ),
+                        real_idx,
+                    ));
+                }
+            }
+
+            f.render_stateful_widget(List::new(track_items), right_chunks[0], &mut self.track_list_state);
         }
 
-        // 4. Footer & Action Buttons
-        let max_status_len = (inner.width as usize).saturating_sub(14).max(20);
+        // Right Pane Bottom Mini-Toolbar: [ Select All ]  [ Clear ]  [ Sort: ... ▾ ]
+        let sel_all_lbl = "[ Select All ]";
+        let clear_lbl = "[ Clear ]";
+        let sort_lbl = format!("[ Sort: {} ▾ ]", self.sort_mode.short_label());
+        let mut tx = right_chunks[1].x + 1;
+        let saw = sel_all_lbl.chars().count() as u16;
+        self.hitboxes.btn_select_all = Rect::new(tx, right_chunks[1].y, saw, 1);
+        tx = tx.saturating_add(saw + 2);
+        let cw = clear_lbl.chars().count() as u16;
+        self.hitboxes.btn_clear_sel = Rect::new(tx, right_chunks[1].y, cw, 1);
+        tx = tx.saturating_add(cw + 2);
+        let sw = sort_lbl.chars().count() as u16;
+        self.hitboxes.btn_sort = Rect::new(tx, right_chunks[1].y, sw, 1);
+
+        let right_toolbar = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(sel_all_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+            Span::styled(clear_lbl, Style::default().fg(theme.text_dim)),
+            Span::raw("  "),
+            Span::styled(sort_lbl, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+        ]);
+        f.render_widget(Paragraph::new(right_toolbar), right_chunks[1]);
+
+        // 4. Footer: [ ▶ Play This Playlist ]  [ + Add to Queue ]  + Status Line
+        let play_lbl = "[ ▶ Play This Playlist ]";
+        let queue_lbl = "[ + Add to Queue ]";
+        let mut fx = sections[3].x + 1;
+        let pw = play_lbl.chars().count() as u16;
+        self.hitboxes.btn_play_selected = Rect::new(fx, sections[3].y, pw, 1);
+        fx = fx.saturating_add(pw + 3);
+        let qw = queue_lbl.chars().count() as u16;
+        self.hitboxes.btn_add_queue = Rect::new(fx, sections[3].y, qw, 1);
+
+        let max_status_len = (inner.width as usize).saturating_sub(12).max(20);
         let status_disp = truncate_str(&self.status_message, max_status_len);
         let footer_lines = vec![
             Line::from(vec![
-                Span::styled(" [A] Auto-Detect ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled(" [B] Link Bank ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                Span::styled(" [1/2] Panes ", Style::default().fg(theme.accent)),
-                Span::styled(" [Space] Check ", Style::default().fg(theme.success)),
-                Span::styled(" [R] Reload ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                Span::styled(" [I] Import ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-                Span::styled(" [Esc] Close", Style::default().fg(theme.text_dim)),
+                Span::raw(" "),
+                Span::styled(play_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+                Span::raw("   "),
+                Span::styled(queue_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "    Click any playlist to preview · Click a song to toggle",
+                    Style::default().fg(theme.text_dim),
+                ),
             ]),
             Line::from(vec![
-                Span::styled(" Status: ", Style::default().fg(theme.accent)),
-                Span::styled(status_disp, Style::default().fg(Color::White)),
+                Span::styled(" Status: ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(status_disp, Style::default().fg(theme.text)),
             ]),
         ];
         f.render_widget(Paragraph::new(footer_lines), sections[3]);
 
-        // 5. Link Bank Overlay Drawer (if open)
+        // 5. Link Bank Overlay Drawer (if open via [B])
         if self.link_bank_modal.is_open {
             self.link_bank_modal.render(f, area, theme);
         }

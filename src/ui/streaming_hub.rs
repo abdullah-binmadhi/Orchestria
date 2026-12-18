@@ -197,6 +197,9 @@ impl LoopMode {
 #[derive(Debug, Clone, Default)]
 pub struct StreamingHubHitboxes {
     pub search_bar: Rect,
+    pub btn_paste_mode: Rect,
+    pub btn_import_playlist: Rect,
+    pub btn_saved_playlists: Rect,
     pub viz_area: Rect,
     pub btn_prev: Rect,
     pub btn_play_pause: Rect,
@@ -226,6 +229,8 @@ pub struct StreamingHubState {
     pub live_spectrum: [f32; 32],
     pub stream_tx: Sender<StreamWorkerResult>,
     pub stream_rx: Receiver<StreamWorkerResult>,
+    pub playlist_scrape_tx: Sender<Result<(String, StreamingService, crate::harvest::playlist_parser::ParsedPlaylist), String>>,
+    pub playlist_scrape_rx: Receiver<Result<(String, StreamingService, crate::harvest::playlist_parser::ParsedPlaylist), String>>,
     pub currently_playing_idx: Option<usize>,
     pub account_modal: AccountSyncModal,
     pub dsp_telemetry: DspTelemetryInfo,
@@ -264,6 +269,7 @@ impl StreamingHubState {
 
     pub fn new_with_config(cfg: LinkedAccountsConfig, account_modal: AccountSyncModal) -> Self {
         let (stream_tx, stream_rx) = channel();
+        let (playlist_scrape_tx, playlist_scrape_rx) = channel();
         Self {
             search_input: String::new(),
             is_editing_search: false,
@@ -271,10 +277,12 @@ impl StreamingHubState {
             selected_idx: 0,
             queue_list_state: ListState::default(),
             player: None,
-            status_message: "Universal Streaming Hub ready. [S] Search/Paste  [L] Link Accounts & Import Library".to_string(),
+            status_message: "Stream ready. Paste any Spotify, Apple Music, or YouTube playlist link — no apps needed.".to_string(),
             live_spectrum: [-60.0; 32],
             stream_tx,
             stream_rx,
+            playlist_scrape_tx,
+            playlist_scrape_rx,
             currently_playing_idx: None,
             account_modal,
             dsp_telemetry: DspTelemetryInfo::default(),
@@ -446,166 +454,7 @@ impl StreamingHubState {
     pub fn handle_key(&mut self, code: KeyCode) {
         if self.account_modal.is_open {
             if let Some(action) = self.account_modal.handle_key(code) {
-                match action {
-                    AccountModalAction::ImportCollections(collections, deduplicate, sort_mode) => {
-                        let browser = self.account_modal.selected_browser();
-                        let mut all_items = Vec::new();
-                        for col in &collections {
-                            if let Ok(tracks) = LibrarySyncEngine::fetch_tracks_for_collection(col, &browser) {
-                                let n = tracks.len();
-                                for (idx, t) in tracks.into_iter().enumerate() {
-                                    let query = if let Some(ref url) = t.source_url {
-                                        if url.starts_with("http://") || url.starts_with("https://") {
-                                            url.clone()
-                                        } else {
-                                            format!("{} - {}", t.artist, t.title)
-                                        }
-                                    } else {
-                                        format!("{} - {}", t.artist, t.title)
-                                    };
-                                    all_items.push(StreamQueueItem {
-                                        title: t.title.clone(),
-                                        artist: t.artist.clone(),
-                                        album: t.album,
-                                        duration_secs: t.duration_secs.map(|d| d as u32),
-                                        quality_tier: AudioQualityTier::CloudOpus160,
-                                        service: col.service,
-                                        source_query: query,
-                                        status: StreamItemStatus::Queued,
-                                        audio_file_path: None,
-                                        library_name: col.title.clone(),
-                                        added_order: if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 },
-                                    });
-                                }
-                            }
-                        }
-
-                        // Deduplicate and organize tracks
-                        let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
-
-                        let mut added_new = 0;
-                        let mut skipped_duplicates = 0;
-
-                        if deduplicate {
-                            self.deduplicate_queue();
-
-                            let mut existing_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-                            for item in &self.queue {
-                                let key = (
-                                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
-                                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
-                                );
-                                existing_keys.insert(key);
-                            }
-
-                            for item in organized {
-                                let key = (
-                                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
-                                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
-                                );
-                                if existing_keys.contains(&key) {
-                                    skipped_duplicates += 1;
-                                } else {
-                                    existing_keys.insert(key);
-                                    self.queue.push(item);
-                                    added_new += 1;
-                                }
-                            }
-                        } else {
-                            for item in organized {
-                                self.queue.push(item);
-                                added_new += 1;
-                            }
-                        }
-
-                        // Re-sort entire queue by sort_mode and re-index active playing/selected
-                        self.apply_sort_mode(sort_mode);
-
-                        if self.currently_playing_idx.is_none() && !self.queue.is_empty() {
-                            self.play_track_at_index(0);
-                        }
-                        if skipped_duplicates > 0 {
-                            self.status_message = format!("Linked Library Sync: added {} new track(s), skipped {} duplicate(s) from {} collection(s) [Total: {}].", added_new, skipped_duplicates, collections.len(), self.queue.len());
-                        } else {
-                            self.status_message = format!("Linked Library Sync: imported {} track(s) from {} collection(s) [Sorted: {}].", added_new, collections.len(), self.sort_mode.label());
-                        }
-                    }
-                    AccountModalAction::ImportTracks(tracks, deduplicate, sort_mode) => {
-                        let mut all_items = Vec::new();
-                        for t in tracks {
-                            let query = if t.id.starts_with("http://") || t.id.starts_with("https://") {
-                                t.id.clone()
-                            } else {
-                                format!("{} - {}", t.artist, t.title)
-                            };
-                            all_items.push(StreamQueueItem {
-                                title: t.title.clone(),
-                                artist: t.artist.clone(),
-                                album: t.album,
-                                duration_secs: t.duration_secs,
-                                quality_tier: AudioQualityTier::CloudOpus160,
-                                service: t.service,
-                                source_query: query,
-                                status: StreamItemStatus::Queued,
-                                audio_file_path: None,
-                                library_name: t.library_name,
-                                added_order: t.added_order,
-                            });
-                        }
-
-                        let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
-
-                        let mut added_new = 0;
-                        let mut skipped_duplicates = 0;
-
-                        if deduplicate {
-                            self.deduplicate_queue();
-
-                            let mut existing_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-                            for item in &self.queue {
-                                let key = (
-                                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
-                                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
-                                );
-                                existing_keys.insert(key);
-                            }
-
-                            for item in organized {
-                                let key = (
-                                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
-                                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
-                                );
-                                if existing_keys.contains(&key) {
-                                    skipped_duplicates += 1;
-                                } else {
-                                    existing_keys.insert(key);
-                                    self.queue.push(item);
-                                    added_new += 1;
-                                }
-                            }
-                        } else {
-                            for item in organized {
-                                self.queue.push(item);
-                                added_new += 1;
-                            }
-                        }
-
-                        // Re-sort entire queue by sort_mode and re-index active playing/selected
-                        self.apply_sort_mode(sort_mode);
-
-                        if self.currently_playing_idx.is_none() && !self.queue.is_empty() {
-                            self.play_track_at_index(0);
-                        }
-                        if skipped_duplicates > 0 {
-                            self.status_message = format!("Imported {} new track(s) (skipped {} duplicate(s)) to streaming queue [Total: {}].", added_new, skipped_duplicates, self.queue.len());
-                        } else {
-                            self.status_message = format!("Imported {} track(s) to streaming queue [Sorted: {}].", added_new, self.sort_mode.label());
-                        }
-                    }
-                    AccountModalAction::Close => {
-                        self.status_message = "Closed Account Sync modal.".to_string();
-                    }
-                }
+                self.apply_account_modal_action(action);
             }
             return;
         }
@@ -979,65 +828,221 @@ impl StreamingHubState {
         }
     }
 
-    pub fn submit_search_or_url(&mut self, query: String) {
-        let service = StreamingService::detect(&query);
-        if service != StreamingService::Unknown {
-            self.status_message = format!("Parsing playlist/track URL from {}...", service.label());
-            let parser = PlaylistParser::new();
-            let query_clone = query.clone();
-
-            let res = thread::spawn(move || {
-                match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(rt) => rt.block_on(async move {
-                        parser.parse_url_or_path(&query_clone).await
-                    }),
-                    Err(e) => Err(format!("Runtime build error: {}", e)),
-                }
-            }).join().unwrap_or_else(|_| Err("Thread error".to_string()));
-
-            match res {
-                Ok(playlist) => {
-                    let count = playlist.tracks.len();
-                    let base_order = self.queue.iter().map(|q| q.added_order).max().unwrap_or(0);
-                    for (idx, t) in playlist.tracks.into_iter().enumerate() {
-                        let track_query = if let Some(ref url) = t.source_url {
-                            if (url.starts_with("http://") || url.starts_with("https://"))
-                                && !url.contains("/playlist")
-                                && !url.contains("list=")
-                            {
-                                url.clone()
+    /// Shared handler for actions emitted by the Import & Saved Playlists modal (keyboard or mouse).
+    pub fn apply_account_modal_action(&mut self, action: AccountModalAction) {
+        match action {
+            AccountModalAction::ImportCollections(collections, deduplicate, sort_mode) => {
+                let browser = self.account_modal.selected_browser();
+                self.status_message = format!("Importing tracks from {} saved playlists...", collections.len());
+                let mut all_items = Vec::new();
+                for col in &collections {
+                    if let Ok(tracks) = LibrarySyncEngine::fetch_tracks_for_collection(col, &browser) {
+                        let n = tracks.len();
+                        for (idx, t) in tracks.into_iter().enumerate() {
+                            let query = if let Some(ref url) = t.source_url {
+                                if url.starts_with("http://") || url.starts_with("https://") {
+                                    url.clone()
+                                } else {
+                                    format!("{} - {}", t.artist, t.title)
+                                }
                             } else {
                                 format!("{} - {}", t.artist, t.title)
-                            }
-                        } else {
-                            format!("{} - {}", t.artist, t.title)
-                        };
-                        self.queue.push(StreamQueueItem {
-                            title: t.title,
-                            artist: t.artist,
-                            album: t.album,
-                            duration_secs: t.duration_secs.map(|d| d as u32),
-                            quality_tier: AudioQualityTier::CloudOpus160,
-                            service,
-                            source_query: track_query,
-                            status: StreamItemStatus::Queued,
-                            audio_file_path: None,
-                            library_name: playlist.name.clone(),
-                            added_order: base_order + 1 + idx as u64,
-                        });
-                    }
-                    self.status_message = format!("Enqueued {} tracks from {} playlist '{}'.", count, service.label(), playlist.name);
-                    if self.currently_playing_idx.is_none() && !self.queue.is_empty() {
-                        self.play_track_at_index(0);
+                            };
+                            all_items.push(StreamQueueItem {
+                                title: t.title.clone(),
+                                artist: t.artist.clone(),
+                                album: t.album,
+                                duration_secs: t.duration_secs.map(|d| d as u32),
+                                quality_tier: AudioQualityTier::CloudOpus160,
+                                service: col.service,
+                                source_query: query,
+                                status: StreamItemStatus::Queued,
+                                audio_file_path: None,
+                                library_name: col.title.clone(),
+                                added_order: if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 },
+                            });
+                        }
                     }
                 }
-                Err(_) => {
-                    // Fallback to single item query
-                    self.enqueue_plain_query(&query, service);
+
+                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
+                self.merge_items_into_queue(organized, deduplicate, sort_mode, false);
+            }
+            AccountModalAction::ImportTracks(tracks, deduplicate, sort_mode) => {
+                let all_items = Self::discovered_tracks_to_queue_items(tracks);
+                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
+                self.merge_items_into_queue(organized, deduplicate, sort_mode, false);
+            }
+            AccountModalAction::PlayTracksNow(tracks, deduplicate, sort_mode) => {
+                let all_items = Self::discovered_tracks_to_queue_items(tracks);
+                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
+                self.merge_items_into_queue(organized, deduplicate, sort_mode, true);
+            }
+            AccountModalAction::Close => {
+                self.status_message = "Closed Saved Playlists.".to_string();
+            }
+        }
+    }
+
+    fn discovered_tracks_to_queue_items(
+        tracks: Vec<crate::harvest::library_sync::DiscoveredTrackItem>,
+    ) -> Vec<StreamQueueItem> {
+        tracks
+            .into_iter()
+            .map(|t| {
+                let query = if t.id.starts_with("http://") || t.id.starts_with("https://") {
+                    t.id.clone()
+                } else {
+                    format!("{} - {}", t.artist, t.title)
+                };
+                StreamQueueItem {
+                    title: t.title,
+                    artist: t.artist,
+                    album: t.album,
+                    duration_secs: t.duration_secs,
+                    quality_tier: AudioQualityTier::CloudOpus160,
+                    service: t.service,
+                    source_query: query,
+                    status: StreamItemStatus::Queued,
+                    audio_file_path: None,
+                    library_name: t.library_name,
+                    added_order: t.added_order,
+                }
+            })
+            .collect()
+    }
+
+    fn merge_items_into_queue(
+        &mut self,
+        organized: Vec<StreamQueueItem>,
+        deduplicate: bool,
+        sort_mode: TrackSortMode,
+        replace_and_play: bool,
+    ) {
+        if replace_and_play {
+            if let Some(ref p) = self.player {
+                p.pause();
+            }
+            self.queue = organized;
+            self.currently_playing_idx = None;
+            self.selected_idx = 0;
+            self.apply_sort_mode(sort_mode);
+            if !self.queue.is_empty() {
+                self.queue_list_state.select(Some(0));
+                self.play_track_at_index(0);
+                self.status_message = format!(
+                    "Playing playlist ({} songs loaded into queue).",
+                    self.queue.len()
+                );
+            }
+            return;
+        }
+
+        let mut added_new = 0;
+        let mut skipped_duplicates = 0;
+
+        if deduplicate {
+            self.deduplicate_queue();
+            let mut existing_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+            for item in &self.queue {
+                let key = (
+                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
+                );
+                existing_keys.insert(key);
+            }
+            for item in organized {
+                let key = (
+                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
+                );
+                if existing_keys.contains(&key) {
+                    skipped_duplicates += 1;
+                } else {
+                    existing_keys.insert(key);
+                    self.queue.push(item);
+                    added_new += 1;
                 }
             }
         } else {
-            self.enqueue_plain_query(&query, StreamingService::Unknown);
+            for item in organized {
+                self.queue.push(item);
+                added_new += 1;
+            }
+        }
+
+        self.apply_sort_mode(sort_mode);
+        if self.currently_playing_idx.is_none() && !self.queue.is_empty() {
+            self.play_track_at_index(0);
+        }
+        if skipped_duplicates > 0 {
+            self.status_message = format!(
+                "Added {} new song(s) (skipped {} duplicate(s)) · Queue: {} tracks.",
+                added_new,
+                skipped_duplicates,
+                self.queue.len()
+            );
+        } else {
+            self.status_message = format!(
+                "Added {} song(s) to Play Queue · Total: {} tracks.",
+                added_new,
+                self.queue.len()
+            );
+        }
+    }
+
+    pub fn submit_search_or_url(&mut self, query: String) {
+        let trimmed = query.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let service = StreamingService::detect(&trimmed);
+        if StreamingService::is_playlist_url(&trimmed) {
+            match self.account_modal.playlist_paste_mode {
+                crate::harvest::library_sync::PlaylistPasteMode::PreviewFirst => {
+                    // Middle Ground Default (Option B + 1-click Play): save, open preview modal, scrape in background!
+                    self.account_modal.open_and_scrape_url(&trimmed);
+                    self.status_message = format!(
+                        "Scraping {} playlist for preview...",
+                        service.label()
+                    );
+                }
+                crate::harvest::library_sync::PlaylistPasteMode::AutoPlay => {
+                    // Option A on demand: save to Saved Playlists & scrape asynchronously straight into Play Queue!
+                    self.account_modal.link_bank_modal.store.add_link(&trimmed, None, None);
+                    let _ = self.account_modal.link_bank_modal.store.save();
+                    self.status_message = format!(
+                        "Scraping {} playlist in background (Auto-Play)...",
+                        service.label()
+                    );
+                    let tx = self.playlist_scrape_tx.clone();
+                    let url_clone = trimmed.clone();
+                    thread::spawn(move || {
+                        let parser = PlaylistParser::new();
+                        let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                            Ok(rt) => rt.block_on(async move {
+                                parser.parse_url_or_path(&url_clone).await
+                            }),
+                            Err(e) => Err(format!("Runtime build error: {}", e)),
+                        };
+                        match res {
+                            Ok(pl) if !pl.tracks.is_empty() => {
+                                let mut bank = crate::harvest::link_bank::LinkBankStore::load();
+                                bank.update_metadata(&trimmed, &pl.name, pl.tracks.len());
+                                let _ = tx.send(Ok((trimmed, service, pl)));
+                            }
+                            Ok(_) => {
+                                let _ = tx.send(Err("No tracks found in playlist. Make sure it is Public or Unlisted.".to_string()));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                            }
+                        }
+                    });
+                }
+            }
+        } else {
+            self.enqueue_plain_query(&trimmed, service);
         }
     }
 
@@ -1268,6 +1273,58 @@ impl StreamingHubState {
 
     pub fn poll_stream_worker(&mut self) {
         self.account_modal.poll_background_sync();
+
+        // Drain non-blocking Auto-Play playlist scrape results
+        while let Ok(scrape_res) = self.playlist_scrape_rx.try_recv() {
+            match scrape_res {
+                Ok((_url, service, playlist)) => {
+                    let count = playlist.tracks.len();
+                    let pl_name = playlist.name.clone();
+                    let base_order = self.queue.iter().map(|q| q.added_order).max().unwrap_or(0);
+                    for (idx, t) in playlist.tracks.into_iter().enumerate() {
+                        let track_query = if let Some(ref url) = t.source_url {
+                            if (url.starts_with("http://") || url.starts_with("https://"))
+                                && !url.contains("/playlist")
+                                && !url.contains("list=")
+                            {
+                                url.clone()
+                            } else {
+                                format!("{} - {}", t.artist, t.title)
+                            }
+                        } else {
+                            format!("{} - {}", t.artist, t.title)
+                        };
+                        self.queue.push(StreamQueueItem {
+                            title: t.title,
+                            artist: t.artist,
+                            album: t.album,
+                            duration_secs: t.duration_secs.map(|d| d as u32),
+                            quality_tier: AudioQualityTier::CloudOpus160,
+                            service,
+                            source_query: track_query,
+                            status: StreamItemStatus::Queued,
+                            audio_file_path: None,
+                            library_name: pl_name.clone(),
+                            added_order: base_order + 1 + idx as u64,
+                        });
+                    }
+                    self.account_modal.link_bank_modal.store.reload();
+                    self.status_message = format!(
+                        "Loaded {} songs from {} playlist '{}' (saved to Saved Playlists).",
+                        count,
+                        service.label(),
+                        pl_name
+                    );
+                    if self.currently_playing_idx.is_none() && !self.queue.is_empty() {
+                        self.play_track_at_index(0);
+                    }
+                }
+                Err(err) => {
+                    self.status_message = format!("Playlist scrape failed: {}", err);
+                }
+            }
+        }
+
         while let Ok(result) = self.stream_rx.try_recv() {
             match result {
                 Ok((req_id, idx, path, tier, fmt_label)) => {
@@ -1382,9 +1439,54 @@ impl StreamingHubState {
     fn render_search_bar(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
         self.hitboxes = StreamingHubHitboxes::default();
         self.hitboxes.search_bar = area;
+
+        let mode_lbl = format!("[ Paste: {} ▾ ]", self.account_modal.playlist_paste_mode.short_label());
+        let import_lbl = "[ + Import Playlist ]";
+        let saved_count = self.account_modal.saved_playlists_count();
+        let saved_lbl = format!("[ Saved ({}) ]", saved_count);
+
+        let right_title = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                mode_lbl.clone(),
+                Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                import_lbl,
+                Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                saved_lbl.clone(),
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ])
+        .right_aligned();
+
+        // Compute exact top-border hitboxes for the 3 right-aligned Stream playlist buttons
+        let saved_w = saved_lbl.chars().count() as u16;
+        let import_w = import_lbl.chars().count() as u16;
+        let mode_w = mode_lbl.chars().count() as u16;
+        let right_edge = area.x.saturating_add(area.width).saturating_sub(2);
+        if area.width > saved_w + import_w + mode_w + 18 {
+            let saved_x = right_edge.saturating_sub(saved_w);
+            self.hitboxes.btn_saved_playlists = Rect::new(saved_x, area.y, saved_w, 1);
+            let import_x = saved_x.saturating_sub(2 + import_w);
+            self.hitboxes.btn_import_playlist = Rect::new(import_x, area.y, import_w, 1);
+            let mode_x = import_x.saturating_sub(2 + mode_w);
+            self.hitboxes.btn_paste_mode = Rect::new(mode_x, area.y, mode_w, 1);
+        }
+
         let block = Block::default()
-            .title(" Search & Stream ")
+            .title(Span::styled(
+                " Search & Stream ",
+                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            ))
+            .title_top(right_title)
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::default().fg(theme.primary));
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -1392,7 +1494,7 @@ impl StreamingHubState {
         let input_text = if self.is_editing_search {
             format!("{}_", self.search_input)
         } else if self.search_input.is_empty() {
-            "Click here or press [S] to search or paste Spotify, Apple Music, or YouTube URL...".to_string()
+            "Click here or press [S] to search a song or paste any playlist URL...".to_string()
         } else {
             self.search_input.clone()
         };
@@ -1405,12 +1507,14 @@ impl StreamingHubState {
 
         let lines = vec![
             Line::from(vec![
-                Span::styled(" [S] Search Query / Link: ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(" [S] Search or Paste Link: ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
                 Span::styled(input_text, style),
             ]),
             Line::from(vec![
-                Span::styled(" Tip: ", Style::default().fg(theme.text_dim)),
-                Span::styled("Search any song or artist, or paste a Spotify, Apple Music, or YouTube link", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    " Supports Spotify, Apple Music, YouTube & YouTube Music — no apps or logins needed",
+                    Style::default().fg(theme.text_dim),
+                ),
             ]),
         ];
 

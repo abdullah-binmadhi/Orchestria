@@ -287,8 +287,11 @@ pub struct DownloaderHitboxes {
     pub picker_filter_btn: Rect,
     pub picker_download_btn: Rect,
     pub picker_fast_web_btn: Rect,
+    pub picker_check_quality_btn: Rect,
+    pub picker_view_album_btn: Rect,
     pub picker_list_area: Rect,
     pub picker_list_item_height: u16,
+    pub picker_album_track_rows: Vec<(Rect, usize)>,
 
     // Unified Search & Download Modal (Picture 4)
     pub search_modal_rect: Rect,
@@ -359,6 +362,213 @@ pub fn safe_truncate(s: &str, max_chars: usize) -> String {
         format!("{}...", prefix)
     } else {
         s.to_string()
+    }
+}
+
+/// Concise plain-English label for the release picker Sort button.
+pub fn friendly_sort_label(mode: AlbumSortMode) -> &'static str {
+    match mode {
+        AlbumSortMode::FastestPeer => "Fastest",
+        AlbumSortMode::TargetAndTrackCount => "Best Match",
+        AlbumSortMode::ShortestQueue => "Ready Now",
+        AlbumSortMode::HighestQuality => "Best Quality",
+        AlbumSortMode::ReleaseTitle => "Title A-Z",
+    }
+}
+
+/// Compact plain-English quality tag for release picker tables & album tracks.
+pub fn friendly_quality_compact(
+    auth: &crate::harvest::nicotine::AuthenticityBadge,
+    bits: Option<u32>,
+    sample_rate: Option<u32>,
+) -> (&'static str, Color) {
+    use crate::harvest::nicotine::AuthenticityBadge;
+    match auth {
+        AuthenticityBadge::ProbedAuthentic(khz) if *khz >= 23 => ("✓ HD", Color::LightCyan),
+        AuthenticityBadge::ProbedAuthentic(_) => ("✓ Real", Color::Green),
+        AuthenticityBadge::ProbedFake(_) => ("⚠ Fake", Color::Red),
+        AuthenticityBadge::SuspectTranscode(_) => ("⚠ Check", Color::LightRed),
+        AuthenticityBadge::GenuineHiRes(_, _) => ("HD 24b", Color::LightCyan),
+        AuthenticityBadge::GenuineCD => ("CD", Color::Green),
+        AuthenticityBadge::PlausibleLossless => {
+            if bits.unwrap_or(16) >= 24 || sample_rate.unwrap_or(44100) >= 88200 {
+                ("HD 24b", Color::LightCyan)
+            } else {
+                ("FLAC", Color::LightGreen)
+            }
+        }
+    }
+}
+
+/// Full plain-English quality badge & explanation for the Track Details card.
+pub fn friendly_quality_full(
+    auth: &crate::harvest::nicotine::AuthenticityBadge,
+    bits: Option<u32>,
+    sample_rate: Option<u32>,
+) -> (String, String, Color) {
+    use crate::harvest::nicotine::AuthenticityBadge;
+    match auth {
+        AuthenticityBadge::ProbedAuthentic(khz) if *khz >= 23 => (
+            "✓ Verified HD".to_string(),
+            "Verified true high-resolution audio".to_string(),
+            Color::LightCyan,
+        ),
+        AuthenticityBadge::ProbedAuthentic(_) => (
+            "✓ Verified Real".to_string(),
+            "Checked real — true lossless audio".to_string(),
+            Color::Green,
+        ),
+        AuthenticityBadge::ProbedFake(_) => (
+            "⚠ Fake Upscale".to_string(),
+            "Upscaled from a low-quality file".to_string(),
+            Color::Red,
+        ),
+        AuthenticityBadge::SuspectTranscode(_) => (
+            "⚠ Check Quality".to_string(),
+            "Suspicious — click Check Quality first".to_string(),
+            Color::LightRed,
+        ),
+        AuthenticityBadge::GenuineHiRes(b, khz) => (
+            "★ Studio HD".to_string(),
+            format!("{}-bit / {} kHz studio audio", b, khz),
+            Color::LightCyan,
+        ),
+        AuthenticityBadge::GenuineCD => (
+            "● CD Quality".to_string(),
+            "16-bit / 44.1 kHz lossless audio".to_string(),
+            Color::Green,
+        ),
+        AuthenticityBadge::PlausibleLossless => {
+            let b = bits.unwrap_or(16);
+            let khz = (sample_rate.unwrap_or(44100) as f32) / 1000.0;
+            (
+                "● Lossless".to_string(),
+                format!("{}-bit / {:.1} kHz lossless audio", b, khz),
+                Color::LightGreen,
+            )
+        }
+    }
+}
+
+/// Prominent Instant / Queue / Donor availability indicator used in both Single Track and Full Album pickers.
+pub fn friendly_availability_badge(in_queue: usize) -> (String, &'static str, Color) {
+    if in_queue == 0 {
+        ("● Instant".to_string(), "Starts right away", Color::Green)
+    } else if in_queue <= 4 {
+        (
+            format!("◔ Queue: {}", in_queue),
+            "Short wait in peer queue",
+            Color::Yellow,
+        )
+    } else {
+        (
+            format!("♦ Donor ({})", in_queue),
+            "Long queue — donors skip ahead",
+            Color::LightMagenta,
+        )
+    }
+}
+
+/// Strips redundant `"ETA:"` and `"(Q:N)"` text so ETA displays cleanly as `~3s` or `~28s`.
+pub fn friendly_eta_compact(eta_raw: &str) -> String {
+    let trimmed = eta_raw.trim().trim_start_matches("ETA:").trim();
+    let base = trimmed.split(" (Q:").next().unwrap_or(trimmed).trim();
+    if base.is_empty() {
+        "~?".to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+/// Strips file extensions, leading track/disc prefixes (`0105. `, `01 - `, `1-02 `),
+/// and redundant album/artist prefixes so song titles are immediately readable.
+pub fn clean_album_track_title(filename: &str, album_dir: &str) -> String {
+    let normalized = filename.replace('\\', "/");
+    let leaf = normalized.rsplit_once('/').map(|(_, l)| l).unwrap_or(&normalized);
+
+    // Strip common audio extensions
+    let mut stem = leaf.to_string();
+    for ext in [
+        ".flac", ".wav", ".alac", ".aiff", ".aif", ".mp3", ".m4a", ".ogg", ".opus",
+    ] {
+        if stem.to_lowercase().ends_with(ext) {
+            stem.truncate(stem.len().saturating_sub(ext.len()));
+            break;
+        }
+    }
+    let fallback_stem = stem.trim().to_string();
+
+    // Strip leading track / disc numbers like "0105. ", "01 - ", "1-02 ", "(01) ", "03_"
+    let mut s = fallback_stem.as_str().trim();
+    if let Some(rest) = s.strip_prefix('(') {
+        if let Some((num_part, after)) = rest.split_once(')') {
+            if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                s = after.trim_start_matches([' ', '.', '-', '_']);
+            }
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b'-') {
+        idx += 1;
+    }
+    if idx > 0 && idx < bytes.len() {
+        let prefix = &s[..idx];
+        let after = &s[idx..];
+        let has_digit = prefix.chars().any(|c| c.is_ascii_digit());
+        let starts_sep = after.starts_with('.')
+            || after.starts_with(" - ")
+            || after.starts_with(' ')
+            || after.starts_with('_');
+        // Avoid stripping real years like "1999" unless followed by "." or " - "
+        let is_year_only = prefix.len() == 4
+            && prefix.chars().all(|c| c.is_ascii_digit())
+            && (prefix.starts_with("19") || prefix.starts_with("20"))
+            && !(after.starts_with('.') || after.starts_with(" - "));
+        if has_digit && starts_sep && !is_year_only {
+            let trimmed_after = after
+                .trim_start_matches('.')
+                .trim_start()
+                .trim_start_matches('-')
+                .trim_start_matches('_')
+                .trim_start();
+            if !trimmed_after.is_empty() {
+                s = trimmed_after;
+            }
+        }
+    }
+
+    // Normalize album_dir tokens for smart redundant-prefix removal
+    let norm_alnum = |txt: &str| -> String {
+        txt.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let dir_norm = norm_alnum(album_dir);
+    let parts: Vec<&str> = s.split(" - ").map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+
+    let candidate = if parts.len() >= 3 {
+        // e.g. "Artist - Album - Song Title" -> "Song Title"
+        parts[parts.len() - 1].to_string()
+    } else if parts.len() == 2 {
+        let left_norm = norm_alnum(parts[0]);
+        let right = parts[1];
+        // Strip leading "Artist - " or "Album - " when album_dir already shows context or looks like "Artist - Track"
+        if !right.is_empty() && (!left_norm.is_empty() && (dir_norm.contains(&left_norm) || parts[0].len() >= 3)) {
+            right.to_string()
+        } else {
+            s.to_string()
+        }
+    } else {
+        s.to_string()
+    };
+
+    let final_title = candidate.replace('_', " ").trim().to_string();
+    if final_title.is_empty() {
+        fallback_stem
+    } else {
+        final_title
     }
 }
 
@@ -3442,6 +3652,99 @@ impl DownloaderState {
         }
     }
 
+    pub fn picker_album_track_at(&self, col: u16, row: u16) -> Option<usize> {
+        for &(rect, idx) in &self.hitboxes.picker_album_track_rows {
+            if crate::ui::keybinds_modal::rect_contains(rect, col, row) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Switches from Single Track picker to Full Album picker and focuses the matching album cluster.
+    pub fn jump_to_matching_album_for_selected_track(&mut self) -> bool {
+        let matching = self.filtered_lossless_indices();
+        let selected = matching
+            .get(self.selected_lossless_idx)
+            .and_then(|&idx| self.lossless_candidates.get(idx))
+            .cloned();
+        let clusters = self.album_release_clusters();
+        if clusters.is_empty() {
+            self.status_message = "No full album folders found for this search yet.".to_string();
+            return false;
+        }
+        let target_idx = if let Some(cand) = selected {
+            let dir = cand.directory_name();
+            clusters
+                .iter()
+                .position(|c| c.username == cand.username && c.directory.eq_ignore_ascii_case(&dir))
+                .or_else(|| {
+                    clusters
+                        .iter()
+                        .position(|c| c.directory.eq_ignore_ascii_case(&dir))
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.download_entire_album = true;
+        self.selected_lossless_idx = target_idx;
+        self.lossless_list_state.select(Some(target_idx));
+        self.bypass_fake_warning = false;
+        self.status_message = format!(
+            "Viewing full album: {}",
+            clusters[target_idx].directory
+        );
+        true
+    }
+
+    /// Downloads a single track directly when double-clicked inside the Full Album tracklist.
+    pub fn download_single_track_from_selected_album(&mut self, track_idx: usize) -> bool {
+        let clusters = self.album_release_clusters();
+        let Some(cluster) = clusters.get(self.selected_lossless_idx) else {
+            return false;
+        };
+        let Some(track) = cluster.tracks.get(track_idx) else {
+            return false;
+        };
+
+        let existing_pos = self
+            .lossless_candidates
+            .iter()
+            .position(|c| c.username == cluster.username && c.filename == track.filename);
+        let cand_idx = if let Some(pos) = existing_pos {
+            pos
+        } else {
+            let new_cand = NicotineCandidate {
+                username: cluster.username.clone(),
+                filename: track.filename.clone(),
+                size_bytes: track.size,
+                bitrate_kbps: track.bitrate,
+                bit_depth: track.bit_depth,
+                sample_rate: track.sample_rate,
+                speed_kbps: track.upload_speed.map(|s| s as f32 / 1024.0),
+                in_queue: track.queue_length as usize,
+                score: 100.0,
+                probed_verdict: track.probed_verdict.clone(),
+            };
+            self.lossless_candidates.push(new_cand);
+            self.lossless_candidates.len() - 1
+        };
+
+        self.download_entire_album = false;
+        self.lossless_filter_text.clear();
+        self.is_filtering_lossless = false;
+        let filtered = self.filtered_lossless_indices();
+        let disp_idx = filtered
+            .iter()
+            .position(|&i| i == cand_idx)
+            .unwrap_or(0);
+        self.selected_lossless_idx = disp_idx;
+        self.lossless_list_state.select(Some(disp_idx));
+        self.confirm_lossless_selection();
+        true
+    }
+
     pub fn queue_row_at(&self, col: u16, row: u16) -> Option<usize> {
         for &(rect, idx) in &self.hitboxes.queue_row_rects {
             if crate::ui::keybinds_modal::rect_contains(rect, col, row) {
@@ -4411,9 +4714,14 @@ impl DownloaderState {
             Style::default().fg(theme.text_dim)
         };
 
+        // Clear dynamic picker hitboxes before painting
+        self.hitboxes.picker_check_quality_btn = Rect::default();
+        self.hitboxes.picker_view_album_btn = Rect::default();
+        self.hitboxes.picker_album_track_rows.clear();
+
         let single_lbl = if !self.download_entire_album { "(●) Single Track" } else { "( ) Single Track" };
         let album_lbl = if self.download_entire_album { "(●) Full Album" } else { "( ) Full Album" };
-        let sort_lbl = format!("[ Sort: {} ▾ ]", self.album_sort_mode.label());
+        let sort_lbl = format!("[ Sort: {} ▾ ]", friendly_sort_label(self.album_sort_mode));
         let filter_lbl = "[ Filter ]";
 
         let mut sx = scope_chunk.x;
@@ -4474,87 +4782,120 @@ impl DownloaderState {
             f.render_widget(filter_p, f_chunk);
         }
 
-        // 3. Candidates / Album Releases List
+        // 3. Candidates / Album Releases List (Redesigned Song-First 2-Pane Layout)
         if self.download_entire_album {
             let album_panes = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
-                    Constraint::Percentage(50), // Left: Album Releases (2-line organic cards)
-                    Constraint::Percentage(50), // Right: Inspected Tracklist & Companion Assets
+                    Constraint::Percentage(48), // Left: Clean 2-line Album Cards with Instant/Queue/Donor
+                    Constraint::Percentage(52), // Right: Cleaned Album Tracks + What's Included
                 ])
                 .split(list_chunk);
 
-            // Left Pane: Album clusters list (Organic 2-Line Cards)
+            let left_inner_w = album_panes[0].width.saturating_sub(3) as usize;
+
+            // Left Pane: Clean 2-Line Album Cards (zero jargon, zero clipping, prominent Instant/Queue/Donor)
             let items: Vec<ListItem> = clusters.iter().enumerate().map(|(disp_idx, c)| {
                 let is_selected = disp_idx == self.selected_lossless_idx;
-                let cursor = if is_selected { "> " } else { "  " };
+                let cursor = if is_selected { "▸ " } else { "  " };
 
-                let cluster_speed_tier = if c.tracks.len() > 1 {
-                    crate::harvest::nicotine::SpeedTier::DistributedSwarm
-                } else if c.in_queue == 0 && c.speed_kbps.unwrap_or(0.0) >= 1000.0 {
-                    crate::harvest::nicotine::SpeedTier::HighSpeedPeer
-                } else if c.in_queue > 5 {
-                    crate::harvest::nicotine::SpeedTier::CongestedQueue
+                let cluster_eta = format!(
+                    "~{}s",
+                    ((c.total_size_bytes as f64)
+                        / ((c.tracks.len().max(1) as f64 * 1_500_000.0).max(500_000.0)))
+                    .ceil() as u64
+                );
+
+                let songs_tag = if c.tracks.len() == 1 {
+                    "1 song".to_string()
                 } else {
-                    crate::harvest::nicotine::SpeedTier::StandardPeer
+                    format!("{} songs", c.tracks.len())
                 };
-                let cluster_eta = format!("~{}s", ((c.total_size_bytes as f64) / ((c.tracks.len().max(1) as f64 * 1_500_000.0).max(500_000.0))).ceil() as u64);
 
-                let dir_name = safe_truncate(&c.directory, 32);
-                let queue_str = if c.in_queue == 0 { "0 Queue".to_string() } else { format!("Queue: {}", c.in_queue) };
+                let probe_suffix = if c.has_probed_tracks() {
+                    let (_, _, fakes) = c.inspected_counts();
+                    if fakes > 0 { " ⚠" } else { " ✓" }
+                } else {
+                    ""
+                };
 
-                let mut line1_spans = vec![
-                    Span::styled(cursor, if is_selected { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
-                    Span::styled(format!("{:<14} ", cluster_speed_tier.label()), Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!("{:<32} ", dir_name), if is_selected { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) }),
-                    Span::styled(format!("({} trk • {})", c.tracks.len(), c.formatted_resolution()), Style::default().fg(Color::Yellow)),
+                let right_meta = format!("{}{}", songs_tag, probe_suffix);
+                let right_meta_w = right_meta.chars().count();
+                let name_budget = left_inner_w.saturating_sub(2 + right_meta_w + 2).max(10);
+                let dir_display = safe_truncate(&c.directory, name_budget);
+                let pad_spaces = left_inner_w
+                    .saturating_sub(2 + dir_display.chars().count() + right_meta_w)
+                    .max(1);
+
+                let line1_spans = vec![
+                    Span::styled(
+                        cursor,
+                        if is_selected {
+                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text_dim)
+                        },
+                    ),
+                    Span::styled(
+                        dir_display,
+                        if is_selected {
+                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text)
+                        },
+                    ),
+                    Span::raw(" ".repeat(pad_spaces)),
+                    Span::styled(
+                        songs_tag,
+                        Style::default().fg(if is_selected { theme.primary } else { theme.text_dim }),
+                    ),
+                    Span::styled(
+                        probe_suffix,
+                        Style::default()
+                            .fg(if probe_suffix.contains('⚠') { Color::Red } else { Color::Green })
+                            .add_modifier(Modifier::BOLD),
+                    ),
                 ];
 
-                if c.has_probed_tracks() {
-                    let (total, verified, fakes) = c.inspected_counts();
+                // Compact plain-English quality label for the album
+                let (qual_lbl, qual_color) = if c.has_probed_tracks() {
+                    let (_, _, fakes) = c.inspected_counts();
                     if fakes > 0 {
-                        line1_spans.push(Span::styled(format!(" [{} FAKES DETECTED]", fakes), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)));
+                        ("⚠ Fake", Color::Red)
                     } else {
-                        line1_spans.push(Span::styled(format!(" [{}/{} VERIFIED]", verified, total), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)));
+                        ("✓ Real", Color::Green)
                     }
-                } else if c.target_track_idx.is_some() {
-                    line1_spans.push(Span::styled(" [TARGET FOUND]", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
-                }
+                } else if c.max_bit_depth().unwrap_or(16) >= 24 || c.max_sample_rate().unwrap_or(44100) >= 88200 {
+                    ("HD 24b", Color::LightCyan)
+                } else {
+                    ("CD", Color::Green)
+                };
+
+                let (avail_badge, _, avail_color) = friendly_availability_badge(c.in_queue);
+                let size_str = c.formatted_size();
 
                 let line2_spans = vec![
-                    Span::raw("    "),
-                    Span::styled(format!("@{} ", safe_truncate(&c.username, 16)), Style::default().fg(Color::Cyan)),
-                    Span::styled("• ", Style::default().fg(theme.text_dim)),
-                    Span::styled(format!("{} ", c.formatted_size()), Style::default().fg(theme.accent)),
-                    Span::styled("• ", Style::default().fg(theme.text_dim)),
-                    Span::styled(format!("{} ", c.formatted_speed()), Style::default().fg(Color::Green)),
-                    Span::styled("• ", Style::default().fg(theme.text_dim)),
-                    Span::styled(format!("ETA: {} ", cluster_eta), Style::default().fg(Color::LightGreen)),
-                    Span::styled("• ", Style::default().fg(theme.text_dim)),
-                    Span::styled(queue_str, if c.in_queue == 0 { Style::default().fg(Color::Green) } else { Style::default().fg(Color::Yellow) }),
+                    Span::raw("  "),
+                    Span::styled(qual_lbl, Style::default().fg(qual_color).add_modifier(Modifier::BOLD)),
+                    Span::styled(" · ", Style::default().fg(theme.text_dim)),
+                    Span::styled(avail_badge, Style::default().fg(avail_color).add_modifier(Modifier::BOLD)),
+                    Span::styled(" · ", Style::default().fg(theme.text_dim)),
+                    Span::styled(cluster_eta, Style::default().fg(theme.primary)),
+                    Span::styled(" · ", Style::default().fg(theme.text_dim)),
+                    Span::styled(size_str, Style::default().fg(theme.text_dim)),
                 ];
 
-                let row_style = if is_selected {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-
-                ListItem::new(vec![Line::from(line1_spans), Line::from(line2_spans)]).style(row_style)
+                ListItem::new(vec![Line::from(line1_spans), Line::from(line2_spans)])
             }).collect();
 
             let left_title = if matching_count > 0 {
-                format!(
-                    " Full Albums ({} of {}) ",
-                    self.selected_lossless_idx + 1,
-                    matching_count
-                )
+                format!(" Albums ({} of {}) ", self.selected_lossless_idx + 1, matching_count)
             } else {
                 " No Matching Albums Found ".to_string()
             };
 
             let left_block = Block::default()
-                .title(left_title)
+                .title(Span::styled(left_title, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme.primary));
@@ -4572,284 +4913,403 @@ impl DownloaderState {
             let mut scrollbar_state = ScrollbarState::new(matching_count).position(self.selected_lossless_idx);
             f.render_stateful_widget(scrollbar, album_panes[0], &mut scrollbar_state);
 
-            // Right Pane: Inspected Tracklist + Companion Assets
+            // Right Pane: Clean Album Tracks + Album Info & What's Included
             let right_chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Min(4),    // Tracklist
-                    Constraint::Length(4), // Companion Assets
+                    Constraint::Min(4),    // Album Tracks (cleaned titles, clickable)
+                    Constraint::Length(4), // Album Info & What's Included
                 ])
                 .split(album_panes[1]);
 
             if let Some(c) = clusters.get(self.selected_lossless_idx) {
+                let tracks_inner_w = right_chunks[0].width.saturating_sub(2) as usize;
+                let right_cols_w = 17usize; // " HD 24b  41.4 MB"
+                let title_budget = tracks_inner_w.saturating_sub(5 + right_cols_w).max(12);
+
                 let track_items: Vec<ListItem> = c.tracks.iter().enumerate().map(|(t_idx, t)| {
                     let is_target = c.target_track_idx == Some(t_idx);
-                    let clean_fn = t.filename.replace('\\', "/");
-                    let leaf = clean_fn.rsplit_once('/').map(|(_, l)| l).unwrap_or(&clean_fn);
-                    let leaf_display = safe_truncate(leaf, 34);
-                    let num_str = format!("{:02}. ", t_idx + 1);
-                    let br_str = format!("{:<10} ", t.formatted_bitrate());
-                    let size_mb = format!("{:<8} ", t.formatted_size());
+                    let cleaned_song = clean_album_track_title(&t.filename, &c.directory);
+                    let star_suffix = if is_target { " ★" } else { "" };
+                    let title_cap = title_budget.saturating_sub(star_suffix.chars().count()).max(8);
+                    let title_display = safe_truncate(&cleaned_song, title_cap);
+                    let full_title = format!("{}{}", title_display, star_suffix);
 
                     let auth = t.evaluate_authenticity();
-                    let compact_auth = auth.compact_label();
-                    let auth_style = match &auth {
-                        crate::harvest::nicotine::AuthenticityBadge::ProbedAuthentic(_) => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                        crate::harvest::nicotine::AuthenticityBadge::ProbedFake(_) => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                        crate::harvest::nicotine::AuthenticityBadge::GenuineHiRes(_, _) => Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD),
-                        crate::harvest::nicotine::AuthenticityBadge::GenuineCD => Style::default().fg(Color::Green),
-                        crate::harvest::nicotine::AuthenticityBadge::PlausibleLossless => Style::default().fg(Color::LightGreen),
-                        crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(_) => Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+                    let (q_lbl, q_color) = friendly_quality_compact(&auth, t.bit_depth, t.sample_rate);
+                    let mb_val = (t.size as f64) / (1024.0 * 1024.0);
+                    let size_str = format!("{:>4.0} MB", mb_val);
+                    let num_str = format!(" {:02}. ", t_idx + 1);
+
+                    let pad = title_budget
+                        .saturating_sub(full_title.chars().count())
+                        .max(1);
+
+                    let title_style = if is_target {
+                        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
                     };
 
-                    if is_target {
-                        let line_spans = vec![
-                            Span::styled(num_str, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                            Span::styled(format!("{:<34} ", leaf_display), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                            Span::styled(format!("{:<11} ", compact_auth), auth_style),
-                            Span::styled(br_str, Style::default().fg(Color::Yellow)),
-                            Span::styled(size_mb, Style::default().fg(theme.accent)),
-                            Span::styled("[TARGET SONG]", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                        ];
-                        ListItem::new(Line::from(line_spans)).style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))
-                    } else {
-                        let line_spans = vec![
-                            Span::styled(num_str, Style::default().fg(theme.text_dim)),
-                            Span::styled(format!("{:<34} ", leaf_display), Style::default().fg(theme.text)),
-                            Span::styled(format!("{:<11} ", compact_auth), auth_style),
-                            Span::styled(br_str, Style::default().fg(Color::Yellow)),
-                            Span::styled(size_mb, Style::default().fg(theme.text_dim)),
-                        ];
-                        ListItem::new(Line::from(line_spans))
-                    }
+                    let line_spans = vec![
+                        Span::styled(
+                            num_str,
+                            if is_target {
+                                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(theme.text_dim)
+                            },
+                        ),
+                        Span::styled(full_title, title_style),
+                        Span::raw(" ".repeat(pad)),
+                        Span::styled(format!("{:<7}", q_lbl), Style::default().fg(q_color).add_modifier(Modifier::BOLD)),
+                        Span::styled(size_str, Style::default().fg(theme.text_dim)),
+                    ];
+                    ListItem::new(Line::from(line_spans))
                 }).collect();
 
+                let header_user = safe_truncate(&c.username, 16);
+                let tracks_title = format!(
+                    " Album Tracks ({} songs · @{}) ",
+                    c.tracks.len(),
+                    header_user
+                );
                 let track_block = Block::default()
-                    .title(format!(
-                        " INSPECTED TRACKLIST: {} (@{} • {} trk • {} • {}) ",
-                        safe_truncate(&c.directory, 22),
-                        c.username,
-                        c.tracks.len(),
-                        c.formatted_resolution(),
-                        c.formatted_speed()
-                    ))
+                    .title(Span::styled(tracks_title, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)))
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan));
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(theme.secondary));
+                let track_inner = track_block.inner(right_chunks[0]);
+
+                // Record clickable hitboxes for every visible album track row
+                for (row_idx, _) in c.tracks.iter().enumerate() {
+                    if (row_idx as u16) >= track_inner.height {
+                        break;
+                    }
+                    self.hitboxes.picker_album_track_rows.push((
+                        Rect::new(track_inner.x, track_inner.y + row_idx as u16, track_inner.width, 1),
+                        row_idx,
+                    ));
+                }
+
                 let track_list_widget = List::new(track_items).block(track_block);
                 f.render_widget(track_list_widget, right_chunks[0]);
 
-                // Companion assets
-                let art_span = if !c.companion_images.is_empty() {
-                    Span::styled(format!(" [Peer Art: {} img] ", c.companion_images.len()), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+                // Bottom-Right: Album Info & What's Included (plain English, zero jargon, Instant/Queue/Donor)
+                let (avail_badge, _, avail_color) = friendly_availability_badge(c.in_queue);
+                let info_inner_w = right_chunks[1].width.saturating_sub(2) as usize;
+                let cover_txt = if !c.companion_images.is_empty() {
+                    "● Cover Art"
                 } else {
-                    Span::styled(" [MusicBrainz CAA Fallback] ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+                    "● Auto Cover"
                 };
-                let lyrics_span = Span::styled(format!(" [Lyrics: {} tracks] ", c.tracks.len()), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD));
-                let tags_span = Span::styled(" [FLAC Vorbis Tags] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
-
-                let swarm_dispersion_span = Span::styled(
-                    format!(" [Swarm Dispersion: {} Streams] ", c.tracks.len().min(16)),
-                    Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)
-                );
+                let dest_prefix = " Saves to: ~/Music/";
+                let dest_budget = info_inner_w.saturating_sub(dest_prefix.chars().count() + 1).max(8);
+                let dest_dir = safe_truncate(&c.directory, dest_budget);
 
                 let assets_lines = vec![
                     Line::from(vec![
-                        Span::styled(" Artwork: ", Style::default().fg(theme.text_dim)),
-                        art_span,
-                        Span::styled("  •  Lyrics: ", Style::default().fg(theme.text_dim)),
-                        lyrics_span,
-                        Span::styled("  •  Tagging: ", Style::default().fg(theme.text_dim)),
-                        tags_span,
+                        Span::raw(" "),
+                        Span::styled(avail_badge, Style::default().fg(avail_color).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!(" · {}", c.formatted_speed()), Style::default().fg(theme.primary)),
+                        Span::styled(" · ", Style::default().fg(theme.text_dim)),
+                        Span::styled(cover_txt, Style::default().fg(Color::Green)),
+                        Span::styled(" · ", Style::default().fg(theme.text_dim)),
+                        Span::styled("● Lyrics", Style::default().fg(Color::Green)),
+                        Span::styled(" · ", Style::default().fg(theme.text_dim)),
+                        Span::styled("● Tags", Style::default().fg(theme.accent)),
                     ]),
                     Line::from(vec![
-                        Span::styled(" Ingest: ", Style::default().fg(theme.text_dim)),
-                        swarm_dispersion_span,
-                        Span::styled(format!("  •  Dest: ~/Music/{}/", safe_truncate(&c.directory, 24)), Style::default().fg(theme.text_dim)),
+                        Span::styled(dest_prefix, Style::default().fg(theme.text_dim)),
+                        Span::styled(format!("{}/", dest_dir), Style::default().fg(theme.text)),
                     ]),
                 ];
 
                 let assets_p = Paragraph::new(assets_lines).block(
                     Block::default()
-                        .title(" COMPANION ASSETS & INGESTION PIPELINE ")
+                        .title(Span::styled(
+                            " Album Info & What's Included ",
+                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                        ))
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(theme.accent))
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(theme.accent)),
                 );
                 f.render_widget(assets_p, right_chunks[1]);
             } else {
-                let empty_p = Paragraph::new("No peer album release selected.")
-                    .block(Block::default().title(" INSPECTED TRACKLIST ").borders(Borders::ALL).border_style(Style::default().fg(theme.text_dim)));
+                let empty_p = Paragraph::new(" Select an album on the left to preview its tracks.")
+                    .block(
+                        Block::default()
+                            .title(" Album Tracks ")
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(theme.text_dim)),
+                    );
                 f.render_widget(empty_p, album_panes[1]);
             }
         } else {
-            let items: Vec<ListItem> = filtered_indices.iter().enumerate().map(|(disp_idx, &real_idx)| {
-                let c = &self.lossless_candidates[real_idx];
-                let is_selected = disp_idx == self.selected_lossless_idx;
-                let cursor = if is_selected { "> " } else { "  " };
-
-                let auth = c.evaluate_authenticity();
-                let auth_badge_str = format!("{:<19} ", auth.label());
-                let auth_style = match &auth {
-                    crate::harvest::nicotine::AuthenticityBadge::ProbedAuthentic(_) => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                    crate::harvest::nicotine::AuthenticityBadge::ProbedFake(_) => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    crate::harvest::nicotine::AuthenticityBadge::GenuineHiRes(_, _) => Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD),
-                    crate::harvest::nicotine::AuthenticityBadge::GenuineCD => Style::default().fg(Color::Green),
-                    crate::harvest::nicotine::AuthenticityBadge::PlausibleLossless => Style::default().fg(Color::LightGreen),
-                    crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(_) => Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
-                };
-
-                let res_str = c.formatted_resolution();
-                let bitrate_str = match c.bitrate_kbps {
-                    Some(b) if b > 0 => format!("{}k", b),
-                    _ => "Lossless".to_string(),
-                };
-                let size_str = c.formatted_size();
-                let peer_str = &c.username;
-                let dir_str = c.directory_name();
-                let file_leaf = c.filename.replace('\\', "/");
-                let file_leaf = file_leaf.rsplit_once('/').map(|(_, f)| f).unwrap_or(&c.filename);
-
-                let speed_str = c.formatted_speed();
-                let queue_str = c.formatted_queue();
-                let speed_tier = c.evaluate_speed_tier();
-                let eta_str = c.formatted_eta();
-
-                let speed_style = match c.speed_kbps {
-                    Some(kb) if kb >= 1024.0 => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                    Some(kb) if kb >= 250.0 => Style::default().fg(Color::Cyan),
-                    _ => Style::default().fg(Color::Yellow),
-                };
-
-                let queue_style = if c.in_queue == 0 {
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
-                } else if c.in_queue <= 4 {
-                    Style::default().fg(Color::Yellow)
-                } else {
-                    Style::default().fg(Color::LightRed)
-                };
-
-                let line_spans = vec![
-                    Span::styled(cursor, if is_selected { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
-                    Span::styled(auth_badge_str, auth_style),
-                    Span::styled(format!("{:<15} ", speed_tier.label()), speed_style),
-                    Span::styled(format!("{:<7} ", eta_str), Style::default().fg(Color::LightCyan)),
-                    Span::styled(format!("{:<15} ", res_str), if is_selected { Style::default().fg(theme.primary).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) }),
-                    Span::styled(format!("{:<8} ", bitrate_str), Style::default().fg(theme.accent)),
-                    Span::styled(format!("{:<8} ", size_str), Style::default().fg(Color::Yellow)),
-                    Span::styled(format!("{:<9} ", speed_str), speed_style),
-                    Span::styled(format!("{:<10} ", queue_str), queue_style),
-                    Span::styled(format!("@{:<12} ", peer_str), Style::default().fg(Color::Cyan)),
-                    Span::styled(format!("[{}] ", dir_str), Style::default().fg(theme.text_dim)),
-                    Span::styled(file_leaf.to_string(), if is_selected { Style::default().fg(Color::White).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
-                ];
-
-                let row_style = if is_selected {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                };
-
-                ListItem::new(Line::from(line_spans)).style(row_style)
-            }).collect();
+            // Single Track View: Responsive Song-First 2-Pane Layout (64% Songs Table | 36% Track Details)
+            let single_panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(64), // Left: Song-First 4-column table
+                    Constraint::Percentage(36), // Right: Clean Track Details card
+                ])
+                .split(list_chunk);
 
             let list_title = if matching_count > 0 {
-                format!(
-                    " Available Files ({} of {}) ",
-                    self.selected_lossless_idx + 1,
-                    matching_count
-                )
+                format!(" Songs ({} of {}) ", self.selected_lossless_idx + 1, matching_count)
             } else {
-                " No Matching Files Found ".to_string()
+                " No Matching Songs Found ".to_string()
             };
 
             let list_block = Block::default()
-                .title(list_title)
+                .title(Span::styled(list_title, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme.primary));
 
-            let cand_layout = Layout::default()
+            let list_inner = list_block.inner(single_panes[0]);
+            f.render_widget(list_block, single_panes[0]);
+
+            // Split inner into 1-line table header + scrollable song rows
+            let table_chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Min(6),
-                    Constraint::Length(5),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
                 ])
-                .split(list_chunk);
+                .split(list_inner);
 
-            self.hitboxes.picker_list_area = list_block.inner(cand_layout[0]);
+            // Dynamic column widths so Song title always comes FIRST and never clips
+            let avail_w = list_inner.width.saturating_sub(2) as usize;
+            let qual_w: usize = 8;    // "HD 24b  " / "CD      " / "✓ Real  "
+            let status_w: usize = 13; // "● Instant    " / "◔ Queue: 3   " / "♦ Donor (14) "
+            let speed_w: usize = 6;   // "~3s   "
+            let song_w: usize = avail_w
+                .saturating_sub(2 + qual_w + status_w + speed_w)
+                .max(12);
+
+            let header_line = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!("{:<width$}", "Song", width = song_w),
+                    Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:<width$}", "Quality", width = qual_w),
+                    Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:<width$}", "Status", width = status_w),
+                    Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:>width$}", "Speed", width = speed_w),
+                    Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            f.render_widget(Paragraph::new(header_line), table_chunks[0]);
+
+            let items: Vec<ListItem> = filtered_indices.iter().enumerate().map(|(disp_idx, &real_idx)| {
+                let c = &self.lossless_candidates[real_idx];
+                let is_selected = disp_idx == self.selected_lossless_idx;
+                let cursor = if is_selected { "▸ " } else { "  " };
+
+                let dir_str = c.directory_name();
+                let clean_song = clean_album_track_title(&c.filename, &dir_str);
+                let song_display = safe_truncate(&clean_song, song_w.saturating_sub(1).max(8));
+
+                let auth = c.evaluate_authenticity();
+                let (q_lbl, q_color) = friendly_quality_compact(&auth, c.bit_depth, c.sample_rate);
+                let (status_badge, _, status_color) = friendly_availability_badge(c.in_queue);
+                let status_display = safe_truncate(&status_badge, status_w.saturating_sub(1).max(8));
+                let eta_compact = friendly_eta_compact(&c.formatted_eta());
+
+                let line_spans = vec![
+                    Span::styled(
+                        cursor,
+                        if is_selected {
+                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text_dim)
+                        },
+                    ),
+                    Span::styled(
+                        format!("{:<width$}", song_display, width = song_w),
+                        if is_selected {
+                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text)
+                        },
+                    ),
+                    Span::styled(
+                        format!("{:<width$}", q_lbl, width = qual_w),
+                        Style::default().fg(q_color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:<width$}", status_display, width = status_w),
+                        Style::default().fg(status_color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:>width$}", eta_compact, width = speed_w),
+                        Style::default().fg(theme.primary),
+                    ),
+                ];
+
+                ListItem::new(Line::from(line_spans))
+            }).collect();
+
+            self.hitboxes.picker_list_area = table_chunks[1];
             self.hitboxes.picker_list_item_height = 1;
 
-            let candidate_list = List::new(items).block(list_block);
-            f.render_stateful_widget(candidate_list, cand_layout[0], &mut self.lossless_list_state);
+            let candidate_list = List::new(items);
+            f.render_stateful_widget(candidate_list, table_chunks[1], &mut self.lossless_list_state);
 
-            // Vertical Scrollbar
             let scrollbar = Scrollbar::default()
                 .orientation(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(Some("^"))
                 .end_symbol(Some("v"));
             let mut scrollbar_state = ScrollbarState::new(matching_count).position(self.selected_lossless_idx);
-            f.render_stateful_widget(scrollbar, cand_layout[0], &mut scrollbar_state);
+            f.render_stateful_widget(scrollbar, single_panes[0], &mut scrollbar_state);
 
-            // Clean Selected File detail box (plain English + fixes duplicate `ETA: ETA:` bug!)
-            let inspected_cand = filtered_indices.get(self.selected_lossless_idx).and_then(|&idx| self.lossless_candidates.get(idx));
-            let detail_lines = if let Some(c) = inspected_cand {
-                let auth = c.evaluate_authenticity();
-                let auth_color = if auth.is_suspect_or_fake() { Color::LightRed } else { Color::Green };
-                let clean_eta_raw = c.formatted_eta();
-                let clean_eta = clean_eta_raw.trim_start_matches("ETA:").trim();
-                vec![
-                    Line::from(vec![
-                        Span::styled(" File:    ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                        Span::styled(&c.filename, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(" Quality: ", Style::default().fg(theme.text_dim)),
-                        Span::styled(format!("{} ", auth.label()), Style::default().fg(auth_color).add_modifier(Modifier::BOLD)),
-                        Span::styled(format!("· {}", auth.explanation()), Style::default().fg(if auth.is_suspect_or_fake() { Color::Yellow } else { theme.text })),
-                    ]),
-                    Line::from(vec![
-                        Span::styled(" Details: ", Style::default().fg(theme.text_dim)),
-                        Span::styled(format!("{} ({})", c.formatted_resolution(), c.formatted_size()), Style::default().fg(theme.primary)),
-                        Span::styled(" · Speed: ", Style::default().fg(theme.text_dim)),
-                        Span::styled(format!("{} ({})", c.formatted_speed(), clean_eta), Style::default().fg(Color::Green)),
-                        Span::styled(" · Queue: ", Style::default().fg(theme.text_dim)),
-                        Span::styled(c.formatted_queue(), Style::default().fg(Color::LightMagenta)),
-                        Span::styled(" · User: ", Style::default().fg(theme.text_dim)),
-                        Span::styled(format!("@{}", c.username), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                    ]),
-                ]
-            } else {
-                vec![Line::from(Span::styled(" Select a file above to see details.", Style::default().fg(theme.text_dim)))]
-            };
-
+            // Right Pane: Clean Track Details Card with full info + clickable Check Quality & View Full Album
             let detail_block = Block::default()
-                .title(" Selected File ")
+                .title(Span::styled(
+                    " Track Details ",
+                    Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+                ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(theme.secondary));
-            let p_detail = Paragraph::new(detail_lines)
-                .block(detail_block)
-                .wrap(ratatui::widgets::Wrap { trim: true });
-            f.render_widget(p_detail, cand_layout[1]);
+            let detail_inner = detail_block.inner(single_panes[1]);
+            f.render_widget(detail_block, single_panes[1]);
+
+            let inspected_cand = filtered_indices
+                .get(self.selected_lossless_idx)
+                .and_then(|&idx| self.lossless_candidates.get(idx));
+
+            if let Some(c) = inspected_cand {
+                let detail_chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Min(6),    // Metadata lines
+                        Constraint::Length(2), // Clickable [ Check Quality ] & [ View Full Album ▸ ]
+                    ])
+                    .split(detail_inner);
+
+                let card_w = detail_inner.width.saturating_sub(2) as usize;
+                let dir_str = c.directory_name();
+                let clean_song = clean_album_track_title(&c.filename, &dir_str);
+                let auth = c.evaluate_authenticity();
+                let (q_full, q_desc, q_color) = friendly_quality_full(&auth, c.bit_depth, c.sample_rate);
+                let (avail_badge, avail_desc, avail_color) = friendly_availability_badge(c.in_queue);
+                let eta_compact = friendly_eta_compact(&c.formatted_eta());
+
+                let info_lines = vec![
+                    Line::from(Span::styled(
+                        format!(" {}", safe_truncate(&clean_song, card_w)),
+                        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        format!(" {}", safe_truncate(&dir_str, card_w)),
+                        Style::default().fg(theme.text_dim),
+                    )),
+                    Line::from(""),
+                    Line::from(vec![
+                        Span::styled(" Quality : ", Style::default().fg(theme.text_dim)),
+                        Span::styled(q_full, Style::default().fg(q_color).add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::from(Span::styled(
+                        format!("           {}", safe_truncate(&q_desc, card_w.saturating_sub(10).max(12))),
+                        Style::default().fg(theme.text_dim),
+                    )),
+                    Line::from(""),
+                    Line::from(vec![
+                        Span::styled(" Status  : ", Style::default().fg(theme.text_dim)),
+                        Span::styled(avail_badge, Style::default().fg(avail_color).add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::from(Span::styled(
+                        format!("           {}", safe_truncate(avail_desc, card_w.saturating_sub(10).max(12))),
+                        Style::default().fg(theme.text_dim),
+                    )),
+                    Line::from(vec![
+                        Span::styled(" Speed   : ", Style::default().fg(theme.text_dim)),
+                        Span::styled(format!("{} ({})", c.formatted_speed(), eta_compact), Style::default().fg(theme.primary)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(" Size    : ", Style::default().fg(theme.text_dim)),
+                        Span::styled(c.formatted_size(), Style::default().fg(theme.text)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(" User    : ", Style::default().fg(theme.text_dim)),
+                        Span::styled(format!("@{}", safe_truncate(&c.username, card_w.saturating_sub(11).max(8))), Style::default().fg(Color::Cyan)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(" Saves to: ", Style::default().fg(theme.text_dim)),
+                        Span::styled("~/Music", Style::default().fg(theme.text)),
+                    ]),
+                ];
+
+                f.render_widget(
+                    Paragraph::new(info_lines).wrap(ratatui::widgets::Wrap { trim: false }),
+                    detail_chunks[0],
+                );
+
+                // Clickable action buttons inside Track Details card
+                let check_lbl = "[ Check Quality ]";
+                let album_lbl = "[ View Full Album ▸ ]";
+                let bx = detail_chunks[1].x + 1;
+                let check_w = (check_lbl.chars().count() as u16).min(detail_chunks[1].width.saturating_sub(1));
+                let album_w = (album_lbl.chars().count() as u16).min(detail_chunks[1].width.saturating_sub(1));
+
+                self.hitboxes.picker_check_quality_btn = Rect::new(bx, detail_chunks[1].y, check_w, 1);
+                if detail_chunks[1].height >= 2 {
+                    self.hitboxes.picker_view_album_btn = Rect::new(bx, detail_chunks[1].y + 1, album_w, 1);
+                }
+
+                let btn_lines = vec![
+                    Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled(check_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled(album_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                    ]),
+                ];
+                f.render_widget(Paragraph::new(btn_lines), detail_chunks[1]);
+            } else {
+                let empty_p = Paragraph::new(" Select a song on the left to view details.")
+                    .style(Style::default().fg(theme.text_dim));
+                f.render_widget(empty_p, detail_inner);
+            }
         }
 
-        // 4. Clean 1-Line Action Bar (replaces the old 2-line bottom keybind wall!)
+        // 4. Clean 1-Line Action Bar (all buttons clickable)
         let dl_lbl = if self.download_entire_album {
-            " [ Download Full Album ] "
+            "[ Download Full Album ]"
         } else {
-            " [ Download Track ] "
+            "[ Download Track ]"
         };
-        let web_lbl = " [ Fast Web Download ] ";
-        let hint_lbl = "   Right-click any row for more actions";
+        let web_lbl = "[ Fast Web Download ]";
+        let check_footer_lbl = "[ Check Quality ]";
+        let hint_lbl = if self.download_entire_album {
+            "   Double-click any track to grab 1 song"
+        } else {
+            "   Right-click any song for more actions"
+        };
 
         let mut fx = footer_chunk.x + 1;
         let dl_w = dl_lbl.chars().count() as u16;
         self.hitboxes.picker_download_btn = Rect::new(fx, footer_chunk.y, dl_w, 1);
-        fx = fx.saturating_add(dl_w + 2);
+        fx = fx.saturating_add(dl_w + 3);
 
         let web_w = web_lbl.chars().count() as u16;
         self.hitboxes.picker_fast_web_btn = Rect::new(fx, footer_chunk.y, web_w, 1);
+        fx = fx.saturating_add(web_w + 3);
 
-        let footer_line = Line::from(vec![
+        let mut footer_spans = vec![
             Span::raw(" "),
             Span::styled(
                 dl_lbl,
@@ -4857,16 +5317,29 @@ impl DownloaderState {
                     .fg(theme.success)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::raw("  "),
+            Span::raw("   "),
             Span::styled(
                 web_lbl,
                 Style::default()
                     .fg(theme.secondary)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(hint_lbl, Style::default().fg(theme.text_dim)),
-        ]);
-        f.render_widget(Paragraph::new(footer_line), footer_chunk);
+        ];
+
+        if self.download_entire_album {
+            let cw = check_footer_lbl.chars().count() as u16;
+            self.hitboxes.picker_check_quality_btn = Rect::new(fx, footer_chunk.y, cw, 1);
+            footer_spans.push(Span::raw("   "));
+            footer_spans.push(Span::styled(
+                check_footer_lbl,
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        footer_spans.push(Span::styled(hint_lbl, Style::default().fg(theme.text_dim)));
+        f.render_widget(Paragraph::new(Line::from(footer_spans)), footer_chunk);
 
         // 5. Tri-Field Manual Entry & Re-Hunt Overlay Modal
         if self.show_manual_entry_modal {

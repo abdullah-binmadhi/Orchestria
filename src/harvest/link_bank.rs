@@ -142,10 +142,37 @@ impl LinkBankStore {
 
     pub fn add_link(&mut self, url: &str, curator: Option<&str>, _note: Option<&str>) -> LinkBankEntry {
         let clean = url.trim();
+        if let Some(existing) = self
+            .entries
+            .iter()
+            .find(|e| e.url.trim().eq_ignore_ascii_case(clean))
+            .cloned()
+        {
+            return existing;
+        }
         let entry = LinkBankEntry::new(clean, curator);
         self.entries.push(entry.clone());
         let _ = self.save();
         entry
+    }
+
+    /// Updates a saved playlist's real scraped title and track count on disk.
+    pub fn update_metadata(&mut self, url: &str, title: &str, track_count: usize) {
+        let clean = url.trim().to_lowercase();
+        let clean_title = title.trim();
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.url.trim().to_lowercase() == clean {
+                if !clean_title.is_empty() {
+                    entry.title = clean_title.to_string();
+                }
+                entry.track_count = track_count;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.save();
+        }
     }
 
     pub fn contains_url(&self, url: &str) -> bool {

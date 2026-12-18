@@ -198,6 +198,41 @@ impl PlatformColorMode {
     }
 }
 
+/// Controls what happens when the user pastes a playlist link directly into Stream's Search bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PlaylistPasteMode {
+    /// Scrape reliably into Saved Playlists and open the Preview modal so you can
+    /// browse/select which playlist or tracks to play (Option B + 1-click play).
+    #[default]
+    PreviewFirst,
+    /// Scrape & save to Saved Playlists in background, then immediately load into
+    /// the Play Queue and start playing with zero popup (Option A).
+    AutoPlay,
+}
+
+impl PlaylistPasteMode {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            PlaylistPasteMode::PreviewFirst => "Preview",
+            PlaylistPasteMode::AutoPlay => "Auto-Play",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self {
+            PlaylistPasteMode::PreviewFirst => "Scrape & preview playlists before playing",
+            PlaylistPasteMode::AutoPlay => "Scrape & start playing immediately",
+        }
+    }
+
+    pub fn toggle(&self) -> Self {
+        match self {
+            PlaylistPasteMode::PreviewFirst => PlaylistPasteMode::AutoPlay,
+            PlaylistPasteMode::AutoPlay => PlaylistPasteMode::PreviewFirst,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkedAccountsConfig {
     #[serde(default)]
@@ -218,6 +253,8 @@ pub struct LinkedAccountsConfig {
     pub divider_sub_sort: DividerSubSort,
     #[serde(default)]
     pub platform_color_mode: PlatformColorMode,
+    #[serde(default)]
+    pub playlist_paste_mode: PlaylistPasteMode,
 }
 
 impl Default for LinkedAccountsConfig {
@@ -234,6 +271,7 @@ impl Default for LinkedAccountsConfig {
             divider_platform_priority: DividerPlatformPriority::SpotifyFirst,
             divider_sub_sort: DividerSubSort::LatestAdded,
             platform_color_mode: PlatformColorMode::None,
+            playlist_paste_mode: PlaylistPasteMode::PreviewFirst,
         }
     }
 }
@@ -320,6 +358,7 @@ pub enum LibrarySyncProgress {
     ServiceProgress(StreamingService, usize, usize, String),
     ServiceCompleted(StreamingService, usize),
     CollectionDiscovered(DiscoveredCollection),
+    CollectionMetadataUpdated { collection_id: String, title: String, track_count: usize },
     TracksLoaded { collection_id: String, tracks: Vec<DiscoveredTrackItem> },
     Done(String),
     Error(String),
@@ -679,22 +718,170 @@ impl LibrarySyncEngine {
         let _ = tx.send(LibrarySyncProgress::Done("Auto-detection complete. All streaming libraries synced.".to_string()));
     }
 
+    /// Fast, zero-app load of all user-saved playlists from LinkBankStore (no local app or browser cookies required).
+    pub fn load_saved_playlists() -> Vec<DiscoveredCollection> {
+        let link_bank = crate::harvest::link_bank::LinkBankStore::load();
+        let mut cols = Vec::new();
+        let mut seen = HashSet::new();
+
+        for entry in link_bank.active_entries() {
+            let trimmed = entry.url.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_lowercase()) {
+                continue;
+            }
+            let prefix = match entry.service {
+                StreamingService::Spotify => "linkbank_sp",
+                StreamingService::AppleMusic => "linkbank_apple",
+                StreamingService::YouTubeMusic => "linkbank_yt",
+                StreamingService::LocalM3u => "linkbank_m3u",
+                StreamingService::Unknown => "linkbank_other",
+            };
+            let title = if !entry.curator.trim().is_empty() && entry.curator != "Shared Collection" {
+                format!("{} · {}", entry.title, entry.curator.trim())
+            } else {
+                entry.title.clone()
+            };
+            cols.push(DiscoveredCollection {
+                id: format!("{}_{}", prefix, entry.id),
+                title,
+                service: entry.service,
+                track_count: entry.track_count,
+                url: trimmed.to_string(),
+                is_selected: true,
+            });
+        }
+        cols
+    }
+
+    /// Scrapes every saved playlist reliably via zero-app web scrapers, persists real titles & counts
+    /// back into LinkBankStore, and streams live updates to the UI.
+    pub fn sync_all_saved_playlists_async(
+        collections: Vec<DiscoveredCollection>,
+        browser: String,
+        tx: std::sync::mpsc::Sender<LibrarySyncProgress>,
+    ) {
+        let total = collections.len();
+        if total == 0 {
+            let _ = tx.send(LibrarySyncProgress::Done(
+                "No saved playlists yet. Paste any Spotify, Apple Music, or YouTube link above!".to_string(),
+            ));
+            return;
+        }
+
+        let mut synced_ok = 0usize;
+        let mut total_tracks = 0usize;
+
+        for (idx, col) in collections.into_iter().enumerate() {
+            let _ = tx.send(LibrarySyncProgress::ServiceProgress(
+                col.service,
+                idx + 1,
+                total,
+                format!("Scraping {}...", col.title),
+            ));
+
+            match Self::scrape_collection_with_metadata(&col, &browser) {
+                Ok((real_title, tracks)) => {
+                    let count = tracks.len();
+                    total_tracks += count;
+                    synced_ok += 1;
+
+                    // Persist real scraped title & track count back to LinkBankStore
+                    let mut bank = crate::harvest::link_bank::LinkBankStore::load();
+                    bank.update_metadata(&col.url, &real_title, count);
+
+                    let _ = tx.send(LibrarySyncProgress::CollectionMetadataUpdated {
+                        collection_id: col.id.clone(),
+                        title: real_title.clone(),
+                        track_count: count,
+                    });
+
+                    let items: Vec<DiscoveredTrackItem> = tracks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(t_idx, t)| DiscoveredTrackItem {
+                            id: t.source_url.clone().unwrap_or_else(|| format!("{}_{}", col.id, t_idx)),
+                            title: t.title,
+                            artist: t.artist,
+                            album: t.album,
+                            duration_secs: t.duration_secs.map(|d| d as u32),
+                            is_selected: true,
+                            library_name: real_title.clone(),
+                            service: col.service,
+                            added_order: t_idx as u64,
+                        })
+                        .collect();
+
+                    let _ = tx.send(LibrarySyncProgress::TracksLoaded {
+                        collection_id: col.id.clone(),
+                        tracks: items,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(LibrarySyncProgress::Error(format!("{}: {}", col.title, err)));
+                }
+            }
+        }
+
+        let _ = tx.send(LibrarySyncProgress::Done(format!(
+            "Synced {}/{} playlists ({} songs ready to preview & play).",
+            synced_ok, total, total_tracks
+        )));
+    }
+
+    /// Scrapes a single collection returning both its real resolved playlist title and its tracks.
+    pub fn scrape_collection_with_metadata(
+        collection: &DiscoveredCollection,
+        browser: &str,
+    ) -> Result<(String, Vec<ParsedTrack>), String> {
+        let trimmed = collection.url.trim();
+        let is_private_yt = trimmed.contains("list=LM")
+            || trimmed.contains("list=LL")
+            || trimmed.contains("feed/playlists");
+
+        if (trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("spotify:"))
+            && !is_private_yt
+        {
+            let parser = PlaylistParser::new();
+            let url_clone = trimmed.to_string();
+            let parsed_res = std::thread::spawn(move || {
+                match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(rt) => rt.block_on(async move { parser.parse_url_or_path(&url_clone).await }),
+                    Err(e) => Err(format!("Runtime build error: {}", e)),
+                }
+            })
+            .join()
+            .unwrap_or_else(|_| Err("Background playlist scraper panicked".to_string()));
+
+            if let Ok(pl) = parsed_res {
+                if !pl.tracks.is_empty() {
+                    let title = if pl.name.trim().is_empty() {
+                        collection.title.clone()
+                    } else {
+                        pl.name
+                    };
+                    return Ok((title, pl.tracks));
+                }
+            } else if let Err(err) = parsed_res {
+                // For YouTube, fall through to optional browser-cookie retry; for Spotify/Apple, return clean error
+                if collection.service != StreamingService::YouTubeMusic {
+                    return Err(err);
+                }
+            }
+        }
+
+        let tracks = Self::fetch_tracks_for_collection(collection, browser)?;
+        if tracks.is_empty() {
+            return Err("No tracks found. Make sure the playlist is Public or Unlisted.".to_string());
+        }
+        Ok((collection.title.clone(), tracks))
+    }
+
     /// Discovers all user music playlists from YouTube while filtering out video/tutorial playlists.
     /// Also queries the user's public handle or channel playlists if provided.
     pub fn scan_youtube_music_feed(browser: &str, user_profile: Option<&str>) -> Vec<DiscoveredCollection> {
-        let mut collections = Vec::new();
+        let mut collections: Vec<DiscoveredCollection> = Vec::new();
 
-        // 1. Always include Liked Music (LM)
-        collections.push(DiscoveredCollection {
-            id: "zen_yt_liked".to_string(),
-            title: "YT Music: Liked Music".to_string(),
-            service: StreamingService::YouTubeMusic,
-            track_count: 50,
-            url: "https://music.youtube.com/playlist?list=LM".to_string(),
-            is_selected: true,
-        });
-
-        // 2. Discover user channel / handle playlists if specified
+        // 1. Discover user channel / handle playlists if specified
         if let Some(profile) = user_profile {
             let trimmed = profile.trim();
             if !trimmed.is_empty() {
@@ -969,17 +1156,6 @@ impl LibrarySyncEngine {
             }
         }
 
-        if collections.is_empty() {
-            collections.push(DiscoveredCollection {
-                id: "apple_default".to_string(),
-                title: "Apple Music User Library".to_string(),
-                service: StreamingService::AppleMusic,
-                track_count: 25,
-                url: if trimmed.is_empty() { "https://music.apple.com".to_string() } else { trimmed.to_string() },
-                is_selected: true,
-            });
-        }
-
         Ok(collections)
     }
 
@@ -992,11 +1168,11 @@ impl LibrarySyncEngine {
             let title = if trimmed.contains("/user/") {
                 "Spotify User Profile Playlists".to_string()
             } else if trimmed.contains("/playlist/") {
-                "Spotify Target Playlist".to_string()
+                "Spotify Playlist".to_string()
             } else if trimmed.contains("/album/") {
-                "Spotify Target Album".to_string()
+                "Spotify Album".to_string()
             } else {
-                format!("Spotify Collection: {}", trimmed)
+                format!("Spotify: {}", trimmed)
             };
 
             let slug: String = trimmed.chars().filter(|c| c.is_alphanumeric()).take(24).collect();
@@ -1006,17 +1182,8 @@ impl LibrarySyncEngine {
                 id,
                 title,
                 service: StreamingService::Spotify,
-                track_count: 50,
+                track_count: 0,
                 url: trimmed.to_string(),
-                is_selected: true,
-            });
-        } else {
-            collections.push(DiscoveredCollection {
-                id: "spotify_liked".to_string(),
-                title: "Spotify Liked Songs & Saved Tracks".to_string(),
-                service: StreamingService::Spotify,
-                track_count: 35,
-                url: "https://open.spotify.com/collection/tracks".to_string(),
                 is_selected: true,
             });
         }
@@ -1124,12 +1291,18 @@ impl LibrarySyncEngine {
                 }
             }
 
-        // 2. Web URLs (Spotify, Apple Music, YouTube Music)
-        if collection.url.starts_with("http://") || collection.url.starts_with("https://") {
+        // 2. Web URLs (Spotify, Apple Music, YouTube / YouTube Music — Zero-App Web Scraper FIRST)
+        if collection.url.starts_with("http://")
+            || collection.url.starts_with("https://")
+            || collection.url.starts_with("spotify:")
+        {
             let is_youtube = collection.url.contains("youtube.com") || collection.url.contains("youtu.be");
+            let is_private_yt_feed = collection.url.contains("list=LM")
+                || collection.url.contains("list=LL")
+                || collection.url.contains("feed/playlists");
 
-            if !is_youtube {
-                // First attempt PlaylistParser oEmbed / HTML parsing for Spotify / Apple Music
+            // Always try anonymous multi-stage PlaylistParser first (zero cookies, zero local app needed!)
+            if !is_private_yt_feed {
                 let parser = PlaylistParser::new();
                 let url_clone = collection.url.clone();
                 let parsed_res = std::thread::spawn(move || {
@@ -1139,24 +1312,26 @@ impl LibrarySyncEngine {
                         }),
                         Err(e) => Err(format!("Runtime build error: {}", e)),
                     }
-                }).join().unwrap_or_else(|_| Err("Background playlist parser thread panicked".to_string()));
+                })
+                .join()
+                .unwrap_or_else(|_| Err("Background playlist parser thread panicked".to_string()));
 
                 if let Ok(pl) = parsed_res {
                     if !pl.tracks.is_empty() {
+                        let mut bank = crate::harvest::link_bank::LinkBankStore::load();
+                        bank.update_metadata(&collection.url, &pl.name, pl.tracks.len());
                         return Ok(pl.tracks);
                     }
                 }
             }
 
             let target_url = if is_youtube {
-                collection.url
-                    .replace("music.music.youtube.com", "www.youtube.com")
-                    .replace("music.youtube.com", "www.youtube.com")
+                crate::harvest::playlist_parser::normalize_youtube_playlist_url(&collection.url)
             } else {
                 collection.url.clone()
             };
 
-            // Direct yt-dlp flat playlist extraction with cookies (with automatic anonymous fallback)
+            // Direct yt-dlp flat playlist extraction: anonymous first for public playlists, cookies only for private feeds or fallback
             let execute_ytdlp = |with_cookies: bool| -> Result<std::process::Output, String> {
                 let mut cmd = Command::new("yt-dlp");
                 cmd.args([
@@ -1180,13 +1355,11 @@ impl LibrarySyncEngine {
                 cmd.output().map_err(|e| e.to_string())
             };
 
-            // 1. First attempt extraction with cookies if configured
-            let mut output = execute_ytdlp(true);
-            // 2. If cookie extraction failed or exited with error (e.g. browser cookie database locked), retry anonymously
+            let mut output = execute_ytdlp(is_private_yt_feed);
             if output.is_err() || output.as_ref().map(|o| !o.status.success()).unwrap_or(false) {
-                if let Ok(anon_out) = execute_ytdlp(false) {
-                    if anon_out.status.success() {
-                        output = Ok(anon_out);
+                if let Ok(retry_out) = execute_ytdlp(!is_private_yt_feed) {
+                    if retry_out.status.success() {
+                        output = Ok(retry_out);
                     }
                 }
             }

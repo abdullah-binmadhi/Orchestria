@@ -5245,6 +5245,17 @@ impl App {
                     } else if rect_contains(hb.picker_fast_web_btn, col, row) {
                         self.downloader.is_filtering_lossless = false;
                         self.downloader.trigger_direct_cdn_ingest();
+                    } else if rect_contains(hb.picker_check_quality_btn, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.probe_selected_candidate_authenticity();
+                    } else if rect_contains(hb.picker_view_album_btn, col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.jump_to_matching_album_for_selected_track();
+                    } else if let Some(track_idx) = self.downloader.picker_album_track_at(col, row) {
+                        self.downloader.is_filtering_lossless = false;
+                        if self.is_double_click(col, row) {
+                            self.downloader.download_single_track_from_selected_album(track_idx);
+                        }
                     } else if let Some(idx) = self.downloader.picker_row_at(col, row) {
                         self.downloader.is_filtering_lossless = false;
                         self.downloader.bypass_fake_warning = false;
@@ -5310,15 +5321,78 @@ impl App {
             return false;
         }
         if self.active_mode == WorkstationMode::StreamingHub && self.streaming_hub.account_modal.is_open {
+            let ahb = self.streaming_hub.account_modal.hitboxes.clone();
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
+                    if rect_contains(ahb.track_list_area, col, row) {
+                        self.streaming_hub.account_modal.focused_field = 7;
+                    } else if rect_contains(ahb.playlist_list_area, col, row) {
+                        self.streaming_hub.account_modal.focused_field = 6;
+                    }
                     self.streaming_hub.handle_key(KeyCode::Up);
                 }
                 MouseEventKind::ScrollDown => {
+                    if rect_contains(ahb.track_list_area, col, row) {
+                        self.streaming_hub.account_modal.focused_field = 7;
+                    } else if rect_contains(ahb.playlist_list_area, col, row) {
+                        self.streaming_hub.account_modal.focused_field = 6;
+                    }
                     self.streaming_hub.handle_key(KeyCode::Down);
                 }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if rect_contains(ahb.btn_close, col, row)
+                        || (ahb.modal_rect.width > 0 && !rect_contains(ahb.modal_rect, col, row))
+                    {
+                        self.streaming_hub.account_modal.is_open = false;
+                        self.set_status("Closed Saved Playlists.");
+                    } else if rect_contains(ahb.btn_add_scrape, col, row) {
+                        self.streaming_hub.account_modal.submit_paste_url();
+                    } else if rect_contains(ahb.url_input, col, row) {
+                        self.streaming_hub.account_modal.focused_field = 8;
+                    } else if rect_contains(ahb.btn_paste_mode, col, row) {
+                        let mode = self.streaming_hub.account_modal.toggle_paste_mode();
+                        self.set_status(&format!(
+                            "Playlist paste mode: {} ({})",
+                            mode.short_label(),
+                            mode.description()
+                        ));
+                    } else if rect_contains(ahb.btn_sync_all, col, row) {
+                        self.streaming_hub.account_modal.sync_all_saved_playlists();
+                    } else if rect_contains(ahb.btn_browser_sync, col, row) {
+                        self.streaming_hub.account_modal.auto_detect();
+                    } else if rect_contains(ahb.btn_resync, col, row) {
+                        self.streaming_hub.account_modal.resync_selected_playlist();
+                    } else if rect_contains(ahb.btn_remove, col, row) {
+                        self.streaming_hub.account_modal.remove_selected_playlist();
+                    } else if rect_contains(ahb.btn_select_all, col, row) {
+                        self.streaming_hub.account_modal.select_all_current_tracks(true);
+                    } else if rect_contains(ahb.btn_clear_sel, col, row) {
+                        self.streaming_hub.account_modal.select_all_current_tracks(false);
+                    } else if rect_contains(ahb.btn_sort, col, row) {
+                        self.streaming_hub.account_modal.focused_field = 5;
+                        self.streaming_hub.account_modal.handle_key(KeyCode::Char('o'));
+                    } else if rect_contains(ahb.btn_play_selected, col, row) {
+                        if let Some(action) = self.streaming_hub.account_modal.trigger_play_selected() {
+                            self.streaming_hub.apply_account_modal_action(action);
+                        }
+                    } else if rect_contains(ahb.btn_add_queue, col, row) {
+                        if let Some(action) = self.streaming_hub.account_modal.trigger_add_to_queue() {
+                            self.streaming_hub.apply_account_modal_action(action);
+                        }
+                    } else if let Some((_, idx)) = ahb.playlist_rows.iter().find(|(r, _)| rect_contains(*r, col, row)) {
+                        let idx = *idx;
+                        self.streaming_hub.account_modal.select_collection(idx);
+                        if self.is_double_click(col, row) {
+                            if let Some(action) = self.streaming_hub.account_modal.trigger_play_selected() {
+                                self.streaming_hub.apply_account_modal_action(action);
+                            }
+                        }
+                    } else if let Some((_, idx)) = ahb.track_rows.iter().find(|(r, _)| rect_contains(*r, col, row)) {
+                        self.streaming_hub.account_modal.toggle_track_selection(*idx);
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Right) => {
-                    self.streaming_hub.handle_key(KeyCode::Esc);
+                    self.streaming_hub.account_modal.is_open = false;
                 }
                 _ => {}
             }
@@ -5884,7 +5958,21 @@ impl App {
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        if rect_contains(shb.search_bar, col, row) {
+                        if rect_contains(shb.btn_paste_mode, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            let mode = self.streaming_hub.account_modal.toggle_paste_mode();
+                            self.set_status(&format!(
+                                "Playlist paste mode: {} ({})",
+                                mode.short_label(),
+                                mode.description()
+                            ));
+                        } else if rect_contains(shb.btn_import_playlist, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.account_modal.open_for_import();
+                        } else if rect_contains(shb.btn_saved_playlists, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.account_modal.open_saved_playlists();
+                        } else if rect_contains(shb.search_bar, col, row) {
                             self.streaming_hub.is_editing_search = true;
                         } else if rect_contains(shb.viz_area, col, row) {
                             self.streaming_hub.is_editing_search = false;
@@ -8089,6 +8177,325 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(app.active_mode, WorkstationMode::StreamingHub);
+    }
+
+    #[test]
+    fn test_v1_1_release_pickers_song_first_instant_queue_donor_and_zero_jargon() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use crate::harvest::nicotine::NicotineCandidate;
+        use crate::harvest::slskd::SlskdFileResult;
+        use crate::ui::downloader::clean_album_track_title;
+
+        // 1. Smart album track title cleaning strips prefixes, extensions, and redundant album prefixes
+        assert_eq!(
+            clean_album_track_title(
+                r"music\Jane Remover\(2023) Census Designated [FLAC]\0105. Jane Remover - Backseat Girl.flac",
+                "(2023) Census Designated [FLAC]"
+            ),
+            "Backseat Girl"
+        );
+        assert_eq!(
+            clean_album_track_title(
+                "01. Jane Remover - Census Designated - Cage Girl.flac",
+                "Jane Remover - Census Designated"
+            ),
+            "Cage Girl"
+        );
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::Downloader;
+        app.downloader.show_lossless_selector = true;
+        app.downloader.download_entire_album = false;
+
+        app.downloader.lossless_candidates = vec![
+            NicotineCandidate {
+                username: "ccrackkk".to_string(),
+                filename: r"music\Jane Remover\(2023) Census Designated\01. Jane Remover - Backseat Girl.flac".to_string(),
+                size_bytes: 41_400_000,
+                bitrate_kbps: Some(1411),
+                bit_depth: Some(16),
+                sample_rate: Some(44100),
+                speed_kbps: Some(22_600.0),
+                in_queue: 0,
+                score: 100.0,
+                probed_verdict: None,
+            },
+            NicotineCandidate {
+                username: "larue".to_string(),
+                filename: r"music\Jane Remover\(2023) Census Designated\02. Jane Remover - Lips.flac".to_string(),
+                size_bytes: 34_000_000,
+                bitrate_kbps: Some(1411),
+                bit_depth: Some(16),
+                sample_rate: Some(44100),
+                speed_kbps: Some(15_300.0),
+                in_queue: 2,
+                score: 90.0,
+                probed_verdict: None,
+            },
+            NicotineCandidate {
+                username: "hayleox".to_string(),
+                filename: r"music\Jane Remover\(2023) Census Designated\03. Jane Remover - Fling.flac".to_string(),
+                size_bytes: 70_200_000,
+                bitrate_kbps: Some(2400),
+                bit_depth: Some(24),
+                sample_rate: Some(44100),
+                speed_kbps: Some(13_600.0),
+                in_queue: 9,
+                score: 85.0,
+                probed_verdict: None,
+            },
+        ];
+
+        app.downloader.all_peer_files = vec![
+            SlskdFileResult {
+                username: "ccrackkk".to_string(),
+                filename: r"music\Jane Remover\(2023) Census Designated\01. Jane Remover - Backseat Girl.flac".to_string(),
+                size: 41_400_000,
+                bitrate: Some(1411),
+                bit_depth: Some(16),
+                sample_rate: Some(44100),
+                upload_speed: Some(22_600_000),
+                queue_length: 0,
+                probed_verdict: None,
+            },
+            SlskdFileResult {
+                username: "ccrackkk".to_string(),
+                filename: r"music\Jane Remover\(2023) Census Designated\02. Jane Remover - Lips.flac".to_string(),
+                size: 27_400_000,
+                bitrate: Some(1411),
+                bit_depth: Some(16),
+                sample_rate: Some(44100),
+                upload_speed: Some(22_600_000),
+                queue_length: 0,
+                probed_verdict: None,
+            },
+            SlskdFileResult {
+                username: "hayleox".to_string(),
+                filename: r"music\Jane Remover\Census Designated\01. Jane Remover - Backseat Girl.flac".to_string(),
+                size: 70_200_000,
+                bitrate: Some(2400),
+                bit_depth: Some(24),
+                sample_rate: Some(44100),
+                upload_speed: Some(13_600_000),
+                queue_length: 9,
+                probed_verdict: None,
+            },
+            SlskdFileResult {
+                username: "hayleox".to_string(),
+                filename: r"music\Jane Remover\Census Designated\02. Jane Remover - Fling.flac".to_string(),
+                size: 68_100_000,
+                bitrate: Some(2400),
+                bit_depth: Some(24),
+                sample_rate: Some(44100),
+                upload_speed: Some(13_600_000),
+                queue_length: 9,
+                probed_verdict: None,
+            },
+        ];
+
+        let read_full = |buf: &ratatui::buffer::Buffer, w: u16, h: u16| -> String {
+            let mut out = String::new();
+            for y in 0..h {
+                for x in 0..w {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        // Render Single Track picker at 140x36 and 100x28
+        for (w, h) in [(140, 36), (100, 28)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| app.render(f)).unwrap();
+            let full = read_full(terminal.backend().buffer(), w, h);
+
+            assert!(full.contains("Backseat Girl"), "Single Track must show song title prominently at {}x{}", w, h);
+            assert!(full.contains("Instant"), "Single Track must show Instant status at {}x{}", w, h);
+            assert!(full.contains("Queue: 2"), "Single Track must show Queue status at {}x{}", w, h);
+            assert!(full.contains("Donor (9)"), "Single Track must show Donor status at {}x{}", w, h);
+            assert!(full.contains("Track Details"), "Single Track must show Track Details pane");
+            assert!(!full.contains("Red Book"), "Zero Red Book jargon");
+            assert!(app.downloader.hitboxes.picker_check_quality_btn.width > 0);
+            assert!(app.downloader.hitboxes.picker_view_album_btn.width > 0);
+        }
+
+        // Clicking [ View Full Album ▸ ] switches cleanly to Full Album view!
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let view_alb = app.downloader.hitboxes.picker_view_album_btn;
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: view_alb.x + 1,
+            row: view_alb.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.downloader.download_entire_album, "Clicking [ View Full Album ▸ ] must switch to Full Album scope");
+
+        // Render Full Album picker and verify Instant/Donor badges, cleaned track names, zero legacy jargon
+        for (w, h) in [(140, 36), (100, 28)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| app.render(f)).unwrap();
+            let full = read_full(terminal.backend().buffer(), w, h);
+
+            assert!(full.contains("Instant"), "Full Album must show Instant status at {}x{}", w, h);
+            assert!(full.contains("Donor (9)"), "Full Album must show Donor status at {}x{}", w, h);
+            assert!(full.contains("Backseat Girl"), "Full Album right pane must show clean song titles at {}x{}", w, h);
+            assert!(full.contains("Album Info & What's Included"), "Full Album must show plain-English Album Info box");
+            assert!(!full.contains("COMPANION ASSETS"), "Zero COMPANION ASSETS jargon");
+            assert!(!full.contains("Swarm Dispersion"), "Zero Swarm Dispersion jargon");
+            assert!(!full.contains("[SWARM 20M]"), "Zero [SWARM 20M] jargon");
+            assert!(!full.contains("VBR Lossless"), "Zero VBR Lossless jargon");
+            assert!(!app.downloader.hitboxes.picker_album_track_rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_v1_1_stream_hybrid_preview_autoplay_and_mouse_modal() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use crate::harvest::library_sync::{DiscoveredCollection, DiscoveredTrackItem, PlaylistPasteMode};
+        use crate::harvest::StreamingService;
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::StreamingHub;
+        app.streaming_hub.account_modal.playlist_paste_mode = PlaylistPasteMode::PreviewFirst;
+
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let shb = app.streaming_hub.hitboxes.clone();
+        assert!(shb.btn_paste_mode.width > 0, "[ Paste: Preview ▾ ] hitbox must be recorded");
+        assert!(shb.btn_import_playlist.width > 0, "[ + Import Playlist ] hitbox must be recorded");
+        assert!(shb.btn_saved_playlists.width > 0, "[ Saved (N) ] hitbox must be recorded");
+
+        // 1. Click [ Paste: Preview ▾ ] -> toggles to Auto-Play and back to Preview
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shb.btn_paste_mode.x + 1,
+            row: shb.btn_paste_mode.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.streaming_hub.account_modal.playlist_paste_mode, PlaylistPasteMode::AutoPlay);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shb.btn_paste_mode.x + 1,
+            row: shb.btn_paste_mode.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.streaming_hub.account_modal.playlist_paste_mode, PlaylistPasteMode::PreviewFirst);
+
+        // 2. Click [ + Import Playlist ] -> opens modal focused on universal Paste Link input (field 8)
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: shb.btn_import_playlist.x + 1,
+            row: shb.btn_import_playlist.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.streaming_hub.account_modal.is_open);
+        assert_eq!(app.streaming_hub.account_modal.focused_field, 8);
+
+        // 3. Populate two scraped playlists and render the redesigned Saved Playlists modal
+        app.streaming_hub.account_modal.discovered_collections = vec![
+            DiscoveredCollection {
+                id: "pl_1".to_string(),
+                title: "Late Night Drive".to_string(),
+                service: StreamingService::Spotify,
+                track_count: 2,
+                url: "https://open.spotify.com/playlist/test1".to_string(),
+                is_selected: true,
+            },
+            DiscoveredCollection {
+                id: "pl_2".to_string(),
+                title: "Gym Energy Mix".to_string(),
+                service: StreamingService::AppleMusic,
+                track_count: 1,
+                url: "https://music.apple.com/us/playlist/gym/pl.u-123".to_string(),
+                is_selected: true,
+            },
+        ];
+        let pl1_tracks = vec![
+            DiscoveredTrackItem {
+                id: "t1".to_string(),
+                title: "Backseat Girl".to_string(),
+                artist: "Jane Remover".to_string(),
+                album: "Census Designated".to_string(),
+                duration_secs: Some(252),
+                is_selected: true,
+                library_name: "Late Night Drive".to_string(),
+                service: StreamingService::Spotify,
+                added_order: 1,
+            },
+            DiscoveredTrackItem {
+                id: "t2".to_string(),
+                title: "Lips".to_string(),
+                artist: "Jane Remover".to_string(),
+                album: "Census Designated".to_string(),
+                duration_secs: Some(195),
+                is_selected: true,
+                library_name: "Late Night Drive".to_string(),
+                service: StreamingService::Spotify,
+                added_order: 2,
+            },
+        ];
+        app.streaming_hub.account_modal.tracks_cache.insert("pl_1".to_string(), pl1_tracks.clone());
+        app.streaming_hub.account_modal.current_tracks = pl1_tracks;
+        app.streaming_hub.account_modal.selected_collection_idx = 0;
+
+        terminal.draw(|f| app.render(f)).unwrap();
+        let mut full = String::new();
+        for y in 0..36 {
+            for x in 0..140 {
+                full.push_str(terminal.backend().buffer()[(x, y)].symbol());
+            }
+            full.push('\n');
+        }
+        assert!(full.contains("Import & Saved Playlists"));
+        assert!(full.contains("Late Night Drive"));
+        assert!(full.contains("Gym Energy Mix"));
+        assert!(full.contains("Backseat Girl"));
+        assert!(full.contains("[ ▶ Play This Playlist ]"));
+        assert!(full.contains("[ + Add to Queue ]"));
+
+        // Verify zero colored backgrounds & zero underlines on the modal
+        let buf = terminal.backend().buffer();
+        for y in 0..36 {
+            for x in 0..140 {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.bg, ratatui::style::Color::Reset, "No colored backgrounds allowed");
+                assert!(!cell.modifier.contains(ratatui::style::Modifier::UNDERLINED), "No underlines allowed");
+            }
+        }
+
+        // 4. Click track row 1 to uncheck "Lips", then click [ ▶ Play This Playlist ] -> loads only "Backseat Girl"!
+        let ahb = app.streaming_hub.account_modal.hitboxes.clone();
+        assert_eq!(ahb.track_rows.len(), 2);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ahb.track_rows[1].0.x + 2,
+            row: ahb.track_rows[1].0.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.streaming_hub.account_modal.current_tracks[1].is_selected);
+
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: ahb.btn_play_selected.x + 2,
+            row: ahb.btn_play_selected.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.streaming_hub.account_modal.is_open);
+        assert_eq!(app.streaming_hub.queue.len(), 1);
+        assert_eq!(app.streaming_hub.queue[0].title, "Backseat Girl");
     }
 }
 

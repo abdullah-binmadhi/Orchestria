@@ -24,13 +24,19 @@ impl StreamingService {
         if trimmed.contains("spotify.com/playlist/")
             || trimmed.contains("spotify.com/album/")
             || trimmed.contains("spotify.com/track/")
+            || trimmed.contains("spotify.link/")
+            || trimmed.contains("spoti.fi/")
             || trimmed.starts_with("spotify:")
         {
             StreamingService::Spotify
         } else if trimmed.contains("music.apple.com/") || trimmed.contains("itunes.apple.com/") {
             StreamingService::AppleMusic
         } else if trimmed.contains("music.youtube.com/playlist")
+            || trimmed.contains("music.youtube.com/browse/vl")
             || trimmed.contains("youtube.com/playlist")
+            || ((trimmed.contains("youtube.com/watch") || trimmed.contains("music.youtube.com/watch"))
+                && trimmed.contains("list="))
+            || (trimmed.contains("youtu.be/") && trimmed.contains("list="))
             || trimmed.contains("youtu.be/")
         {
             StreamingService::YouTubeMusic
@@ -42,6 +48,22 @@ impl StreamingService {
             StreamingService::LocalM3u
         } else {
             StreamingService::Unknown
+        }
+    }
+
+    pub fn is_playlist_url(url: &str) -> bool {
+        let trimmed = url.trim().to_lowercase();
+        if trimmed.is_empty() {
+            return false;
+        }
+        match Self::detect(url) {
+            StreamingService::Spotify | StreamingService::AppleMusic | StreamingService::LocalM3u => true,
+            StreamingService::YouTubeMusic => {
+                trimmed.contains("list=")
+                    || trimmed.contains("/playlist")
+                    || trimmed.contains("/browse/vl")
+            }
+            StreamingService::Unknown => false,
         }
     }
 
@@ -115,9 +137,21 @@ impl PlaylistParser {
         }
     }
 
-    /// Parse Spotify public playlist or album via embed endpoint and Pathfinder GraphQL pagination.
+    /// Parse Spotify public playlist, album, or track via redirect resolution, embed payload,
+    /// public Web API pagination, and Pathfinder GraphQL fallback (zero login/app required).
     pub async fn parse_spotify(&self, url: &str) -> Result<ParsedPlaylist, String> {
-        let embed_url = to_spotify_embed_url(url)?;
+        let trimmed = url.trim();
+        let lower = trimmed.to_lowercase();
+        let resolved_url = if lower.contains("spotify.link/") || lower.contains("spoti.fi/") {
+            match self.client.get(trimmed).send().await {
+                Ok(resp) => resp.url().as_str().to_string(),
+                Err(e) => return Err(format!("Could not expand Spotify short link: {}", e)),
+            }
+        } else {
+            trimmed.to_string()
+        };
+
+        let embed_url = to_spotify_embed_url(&resolved_url)?;
         let resp = self
             .client
             .get(&embed_url)
@@ -132,38 +166,80 @@ impl PlaylistParser {
         }
 
         let html = resp.text().await.map_err(|e| format!("Failed to read Spotify response: {}", e))?;
-        
-        let marker = "id=\"__NEXT_DATA__\"";
-        let Some((_, post)) = html.split_once(marker) else {
-            return Err("Could not find Spotify embed JSON payload in page.".to_string());
-        };
-        let Some((_, json_and_after)) = post.split_once('>') else {
-            return Err("Malformed Spotify embed payload (missing script tag closing bracket).".to_string());
-        };
-        let Some((json_str, _)) = json_and_after.split_once("</script>") else {
-            return Err("Malformed Spotify embed payload (missing closing script tag).".to_string());
-        };
+        let (mut playlist, access_token) = parse_spotify_embed_html_with_token(&html)?;
 
-        let mut playlist = parse_spotify_embed_json(json_str)?;
-
-        // If access token is present and target is a playlist, paginate via Pathfinder to fetch all songs
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-            let access_token = v
-                .pointer("/props/pageProps/state/settings/session/accessToken")
-                .and_then(|t| t.as_str());
-
-            if let (Some(token), Some((etype, eid))) = (access_token, extract_spotify_id_and_type(url)) {
-                if etype == "playlist" {
-                    if let Ok(full_tracks) = self.fetch_spotify_pathfinder_tracks(&eid, token).await {
-                        if !full_tracks.is_empty() {
-                            playlist.tracks = full_tracks;
+        // For playlists, paginate via Web API first (most reliable), then Pathfinder fallback.
+        // Always keep whichever source returns more tracks so embed tracks are never lost.
+        if let (Some(token), Some((etype, eid))) = (access_token.as_deref(), extract_spotify_id_and_type(&resolved_url)) {
+            if etype == "playlist" {
+                let mut best_tracks = playlist.tracks.clone();
+                if let Ok(web_tracks) = self.fetch_spotify_web_api_tracks(&eid, token, &playlist.name).await {
+                    if web_tracks.len() > best_tracks.len() {
+                        best_tracks = web_tracks;
+                    }
+                }
+                if best_tracks.len() <= playlist.tracks.len() && playlist.tracks.len() >= 95 {
+                    if let Ok(pf_tracks) = self.fetch_spotify_pathfinder_tracks(&eid, token).await {
+                        if pf_tracks.len() > best_tracks.len() {
+                            best_tracks = pf_tracks;
                         }
                     }
                 }
+                playlist.tracks = best_tracks;
             }
         }
 
+        if playlist.tracks.is_empty() {
+            return Err("No tracks found in this Spotify link. Make sure the playlist is Public.".to_string());
+        }
+
         Ok(playlist)
+    }
+
+    /// Paginates all tracks of a public Spotify playlist via the official Web API endpoint
+    /// using the anonymous session Bearer token from the embed page (no user login needed).
+    pub async fn fetch_spotify_web_api_tracks(
+        &self,
+        playlist_id: &str,
+        access_token: &str,
+        fallback_album: &str,
+    ) -> Result<Vec<ParsedTrack>, String> {
+        let mut all_tracks = Vec::new();
+        let mut next_url = Some(format!(
+            "https://api.spotify.com/v1/playlists/{}/tracks?limit=100&offset=0",
+            playlist_id
+        ));
+        let mut pages = 0usize;
+
+        while let Some(url) = next_url.take() {
+            pages += 1;
+            if pages > 25 {
+                break; // Cap at 2,500 tracks to keep scraping snappy
+            }
+            let resp = self
+                .client
+                .get(&url)
+                .header("Authorization", format!("Bearer {}", access_token))
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("Spotify Web API request failed: {}", e))?;
+
+            if !resp.status().is_success() {
+                return Err(format!("Spotify Web API returned HTTP {}", resp.status()));
+            }
+
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed to read Spotify Web API body: {}", e))?;
+            let (mut page_tracks, next) =
+                parse_spotify_web_api_tracks_json(&body, fallback_album, all_tracks.len())?;
+            all_tracks.append(&mut page_tracks);
+            next_url = next;
+        }
+
+        Ok(all_tracks)
     }
 
     /// Fetches all tracks for a Spotify playlist using Spotify Web Pathfinder GraphQL with automatic pagination.
@@ -289,9 +365,62 @@ impl PlaylistParser {
         Ok(all_tracks)
     }
 
-    /// Parse Apple Music public playlist or album.
+    /// Parse Apple Music public playlist or album via multi-stage zero-app scraping:
+    /// 1. Modern SSR JSON (`<script id="serialized-server-data">`)
+    /// 2. Schema.org JSON-LD (`MusicPlaylist` / `MusicAlbum`)
+    /// 3. iTunes Lookup API (for catalog albums & songs)
+    /// 4. Legacy HTML row parser fallback
     pub async fn parse_apple_music(&self, url: &str) -> Result<ParsedPlaylist, String> {
-        // If URL contains catalog ID, we can query iTunes Lookup API (public, no auth)
+        let is_playlist_url = url.to_lowercase().contains("/playlist/");
+
+        // For album/song catalog links, fast iTunes Lookup API works great and returns exact track metadata
+        if !is_playlist_url {
+            if let Some(id) = extract_apple_music_id(url) {
+                let lookup_url = format!("https://itunes.apple.com/lookup?id={}&entity=song", id);
+                if let Ok(resp) = self.client.get(&lookup_url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(text) = resp.text().await {
+                            if let Ok(parsed) = parse_itunes_lookup_json(&text) {
+                                if !parsed.tracks.is_empty() {
+                                    return Ok(parsed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fetch public Apple Music web page (handles playlists pl.u-..., curated playlists, and albums)
+        let resp = self
+            .client
+            .get(url.trim())
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send()
+            .await
+            .map_err(|e| format!("Apple Music request failed: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Apple Music returned HTTP {}. Make sure the playlist is shared publicly.",
+                resp.status()
+            ));
+        }
+
+        let html = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read Apple Music response: {}", e))?;
+
+        // Multi-stage HTML extraction (serialized-server-data -> JSON-LD -> legacy rows)
+        if let Ok(parsed) = parse_apple_music_html(&html) {
+            if !parsed.tracks.is_empty() {
+                return Ok(parsed);
+            }
+        }
+
+        // Last-resort iTunes Lookup if URL had a numeric catalog ID
         if let Some(id) = extract_apple_music_id(url) {
             let lookup_url = format!("https://itunes.apple.com/lookup?id={}&entity=song", id);
             if let Ok(resp) = self.client.get(&lookup_url).send().await {
@@ -307,40 +436,64 @@ impl PlaylistParser {
             }
         }
 
-        // Web scraping fallback
-        let resp = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("Apple Music request failed: {}", e))?;
-
-        if !resp.status().is_success() {
-            return Err(format!("Apple Music returned status {}", resp.status()));
-        }
-
-        let html = resp.text().await.map_err(|e| format!("Failed to read Apple Music response: {}", e))?;
-        parse_apple_music_html(&html)
+        Err("Could not extract tracks from Apple Music link. Make sure the playlist is Public (not Private).".to_string())
     }
 
-    /// Parse YouTube or YouTube Music playlist via yt-dlp --flat-playlist -J.
+    /// Parse YouTube or YouTube Music playlist anonymously (zero browser cookies, zero app needed):
+    /// 1. Normalize watch/browse URLs to canonical playlist URL
+    /// 2. Anonymous `yt-dlp --flat-playlist -J`
+    /// 3. Pure-HTTP `ytInitialData` JSON scraper fallback (works even without yt-dlp!)
     pub async fn parse_youtube_music(&self, url: &str) -> Result<ParsedPlaylist, String> {
-        let output = tokio::process::Command::new("yt-dlp")
+        let canonical = normalize_youtube_playlist_url(url);
+
+        // Stage 1: Anonymous yt-dlp (no browser cookie DB lockups!)
+        if let Ok(output) = tokio::process::Command::new("yt-dlp")
             .arg("--flat-playlist")
             .arg("-J")
             .arg("--no-warnings")
-            .arg(url)
+            .arg("--no-playlist-reverse")
+            .arg(&canonical)
             .output()
             .await
-            .map_err(|e| format!("Failed to execute yt-dlp: {}", e))?;
-
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(format!("yt-dlp failed to parse playlist: {}", err.trim()));
+        {
+            if output.status.success() {
+                let json_text = String::from_utf8_lossy(&output.stdout);
+                if let Ok(parsed) = parse_yt_dlp_json(&json_text) {
+                    if !parsed.tracks.is_empty() {
+                        return Ok(parsed);
+                    }
+                }
+            }
         }
 
-        let json_text = String::from_utf8_lossy(&output.stdout);
-        parse_yt_dlp_json(&json_text)
+        // Stage 2: Pure-HTTP ytInitialData JSON scraper (zero external binary needed!)
+        let resp = self
+            .client
+            .get(&canonical)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Cookie", "CONSENT=YES+cb.20230531-04-p0.en+FX+908")
+            .send()
+            .await
+            .map_err(|e| format!("YouTube playlist request failed: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!(
+                "YouTube returned HTTP {}. If this playlist is Private, set it to Unlisted or Public.",
+                resp.status()
+            ));
+        }
+
+        let html = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read YouTube response: {}", e))?;
+
+        match parse_youtube_initial_data_html(&html) {
+            Ok(parsed) if !parsed.tracks.is_empty() => Ok(parsed),
+            _ => Err(
+                "No public tracks found on this YouTube playlist. If it is Private, set it to 'Unlisted' or 'Public' in YouTube and paste again (no login needed!).".to_string(),
+            ),
+        }
     }
 
     /// Parse local M3U / M3U8 or CSV file.
@@ -393,24 +546,169 @@ pub fn to_spotify_embed_url(url: &str) -> Result<String, String> {
     Err(format!("Could not extract Spotify entity ID from URL: {}", url))
 }
 
-/// Parse Spotify embed HTML looking for the `__NEXT_DATA__` script tag.
-pub fn parse_spotify_embed_html(html: &str) -> Result<ParsedPlaylist, String> {
-    let marker = "id=\"__NEXT_DATA__\"";
-    let Some((pre, post)) = html.split_once(marker) else {
-        return Err("Could not find Spotify embed JSON payload in page.".to_string());
-    };
-    let _ = pre;
-    let Some((_, json_and_after)) = post.split_once('>') else {
-        return Err("Malformed Spotify embed payload (missing script tag closing bracket).".to_string());
-    };
-    let Some((json_str, _)) = json_and_after.split_once("</script>") else {
-        return Err("Malformed Spotify embed payload (missing closing script tag).".to_string());
-    };
-
-    parse_spotify_embed_json(json_str)
+/// Minimal zero-dependency RFC 4648 base64 decoder (used for Spotify `initial-state` embed fallback).
+fn decode_base64_str(input: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
-/// Parse Spotify JSON payload from embed script.
+/// Extract inner text of a `<script ... id="...">...</script>` block.
+fn extract_script_by_id<'a>(html: &'a str, id_val: &str) -> Option<&'a str> {
+    let patterns = [
+        format!("id=\"{}\"", id_val),
+        format!("id='{}'", id_val),
+    ];
+    for pat in &patterns {
+        if let Some((_, post)) = html.split_once(pat.as_str()) {
+            if let Some((_, after_gt)) = post.split_once('>') {
+                if let Some((body, _)) = after_gt.split_once("</script>") {
+                    return Some(body.trim());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse Spotify embed HTML looking for `__NEXT_DATA__` or base64 `initial-state` payload,
+/// returning both the parsed playlist and the anonymous session access token (if available).
+pub fn parse_spotify_embed_html_with_token(html: &str) -> Result<(ParsedPlaylist, Option<String>), String> {
+    if let Some(json_str) = extract_script_by_id(html, "__NEXT_DATA__") {
+        let playlist = parse_spotify_embed_json(json_str)?;
+        let token = serde_json::from_str::<serde_json::Value>(json_str)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/props/pageProps/state/settings/session/accessToken")
+                    .or_else(|| v.pointer("/props/pageProps/session/accessToken"))
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_string())
+            });
+        return Ok((playlist, token));
+    }
+
+    if let Some(b64_str) = extract_script_by_id(html, "initial-state") {
+        if let Some(decoded) = decode_base64_str(b64_str) {
+            let playlist = parse_spotify_embed_json(&decoded)?;
+            let token = serde_json::from_str::<serde_json::Value>(&decoded)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/settings/session/accessToken")
+                        .or_else(|| v.pointer("/session/accessToken"))
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.to_string())
+                });
+            return Ok((playlist, token));
+        }
+    }
+
+    Err("Could not find Spotify embed JSON payload in page.".to_string())
+}
+
+/// Parse Spotify embed HTML looking for the `__NEXT_DATA__` or `initial-state` script tag.
+pub fn parse_spotify_embed_html(html: &str) -> Result<ParsedPlaylist, String> {
+    parse_spotify_embed_html_with_token(html).map(|(p, _)| p)
+}
+
+/// Parse one page of Spotify Web API `/v1/playlists/{id}/tracks` JSON.
+pub fn parse_spotify_web_api_tracks_json(
+    json_str: &str,
+    fallback_album: &str,
+    offset_start: usize,
+) -> Result<(Vec<ParsedTrack>, Option<String>), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Spotify Web API JSON error: {}", e))?;
+    let items = v
+        .get("items")
+        .and_then(|i| i.as_array())
+        .ok_or_else(|| "Missing items array in Spotify Web API response".to_string())?;
+
+    let mut tracks = Vec::new();
+    for item in items {
+        let Some(track_obj) = item.get("track").filter(|t| t.is_object()) else {
+            continue;
+        };
+        let title = track_obj
+            .get("name")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown Title")
+            .to_string();
+        let artist = track_obj
+            .get("artists")
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Unknown Artist".to_string());
+        let album = track_obj
+            .pointer("/album/name")
+            .and_then(|s| s.as_str())
+            .unwrap_or(fallback_album)
+            .to_string();
+        let duration_secs = track_obj
+            .get("duration_ms")
+            .and_then(|d| d.as_u64())
+            .map(|ms| ms / 1000);
+        let isrc = track_obj
+            .pointer("/external_ids/isrc")
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
+        let cover_art_url = track_obj
+            .pointer("/album/images/0/url")
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
+        let source_url = track_obj
+            .pointer("/external_urls/spotify")
+            .or_else(|| track_obj.get("uri"))
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
+
+        tracks.push(ParsedTrack {
+            title,
+            artist,
+            album,
+            duration_secs,
+            isrc,
+            track_number: Some((offset_start + tracks.len() + 1) as u32),
+            cover_art_url,
+            source_url,
+        });
+    }
+
+    let next_url = v
+        .get("next")
+        .and_then(|n| n.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    Ok((tracks, next_url))
+}
+
+/// Parse Spotify JSON payload from embed script (`__NEXT_DATA__` or `initial-state`).
 pub fn parse_spotify_embed_json(json_str: &str) -> Result<ParsedPlaylist, String> {
     let v: serde_json::Value = serde_json::from_str(json_str).map_err(|e| format!("Spotify JSON parse error: {}", e))?;
 
@@ -418,6 +716,7 @@ pub fn parse_spotify_embed_json(json_str: &str) -> Result<ParsedPlaylist, String
         .pointer("/props/pageProps/state/data/entity")
         .or_else(|| v.pointer("/props/pageProps/data/entity"))
         .or_else(|| v.pointer("/props/pageProps/entity"))
+        .or_else(|| v.pointer("/data/entity"))
         .ok_or_else(|| "Missing entity in Spotify payload".to_string())?;
 
     let name = entity
@@ -478,6 +777,32 @@ pub fn parse_spotify_embed_json(json_str: &str) -> Result<ParsedPlaylist, String
                 source_url,
             });
         }
+    } else if entity.get("type").and_then(|t| t.as_str()) == Some("track") {
+        // Support single Spotify /track/{id} embed links cleanly
+        let artist = entity
+            .get("artists")
+            .and_then(|arr| arr.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| entity.get("subtitle").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| "Unknown Artist".to_string());
+        let duration_secs = entity.get("duration").and_then(|d| d.as_u64()).map(|ms| ms / 1000);
+        let source_url = entity.get("uri").and_then(|s| s.as_str()).map(|s| s.to_string());
+        tracks.push(ParsedTrack {
+            title: name.clone(),
+            artist,
+            album: name.clone(),
+            duration_secs,
+            isrc: None,
+            track_number: Some(1),
+            cover_art_url: None,
+            source_url,
+        });
     }
 
     Ok(ParsedPlaylist {
@@ -488,14 +813,40 @@ pub fn parse_spotify_embed_json(json_str: &str) -> Result<ParsedPlaylist, String
     })
 }
 
-/// Extracts numeric catalog ID from Apple Music URL.
+/// Extracts numeric catalog ID from Apple Music URL (supports modern trailing numeric IDs, `?i=`, and legacy `/id`).
 pub fn extract_apple_music_id(url: &str) -> Option<String> {
-    let clean = url.split('?').next().unwrap_or(url);
-    if let Some((_, id_part)) = clean.rsplit_once("/id") {
-        return Some(id_part.chars().take_while(|c| c.is_ascii_digit()).collect());
+    // 1. Query param `?i=1702945792` or `&i=1702945792` (specific song in album)
+    if let Some((_, query)) = url.split_once('?') {
+        for pair in query.split('&') {
+            if let Some(val) = pair.strip_prefix("i=") {
+                let digits: String = val.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if digits.len() >= 5 {
+                    return Some(digits);
+                }
+            }
+        }
     }
+
+    let clean = url.split('?').next().unwrap_or(url).trim_end_matches('/');
+    // 2. Legacy `/id1234567890`
+    if let Some((_, id_part)) = clean.rsplit_once("/id") {
+        let digits: String = id_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 5 {
+            return Some(digits);
+        }
+    }
+    // 3. Legacy `/i=1234567890`
     if let Some((_, id_part)) = clean.rsplit_once("/i=") {
-        return Some(id_part.chars().take_while(|c| c.is_ascii_digit()).collect());
+        let digits: String = id_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 5 {
+            return Some(digits);
+        }
+    }
+    // 4. Modern Apple Music album/song URL: `https://music.apple.com/us/album/census-designated/1702945791`
+    if let Some(last_seg) = clean.rsplit('/').next() {
+        if last_seg.len() >= 5 && last_seg.chars().all(|c| c.is_ascii_digit()) {
+            return Some(last_seg.to_string());
+        }
     }
     None
 }
@@ -549,19 +900,271 @@ pub fn parse_itunes_lookup_json(json_str: &str) -> Result<ParsedPlaylist, String
     })
 }
 
-/// Basic regex-free Apple Music HTML parser for public playlist pages.
+/// Decodes basic HTML entities returned in page titles & metadata.
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#x27;", "'")
+}
+
+/// Extracts the clean page title from HTML `<title>` tag.
+fn extract_html_title(html: &str, default_title: &str) -> String {
+    if let Some((_, r)) = html.split_once("<title>") {
+        if let Some((t, _)) = r.split_once("</title>") {
+            let cleaned = decode_html_entities(t.trim())
+                .replace(" - Apple Music", "")
+                .replace(" on Apple Music", "")
+                .replace("‎", "")
+                .trim()
+                .to_string();
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+    default_title.to_string()
+}
+
+/// Parses ISO-8601 duration strings like `"PT4M12S"`, `"PT1H2M3S"`, `"PT45S"` into seconds.
+fn parse_iso8601_duration_secs(dur: &str) -> Option<u64> {
+    let s = dur.trim().strip_prefix("PT")?;
+    let mut total = 0u64;
+    let mut num = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else if let Ok(v) = num.parse::<u64>() {
+            match ch {
+                'H' | 'h' => total += v * 3600,
+                'M' | 'm' => total += v * 60,
+                'S' | 's' => total += v,
+                _ => {}
+            }
+            num.clear();
+        }
+    }
+    if total > 0 { Some(total) } else { None }
+}
+
+/// Stage 1 Apple Music parser: extracts tracks from modern `<script id="serialized-server-data">` SSR JSON.
+pub fn parse_apple_music_serialized_server_data(html: &str) -> Result<ParsedPlaylist, String> {
+    let json_str = extract_script_by_id(html, "serialized-server-data")
+        .ok_or_else(|| "No serialized-server-data script in Apple Music page".to_string())?;
+    let root: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("Apple Music serialized-server-data JSON error: {}", e))?;
+
+    let mut playlist_name = extract_html_title(html, "Apple Music Playlist");
+    let mut tracks: Vec<ParsedTrack> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+
+    fn walk_apple_json(
+        val: &serde_json::Value,
+        playlist_name: &mut String,
+        tracks: &mut Vec<ParsedTrack>,
+        seen: &mut std::collections::HashSet<(String, String)>,
+    ) {
+        match val {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    walk_apple_json(item, playlist_name, tracks, seen);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                // Capture playlist/album header title when present
+                let is_header = map
+                    .get("itemKind")
+                    .and_then(|v| v.as_str())
+                    .map(|k| k == "playlistDetailHeader" || k == "albumDetailHeader")
+                    .unwrap_or(false);
+                if is_header {
+                    if let Some(t) = map.get("title").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        *playlist_name = t.trim().to_string();
+                    }
+                }
+
+                // Detect modern Apple Music song lockup objects
+                let item_kind = map.get("itemKind").and_then(|v| v.as_str()).unwrap_or("");
+                let content_kind = val
+                    .pointer("/contentDescriptor/kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let is_song_lockup = item_kind == "trackLockup"
+                    || item_kind == "song"
+                    || content_kind == "song"
+                    || (map.contains_key("title")
+                        && (map.contains_key("duration") || map.contains_key("durationInMillis"))
+                        && (map.contains_key("artistName") || map.contains_key("subtitleLinks")));
+
+                if is_song_lockup {
+                    if let Some(raw_title) = map.get("title").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        let artist = map
+                            .get("artistName")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                map.get("subtitleLinks")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|l| l.get("title").and_then(|t| t.as_str()))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    })
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .unwrap_or_else(|| "Unknown Artist".to_string());
+
+                        let album = map
+                            .get("albumName")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                map.get("tertiaryLinks")
+                                    .and_then(|v| v.as_array())
+                                    .and_then(|arr| arr.first())
+                                    .and_then(|l| l.get("title"))
+                                    .and_then(|t| t.as_str())
+                                    .map(|s| s.trim().to_string())
+                            })
+                            .unwrap_or_else(|| playlist_name.clone());
+
+                        let duration_secs = map
+                            .get("durationInMillis")
+                            .or_else(|| map.get("duration"))
+                            .and_then(|d| d.as_u64())
+                            .map(|d| if d > 10_000 { d / 1000 } else { d });
+
+                        let key = (raw_title.to_lowercase(), artist.to_lowercase());
+                        if seen.insert(key) {
+                            tracks.push(ParsedTrack {
+                                title: raw_title.to_string(),
+                                artist,
+                                album,
+                                duration_secs,
+                                isrc: None,
+                                track_number: Some((tracks.len() + 1) as u32),
+                                cover_art_url: None,
+                                source_url: None,
+                            });
+                        }
+                    }
+                }
+
+                for (_, v) in map {
+                    walk_apple_json(v, playlist_name, tracks, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    walk_apple_json(&root, &mut playlist_name, &mut tracks, &mut seen);
+
+    if tracks.is_empty() {
+        return Err("No tracks found in Apple Music serialized-server-data".to_string());
+    }
+
+    Ok(ParsedPlaylist {
+        name: playlist_name,
+        description: None,
+        service: StreamingService::AppleMusic,
+        tracks,
+    })
+}
+
+/// Stage 2 Apple Music parser: extracts tracks from `<script type="application/ld+json">` schema.org JSON-LD.
+pub fn parse_apple_music_json_ld(html: &str) -> Result<ParsedPlaylist, String> {
+    let mut tracks: Vec<ParsedTrack> = Vec::new();
+    let mut playlist_name = extract_html_title(html, "Apple Music Playlist");
+
+    for block in html.split("application/ld+json").skip(1) {
+        let Some((_, after_gt)) = block.split_once('>') else { continue };
+        let Some((json_str, _)) = after_gt.split_once("</script>") else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str.trim()) else { continue };
+
+        let ty = v.get("@type").and_then(|t| t.as_str()).unwrap_or("");
+        if ty == "MusicPlaylist" || ty == "MusicAlbum" {
+            if let Some(name) = v.get("name").and_then(|n| n.as_str()).filter(|s| !s.trim().is_empty()) {
+                playlist_name = decode_html_entities(name.trim());
+            }
+            let default_artist = v
+                .pointer("/byArtist/name")
+                .or_else(|| v.pointer("/byArtist/0/name"))
+                .and_then(|a| a.as_str())
+                .unwrap_or("Unknown Artist");
+
+            if let Some(arr) = v.get("track").and_then(|t| t.as_array()) {
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(title) = item.get("name").and_then(|n| n.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let artist = item
+                        .pointer("/byArtist/name")
+                        .or_else(|| item.pointer("/byArtist/0/name"))
+                        .or_else(|| item.get("byArtist").and_then(|a| a.as_str()).map(|_| item.get("byArtist").unwrap()))
+                        .and_then(|a| a.as_str())
+                        .unwrap_or(default_artist);
+                    let album = item
+                        .pointer("/inAlbum/name")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or(&playlist_name);
+                    let duration_secs = item
+                        .get("duration")
+                        .and_then(|d| d.as_str())
+                        .and_then(parse_iso8601_duration_secs);
+                    tracks.push(ParsedTrack {
+                        title: decode_html_entities(title),
+                        artist: decode_html_entities(artist),
+                        album: decode_html_entities(album),
+                        duration_secs,
+                        isrc: None,
+                        track_number: Some((i + 1) as u32),
+                        cover_art_url: None,
+                        source_url: item.get("url").and_then(|u| u.as_str()).map(|s| s.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    if tracks.is_empty() {
+        return Err("No tracks found in Apple Music JSON-LD".to_string());
+    }
+
+    Ok(ParsedPlaylist {
+        name: playlist_name,
+        description: None,
+        service: StreamingService::AppleMusic,
+        tracks,
+    })
+}
+
+/// Multi-stage Apple Music HTML parser: serialized-server-data -> JSON-LD -> legacy songs-list-row.
 pub fn parse_apple_music_html(html: &str) -> Result<ParsedPlaylist, String> {
-    let title = if let Some((_, r)) = html.split_once("<title>") {
-        r.split_once("</title>").map(|(t, _)| t.trim().replace(" on Apple Music", "")).unwrap_or_else(|| "Apple Music Playlist".to_string())
-    } else {
-        "Apple Music Playlist".to_string()
-    };
+    if let Ok(parsed) = parse_apple_music_serialized_server_data(html) {
+        if !parsed.tracks.is_empty() {
+            return Ok(parsed);
+        }
+    }
+    if let Ok(parsed) = parse_apple_music_json_ld(html) {
+        if !parsed.tracks.is_empty() {
+            return Ok(parsed);
+        }
+    }
+
+    let title = extract_html_title(html, "Apple Music Playlist");
 
     let mut tracks = Vec::new();
     let song_markers = html.split("class=\"songs-list-row\"");
     for (i, block) in song_markers.skip(1).enumerate() {
         let track_title = if let Some((_, r)) = block.split_once("class=\"songs-list-row__song-name\">") {
-            r.split_once('<').map(|(s, _)| s.trim().to_string()).unwrap_or_default()
+            r.split_once('<').map(|(s, _)| decode_html_entities(s.trim())).unwrap_or_default()
         } else {
             continue;
         };
@@ -571,7 +1174,7 @@ pub fn parse_apple_music_html(html: &str) -> Result<ParsedPlaylist, String> {
         }
 
         let artist_name = if let Some((_, r)) = block.split_once("class=\"songs-list-row__by-line\">") {
-            r.split_once('<').map(|(s, _)| s.trim().to_string()).unwrap_or_else(|| "Unknown Artist".to_string())
+            r.split_once('<').map(|(s, _)| decode_html_entities(s.trim())).unwrap_or_else(|| "Unknown Artist".to_string())
         } else {
             "Unknown Artist".to_string()
         };
@@ -596,6 +1199,175 @@ pub fn parse_apple_music_html(html: &str) -> Result<ParsedPlaylist, String> {
         name: title,
         description: None,
         service: StreamingService::AppleMusic,
+        tracks,
+    })
+}
+
+/// Normalizes YouTube / YouTube Music playlist URLs (`watch?v=...&list=...`, `youtu.be/...?list=...`,
+/// `music.youtube.com/browse/VL...`) into canonical `https://www.youtube.com/playlist?list=<ID>`.
+pub fn normalize_youtube_playlist_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some((_, query)) = trimmed.split_once('?') {
+        for pair in query.split('&') {
+            if let Some(list_id) = pair.strip_prefix("list=") {
+                let clean_id = list_id.split('#').next().unwrap_or(list_id).trim();
+                if !clean_id.is_empty() {
+                    return format!("https://www.youtube.com/playlist?list={}", clean_id);
+                }
+            }
+        }
+    }
+    if let Some((_, after_vl)) = trimmed.split_once("/browse/VL") {
+        let clean_id = after_vl.split(['?', '#', '/']).next().unwrap_or(after_vl).trim();
+        if !clean_id.is_empty() {
+            return format!("https://www.youtube.com/playlist?list={}", clean_id);
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Extracts a balanced JSON object starting at the first `{` in `s`.
+fn extract_balanced_json_object(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+    for (i, &b) in bytes[start..].iter().enumerate() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[start..start + i + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Stage 2 pure-HTTP YouTube playlist scraper: extracts tracks directly from `var ytInitialData = {...};`
+/// without needing `yt-dlp` or any browser cookies.
+pub fn parse_youtube_initial_data_html(html: &str) -> Result<ParsedPlaylist, String> {
+    let markers = [
+        "var ytInitialData =",
+        "window[\"ytInitialData\"] =",
+        "ytInitialData =",
+    ];
+    let json_slice = markers
+        .iter()
+        .find_map(|m| html.split_once(m).and_then(|(_, rest)| extract_balanced_json_object(rest)))
+        .ok_or_else(|| "No ytInitialData payload found in YouTube page".to_string())?;
+
+    let root: serde_json::Value =
+        serde_json::from_str(json_slice).map_err(|e| format!("ytInitialData JSON error: {}", e))?;
+
+    let playlist_name = root
+        .pointer("/metadata/playlistMetadataRenderer/title")
+        .or_else(|| root.pointer("/header/playlistHeaderRenderer/title/simpleText"))
+        .or_else(|| root.pointer("/header/pageHeaderRenderer/pageTitle"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| extract_html_title(html, "YouTube Playlist").replace(" - YouTube", ""));
+
+    let mut tracks: Vec<ParsedTrack> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    fn walk_yt_json(
+        val: &serde_json::Value,
+        playlist_name: &str,
+        tracks: &mut Vec<ParsedTrack>,
+        seen_ids: &mut std::collections::HashSet<String>,
+    ) {
+        match val {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    walk_yt_json(item, playlist_name, tracks, seen_ids);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if let Some(pvr_val) = map.get("playlistVideoRenderer") {
+                    let video_id = pvr_val.get("videoId").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw_title = pvr_val
+                        .pointer("/title/runs/0/text")
+                        .or_else(|| pvr_val.pointer("/title/simpleText"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let uploader = pvr_val
+                        .pointer("/shortBylineText/runs/0/text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown Artist")
+                        .trim();
+                    let duration_secs = pvr_val
+                        .get("lengthSeconds")
+                        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()));
+
+                    if !raw_title.is_empty()
+                        && !raw_title.eq_ignore_ascii_case("[Private video]")
+                        && !raw_title.eq_ignore_ascii_case("[Deleted video]")
+                    {
+                        let dedup_key = if !video_id.is_empty() {
+                            video_id.to_string()
+                        } else {
+                            raw_title.to_lowercase()
+                        };
+                        if seen_ids.insert(dedup_key) {
+                            let (artist, title) = if let Some((a, t)) = raw_title.split_once(" - ") {
+                                (a.trim().to_string(), t.trim().to_string())
+                            } else {
+                                (uploader.trim_end_matches(" - Topic").to_string(), raw_title.to_string())
+                            };
+                            let source_url = if !video_id.is_empty() {
+                                Some(format!("https://www.youtube.com/watch?v={}", video_id))
+                            } else {
+                                None
+                            };
+                            tracks.push(ParsedTrack {
+                                title,
+                                artist,
+                                album: playlist_name.to_string(),
+                                duration_secs,
+                                isrc: None,
+                                track_number: Some((tracks.len() + 1) as u32),
+                                cover_art_url: None,
+                                source_url,
+                            });
+                        }
+                    }
+                }
+                for (_, v) in map {
+                    walk_yt_json(v, playlist_name, tracks, seen_ids);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    walk_yt_json(&root, &playlist_name, &mut tracks, &mut seen_ids);
+
+    if tracks.is_empty() {
+        return Err("No tracks found in YouTube ytInitialData".to_string());
+    }
+
+    Ok(ParsedPlaylist {
+        name: playlist_name,
+        description: None,
+        service: StreamingService::YouTubeMusic,
         tracks,
     })
 }
@@ -907,5 +1679,139 @@ mod tests {
             assert_eq!(playlist.tracks[0].title, "Lose It");
             assert_eq!(playlist.tracks[0].artist, "Ken Carson");
         }
+    }
+
+    #[test]
+    fn test_v1_1_zero_app_url_detection_and_normalization() {
+        assert_eq!(StreamingService::detect("https://spotify.link/abc123"), StreamingService::Spotify);
+        assert_eq!(StreamingService::detect("https://spoti.fi/3XYZ"), StreamingService::Spotify);
+        assert_eq!(
+            StreamingService::detect("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest123"),
+            StreamingService::YouTubeMusic
+        );
+        assert_eq!(
+            StreamingService::detect("https://music.youtube.com/browse/VLPLmusic456"),
+            StreamingService::YouTubeMusic
+        );
+        assert!(StreamingService::is_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123"));
+        assert!(StreamingService::is_playlist_url("https://music.apple.com/us/playlist/vibes/pl.u-123"));
+        assert!(!StreamingService::is_playlist_url("jane remover backseat girl"));
+
+        assert_eq!(
+            normalize_youtube_playlist_url("https://www.youtube.com/watch?v=xyz&list=PLabc999&index=3"),
+            "https://www.youtube.com/playlist?list=PLabc999"
+        );
+        assert_eq!(
+            normalize_youtube_playlist_url("https://music.youtube.com/browse/VLPLmusic456?feature=share"),
+            "https://www.youtube.com/playlist?list=PLmusic456"
+        );
+        assert_eq!(
+            extract_apple_music_id("https://music.apple.com/us/album/census-designated/1702945791"),
+            Some("1702945791".to_string())
+        );
+        assert_eq!(
+            extract_apple_music_id("https://music.apple.com/us/album/census-designated/1702945791?i=1702945795"),
+            Some("1702945795".to_string())
+        );
+    }
+
+    #[test]
+    fn test_v1_1_apple_music_serialized_server_data_and_json_ld() {
+        let ssr_html = r#"<html><head><title>Late Night Drive - Apple Music</title></head><body>
+        <script type="application/json" id="serialized-server-data">
+        [{"data":{"sections":[
+            {"items":[{"itemKind":"playlistDetailHeader","title":"Late Night Drive"}]},
+            {"items":[
+                {"itemKind":"trackLockup","title":"Backseat Girl","artistName":"Jane Remover","albumName":"Census Designated","duration":252000},
+                {"itemKind":"trackLockup","title":"Lips","subtitleLinks":[{"title":"Jane Remover"}],"tertiaryLinks":[{"title":"Census Designated"}],"durationInMillis":195000}
+            ]}
+        ]}}]
+        </script></body></html>"#;
+
+        let parsed = parse_apple_music_html(ssr_html).expect("SSR Apple Music parse must succeed");
+        assert_eq!(parsed.name, "Late Night Drive");
+        assert_eq!(parsed.tracks.len(), 2);
+        assert_eq!(parsed.tracks[0].title, "Backseat Girl");
+        assert_eq!(parsed.tracks[0].artist, "Jane Remover");
+        assert_eq!(parsed.tracks[0].duration_secs, Some(252));
+        assert_eq!(parsed.tracks[1].title, "Lips");
+        assert_eq!(parsed.tracks[1].artist, "Jane Remover");
+        assert_eq!(parsed.tracks[1].duration_secs, Some(195));
+
+        let ld_html = r#"<html><head><script type="application/ld+json">
+        {"@type":"MusicPlaylist","name":"Gym Mix","track":[
+            {"@type":"MusicRecording","name":"Fling","byArtist":{"name":"Jane Remover"},"duration":"PT3M44S"}
+        ]}</script></head></html>"#;
+        let ld_parsed = parse_apple_music_html(ld_html).expect("JSON-LD Apple Music parse must succeed");
+        assert_eq!(ld_parsed.name, "Gym Mix");
+        assert_eq!(ld_parsed.tracks.len(), 1);
+        assert_eq!(ld_parsed.tracks[0].title, "Fling");
+        assert_eq!(ld_parsed.tracks[0].artist, "Jane Remover");
+        assert_eq!(ld_parsed.tracks[0].duration_secs, Some(224));
+    }
+
+    #[test]
+    fn test_v1_1_spotify_initial_state_base64_and_web_api_pagination_json() {
+        // Base64 of {"data":{"entity":{"name":"Base64 Mix","trackList":[{"title":"Video","subtitle":"Jane Remover","duration":268000}]}}}
+        let b64_json = "eyJkYXRhIjp7ImVudGl0eSI6eyJuYW1lIjoiQmFzZTY0IE1peCIsInRyYWNrTGlzdCI6W3sidGl0bGUiOiJWaWRlbyIsInN1YnRpdGxlIjoiSmFuZSBSZW1vdmVyIiwiZHVyYXRpb24iOjI2ODAwMH1dfX19";
+        let html = format!(r#"<html><script id="initial-state" type="text/plain">{}</script></html>"#, b64_json);
+        let parsed = parse_spotify_embed_html(&html).expect("initial-state base64 Spotify parse must succeed");
+        assert_eq!(parsed.name, "Base64 Mix");
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].title, "Video");
+        assert_eq!(parsed.tracks[0].artist, "Jane Remover");
+        assert_eq!(parsed.tracks[0].duration_secs, Some(268));
+
+        let web_api_json = r#"{
+            "items": [
+                {"track": {"name": "Holding a Leech", "duration_ms": 210000, "artists": [{"name": "Jane Remover"}], "album": {"name": "Census Designated"}, "external_urls": {"spotify": "https://open.spotify.com/track/abc"}}},
+                {"track": null}
+            ],
+            "next": "https://api.spotify.com/v1/playlists/123/tracks?offset=100&limit=100"
+        }"#;
+        let (tracks, next) = parse_spotify_web_api_tracks_json(web_api_json, "Fallback", 0).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].title, "Holding a Leech");
+        assert_eq!(tracks[0].artist, "Jane Remover");
+        assert_eq!(tracks[0].duration_secs, Some(210));
+        assert!(next.is_some());
+    }
+
+    #[test]
+    fn test_v1_1_youtube_pure_http_initial_data_scraper() {
+        let yt_html = r#"<html><head><title>Lo-Fi Mix - YouTube</title></head><body><script>
+        var ytInitialData = {
+            "metadata": {"playlistMetadataRenderer": {"title": "Lo-Fi Focus Beats"}},
+            "contents": {"items": [
+                {"playlistVideoRenderer": {
+                    "videoId": "vid001",
+                    "title": {"runs": [{"text": "Nujabes - Feather"}]},
+                    "shortBylineText": {"runs": [{"text": "Nujabes - Topic"}]},
+                    "lengthSeconds": "175"
+                }},
+                {"playlistVideoRenderer": {
+                    "videoId": "vid002",
+                    "title": {"simpleText": "[Private video]"},
+                    "shortBylineText": {"runs": [{"text": "Unknown"}]}
+                }},
+                {"playlistVideoRenderer": {
+                    "videoId": "vid003",
+                    "title": {"runs": [{"text": "Aruarian Dance"}]},
+                    "shortBylineText": {"runs": [{"text": "Nujabes - Topic"}]},
+                    "lengthSeconds": "250"
+                }}
+            ]}
+        };
+        </script></body></html>"#;
+
+        let parsed = parse_youtube_initial_data_html(yt_html).expect("ytInitialData parse must succeed");
+        assert_eq!(parsed.name, "Lo-Fi Focus Beats");
+        assert_eq!(parsed.tracks.len(), 2);
+        assert_eq!(parsed.tracks[0].artist, "Nujabes");
+        assert_eq!(parsed.tracks[0].title, "Feather");
+        assert_eq!(parsed.tracks[0].duration_secs, Some(175));
+        assert_eq!(parsed.tracks[0].source_url.as_deref(), Some("https://www.youtube.com/watch?v=vid001"));
+        assert_eq!(parsed.tracks[1].artist, "Nujabes");
+        assert_eq!(parsed.tracks[1].title, "Aruarian Dance");
     }
 }
