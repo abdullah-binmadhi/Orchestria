@@ -37,7 +37,10 @@ pub async fn fetch_lyrics_lrclib(
     let url = "https://lrclib.net/api/get";
     let resp = client
         .get(url)
-        .header(USER_AGENT, "Orchestria/0.2.0 ( https://github.com/abdullah-binmadhi/Orchestria )")
+        .header(
+            USER_AGENT,
+            concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
+        )
         .header(ACCEPT, "application/json")
         .query(&query_params)
         .send()
@@ -64,7 +67,10 @@ pub async fn fetch_lyrics_lrclib(
     let q = format!("{} {}", artist.trim(), title.trim());
     let search_resp = client
         .get(search_url)
-        .header(USER_AGENT, "Orchestria/0.2.0 ( https://github.com/abdullah-binmadhi/Orchestria )")
+        .header(
+            USER_AGENT,
+            concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
+        )
         .header(ACCEPT, "application/json")
         .query(&[("q", q.as_str())])
         .send()

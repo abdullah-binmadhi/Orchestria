@@ -132,8 +132,28 @@ pub fn default_native_downloads_dir() -> PathBuf {
     dir
 }
 
+/// Routes `soulseek-rs-lib`'s internal logger to a rotating file (`<app_data_dir>/soulseek.log`)
+/// at `LogLevel::Error` so malformed peer frames or peer disconnect warnings can NEVER write
+/// raw `[WARN] [client]` text to stderr over the active Ratatui TUI canvas.
+pub fn init_quiet_soulseek_logger() -> PathBuf {
+    let dir = SlskdClient::app_data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let log_path = std::env::var_os("LOG_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let p = dir.join("soulseek.log");
+            std::env::set_var("LOG_FILE", &p);
+            p
+        });
+    soulseek_rs::utils::logger::init();
+    soulseek_rs::utils::logger::set_log_level(soulseek_rs::utils::logger::LogLevel::Error);
+    log_path
+}
+
 impl NativeSoulseekBackend {
     pub fn new(downloads_dir: PathBuf) -> Self {
+        let _ = init_quiet_soulseek_logger();
         let _ = std::fs::create_dir_all(&downloads_dir);
         let (tx, rx) = mpsc::channel::<ActorCmd>();
         let online = Arc::new(AtomicBool::new(false));
@@ -314,6 +334,8 @@ fn run_native_actor(
     online_flag: Arc<AtomicBool>,
     mut downloads_dir: PathBuf,
 ) {
+    let _ = init_quiet_soulseek_logger();
+
     let mut client: Option<Client> = None;
     let mut active_searches: HashMap<String, String> = HashMap::new(); // search_id -> query
     let mut search_seq: u64 = 0;
@@ -321,7 +343,49 @@ fn run_native_actor(
     let mut current_share_policy = SharePolicy::default_polite();
 
     while let Ok(cmd) = rx.recv() {
-        match cmd {
+        let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle_native_cmd(
+                cmd,
+                &mut client,
+                &mut active_searches,
+                &mut search_seq,
+                &mut tracked_downloads,
+                &mut current_share_policy,
+                &mut downloads_dir,
+                &self_tx,
+                &online_flag,
+            );
+        }));
+        if step_res.is_err() {
+            // Isolate any unexpected panic inside peer/protocol handling so the actor thread
+            // stays alive and subsequent commands/reconnects remain healthy.
+            if let Some(mut c) = client.take() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.disconnect()));
+            }
+            online_flag.store(false, Ordering::SeqCst);
+        }
+    }
+
+    // Clean teardown when actor channel closes.
+    if let Some(mut c) = client.take() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.disconnect()));
+    }
+    online_flag.store(false, Ordering::SeqCst);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_native_cmd(
+    cmd: ActorCmd,
+    client: &mut Option<Client>,
+    active_searches: &mut HashMap<String, String>,
+    search_seq: &mut u64,
+    tracked_downloads: &mut HashMap<(String, String), TrackedDownload>,
+    current_share_policy: &mut SharePolicy,
+    downloads_dir: &mut PathBuf,
+    self_tx: &Sender<ActorCmd>,
+    online_flag: &Arc<AtomicBool>,
+) {
+    match cmd {
             ActorCmd::Connect {
                 username,
                 password,
@@ -337,9 +401,10 @@ fn run_native_actor(
                 online_flag.store(false, Ordering::SeqCst);
                 active_searches.clear();
                 tracked_downloads.clear();
-                downloads_dir = dl_dir;
+                downloads_dir.clear();
+                downloads_dir.push(&dl_dir);
                 let _ = std::fs::create_dir_all(&downloads_dir);
-                current_share_policy = share_policy.clone();
+                *current_share_policy = share_policy.clone();
 
                 on_progress(format!("Connecting to Soulseek as '{}'...", username));
 
@@ -371,14 +436,14 @@ fn run_native_actor(
 
                 if let Err(e) = connect_res {
                     let _ = reply.send(Err(map_login_error(e)));
-                    continue;
+                    return;
                 }
 
                 on_progress(format!("Verifying '{}' with Soulseek server...", username));
                 match candidate.login() {
                     Ok(true) => {
                         online_flag.store(true, Ordering::SeqCst);
-                        client = Some(candidate);
+                        *client = Some(candidate);
                         on_progress(format!("Verified & connected as '{}'!", username));
                         let _ = reply.send(Ok(()));
                     }
@@ -492,8 +557,8 @@ fn run_native_actor(
                             // lets peer replies accumulate asynchronously in `c.get_search_results`.
                             match c.search_with_cancel(&query, Duration::ZERO, None) {
                                 Ok(_) => {
-                                    search_seq += 1;
-                                    let id = format!("native-{}", search_seq);
+                                    *search_seq += 1;
+                                    let id = format!("native-{}", *search_seq);
                                     active_searches.insert(id.clone(), query);
                                     Ok(id)
                                 }
@@ -808,7 +873,7 @@ fn run_native_actor(
             }
 
             ActorCmd::SetSharePolicy { policy, reply } => {
-                current_share_policy = policy.clone();
+                *current_share_policy = policy.clone();
                 let (dirs, max_slots) = share_dirs_for_policy(&policy);
                 let res = if let Some(c) = client.as_ref() {
                     c.set_upload_slots(max_slots);
@@ -821,7 +886,7 @@ fn run_native_actor(
             }
 
             ActorCmd::TriggerSharesScan { reply } => {
-                let (dirs, max_slots) = share_dirs_for_policy(&current_share_policy);
+                let (dirs, max_slots) = share_dirs_for_policy(current_share_policy);
                 let res = if let Some(c) = client.as_ref() {
                     c.set_upload_slots(max_slots);
                     c.set_shared_directories(dirs)
@@ -832,13 +897,6 @@ fn run_native_actor(
                 let _ = reply.send(res);
             }
         }
-    }
-
-    // Clean teardown when actor channel closes.
-    if let Some(mut c) = client.take() {
-        c.disconnect();
-    }
-    online_flag.store(false, Ordering::SeqCst);
 }
 
 impl SoulseekBackend for NativeSoulseekBackend {
@@ -997,5 +1055,25 @@ impl SoulseekBackend for NativeSoulseekBackend {
             self.send_cmd(|reply| ActorCmd::SetSharePolicy { policy, reply })
                 .await?
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_init_quiet_soulseek_logger_routes_to_file_at_error_level() {
+        let log_path = init_quiet_soulseek_logger();
+        assert!(
+            log_path.ends_with("soulseek.log") || std::env::var_os("LOG_FILE").is_some(),
+            "Expected soulseek log file path, got {:?}",
+            log_path
+        );
+        assert_eq!(
+            soulseek_rs::utils::logger::log_level(),
+            soulseek_rs::utils::logger::LogLevel::Error,
+            "Soulseek logger must stay at Error level so peer disconnect warnings never spam stderr"
+        );
     }
 }

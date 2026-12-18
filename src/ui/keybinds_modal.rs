@@ -204,7 +204,8 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
         r.push(HelpRow::Binding("Enter", "Play selected track now"));
         r.push(HelpRow::Binding("Space", "Play or pause playback"));
         r.push(HelpRow::Binding("N / P", "Next or previous track"));
-        r.push(HelpRow::Binding("Z / R", "Toggle Shuffle or Loop"));
+        r.push(HelpRow::Binding("Z / R", "Toggle Shuffle or Repeat"));
+        r.push(HelpRow::Binding("V / Click Viz", "Switch visualizer style (Wave, Bars, Mirror)"));
         r.push(HelpRow::Binding("L", "Manage connected accounts & saved links"));
         r.push(HelpRow::Binding("C", "Clear play queue"));
         r.push(HelpRow::Binding("D / Delete", "Remove track from queue"));
@@ -218,6 +219,7 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
         r.push(HelpRow::Binding("T", "Switch color theme"));
         r.push(HelpRow::Binding(":", "Open quick command bar"));
         r.push(HelpRow::Binding("Esc", "Close active popup or menu"));
+        r.push(HelpRow::Binding("Ctrl+L", "Refresh full screen display"));
         r.push(HelpRow::Binding("Ctrl+C", "Quit Orchestria cleanly"));
     };
 

@@ -217,10 +217,27 @@ pub struct App {
 
 /// Puts the terminal into TUI mode and restores it on drop, so every exit path (including early `?`
 /// returns from the event loop) leaves the shell usable.
-struct TerminalGuard;
+///
+/// On Unix, also redirects OS stderr (fd 2) to `<app_data_dir>/tui-stderr.log` while the alternate
+/// screen is active so third-party libraries (Soulseek peer logs, ALSA/PipeWire/cpal drivers) can
+/// never corrupt the rendered TUI canvas, and cleanly restores the original stderr on drop.
+struct TerminalGuard {
+    #[cfg(unix)]
+    saved_stderr_fd: Option<i32>,
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn dup(oldfd: i32) -> i32;
+    fn dup2(oldfd: i32, newfd: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
 
 impl TerminalGuard {
     fn enter() -> std::io::Result<Self> {
+        // Silence Soulseek's built-in logger onto disk before entering raw TUI mode.
+        let _ = crate::harvest::soulseek::native::init_quiet_soulseek_logger();
+
         enable_raw_mode()?;
         if let Err(e) = execute!(
             stdout(),
@@ -231,7 +248,40 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(e);
         }
-        Ok(TerminalGuard)
+
+        #[cfg(unix)]
+        let saved_stderr_fd = {
+            use std::os::unix::io::AsRawFd;
+            let log_dir = crate::harvest::slskd::SlskdClient::app_data_dir();
+            let _ = std::fs::create_dir_all(&log_dir);
+            let log_path = log_dir.join("tui-stderr.log");
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+            {
+                Ok(file) => unsafe {
+                    let saved = dup(2);
+                    if saved >= 0 {
+                        if dup2(file.as_raw_fd(), 2) >= 0 {
+                            Some(saved)
+                        } else {
+                            let _ = close(saved);
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                },
+                Err(_) => None,
+            }
+        };
+
+        Ok(TerminalGuard {
+            #[cfg(unix)]
+            saved_stderr_fd,
+        })
     }
 }
 
@@ -245,6 +295,13 @@ impl Drop for TerminalGuard {
             DisableMouseCapture,
             crossterm::cursor::Show
         );
+        #[cfg(unix)]
+        if let Some(saved) = self.saved_stderr_fd.take() {
+            unsafe {
+                let _ = dup2(saved, 2);
+                let _ = close(saved);
+            }
+        }
     }
 }
 
@@ -800,16 +857,46 @@ impl App {
             ("Flat Studio Reference".to_string(), "Harman Target Curve".to_string(), 0, 0.0)
         };
 
-        let (warmth, width, ceiling, pipe_preamp) = if let Ok(pipe) = self.streamer.pipeline.lock() {
-            (
-                pipe.enhancer.tube_warmth,
-                pipe.enhancer.spatial_width,
-                20.0 * pipe.limiter.threshold.log10(),
-                pipe.preamp_db,
-            )
-        } else {
-            (0.0, 1.0, -0.2, 0.0)
-        };
+        let (warmth, width, ceiling, pipe_preamp, is_bypassed, active_effects_summary) =
+            if let Ok(pipe) = self.streamer.pipeline.lock() {
+                let mut traits: Vec<&'static str> = Vec::new();
+                if pipe.enhancer.tube_warmth > 0.05 || pipe.enhancer.tape_emulation {
+                    traits.push("Warm");
+                }
+                if pipe.enhancer.spatial_width > 1.05 {
+                    traits.push("Wide");
+                } else if pipe.enhancer.crossfeed != crate::dsp::enhancer::CrossfeedMode::Off {
+                    traits.push("Headphone Blend");
+                }
+                if pipe.enhancer.bass_punch_db > 0.2 || (pipe.enhancer.pultec_enabled && pipe.enhancer.pultec_low_boost > 0.2) {
+                    traits.push("Deep Bass");
+                }
+                if pipe.enhancer.air_clarity_db > 0.2 || (pipe.enhancer.pultec_enabled && pipe.enhancer.pultec_air_boost > 0.2) {
+                    traits.push("Crisp Air");
+                }
+                if pipe.enhancer.game_mode {
+                    traits.push("Game Mode");
+                }
+                let summary = if pipe.bypass {
+                    "Original Sound".to_string()
+                } else if !traits.is_empty() {
+                    traits.into_iter().take(2).collect::<Vec<_>>().join(" & ")
+                } else if self.band_gains.iter().any(|&g| g.abs() > 0.2) {
+                    "Custom EQ".to_string()
+                } else {
+                    "Clean Direct".to_string()
+                };
+                (
+                    pipe.enhancer.tube_warmth,
+                    pipe.enhancer.spatial_width,
+                    20.0 * pipe.limiter.threshold.log10(),
+                    pipe.preamp_db,
+                    pipe.bypass,
+                    summary,
+                )
+            } else {
+                (0.0, 1.0, -0.2, 0.0, false, "Clean Direct".to_string())
+            };
 
         let effective_preamp = if preamp_db.abs() > 0.01 { preamp_db } else { pipe_preamp };
 
@@ -822,6 +909,8 @@ impl App {
             limiter_ceiling_db: ceiling,
             filter_count,
             active_gear_model: if self.gear_profile.name.is_empty() { "Universal Reference Gear".to_string() } else { self.gear_profile.name.clone() },
+            is_bypassed,
+            active_effects_summary,
         };
     }
 
@@ -1330,6 +1419,15 @@ impl App {
                     }
                     Event::Key(key) => {
                         if key.kind != KeyEventKind::Press {
+                            continue;
+                        }
+
+                        // Instant full-screen repaint on Ctrl+L
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(key.code, KeyCode::Char('l') | KeyCode::Char('L'))
+                        {
+                            let _ = terminal.clear();
+                            self.set_status("Screen refreshed.");
                             continue;
                         }
 
@@ -2458,21 +2556,13 @@ impl App {
         self.header_mode_hitboxes.clear();
         self.header_hitboxes = HeaderHitboxes::default();
 
-        let (peak_l, peak_r, phase, lufs_m, lufs_s, clipping, bypass) =
-            if let Ok(pipe) = self.streamer.pipeline.lock() {
-                let clip = pipe.telemetry.peak_left_db >= -0.01 || pipe.telemetry.peak_right_db >= -0.01;
-                (
-                    pipe.telemetry.peak_left_db,
-                    pipe.telemetry.peak_right_db,
-                    pipe.telemetry.phase_correlation,
-                    pipe.telemetry.lufs_momentary,
-                    pipe.telemetry.lufs_short_term,
-                    clip,
-                    pipe.bypass,
-                )
-            } else {
-                (-60.0, -60.0, 1.0, -70.0, -70.0, false, false)
-            };
+        let (clipping, bypass) = if let Ok(pipe) = self.streamer.pipeline.lock() {
+            let clip =
+                pipe.telemetry.peak_left_db >= -0.01 || pipe.telemetry.peak_right_db >= -0.01;
+            (clip, pipe.bypass)
+        } else {
+            (false, false)
+        };
 
         // Top border: ORCHESTRIA + clickable workspace pills (transparent colored text only)
         let mut title_spans: Vec<Span> = Vec::new();
@@ -2590,36 +2680,30 @@ impl App {
             Span::styled(dsp_text, dsp_style),
         ];
 
-        if area.width >= 105 {
-            let lufs_val = if lufs_m > -69.0 { lufs_m } else { lufs_s };
-            let level_str = format!("Level: {:>4.1}/{:>4.1} dB", peak_l, peak_r);
-            spans.push(Span::styled(sep, Style::default().fg(self.theme.text_dim)));
-            spans.push(Span::styled(level_str.clone(), Style::default().fg(self.theme.text_dim)));
-            cx = cx.saturating_add(sep_w + level_str.chars().count() as u16);
-            if area.width >= 130 {
-                let extra_str = format!("  ·  Phase {:+.2}  ·  LUFS {:>4.1}", phase, lufs_val);
-                spans.push(Span::styled(extra_str.clone(), Style::default().fg(self.theme.text_dim)));
-                cx = cx.saturating_add(extra_str.chars().count() as u16);
-            }
-        }
-
         {
             let has_pending = self.update_modal.has_pending_badge();
             let upd_text = self.update_modal.header_badge_label();
             let upd_w = upd_text.chars().count() as u16;
-            if has_pending || cx.saturating_add(2 + upd_w) <= max_x {
-                spans.push(Span::raw("  "));
-                cx = cx.saturating_add(2);
-                if cx + upd_w <= max_x {
-                    self.header_hitboxes.btn_update = Rect::new(cx, row_y, upd_w, 1);
+            let right_end = max_x.saturating_sub(1);
+            let style = if has_pending {
+                Style::default()
+                    .fg(self.theme.success)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text_dim)
+            };
+            if cx.saturating_add(2 + upd_w) <= right_end {
+                let pad = right_end.saturating_sub(cx).saturating_sub(upd_w);
+                spans.push(Span::raw(" ".repeat(pad as usize)));
+                let upd_x = cx.saturating_add(pad);
+                self.header_hitboxes.btn_update = Rect::new(upd_x, row_y, upd_w, 1);
+                spans.push(Span::styled(upd_text, style));
+            } else if has_pending || cx.saturating_add(1 + upd_w) <= max_x {
+                spans.push(Span::raw(" "));
+                let upd_x = cx.saturating_add(1);
+                if upd_x + upd_w <= max_x {
+                    self.header_hitboxes.btn_update = Rect::new(upd_x, row_y, upd_w, 1);
                 }
-                let style = if has_pending {
-                    Style::default()
-                        .fg(self.theme.success)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(self.theme.text_dim)
-                };
                 spans.push(Span::styled(upd_text, style));
             }
         }
@@ -5774,7 +5858,10 @@ impl App {
                 }
                 match mouse.kind {
                     MouseEventKind::ScrollUp => {
-                        if rect_contains(shb.vol_bar, col, row) {
+                        if rect_contains(shb.vol_bar, col, row)
+                            || rect_contains(shb.btn_vol_down, col, row)
+                            || rect_contains(shb.btn_vol_up, col, row)
+                        {
                             if let Some(ref p) = self.streaming_hub.player {
                                 let v = p.adjust_volume_pct(5);
                                 self.set_status(&format!("Stream Volume: {}%", v));
@@ -5784,7 +5871,10 @@ impl App {
                         }
                     }
                     MouseEventKind::ScrollDown => {
-                        if rect_contains(shb.vol_bar, col, row) {
+                        if rect_contains(shb.vol_bar, col, row)
+                            || rect_contains(shb.btn_vol_down, col, row)
+                            || rect_contains(shb.btn_vol_up, col, row)
+                        {
                             if let Some(ref p) = self.streaming_hub.player {
                                 let v = p.adjust_volume_pct(-5);
                                 self.set_status(&format!("Stream Volume: {}%", v));
@@ -5796,34 +5886,88 @@ impl App {
                     MouseEventKind::Down(MouseButton::Left) => {
                         if rect_contains(shb.search_bar, col, row) {
                             self.streaming_hub.is_editing_search = true;
+                        } else if rect_contains(shb.viz_area, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.cycle_viz_mode();
+                            self.set_status(&format!(
+                                "Visualizer switched to {}",
+                                self.streaming_hub.viz_mode.label()
+                            ));
+                        } else if rect_contains(shb.btn_prev, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.play_previous();
                         } else if rect_contains(shb.btn_play_pause, col, row) {
                             self.streaming_hub.is_editing_search = false;
                             self.streaming_hub.handle_key(KeyCode::Char(' '));
+                        } else if rect_contains(shb.btn_next, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.play_next();
                         } else if rect_contains(shb.btn_shuffle, col, row) {
                             self.streaming_hub.is_editing_search = false;
                             self.streaming_hub.handle_key(KeyCode::Char('z'));
                         } else if rect_contains(shb.btn_loop, col, row) {
                             self.streaming_hub.is_editing_search = false;
                             self.streaming_hub.handle_key(KeyCode::Char('r'));
-                        } else if rect_contains(shb.vol_bar, col, row) && shb.vol_bar.width > 6 {
+                        } else if rect_contains(shb.btn_vol_down, col, row) {
                             self.streaming_hub.is_editing_search = false;
-                            let rel = col.saturating_sub(shb.vol_bar.x + 5) as f32
-                                / (shb.vol_bar.width.saturating_sub(6)).max(1) as f32;
-                            let pct = (rel.clamp(0.0, 1.0) * 100.0).round() as u32;
                             if let Some(ref p) = self.streaming_hub.player {
-                                p.set_volume_pct(pct.min(100) as usize);
+                                let v = p.adjust_volume_pct(-5);
+                                self.set_status(&format!("Stream Volume: {}%", v));
+                            }
+                        } else if rect_contains(shb.btn_vol_up, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            if let Some(ref p) = self.streaming_hub.player {
+                                let v = p.adjust_volume_pct(5);
+                                self.set_status(&format!("Stream Volume: {}%", v));
+                            }
+                        } else if rect_contains(shb.vol_bar, col, row) && shb.vol_bar.width > 1 {
+                            self.streaming_hub.is_editing_search = false;
+                            let rel = col.saturating_sub(shb.vol_bar.x) as f32
+                                / shb.vol_bar.width.saturating_sub(1).max(1) as f32;
+                            let pct = (rel.clamp(0.0, 1.0) * 100.0).round() as usize;
+                            if let Some(ref p) = self.streaming_hub.player {
+                                p.set_volume_pct(pct.min(100));
                                 self.set_status(&format!("Stream Volume: {}%", pct.min(100)));
                             }
-                        } else if rect_contains(shb.progress_bar, col, row) && shb.progress_bar.width > 2 {
+                        } else if rect_contains(shb.progress_bar, col, row) && shb.progress_bar.width > 1 {
                             self.streaming_hub.is_editing_search = false;
-                            let rel = col.saturating_sub(shb.progress_bar.x + 1) as f32
-                                / (shb.progress_bar.width - 2).max(1) as f32;
+                            let rel = col.saturating_sub(shb.progress_bar.x) as f32
+                                / shb.progress_bar.width.saturating_sub(1).max(1) as f32;
                             if let Some(ref p) = self.streaming_hub.player {
                                 let (cur, total) = p.position();
                                 if total > 0.0 {
                                     let target = rel.clamp(0.0, 1.0) * total;
                                     p.seek_by(target - cur);
                                 }
+                            }
+                        } else if rect_contains(shb.btn_preset_prev, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.cycle_mastering_preset(false);
+                            self.sync_dsp_telemetry();
+                        } else if rect_contains(shb.btn_preset_next, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.cycle_mastering_preset(true);
+                            self.sync_dsp_telemetry();
+                        } else if rect_contains(shb.btn_tune_eq, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            self.active_mode = WorkstationMode::SystemEq;
+                            self.active_tab = 1; // Sound Enhancer
+                            self.set_status("Opened Sound Enhancer.");
+                        } else if rect_contains(shb.btn_toggle_bypass, col, row) {
+                            self.streaming_hub.is_editing_search = false;
+                            let toggled = if let Ok(mut pipe) = self.streamer.pipeline.lock() {
+                                pipe.bypass = !pipe.bypass;
+                                Some(pipe.bypass)
+                            } else {
+                                None
+                            };
+                            if let Some(bypassed) = toggled {
+                                self.sync_dsp_telemetry();
+                                self.set_status(if bypassed {
+                                    "Sound Engine: Bypassed (Original Sound)"
+                                } else {
+                                    "Sound Engine: Active"
+                                });
                             }
                         } else if let Some(idx) = self.streaming_hub.queue_row_at(col, row) {
                             self.streaming_hub.is_editing_search = false;
@@ -7762,10 +7906,143 @@ mod tests {
             assert_transparent(&terminal, &format!("SystemEq Tab {}", tab));
         }
 
-        // StreamingHub
+        // StreamingHub across all 3 visualizer styles with active spectrum data
         app.active_mode = WorkstationMode::StreamingHub;
+        app.streaming_hub.live_spectrum = [-18.0; 32];
+        for viz in [
+            crate::ui::streaming_hub::NowPlayingVizMode::Wave,
+            crate::ui::streaming_hub::NowPlayingVizMode::Bars,
+            crate::ui::streaming_hub::NowPlayingVizMode::Mirror,
+        ] {
+            app.streaming_hub.viz_mode = viz;
+            terminal.draw(|f| app.render(f)).unwrap();
+            assert_transparent(&terminal, &format!("StreamingHub ({:?})", viz));
+        }
+    }
+
+    #[test]
+    fn test_v1_clean_header_removes_grey_telemetry_and_aligns_updates() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::Downloader;
+
+        for (w, h) in [(140u16, 36u16), (100u16, 28u16)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| app.render(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let header_row: String = (0..w)
+                .map(|x| buf[(x, 1)].symbol())
+                .collect();
+            assert!(
+                !header_row.contains("Level:") && !header_row.contains("Phase") && !header_row.contains("LUFS"),
+                "Header at {}x{} must not render grey telemetry text: {}",
+                w,
+                h,
+                header_row
+            );
+            assert!(
+                app.header_hitboxes.btn_update.width > 0,
+                "Header [Updates] hitbox must be populated at {}x{}",
+                w,
+                h
+            );
+            if w >= 120 {
+                assert!(
+                    app.header_hitboxes.btn_update.x > w / 2,
+                    "Header [Updates] pill should be right-aligned at {}x{}, got x={}",
+                    w,
+                    h,
+                    app.header_hitboxes.btn_update.x
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_v1_stream_now_playing_redesign_visualizers_and_mouse() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new_test();
+        app.mode_modal.is_open = false;
+        app.active_mode = WorkstationMode::StreamingHub;
+        app.streaming_hub.live_spectrum = [-20.0; 32];
+
+        for (w, h) in [(140u16, 36u16), (100u16, 28u16)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| app.render(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let mut screen = String::new();
+            for y in 0..h {
+                for x in 0..w {
+                    screen.push_str(buf[(x, y)].symbol());
+                }
+                screen.push('\n');
+            }
+            assert!(screen.contains("♫ Now Playing"), "Missing Now Playing header at {}x{}", w, h);
+            assert!(screen.contains("Sound Profile"), "Missing Sound Profile card at {}x{}", w, h);
+            assert!(!screen.contains("UNIVERSAL PLAYBACK"), "Legacy jargon leaked at {}x{}", w, h);
+            assert!(!screen.contains("DSP Nodes"), "Legacy jargon leaked at {}x{}", w, h);
+            assert!(!screen.contains("Bit-Perfect"), "Legacy jargon leaked at {}x{}", w, h);
+            assert!(!screen.contains("Format 251"), "Legacy jargon leaked at {}x{}", w, h);
+        }
+
+        // Interactive mouse click checks at standard 140x36 size
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
-        assert_transparent(&terminal, "StreamingHub");
+
+        let click = |app: &mut App, r: Rect| {
+            assert!(r.width > 0 && r.height > 0, "Expected non-empty hitbox, got {:?}", r);
+            app.handle_mouse_event(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: r.x + r.width / 2,
+                row: r.y + r.height / 2,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+
+        let hb = app.streaming_hub.hitboxes.clone();
+
+        // 1. Clicking Live Visualizer cycles Wave -> Bars -> Mirror -> Wave
+        assert_eq!(app.streaming_hub.viz_mode, crate::ui::streaming_hub::NowPlayingVizMode::Wave);
+        click(&mut app, hb.viz_area);
+        assert_eq!(app.streaming_hub.viz_mode, crate::ui::streaming_hub::NowPlayingVizMode::Bars);
+        click(&mut app, hb.viz_area);
+        assert_eq!(app.streaming_hub.viz_mode, crate::ui::streaming_hub::NowPlayingVizMode::Mirror);
+        click(&mut app, hb.viz_area);
+        assert_eq!(app.streaming_hub.viz_mode, crate::ui::streaming_hub::NowPlayingVizMode::Wave);
+
+        // 2. Clicking Shuffle & Repeat pills updates playback state
+        let shuf_before = app.streaming_hub.shuffle;
+        click(&mut app, hb.btn_shuffle);
+        assert_ne!(app.streaming_hub.shuffle, shuf_before);
+        let loop_before = app.streaming_hub.loop_mode;
+        click(&mut app, hb.btn_loop);
+        assert_ne!(app.streaming_hub.loop_mode, loop_before);
+
+        // 3. Clicking Style ▶ / ◀ cycles live mastering presets
+        let preset_before = app.active_mastering_preset_idx;
+        click(&mut app, hb.btn_preset_next);
+        assert_ne!(app.active_mastering_preset_idx, preset_before);
+        click(&mut app, hb.btn_preset_prev);
+        assert_eq!(app.active_mastering_preset_idx, preset_before);
+
+        // 4. Clicking Engine toggle flips pipeline bypass
+        let bypass_before = app.streamer.pipeline.lock().unwrap().bypass;
+        click(&mut app, hb.btn_toggle_bypass);
+        assert_ne!(app.streamer.pipeline.lock().unwrap().bypass, bypass_before);
+
+        // 5. Clicking [ Tune EQ ▸ ] jumps to EQ & Sound -> Sound Enhancer (Tab 1)
+        click(&mut app, hb.btn_tune_eq);
+        assert_eq!(app.active_mode, WorkstationMode::SystemEq);
+        assert_eq!(app.active_tab, 1);
     }
 
     #[test]

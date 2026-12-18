@@ -1249,10 +1249,8 @@ impl AudioStreamer {
         let reader_arc = self.reader_handle.as_ref()?.clone();
 
         let in_dev_name = in_d.name().unwrap_or_default();
-        let in_name_clone = in_dev_name.clone();
         let needs_rebuild_in = Arc::clone(&self.needs_rebuild);
-        let err_fn = move |err| {
-            eprintln!("Input audio stream error on [{}]: {}", in_name_clone, err);
+        let err_fn = move |_err| {
             needs_rebuild_in.store(true, Ordering::SeqCst);
         };
 
@@ -1327,10 +1325,7 @@ impl AudioStreamer {
                 let _ = stream.play();
                 Some(stream)
             }
-            Err(e) => {
-                eprintln!("Warning: Failed to build input capture stream on [{}]: {}", in_dev_name, e);
-                None
-            }
+            Err(_e) => None,
         }
     }
 
@@ -2353,8 +2348,7 @@ impl AudioStreamer {
                     Err(_) => {
                         let err_cb = {
                             let needs_rebuild_out = Arc::clone(&needs_rebuild_out);
-                            move |err| {
-                                eprintln!("Output audio stream error: {}", err);
+                            move |_err| {
                                 needs_rebuild_out.store(true, Ordering::SeqCst);
                             }
                         };
@@ -2394,8 +2388,7 @@ impl AudioStreamer {
             } else {
                 let err_cb = {
                     let needs_rebuild_out = Arc::clone(&needs_rebuild_out);
-                    move |err| {
-                        eprintln!("Output audio stream error: {}", err);
+                    move |_err| {
                         needs_rebuild_out.store(true, Ordering::SeqCst);
                     }
                 };
@@ -2439,8 +2432,7 @@ impl AudioStreamer {
             let out_stream = {
                 let err_cb = {
                     let needs_rebuild_out = Arc::clone(&needs_rebuild_out);
-                    move |err| {
-                        eprintln!("Output audio stream error: {}", err);
+                    move |_err| {
                         needs_rebuild_out.store(true, Ordering::SeqCst);
                     }
                 };

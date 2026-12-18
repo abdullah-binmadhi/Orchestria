@@ -53,7 +53,10 @@ pub async fn lookup_metadata(
 
     let resp = client
         .get(url)
-        .header(USER_AGENT, "Orchestria/0.2.0 ( https://github.com/abdullah-binmadhi/Orchestria )")
+        .header(
+            USER_AGENT,
+            concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
+        )
         .header(ACCEPT, "application/json")
         .query(&[("query", lucene_query.as_str()), ("fmt", "json"), ("limit", "3")])
         .send()
@@ -153,7 +156,10 @@ pub async fn fetch_cover_art_archive(release_mbid: &str) -> Option<Vec<u8>> {
 
     let resp = client
         .get(&url)
-        .header(USER_AGENT, "Orchestria/0.2.0 ( https://github.com/abdullah-binmadhi/Orchestria )")
+        .header(
+            USER_AGENT,
+            concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
+        )
         .send()
         .await
         .ok()?;
