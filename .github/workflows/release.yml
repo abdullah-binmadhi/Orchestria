@@ -140,45 +140,45 @@ jobs:
           fi
 
           python3 - <<'PY' > "$RUNNER_TEMP/release_body.md"
-          import os, re, subprocess
+          import json, os, re, subprocess
 
           sha = os.environ.get("GITHUB_SHA", "")
           commit_ts = subprocess.check_output(["git", "show", "-s", "--format=%ct", "HEAD"], text=True).strip()
-          raw_log = subprocess.check_output(["git", "log", "-n", "8", "--pretty=format:%s%n%b"], text=True)
 
+          # 1. Prefer curated plain-English BUILTIN_CURRENT_RELEASE_NOTES from src/harvest/updater.rs (Phaenna pattern)
           bullets = []
-          for raw in raw_log.splitlines():
-              line = raw.strip().lstrip("-*+• ").strip()
-              if not line:
-                  continue
-              low = line.lower()
-              if any(low.startswith(p) for p in ("merge pull request", "merge branch", "chore", "ci:", "ci(", "test:", "test(", "docs:", "style:", "build:", "Signed-off-by:", "Co-authored-by:")):
-                  continue
-              if low.startswith("simple:") or low.startswith("note:"):
-                  msg = line.split(":", 1)[1].strip()
-                  if not msg.endswith((".", "!", "?")):
-                      msg += "."
-                  bullet = msg if msg.startswith(("[NEW]", "[FIXED]", "[IMPROVED]")) else f"[IMPROVED] {msg}"
-              else:
-                  badge = "[NEW]" if low.startswith(("feat", "add ")) else ("[FIXED]" if low.startswith(("fix", "resolve")) or "bug" in low else "[IMPROVED]")
-                  body = re.sub(r"^[a-zA-Z]+(\([^)]+\))?!?:\s*", "", line)
-                  body = re.sub(r"\s*\(#\d+\)$", "", body).strip()
-                  b_low = body.lower()
-                  if "sync" in b_low or "underrun" in b_low or "latency" in b_low or "xrun" in b_low:
-                      bullet = f"{badge} Smoother sound latency presets with zero popping or clipping when switching audio engines."
-                  elif "orange dot" in b_low or "shm" in b_low:
-                      bullet = f"{badge} System-wide sound processing now runs silently without triggering the macOS orange microphone indicator."
-                  elif ("input_capture" in b_low or "x key" in b_low or "airpods" in b_low or "cycle_engine" in b_low or "audio engine" in b_low) and ("restore" in b_low or "output" in b_low or "toggle" in b_low or "switch" in b_low or "dac" in b_low):
-                      bullet = f"{badge} Switching between the Orchestria Sound Engine and your external DAC or headphones now works smoothly in both directions."
-                  elif ("hotplug" in b_low or "hot-plug" in b_low or "dac" in b_low or "rescan" in b_low) and ("output" in b_low or "switch" in b_low or "detect" in b_low or "recover" in b_low):
-                      bullet = f"{badge} Plugging in headphones or a USB DAC now switches automatically with no app restart needed."
-                  elif "routing" in b_low and ("redesign" in b_low or "layout" in b_low or "audition" in b_low or "chart" in b_low):
-                      bullet = f"{badge} Upgraded the Audio Routing screen with live sound charts, connected device list, and instant DAC switching."
-                  elif "auto-update" in b_low or "rolling" in b_low or "what's new" in b_low:
-                      bullet = f"{badge} Automatic background updates with simple summaries of what's new and fixed."
-                  elif "touch id" in b_low or "guided setup" in b_low or "onboarding" in b_low:
-                      bullet = f"{badge} Easier one-click sound engine setup with native system permission prompts."
+          try:
+              updater_src = open("src/harvest/updater.rs", encoding="utf-8").read()
+              m = re.search(
+                  r"pub\s+const\s+BUILTIN_CURRENT_RELEASE_NOTES\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+                  updater_src,
+                  re.S,
+              )
+              if m:
+                  for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1)):
+                      bullets.append(json.loads(f'"{lit}"'))
+          except Exception:
+              pass
+
+          # 2. Fallback to git commit log translation if curated notes are empty
+          if not bullets:
+              raw_log = subprocess.check_output(["git", "log", "-n", "8", "--pretty=format:%s%n%b"], text=True)
+              for raw in raw_log.splitlines():
+                  line = raw.strip().lstrip("-*+• ").strip()
+                  if not line:
+                      continue
+                  low = line.lower()
+                  if any(low.startswith(p) for p in ("merge pull request", "merge branch", "chore", "ci:", "ci(", "test:", "test(", "docs:", "style:", "build:", "signed-off-by:", "co-authored-by:")):
+                      continue
+                  if low.startswith("simple:") or low.startswith("note:"):
+                      msg = line.split(":", 1)[1].strip()
+                      if not msg.endswith((".", "!", "?")):
+                          msg += "."
+                      bullet = msg if msg.startswith(("[NEW]", "[FIXED]", "[IMPROVED]")) else f"[IMPROVED] {msg}"
                   else:
+                      badge = "[NEW]" if low.startswith(("feat", "add ")) else ("[FIXED]" if low.startswith(("fix", "resolve")) or "bug" in low else "[IMPROVED]")
+                      body = re.sub(r"^[a-zA-Z]+(\([^)]+\))?!?:\s*", "", line)
+                      body = re.sub(r"\s*\(#\d+\)$", "", body).strip()
                       clean = " ".join(w.strip("`") for w in body.split() if "src/" not in w and ".rs" not in w and "::" not in w)
                       if len(clean) < 4:
                           continue
@@ -186,10 +186,10 @@ jobs:
                       if not clean.endswith((".", "!", "?")):
                           clean += "."
                       bullet = f"{badge} {clean}"
-              if bullet.lower() not in [b.lower() for b in bullets]:
-                  bullets.append(bullet)
-              if len(bullets) >= 5:
-                  break
+                  if bullet.lower() not in [b.lower() for b in bullets]:
+                      bullets.append(bullet)
+                  if len(bullets) >= 8:
+                      break
 
           if not bullets:
               bullets.append("[IMPROVED] Faster performance, cleaner sound routing, and stability improvements.")

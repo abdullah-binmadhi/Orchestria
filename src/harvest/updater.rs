@@ -33,6 +33,170 @@ pub struct GitHubAsset {
     pub browser_download_url: String,
 }
 
+/// How the currently running `orchestria` binary was installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum InstallChannel {
+    #[default]
+    Standalone,
+    Cargo,
+    Homebrew,
+    Pacman,
+    Apt,
+    Dnf,
+    Scoop,
+    Nix,
+    SystemReadOnly,
+}
+
+impl InstallChannel {
+    /// True when managed by an external package manager or read-only system directory.
+    pub fn is_externally_managed(self) -> bool {
+        !matches!(self, Self::Standalone | Self::Cargo)
+    }
+
+    /// Standalone GitHub Releases installs receive both SemVer tags and rolling `main@sha` builds.
+    pub fn allows_rolling_updates(self) -> bool {
+        matches!(self, Self::Standalone)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standalone => "Standalone",
+            Self::Cargo => "Cargo (crates.io)",
+            Self::Homebrew => "Homebrew",
+            Self::Pacman => "Arch / AUR",
+            Self::Apt => "Debian / APT",
+            Self::Dnf => "Fedora / RPM",
+            Self::Scoop => "Windows Scoop",
+            Self::Nix => "Nix",
+            Self::SystemReadOnly => "System Package",
+        }
+    }
+
+    pub fn upgrade_command(self) -> Option<&'static str> {
+        match self {
+            Self::Homebrew => Some("brew upgrade orchestria"),
+            Self::Pacman => Some("yay -Syu orchestria-bin  (or: paru -Syu orchestria-bin)"),
+            Self::Apt => Some("sudo apt update && sudo apt upgrade"),
+            Self::Dnf => Some("sudo dnf upgrade orchestria"),
+            Self::Scoop => Some("scoop update orchestria"),
+            Self::Nix => Some("nix profile upgrade orchestria"),
+            Self::SystemReadOnly => Some("Update via your system package manager or install script"),
+            Self::Standalone | Self::Cargo => None,
+        }
+    }
+
+    pub fn upgrade_banner(self) -> Option<String> {
+        let cmd = self.upgrade_command()?;
+        Some(format!("Managed by {} — run: {}", self.label(), cmd))
+    }
+}
+
+/// User preference for how Orchestria handles incoming updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AutoUpdateMode {
+    /// Download, verify SHA-256, install, and auto-relaunch when audio/downloads are idle.
+    #[default]
+    AutoInstall,
+    /// Show the Update Available popup and wait for user confirmation.
+    Notify,
+    /// Disable automatic background checks (manual `Ctrl+U` / `orchestria update` still works).
+    Disabled,
+}
+
+impl AutoUpdateMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoInstall => "Auto-Install",
+            Self::Notify => "Notify Me",
+            Self::Disabled => "Off",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::AutoInstall => "Downloads, verifies, and relaunches automatically when idle",
+            Self::Notify => "Shows the Update Available popup and waits for your click",
+            Self::Disabled => "Manual checks only (press Ctrl+U or run `orchestria update`)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::AutoInstall => Self::Notify,
+            Self::Notify => Self::Disabled,
+            Self::Disabled => Self::AutoInstall,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UpdatePrefs {
+    #[serde(default)]
+    mode: AutoUpdateMode,
+}
+
+pub fn update_prefs_path() -> PathBuf {
+    crate::driver::bundle::user_driver_cache_dir()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::driver::bundle::user_driver_cache_dir)
+        .join("update_prefs.json")
+}
+
+pub fn load_auto_update_mode() -> AutoUpdateMode {
+    load_auto_update_mode_from(&update_prefs_path())
+}
+
+pub fn load_auto_update_mode_from(path: &Path) -> AutoUpdateMode {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<UpdatePrefs>(&raw).ok())
+        .map(|p| p.mode)
+        .unwrap_or_default()
+}
+
+pub fn save_auto_update_mode(mode: AutoUpdateMode) {
+    let _ = save_auto_update_mode_to(&update_prefs_path(), mode);
+}
+
+pub fn save_auto_update_mode_to(path: &Path, mode: AutoUpdateMode) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&UpdatePrefs { mode })?;
+    std::fs::write(path, json)
+}
+
+/// Curated, jargon-free release highlights for the current Orchestria build.
+/// Also read by `.github/workflows/release.yml` to publish clean GitHub Release notes.
+pub const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] Automatic Updates, Instant Relaunch & `orchestria update`: Orchestria now downloads, verifies, installs, and relaunches itself inside your same terminal window whenever a new version is ready — waiting quietly if you are listening to music or downloading tracks. How to use: Works automatically by default! Press Ctrl+U (or click Updates) anytime to view What's New, switch between Auto-Install / Notify Me / Off, or run `orchestria update` in your terminal.",
+    "[NEW] Hybrid Soulseek Lossless Engine & 1-Click Account Controls: Search and download verified FLAC releases with Orchestria's fast built-in Soulseek engine plus automatic warm-standby fallback, full Login / Logout / Remove Account controls, and stronger fake-FLAC spectral verification. How to use: Press S or click [+ Search & Download], sign in once with your Soulseek account, and search for any track or album.",
+    "[NEW] Full Mouse Control & Clean Transparent Interface: Click any top header pill (Sound, DAC, Theme, Clean/Bypass, Updates), right-click anywhere for quick actions, use single-click Startup Mode selection, and enjoy a clean transparent UI with zero solid background blocks. How to use: Left-click tabs, sliders, buttons, or header pills directly, and right-click any workspace for context actions or keybinds.",
+    "[FIXED] Linux PipeWire & ALSA System-Wide Audio Routing: Fixed silent playback on Linux when starting the Orchestria Sound Engine, improved live output device detection, and made teardown restore your speakers cleanly on exit.",
+    "[FIXED] Reliable Crash-Free Shutdown & Update Relaunch: Fixed a rare crash when clearing queued downloads or exiting with `:q`, and fixed Linux self-update relaunching so Orchestria restarts smoothly into the new build every time.",
+];
+
+/// Returns curated plain-English release notes for the currently running Orchestria build.
+pub fn default_current_release_notes() -> Vec<String> {
+    BUILTIN_CURRENT_RELEASE_NOTES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Returns a clean display version label for the currently running build (e.g. `v0.2.0 (43d0389)`).
+pub fn current_display_version_label() -> String {
+    let ver = env!("CARGO_PKG_VERSION").trim_start_matches(['v', 'V']);
+    let sha = current_build_sha();
+    if sha != "unknown" && !sha.is_empty() {
+        format!("v{} ({})", ver, short_sha(sha))
+    } else {
+        format!("v{}", ver)
+    }
+}
+
 /// Information about an available update (SemVer release or rolling commit release).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateInfo {
@@ -45,10 +209,28 @@ pub struct UpdateInfo {
     pub remote_sha: Option<String>,
     pub simple_notes: Vec<String>,
     pub is_homebrew: bool,
+    #[serde(default)]
+    pub install_channel: InstallChannel,
     pub driver_version: Option<u32>,
 }
 
 impl UpdateInfo {
+    pub fn effective_channel(&self) -> InstallChannel {
+        if self.is_homebrew && self.install_channel == InstallChannel::Standalone {
+            InstallChannel::Homebrew
+        } else {
+            self.install_channel
+        }
+    }
+
+    pub fn is_externally_managed(&self) -> bool {
+        self.effective_channel().is_externally_managed()
+    }
+
+    pub fn external_upgrade_hint(&self) -> Option<String> {
+        self.effective_channel().upgrade_banner()
+    }
+
     /// Human-friendly label for the incoming build (e.g. `0.2.0 (a1b2c3d)`).
     pub fn display_version(&self) -> String {
         let clean = self
@@ -149,21 +331,126 @@ pub fn extract_release_driver_version(body: Option<&str>) -> Option<u32> {
 
 /// Checks if a given executable path resides inside a Homebrew prefix or Cellar.
 pub fn is_homebrew_binary_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
+    let s = path.to_string_lossy().replace('\\', "/");
     s.contains("/Cellar/orchestria/")
+        || s.contains("/Caskroom/orchestria/")
         || s.contains("/homebrew/bin/orchestria")
         || s.contains("/linuxbrew/.linuxbrew/bin/orchestria")
 }
 
+fn resolved_current_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+/// Human-readable path of the running executable (for the Update Info tab).
+pub fn current_executable_display_path() -> String {
+    capture_launch_exe_path()
+        .or_else(resolved_current_exe)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Pure, side-effect-free path classification for well-known package manager install roots.
+pub fn classify_install_channel_by_path(path: &Path) -> Option<InstallChannel> {
+    let norm = path.to_string_lossy().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if is_homebrew_binary_path(path) {
+        return Some(InstallChannel::Homebrew);
+    }
+    if norm.starts_with("/nix/store/") || norm.contains("/.nix-profile/") {
+        return Some(InstallChannel::Nix);
+    }
+    if lower.contains("/scoop/apps/orchestria/") || lower.contains("/scoop/shims/") {
+        return Some(InstallChannel::Scoop);
+    }
+    if lower.contains("/.cargo/bin/") {
+        return Some(InstallChannel::Cargo);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_system_binary_prefix(path: &Path) -> bool {
+    let norm = path.to_string_lossy();
+    norm.starts_with("/usr/bin/")
+        || norm.starts_with("/usr/local/bin/")
+        || norm.starts_with("/bin/")
+        || norm.starts_with("/opt/")
+}
+
+#[cfg(unix)]
+fn probe_unix_package_owner(path: &Path) -> Option<InstallChannel> {
+    use std::process::Stdio;
+    let probes: &[(&str, &[&str], InstallChannel)] = &[
+        ("/usr/bin/pacman", &["-Qo"], InstallChannel::Pacman),
+        ("/usr/bin/dpkg", &["-S"], InstallChannel::Apt),
+        ("/usr/bin/rpm", &["-qf"], InstallChannel::Dnf),
+    ];
+    for (bin, args, channel) in probes {
+        if !Path::new(bin).is_file() {
+            continue;
+        }
+        let ok = Command::new(bin)
+            .args(*args)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(*channel);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".orchestria-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Detects how the currently running `orchestria` executable was installed (cached for process lifetime).
+pub fn detect_install_channel() -> InstallChannel {
+    static CACHED: std::sync::OnceLock<InstallChannel> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Some(exe) = capture_launch_exe_path().or_else(resolved_current_exe) else {
+            return InstallChannel::Standalone;
+        };
+        if let Some(ch) = classify_install_channel_by_path(&exe) {
+            return ch;
+        }
+        #[cfg(unix)]
+        if is_system_binary_prefix(&exe) {
+            if let Some(ch) = probe_unix_package_owner(&exe) {
+                return ch;
+            }
+            if let Some(parent) = exe.parent() {
+                if !is_dir_writable(parent) {
+                    return InstallChannel::SystemReadOnly;
+                }
+            }
+        }
+        InstallChannel::Standalone
+    })
+}
+
 /// Checks if the currently executing binary is managed by Homebrew.
 pub fn is_homebrew_install() -> bool {
-    std::env::current_exe()
-        .ok()
-        .map(|p| {
-            let canonical = std::fs::canonicalize(&p).unwrap_or(p.clone());
-            is_homebrew_binary_path(&p) || is_homebrew_binary_path(&canonical)
-        })
-        .unwrap_or(false)
+    detect_install_channel() == InstallChannel::Homebrew
 }
 
 /// Parses a semantic version string (e.g., "0.2.1" or "v0.2.1-rolling") into (major, minor, patch).
@@ -223,13 +510,13 @@ pub fn simplify_release_notes(raw_body: &str) -> Vec<String> {
             if let Some(translated) = translate_single_note_line(line) {
                 push_unique_bullet(&mut bullets, translated);
             }
-            if bullets.len() >= 5 {
+            if bullets.len() >= 12 {
                 break;
             }
         }
     }
 
-    bullets.truncate(5);
+    bullets.truncate(12);
     if bullets.is_empty() {
         bullets.push(
             "[IMPROVED] Faster performance, cleaner sound routing, and stability improvements."
@@ -240,7 +527,7 @@ pub fn simplify_release_notes(raw_body: &str) -> Vec<String> {
 }
 
 fn push_unique_bullet(bullets: &mut Vec<String>, candidate: String) {
-    if bullets.len() >= 5 {
+    if bullets.len() >= 12 {
         return;
     }
     let norm = candidate.to_ascii_lowercase();
@@ -551,7 +838,7 @@ pub fn expected_asset_name() -> &'static str {
 }
 
 /// Evaluates a `GitHubRelease` against the running binary's SemVer version, commit SHA, and timestamp.
-/// Returns `Some(UpdateInfo)` always so callers can inspect `has_update` or display release metadata.
+/// Returns `UpdateInfo` always so callers can inspect `has_update` or display release metadata.
 pub fn evaluate_release_update(
     release: &GitHubRelease,
     current_version: &str,
@@ -559,6 +846,31 @@ pub fn evaluate_release_update(
     local_ts: i64,
     asset_name: &str,
     is_homebrew: bool,
+) -> UpdateInfo {
+    let channel = if is_homebrew {
+        InstallChannel::Homebrew
+    } else {
+        InstallChannel::Standalone
+    };
+    evaluate_release_update_for_channel(
+        release,
+        current_version,
+        local_sha,
+        local_ts,
+        asset_name,
+        channel,
+    )
+}
+
+/// Channel-aware release evaluator. Only `Standalone` installs trigger on same-SemVer `-rolling`
+/// commits so package-manager users never see false alerts for unpublished rolling commits.
+pub fn evaluate_release_update_for_channel(
+    release: &GitHubRelease,
+    current_version: &str,
+    local_sha: &str,
+    local_ts: i64,
+    asset_name: &str,
+    channel: InstallChannel,
 ) -> UpdateInfo {
     let remote_tag = release.tag_name.trim().to_string();
     let remote_sha = extract_release_sha(release.body.as_deref());
@@ -577,8 +889,11 @@ pub fn evaluate_release_update(
     };
     let timestamp_not_older = remote_ts == 0 || local_ts == 0 || remote_ts >= local_ts;
 
-    let rolling_newer =
-        is_rolling_tag && remote_not_older_semver && sha_differs && timestamp_not_older;
+    let rolling_newer = channel.allows_rolling_updates()
+        && is_rolling_tag
+        && remote_not_older_semver
+        && sha_differs
+        && timestamp_not_older;
     let matching_asset = release
         .assets
         .iter()
@@ -607,7 +922,8 @@ pub fn evaluate_release_update(
         release_notes: raw_notes,
         remote_sha,
         simple_notes,
-        is_homebrew,
+        is_homebrew: channel == InstallChannel::Homebrew,
+        install_channel: channel,
         driver_version,
     }
 }
@@ -643,13 +959,13 @@ pub async fn check_latest_release(repo: &str) -> Result<Option<UpdateInfo>, Stri
         .await
         .map_err(|e| format!("Failed to parse GitHub release JSON: {}", e))?;
 
-    let info = evaluate_release_update(
+    let info = evaluate_release_update_for_channel(
         &release,
         env!("CARGO_PKG_VERSION"),
         current_build_sha(),
         current_commit_timestamp(),
         expected_asset_name(),
-        is_homebrew_install(),
+        detect_install_channel(),
     );
 
     Ok(Some(info))
@@ -716,6 +1032,92 @@ pub fn take_post_update_welcome_at(path: &Path) -> Option<(String, Vec<String>)>
         let _ = std::fs::write(path, json);
     }
     Some((label, notes))
+}
+
+/// Checks for a one-time Post-Update "What's New" Welcome popup — triggers both after an in-app
+/// self-update AND whenever the binary's version or commit SHA changed externally (via `install.sh`,
+/// `orchestria update`, Homebrew/AUR, or local push sync).
+pub fn check_or_take_post_update_welcome() -> Option<(String, Vec<String>)> {
+    check_or_take_post_update_welcome_at(
+        &last_seen_build_path(),
+        env!("CARGO_PKG_VERSION"),
+        current_build_sha(),
+    )
+}
+
+pub fn check_or_take_post_update_welcome_at(
+    path: &Path,
+    running_version: &str,
+    running_sha: &str,
+) -> Option<(String, Vec<String>)> {
+    let running_label = if running_sha != "unknown" && !running_sha.is_empty() {
+        format!(
+            "{} ({})",
+            running_version.trim_start_matches(['v', 'V']),
+            short_sha(running_sha)
+        )
+    } else {
+        running_version.trim_start_matches(['v', 'V']).to_string()
+    };
+
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let initial = LastSeenBuild {
+            last_seen_sha: running_sha.to_string(),
+            last_seen_version: running_version.to_string(),
+            pending_whats_new: Vec::new(),
+            updated_to_label: None,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&initial) {
+            let _ = std::fs::write(path, json);
+        }
+        return None;
+    };
+
+    let Ok(mut state) = serde_json::from_str::<LastSeenBuild>(&raw) else {
+        return None;
+    };
+
+    if !state.pending_whats_new.is_empty() {
+        let pending_notes = std::mem::take(&mut state.pending_whats_new);
+        let label = state
+            .updated_to_label
+            .take()
+            .unwrap_or_else(|| running_label.clone());
+        state.last_seen_sha = running_sha.to_string();
+        state.last_seen_version = running_version.to_string();
+        if let Ok(json) = serde_json::to_string_pretty(&state) {
+            let _ = std::fs::write(path, json);
+        }
+        let notes = if !BUILTIN_CURRENT_RELEASE_NOTES.is_empty() {
+            default_current_release_notes()
+        } else {
+            pending_notes
+        };
+        return Some((label, notes));
+    }
+
+    let version_changed = !state.last_seen_version.is_empty()
+        && state.last_seen_version.trim_start_matches(['v', 'V'])
+            != running_version.trim_start_matches(['v', 'V']);
+    let sha_changed = !state.last_seen_sha.is_empty()
+        && state.last_seen_sha != "unknown"
+        && running_sha != "unknown"
+        && !state.last_seen_sha.eq_ignore_ascii_case(running_sha);
+
+    if version_changed || sha_changed {
+        state.last_seen_sha = running_sha.to_string();
+        state.last_seen_version = running_version.to_string();
+        state.updated_to_label = None;
+        if let Ok(json) = serde_json::to_string_pretty(&state) {
+            let _ = std::fs::write(path, json);
+        }
+        return Some((running_label, default_current_release_notes()));
+    }
+
+    None
 }
 
 /// `SHA256SUMS` and its `.minisig` signature, located next to the archive in the same release.
@@ -1262,28 +1664,141 @@ fn atomic_replace_binary(new_binary: &Path, target_exe: &Path) -> Result<(), Str
     }
 }
 
+static LAUNCH_EXE_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Strips Linux's `/proc/self/exe` `" (deleted)"` suffix produced after an atomic binary swap.
+pub fn clean_relaunch_exe_path(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(clean) = s.strip_suffix(" (deleted)") {
+        PathBuf::from(clean)
+    } else {
+        path
+    }
+}
+
+/// Captures and caches the running executable path early at startup (before any self-update swaps it).
+pub fn capture_launch_exe_path() -> Option<PathBuf> {
+    LAUNCH_EXE_PATH
+        .get_or_init(|| resolved_current_exe().map(clean_relaunch_exe_path))
+        .clone()
+}
+
+/// Environment guard set when Orchestria relaunches itself after an update, preventing restart loops.
+pub const AUTO_RELAUNCH_GUARD_ENV: &str = "ORCHESTRIA_AUTO_RELAUNCHED";
+
+pub fn was_just_auto_relaunched() -> bool {
+    std::env::var(AUTO_RELAUNCH_GUARD_ENV).as_deref() == Ok("1")
+}
+
 /// Replaces the current process in-place with the newly updated binary on disk (Unix `execv`,
 /// Windows child spawn + exit). Must be called AFTER `AudioStreamer::terminate()` and `TerminalGuard` drop.
 pub fn restart_into_updated_binary() -> Result<(), String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("Failed to resolve current executable for restart: {}", e))?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let exe = capture_launch_exe_path()
+        .or_else(resolved_current_exe)
+        .or_else(|| std::env::current_exe().ok())
+        .map(clean_relaunch_exe_path)
+        .ok_or_else(|| "Failed to resolve executable path for restart".to_string())?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = Command::new(&exe).args(&args).exec();
+        let err = Command::new(&exe)
+            .args(&args)
+            .env(AUTO_RELAUNCH_GUARD_ENV, "1")
+            .exec();
         Err(format!("Failed to exec updated binary {}: {}", exe.display(), err))
     }
 
     #[cfg(windows)]
     {
-        Command::new(&exe)
+        use std::process::Stdio;
+        let status = Command::new(&exe)
             .args(&args)
-            .spawn()
+            .env(AUTO_RELAUNCH_GUARD_ENV, "1")
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
             .map_err(|e| format!("Failed to spawn updated binary {}: {}", exe.display(), e))?;
-        std::process::exit(0);
+        std::process::exit(status.code().unwrap_or(0));
     }
+}
+
+/// Runs `orchestria update` / `orchestria --update` directly from the terminal.
+pub async fn run_update_cli() -> Result<(), String> {
+    let channel = detect_install_channel();
+    println!(
+        "Checking GitHub for Orchestria updates (current: {}, channel: {})...",
+        current_display_version_label(),
+        channel.label()
+    );
+
+    let Some(info) = check_latest_release(UPDATE_REPO).await? else {
+        println!("Orchestria is up to date (no published releases found).");
+        return Ok(());
+    };
+
+    if !info.has_update {
+        println!(
+            "Orchestria is already up to date ({}).",
+            info.current_display_version()
+        );
+        return Ok(());
+    }
+
+    println!(
+        "\nUpdate available: {}  ->  {}",
+        info.current_display_version(),
+        info.display_version()
+    );
+    println!("What's New & Fixed:");
+    for note in &info.simple_notes {
+        println!("  - {}", note);
+    }
+    println!();
+
+    if info.is_externally_managed() {
+        if let Some(banner) = info.external_upgrade_hint() {
+            println!("{}", banner);
+        }
+        return Ok(());
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let last_pct = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_pct_cb = Arc::clone(&last_pct);
+    let path = apply_self_update_with_info(
+        &info,
+        move |downloaded, total| {
+            let pct = match total {
+                Some(t) if t > 0 => ((downloaded.saturating_mul(100)) / t).min(100),
+                _ => 50,
+            };
+            let prev = last_pct_cb.load(Ordering::Relaxed);
+            if pct >= prev.saturating_add(10) || pct == 100 {
+                last_pct_cb.store(pct, Ordering::Relaxed);
+                let mb = downloaded as f64 / (1024.0 * 1024.0);
+                if let Some(t) = total {
+                    let tot_mb = t as f64 / (1024.0 * 1024.0);
+                    eprint!("\rDownloading update... {:.1} / {:.1} MB ({}%)   ", mb, tot_mb, pct);
+                } else {
+                    eprint!("\rDownloading update... {:.1} MB   ", mb);
+                }
+                let _ = std::io::stderr().flush();
+            }
+        },
+        cancel,
+    )
+    .await?;
+    eprintln!();
+    println!(
+        "Orchestria updated to {} at {}!",
+        info.display_version(),
+        path.display()
+    );
+    println!("Launch `orchestria` to start the new version.");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1463,6 +1978,7 @@ mod tests {
             remote_sha: Some("abcdef1234567890".to_string()),
             simple_notes: vec!["[NEW] Cleaner system-wide sound.".to_string()],
             is_homebrew: false,
+            install_channel: InstallChannel::Standalone,
             driver_version: Some(2),
         };
 
@@ -1506,5 +2022,80 @@ mod tests {
             assert!(has_valid_native_magic(b"MZ\x90\x00"));
             assert!(!has_valid_native_magic(b"<!DO"));
         }
+    }
+
+    #[test]
+    fn test_clean_relaunch_exe_path_strips_linux_deleted_suffix() {
+        assert_eq!(
+            clean_relaunch_exe_path(PathBuf::from("/home/user/.local/bin/orchestria (deleted)")),
+            PathBuf::from("/home/user/.local/bin/orchestria")
+        );
+        assert_eq!(
+            clean_relaunch_exe_path(PathBuf::from("/home/user/.local/bin/orchestria")),
+            PathBuf::from("/home/user/.local/bin/orchestria")
+        );
+    }
+
+    #[test]
+    fn test_install_channel_classification_and_rolling_gate() {
+        assert_eq!(
+            classify_install_channel_by_path(Path::new("/opt/homebrew/Cellar/orchestria/0.2.0/bin/orchestria")),
+            Some(InstallChannel::Homebrew)
+        );
+        assert_eq!(
+            classify_install_channel_by_path(Path::new("/home/user/.cargo/bin/orchestria")),
+            Some(InstallChannel::Cargo)
+        );
+        assert_eq!(
+            classify_install_channel_by_path(Path::new("/nix/store/abc-orchestria/bin/orchestria")),
+            Some(InstallChannel::Nix)
+        );
+        assert_eq!(
+            classify_install_channel_by_path(Path::new("/home/user/.local/bin/orchestria")),
+            None
+        );
+        assert!(InstallChannel::Standalone.allows_rolling_updates());
+        assert!(!InstallChannel::Homebrew.allows_rolling_updates());
+        assert!(!InstallChannel::Pacman.allows_rolling_updates());
+        assert!(!InstallChannel::Cargo.allows_rolling_updates());
+    }
+
+    #[test]
+    fn test_check_or_take_post_update_welcome_detects_external_sha_jump() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orchestria_welcome_sha_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        // Fresh install records baseline and does not pop welcome
+        assert!(check_or_take_post_update_welcome_at(&tmp, "0.2.0", "1111111").is_none());
+        // Same version & SHA does not pop
+        assert!(check_or_take_post_update_welcome_at(&tmp, "0.2.0", "1111111").is_none());
+        // New SHA pops once with curated notes
+        let (label, notes) =
+            check_or_take_post_update_welcome_at(&tmp, "0.2.0", "2222222").expect("sha bump pops");
+        assert!(label.contains("2222222"));
+        assert!(!notes.is_empty());
+        // Second launch at same SHA does not pop again
+        assert!(check_or_take_post_update_welcome_at(&tmp, "0.2.0", "2222222").is_none());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_auto_update_mode_defaults_to_auto_install_and_persists() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orchestria_update_prefs_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(load_auto_update_mode_from(&tmp), AutoUpdateMode::AutoInstall);
+        save_auto_update_mode_to(&tmp, AutoUpdateMode::Notify).expect("save prefs");
+        assert_eq!(load_auto_update_mode_from(&tmp), AutoUpdateMode::Notify);
+        assert_eq!(AutoUpdateMode::AutoInstall.next(), AutoUpdateMode::Notify);
+        assert_eq!(AutoUpdateMode::Notify.next(), AutoUpdateMode::Disabled);
+        assert_eq!(AutoUpdateMode::Disabled.next(), AutoUpdateMode::AutoInstall);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

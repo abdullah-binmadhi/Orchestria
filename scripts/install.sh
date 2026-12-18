@@ -93,7 +93,16 @@ if [ ! -w "$INSTALL_DIR" ]; then
     mkdir -p "$INSTALL_DIR"
 fi
 
-install -m 0755 "$BIN_SRC" "$INSTALL_DIR/orchestria"
+TMP_BIN="$INSTALL_DIR/orchestria.new.$$"
+install -m 0755 "$BIN_SRC" "$TMP_BIN"
+mv -f "$TMP_BIN" "$INSTALL_DIR/orchestria"
+
+# Keep ~/.cargo/bin/orchestria synced too if a separate copy exists there to avoid PATH shadowing
+if [ -f "$HOME/.cargo/bin/orchestria" ] && [ ! -L "$HOME/.cargo/bin/orchestria" ] && [ "$HOME/.cargo/bin/orchestria" != "$INSTALL_DIR/orchestria" ]; then
+    TMP_CARGO="$HOME/.cargo/bin/orchestria.new.$$"
+    install -m 0755 "$BIN_SRC" "$TMP_CARGO"
+    mv -f "$TMP_CARGO" "$HOME/.cargo/bin/orchestria"
+fi
 
 # The HAL driver is found next to the installed binary, so the bundle goes there too.
 if [ -d "$BIN_DIR/OrchestriaAudio.driver" ]; then

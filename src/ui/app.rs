@@ -268,8 +268,10 @@ impl App {
             false
         };
         if is_live_session {
-            if let Some((ver_label, notes)) = crate::harvest::updater::take_post_update_welcome() {
-                update_modal.open_post_update_welcome(ver_label, notes);
+            if let Some((ver_label, notes)) =
+                crate::harvest::updater::check_or_take_post_update_welcome()
+            {
+                update_modal.queue_post_update_welcome(ver_label, notes);
             }
             update_modal.spawn_update_check(2000);
         }
@@ -1347,7 +1349,19 @@ impl App {
                 || self.gear_modal.is_open
                 || self.preset_modal.is_active()
                 || self.nicotine_modal.is_open;
-            match self.update_modal.poll_worker(user_typing, blocking_modal) {
+            let busy_for_auto_relaunch = self.streamer.player.is_playing()
+                || self.archiver.is_batch_active
+                || self.downloader.jobs.iter().any(|j| {
+                    !matches!(
+                        j.phase,
+                        crate::ui::downloader::JobPhase::Completed
+                            | crate::ui::downloader::JobPhase::Failed(_)
+                    )
+                });
+            match self
+                .update_modal
+                .poll_worker(user_typing, blocking_modal, busy_for_auto_relaunch)
+            {
                 crate::ui::update_modal::UpdateModalAction::None
                 | crate::ui::update_modal::UpdateModalAction::Close => {}
                 crate::ui::update_modal::UpdateModalAction::StatusUpdate(msg) => {
@@ -2516,7 +2530,7 @@ impl App {
 
         // Render Auto-Update & Plain-English "What's New" Popup on top if visible
         if self.update_modal.is_visible() {
-            self.update_modal.render(f, f.area());
+            self.update_modal.render(f, f.area(), &self.theme);
         }
 
         // Render Keybinds Popup above all modals if open
@@ -2680,20 +2694,25 @@ impl App {
             }
         }
 
-        if self.update_modal.has_pending_badge() {
-            let upd_text = "[↑ Update Ready]".to_string();
+        {
+            let has_pending = self.update_modal.has_pending_badge();
+            let upd_text = self.update_modal.header_badge_label();
             let upd_w = upd_text.chars().count() as u16;
-            spans.push(Span::raw("  "));
-            cx = cx.saturating_add(2);
-            if cx + upd_w <= max_x {
-                self.header_hitboxes.btn_update = Rect::new(cx, row_y, upd_w, 1);
+            if has_pending || cx.saturating_add(2 + upd_w) <= max_x {
+                spans.push(Span::raw("  "));
+                cx = cx.saturating_add(2);
+                if cx + upd_w <= max_x {
+                    self.header_hitboxes.btn_update = Rect::new(cx, row_y, upd_w, 1);
+                }
+                let style = if has_pending {
+                    Style::default()
+                        .fg(self.theme.success)
+                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    Style::default().fg(self.theme.text_dim)
+                };
+                spans.push(Span::styled(upd_text, style));
             }
-            spans.push(Span::styled(
-                upd_text,
-                Style::default()
-                    .fg(self.theme.success)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            ));
         }
 
         let block = Block::default()
@@ -4899,11 +4918,17 @@ impl App {
             return false;
         }
         if self.update_modal.is_visible() {
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Right) => {
-                    let _ = self.update_modal.handle_key(KeyCode::Esc.into());
+            match self.update_modal.handle_mouse(mouse) {
+                crate::ui::update_modal::UpdateModalAction::None
+                | crate::ui::update_modal::UpdateModalAction::Close => {}
+                crate::ui::update_modal::UpdateModalAction::StatusUpdate(msg) => {
+                    self.set_status(&msg);
                 }
-                _ => {}
+                crate::ui::update_modal::UpdateModalAction::RestartIntoNewBinary => {
+                    self.restart_requested_after_exit = true;
+                    self.streamer.terminate();
+                    return true;
+                }
             }
             return false;
         }

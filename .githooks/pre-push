@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Automatically syncs the global `orchestria` binary (~/.local/bin/orchestria)
+# with the current commit whenever you push to GitHub.
+# Bypass for a single push with: ORCHESTRIA_SKIP_LOCAL_SYNC=1 git push
+set -euo pipefail
+
+if [ "${ORCHESTRIA_SKIP_LOCAL_SYNC:-0}" = "1" ]; then
+    exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+if [ -x "$REPO_ROOT/scripts/sync-local.sh" ]; then
+    "$REPO_ROOT/scripts/sync-local.sh" --if-stale
+fi

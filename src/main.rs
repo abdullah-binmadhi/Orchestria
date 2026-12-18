@@ -14,6 +14,7 @@ pub mod ui;
 const USAGE: &str = "\
 Usage:
   orchestria                              start the TUI
+  orchestria update                       check & install the latest Orchestria release
   orchestria driver [status|install|install-gui|uninstall|uninstall-gui]
   orchestria feed [--file <path>]         feed raw 48 kHz f32 stereo PCM into the engine
   orchestria stream <url>                 stream an http(s) URL through the engine
@@ -26,6 +27,7 @@ enum Command {
     Tui,
     Help,
     Version,
+    Update,
     Rollback,
     Driver(Vec<String>),
     Feed(Vec<String>),
@@ -40,6 +42,7 @@ fn parse_command(args: &[String]) -> Command {
         None | Some("--no-mic") => Command::Tui,
         Some("-h") | Some("--help") | Some("help") => Command::Help,
         Some("-V") | Some("--version") => Command::Version,
+        Some("update") | Some("--update") => Command::Update,
         Some("--rollback") | Some("rollback") => Command::Rollback,
         Some("driver") => Command::Driver(args[2..].to_vec()),
         Some("feed") => Command::Feed(args[2..].to_vec()),
@@ -69,6 +72,7 @@ fn install_panic_hook() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    harvest::updater::capture_launch_exe_path();
     install_panic_hook();
     harvest::updater::cleanup_legacy_update_files();
     harvest::bootstrap::ToolResolver::activate_user_tools_path();
@@ -89,6 +93,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             } else {
                 println!("orchestria {}", env!("CARGO_PKG_VERSION"));
+            }
+            return Ok(());
+        }
+        Command::Update => {
+            if let Err(e) = harvest::updater::run_update_cli().await {
+                eprintln!("orchestria update failed: {}", e);
+                std::process::exit(1);
             }
             return Ok(());
         }
@@ -151,6 +162,8 @@ mod tests {
         assert_eq!(parse_command(&args(&["orchestria", "-h"])), Command::Help);
         assert_eq!(parse_command(&args(&["orchestria", "--version"])), Command::Version);
         assert_eq!(parse_command(&args(&["orchestria", "-V"])), Command::Version);
+        assert_eq!(parse_command(&args(&["orchestria", "update"])), Command::Update);
+        assert_eq!(parse_command(&args(&["orchestria", "--update"])), Command::Update);
         assert_eq!(parse_command(&args(&["orchestria", "--rollback"])), Command::Rollback);
         assert_eq!(parse_command(&args(&["orchestria", "rollback"])), Command::Rollback);
     }
