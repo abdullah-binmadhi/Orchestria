@@ -973,14 +973,14 @@ impl UpdateModalState {
         let t0_style = if self.active_tab == 0 {
             Style::default()
                 .fg(theme.primary)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text_dim)
         };
         let t1_style = if self.active_tab == 1 {
             Style::default()
                 .fg(theme.secondary)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text_dim)
         };
@@ -1092,7 +1092,7 @@ impl UpdateModalState {
                     mode_pill,
                     Style::default()
                         .fg(theme.primary)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     "   (Click or press M to cycle)",

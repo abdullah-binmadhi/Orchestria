@@ -24,8 +24,6 @@ pub enum ContextTarget {
     DownloadJob(usize),
     DownloaderCanvas,
     SystemEqCanvas,
-    ArchiverTrack(usize),
-    ArchiverCanvas,
     StreamingTrack(usize),
     StreamingCanvas,
     GlobalCanvas,
@@ -76,15 +74,6 @@ pub enum ContextAction {
     ToggleTestSound,
     SavePreset,
     ResetEq,
-
-    // Playlists / Archiver
-    ArchiverPreviewTrack(usize),
-    ArchiverToggleSelect(usize),
-    ArchiverSelectAll,
-    ArchiverDownloadSelected,
-    ArchiverPastePlaylistLink,
-    ArchiverOpenSaveFolder,
-    ArchiverRemoveTrack(usize),
 
     // Streaming Hub
     StreamingPlayTrack(usize),
@@ -482,109 +471,6 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
                 ),
             ],
         ),
-        ContextTarget::ArchiverTrack(idx) => (
-            " Playlist Track ".to_string(),
-            vec![
-                entry(
-                    "Preview Track",
-                    "P",
-                    ContextAction::ArchiverPreviewTrack(*idx),
-                    EntryTone::Primary,
-                ),
-                entry(
-                    "Select / Unselect Track",
-                    "Space",
-                    ContextAction::ArchiverToggleSelect(*idx),
-                    EntryTone::Normal,
-                ),
-                entry(
-                    "Select / Unselect All",
-                    "A",
-                    ContextAction::ArchiverSelectAll,
-                    EntryTone::Normal,
-                ),
-                entry(
-                    "Download All Selected",
-                    "B",
-                    ContextAction::ArchiverDownloadSelected,
-                    EntryTone::Accent,
-                ),
-                ContextMenuItem::Divider,
-                entry(
-                    "Paste Playlist Link",
-                    "U",
-                    ContextAction::ArchiverPastePlaylistLink,
-                    EntryTone::Normal,
-                ),
-                entry(
-                    "Open Save Folder",
-                    "",
-                    ContextAction::ArchiverOpenSaveFolder,
-                    EntryTone::Normal,
-                ),
-                entry(
-                    "Remove Track",
-                    "D",
-                    ContextAction::ArchiverRemoveTrack(*idx),
-                    EntryTone::Danger,
-                ),
-                ContextMenuItem::Divider,
-                entry(
-                    "Keybinds",
-                    "?",
-                    ContextAction::OpenKeybinds,
-                    EntryTone::Normal,
-                ),
-            ],
-        ),
-        ContextTarget::ArchiverCanvas => (
-            " Playlists ".to_string(),
-            vec![
-                entry(
-                    "Paste Playlist Link",
-                    "U",
-                    ContextAction::ArchiverPastePlaylistLink,
-                    EntryTone::Primary,
-                ),
-                entry(
-                    "Download All Selected",
-                    "B",
-                    ContextAction::ArchiverDownloadSelected,
-                    EntryTone::Accent,
-                ),
-                entry(
-                    "Select / Unselect All",
-                    "A",
-                    ContextAction::ArchiverSelectAll,
-                    EntryTone::Normal,
-                ),
-                entry(
-                    "Open Save Folder",
-                    "",
-                    ContextAction::ArchiverOpenSaveFolder,
-                    EntryTone::Normal,
-                ),
-                ContextMenuItem::Divider,
-                entry(
-                    "Switch Workspace",
-                    "M",
-                    ContextAction::SwitchWorkspace,
-                    EntryTone::Normal,
-                ),
-                entry(
-                    "Change Theme",
-                    "T",
-                    ContextAction::CycleTheme,
-                    EntryTone::Normal,
-                ),
-                entry(
-                    "Keybinds",
-                    "?",
-                    ContextAction::OpenKeybinds,
-                    EntryTone::Normal,
-                ),
-            ],
-        ),
         ContextTarget::StreamingTrack(idx) => (
             " Stream Actions ".to_string(),
             vec![
@@ -840,7 +726,7 @@ pub fn render_context_menu(
                         EntryTone::Accent => theme.accent,
                         EntryTone::Normal => theme.accent,
                     };
-                    (sel_fg, Modifier::BOLD | Modifier::UNDERLINED)
+                    (sel_fg, Modifier::BOLD)
                 } else {
                     let item_fg = match tone {
                         EntryTone::Danger => theme.error,

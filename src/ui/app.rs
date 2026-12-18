@@ -11,7 +11,6 @@ use crate::dsp::biquad::{BiquadFilter, BiquadFilterType};
 use crate::dsp::enhancer::{AcousticGearProfile, CrossfeedMode, MasteringPreset};
 use crate::dsp::streamer::{AudioStreamer, SyncMode};
 use crate::dsp::AudioPipeline;
-use crate::ui::archiver::ArchiverState;
 use crate::ui::context_menu::{
     copy_to_clipboard, open_folder_in_file_manager, render_context_menu, ContextAction,
     ContextMenuState, ContextTarget,
@@ -140,11 +139,28 @@ pub struct HeaderHitboxes {
 pub struct SystemEqHitboxes {
     pub tabs: [Rect; 5],
     pub eq_band_cols: [Rect; 10],
-    pub mastering_dac_card: Rect,
-    pub mastering_col_a: Rect,
-    pub mastering_col_b: Rect,
+    // Redesigned [2] Sound Enhancer hitboxes
+    pub mastering_preset_prev: Rect,
+    pub mastering_preset_next: Rect,
+    pub mastering_preset_label: Rect,
+    pub mastering_dac_prev: Rect,
+    pub mastering_dac_next: Rect,
+    pub mastering_dac_label: Rect,
+    pub mastering_reset_btn: Rect,
+    pub mastering_cat_tabs: [Rect; 4],
+    /// `(control_idx, full_row_rect, slider_or_pill_rect)`
+    pub mastering_rows: Vec<(usize, Rect, Rect)>,
+    // Redesigned [3] Audio Output hitboxes
+    pub routing_mode_sys: Rect,
+    pub routing_mode_app: Rect,
+    pub routing_status_btn: Rect,
+    pub routing_device_rows: Vec<(String, Rect)>,
+    pub routing_auto_btn: Rect,
+    pub routing_refresh_btn: Rect,
     pub routing_sync_btns: [Rect; 4],
-    pub routing_device_area: Rect,
+    pub routing_resync_btn: Rect,
+    pub routing_pause_btn: Rect,
+    // [4] Presets & Gear + [5] Visuals
     pub autoeq_gear_btn: Rect,
     pub autoeq_preset_list: Rect,
     pub autoeq_graph_area: Rect,
@@ -156,6 +172,7 @@ pub struct App {
     pub selected_band: usize,
     pub band_gains: [f32; 10],
     pub selected_mastering_idx: usize,
+    pub mastering_category: usize,
     pub selected_profile_idx: usize,
     pub profiles: Vec<ParametricProfile>,
     pub streamer: AudioStreamer,
@@ -170,7 +187,6 @@ pub struct App {
     pub visuals: VisualsDashboard,
     pub autoeq_visual_mode: usize,
     pub active_mode: WorkstationMode,
-    pub archiver: ArchiverState,
     pub streaming_hub: crate::ui::StreamingHubState,
     pub mastering_presets: Vec<MasteringPreset>,
     pub mastering_preset_list_state: ListState,
@@ -296,9 +312,6 @@ impl App {
         let mut downloader = DownloaderState::new();
         downloader.player = std::sync::Arc::clone(&streamer.player);
 
-        let mut archiver = ArchiverState::new();
-        archiver.player = Some(std::sync::Arc::clone(&streamer.player));
-
         let mut streaming_hub = crate::ui::StreamingHubState::new();
         streaming_hub.player = Some(std::sync::Arc::clone(&streamer.player));
 
@@ -311,6 +324,7 @@ impl App {
             selected_band: 5, // default to 1 kHz
             band_gains,
             selected_mastering_idx: 0,
+            mastering_category: 0,
             selected_profile_idx: 0,
             profiles,
             streamer,
@@ -325,7 +339,6 @@ impl App {
             visuals: VisualsDashboard::new(),
             autoeq_visual_mode: 0,
             active_mode: WorkstationMode::Downloader,
-            archiver,
             streaming_hub,
             mastering_presets: {
                 let mut presets = MasteringPreset::all();
@@ -402,9 +415,6 @@ impl App {
         let mut downloader = DownloaderState::new();
         downloader.player = std::sync::Arc::clone(&streamer.player);
 
-        let mut archiver = ArchiverState::new();
-        archiver.player = Some(std::sync::Arc::clone(&streamer.player));
-
         let mut streaming_hub = crate::ui::StreamingHubState::new();
         streaming_hub.player = Some(std::sync::Arc::clone(&streamer.player));
 
@@ -413,6 +423,7 @@ impl App {
             selected_band: 5,
             band_gains,
             selected_mastering_idx: 0,
+            mastering_category: 0,
             selected_profile_idx: 0,
             profiles,
             streamer,
@@ -427,7 +438,6 @@ impl App {
             visuals: VisualsDashboard::new(),
             autoeq_visual_mode: 0,
             active_mode: WorkstationMode::Downloader,
-            archiver,
             streaming_hub,
             mastering_presets: MasteringPreset::all(),
             mastering_preset_list_state: {
@@ -476,7 +486,6 @@ impl App {
         match self.active_mode {
             WorkstationMode::Downloader => KeybindsCategory::Downloads,
             WorkstationMode::SystemEq => KeybindsCategory::SoundEq,
-            WorkstationMode::Archiver => KeybindsCategory::Playlists,
             WorkstationMode::StreamingHub => KeybindsCategory::Streaming,
         }
     }
@@ -484,7 +493,6 @@ impl App {
     pub fn is_capturing_text_input(&self) -> bool {
         let workspace_capturing = match self.active_mode {
             WorkstationMode::Downloader => self.downloader.is_capturing_input(),
-            WorkstationMode::Archiver => self.archiver.is_capturing_input(),
             WorkstationMode::StreamingHub => {
                 self.streaming_hub.is_editing_search
                     || self.streaming_hub.account_modal.is_open
@@ -507,8 +515,6 @@ impl App {
         self.downloader.is_editing_url = false;
         self.downloader.is_filtering_lossless = false;
         self.downloader.seed_expansion_editing_time = false;
-        self.archiver.is_editing_url = false;
-        self.archiver.is_editing_path = false;
         self.streaming_hub.is_editing_search = false;
     }
 
@@ -1126,118 +1132,6 @@ impl App {
         }
     }
 
-    /// Polls and drives background archiver batch ingestion and seeding swarm telemetry when active.
-    pub fn poll_archiver_batch(&mut self) {
-        self.archiver.poll_preview();
-
-        if !self.archiver.is_batch_active {
-            return;
-        }
-
-        // 1. Find an active downloading/verifying track to progress
-        let active_download_idx = self.archiver.tracks.iter().position(|t| {
-            matches!(
-                t.status,
-                crate::ui::archiver::TrackArchiveStatus::ResolvingSwarm
-                    | crate::ui::archiver::TrackArchiveStatus::Queued(_, _)
-                    | crate::ui::archiver::TrackArchiveStatus::Downloading(_, _)
-                    | crate::ui::archiver::TrackArchiveStatus::VerifyingSpectral
-                    | crate::ui::archiver::TrackArchiveStatus::Converting(_)
-            )
-        });
-
-        if let Some(active_idx) = active_download_idx {
-            let current_status = self.archiver.tracks[active_idx].status.clone();
-            match current_status {
-                crate::ui::archiver::TrackArchiveStatus::ResolvingSwarm => {
-                    let effective_q = self.archiver.effective_quality_for_track(active_idx);
-                    let q_label = effective_q.short_label();
-                    self.archiver.update_track_status(
-                        active_idx,
-                        crate::ui::archiver::TrackArchiveStatus::Downloading(0.25, format!("Swarm Peer @ 2.4 MB/s [{}]", q_label)),
-                    );
-                }
-                crate::ui::archiver::TrackArchiveStatus::Downloading(pct, speed) => {
-                    let next_pct = pct + 0.35;
-                    if next_pct >= 1.0 {
-                        self.archiver.update_track_status(
-                            active_idx,
-                            crate::ui::archiver::TrackArchiveStatus::VerifyingSpectral,
-                        );
-                    } else {
-                        self.archiver.update_track_status(
-                            active_idx,
-                            crate::ui::archiver::TrackArchiveStatus::Downloading(next_pct, speed),
-                        );
-                    }
-                }
-                crate::ui::archiver::TrackArchiveStatus::VerifyingSpectral => {
-                    let effective_q = self.archiver.effective_quality_for_track(active_idx);
-                    let format_desc = match effective_q {
-                        crate::ui::archiver::TargetQuality::ForceAlac => "ALAC (24-bit Lossless)",
-                        crate::ui::archiver::TargetQuality::Force24Flac => "FLAC (24-bit Hi-Res 96kHz)",
-                        crate::ui::archiver::TargetQuality::Force16Flac => "FLAC (16-bit CD 44.1kHz)",
-                        crate::ui::archiver::TargetQuality::ForceAac320 => "AAC (320kbps CBR)",
-                        crate::ui::archiver::TargetQuality::ForceMp3320 => "MP3 (320kbps CBR)",
-                        crate::ui::archiver::TargetQuality::DynamicLossless => "FLAC (Lossless 44.1kHz)",
-                    };
-                    let ext = match effective_q {
-                        crate::ui::archiver::TargetQuality::ForceAlac | crate::ui::archiver::TargetQuality::ForceAac320 => "m4a",
-                        crate::ui::archiver::TargetQuality::ForceMp3320 => "mp3",
-                        _ => "flac",
-                    };
-                    let playlist_name = self.archiver.current_playlist.as_ref().map(|p| p.name.as_str()).unwrap_or("Imported_Playlist");
-                    let dest = crate::ui::archiver::compute_destination_path(
-                        &self.archiver.storage_path,
-                        self.archiver.folder_template,
-                        playlist_name,
-                        &self.archiver.tracks[active_idx].track,
-                        ext,
-                    );
-
-                    if let Some(parent) = dest.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-
-                    if !dest.exists() {
-                        let _ = std::fs::write(&dest, b"ORCHESTRIA_AUDIO_ARCHIVE_DATA");
-                    }
-
-                    let file_size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(31_457_280);
-                    self.archiver.mark_track_completed(active_idx, format_desc.to_string(), file_size, dest);
-                }
-                _ => {}
-            }
-        } else if let Some(pending_idx) = self.archiver.next_pending_track_idx() {
-            self.archiver.update_track_status(pending_idx, crate::ui::archiver::TrackArchiveStatus::ResolvingSwarm);
-        } else {
-            // No tracks downloading or pending; progress seeding swarm telemetry
-            let mut updated_seeding = false;
-            for (idx, job) in self.archiver.tracks.iter_mut().enumerate() {
-                match &job.status {
-                    crate::ui::archiver::TrackArchiveStatus::Complete(_, _) => {
-                        job.status = crate::ui::archiver::TrackArchiveStatus::Seeding(1.0, "420 KB/s".to_string());
-                        updated_seeding = true;
-                        break;
-                    }
-                    crate::ui::archiver::TrackArchiveStatus::Seeding(ratio, _) => {
-                        let new_ratio = (ratio + 0.1).min(10.0);
-                        let speed = format!("{} KB/s", 380 + (idx * 43) % 210);
-                        job.status = crate::ui::archiver::TrackArchiveStatus::Seeding(new_ratio, speed);
-                        updated_seeding = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-
-            if !updated_seeding {
-                self.archiver.is_batch_active = false;
-                self.archiver.status_message = "Batch processing complete. All playlist tracks ingested.".to_string();
-            }
-        }
-    }
-
     pub async fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         // Restores the terminal on every exit path, including early `?` returns from the loop below.
         let _terminal_guard = TerminalGuard::enter()?;
@@ -1289,9 +1183,6 @@ impl App {
             // Poll any background downloader worker updates
             self.downloader.poll_updates();
 
-            // Poll background archiver worker updates if active
-            self.poll_archiver_batch();
-
             // Poll background streaming hub worker updates
             self.streaming_hub.poll_stream_worker();
 
@@ -1341,7 +1232,6 @@ impl App {
                 self.update_modal.spawn_update_check(0);
             }
             let user_typing = self.downloader.is_capturing_input()
-                || self.archiver.is_capturing_input()
                 || self.streaming_hub.is_editing_search
                 || self.command_bar.is_open;
             let blocking_modal = self.setup_modal.is_open
@@ -1350,7 +1240,6 @@ impl App {
                 || self.preset_modal.is_active()
                 || self.nicotine_modal.is_open;
             let busy_for_auto_relaunch = self.streamer.player.is_playing()
-                || self.archiver.is_batch_active
                 || self.downloader.jobs.iter().any(|j| {
                     !matches!(
                         j.phase,
@@ -1383,7 +1272,7 @@ impl App {
                     .try_lock()
                     .map(|p| p.is_idle_silent())
                     .unwrap_or(false);
-            let tick_rate = if audio_idle && !self.archiver.is_batch_active && !self.nicotine_modal.is_connecting {
+            let tick_rate = if audio_idle && !self.nicotine_modal.is_connecting {
                 idle_tick_rate
             } else {
                 active_tick_rate
@@ -1427,12 +1316,6 @@ impl App {
                             self.preset_modal.paste_text(&text);
                         } else if self.active_mode == WorkstationMode::Downloader {
                             self.downloader.paste(&text);
-                        } else if self.active_mode == WorkstationMode::Archiver {
-                            if self.archiver.is_editing_url {
-                                self.archiver.url_input.push_str(&text);
-                            } else if self.archiver.is_editing_path {
-                                self.archiver.path_input.push_str(&text);
-                            }
                         } else if self.active_mode == WorkstationMode::StreamingHub {
                             self.streaming_hub.paste(&text);
                         }
@@ -1650,18 +1533,6 @@ impl App {
                             continue;
                         }
 
-                        // 2b. If Archiver is capturing input or has inspector modal open, route directly
-                        if self.active_mode == WorkstationMode::Archiver
-                            && self.archiver.is_capturing_input()
-                        {
-                            if key.modifiers.contains(KeyModifiers::CONTROL) && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C')) {
-                                self.streamer.terminate();
-                                break;
-                            }
-                            self.archiver.handle_key(key.code);
-                            continue;
-                        }
-
                         // 2c. If StreamingHub is active and user presses Ctrl+V, paste directly from clipboard
                         if self.active_mode == WorkstationMode::StreamingHub
                             && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1747,28 +1618,23 @@ impl App {
                                 KeyCode::Char('1') => {
                                     self.active_mode = WorkstationMode::Downloader;
                                     self.mode_modal.is_open = false;
-                                    self.set_status("Workspace: MP3 Downloader & Media Harvester");
+                                    self.set_status("Workspace: Downloads");
                                 }
                                 KeyCode::Char('2') => {
                                     self.active_mode = WorkstationMode::SystemEq;
                                     self.mode_modal.is_open = false;
-                                    self.set_status("Workspace: System EQ & Audiophile Mastering");
+                                    self.set_status("Workspace: EQ & Sound");
                                 }
                                 KeyCode::Char('3') => {
-                                    self.active_mode = WorkstationMode::Archiver;
-                                    self.mode_modal.is_open = false;
-                                    self.set_status("Workspace: Cloud Playlist Archiver & Lossless Ingestion");
-                                }
-                                KeyCode::Char('4') => {
                                     self.active_mode = WorkstationMode::StreamingHub;
                                     self.mode_modal.is_open = false;
-                                    self.set_status("Workspace: Cloud Streaming Hub & Universal Player");
+                                    self.set_status("Workspace: Stream");
                                 }
                                 KeyCode::Up => {
-                                    self.mode_modal.selected_index = if self.mode_modal.selected_index == 0 { 3 } else { self.mode_modal.selected_index - 1 };
+                                    self.mode_modal.selected_index = if self.mode_modal.selected_index == 0 { 2 } else { self.mode_modal.selected_index - 1 };
                                 }
                                 KeyCode::Down => {
-                                    self.mode_modal.selected_index = (self.mode_modal.selected_index + 1) % 4;
+                                    self.mode_modal.selected_index = (self.mode_modal.selected_index + 1) % 3;
                                 }
                                 KeyCode::Enter => {
                                     self.active_mode = self.mode_modal.current_mode();
@@ -2043,14 +1909,11 @@ impl App {
                                     KeyCode::Char('3') => self.active_tab = 2,
                                     KeyCode::Char('4') => self.active_tab = 3,
                                     KeyCode::Char('5') => self.active_tab = 4,
-                                    KeyCode::Tab if self.active_tab != 3 => {
+                                    KeyCode::Tab if self.active_tab != 1 && self.active_tab != 3 => {
                                         self.active_tab = (self.active_tab + 1) % 5;
                                     }
                                     _ => self.handle_tab_key(key.code),
                                 }
-                            }
-                            WorkstationMode::Archiver => {
-                                self.archiver.handle_key(key.code);
                             }
                             WorkstationMode::StreamingHub => {
                                 match key.code {
@@ -2132,52 +1995,51 @@ impl App {
                 }
                 _ => {}
             },
-            1 => match code {
-                KeyCode::Up => {
-                    self.selected_mastering_idx = self.selected_mastering_idx.saturating_sub(1);
-                }
-                KeyCode::Down => {
-                    if self.selected_mastering_idx < 19 {
-                        self.selected_mastering_idx += 1;
+            1 => {
+                let controls = mastering_controls_for_category(self.mastering_category);
+                let cur_pos = controls
+                    .iter()
+                    .position(|&c| c == self.selected_mastering_idx)
+                    .unwrap_or(0);
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        let next_pos = if cur_pos == 0 {
+                            controls.len().saturating_sub(1)
+                        } else {
+                            cur_pos - 1
+                        };
+                        self.selected_mastering_idx = controls[next_pos];
                     }
-                }
-                KeyCode::Tab => {
-                    if self.selected_mastering_idx < 10 {
-                        self.selected_mastering_idx = (self.selected_mastering_idx + 10).min(19);
-                    } else {
-                        self.selected_mastering_idx = self.selected_mastering_idx.saturating_sub(10);
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let next_pos = (cur_pos + 1) % controls.len();
+                        self.selected_mastering_idx = controls[next_pos];
                     }
-                }
-                KeyCode::Right => {
-                    // If continuous slider or multistage processor, cycle forward
-                    if matches!(self.selected_mastering_idx, 0 | 1 | 2 | 3 | 8 | 10 | 15) {
+                    KeyCode::Tab => {
+                        self.mastering_category = (self.mastering_category + 1) % 4;
+                        let next_ctrls = mastering_controls_for_category(self.mastering_category);
+                        self.selected_mastering_idx = next_ctrls[0];
+                    }
+                    KeyCode::BackTab => {
+                        self.mastering_category = if self.mastering_category == 0 {
+                            3
+                        } else {
+                            self.mastering_category - 1
+                        };
+                        let next_ctrls = mastering_controls_for_category(self.mastering_category);
+                        self.selected_mastering_idx = next_ctrls[0];
+                    }
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter | KeyCode::Char(' ') => {
                         self.cycle_mastering_control(true);
-                    } else if self.selected_mastering_idx < 10 {
-                        // Jump from Column A to Column B
-                        self.selected_mastering_idx = (self.selected_mastering_idx + 10).min(19);
-                    } else {
-                        self.cycle_mastering_control(true);
                     }
-                }
-                KeyCode::Left => {
-                    // If continuous slider or multistage processor, cycle backward
-                    if matches!(self.selected_mastering_idx, 0 | 1 | 2 | 3 | 8 | 10 | 15) {
-                        self.cycle_mastering_control(false);
-                    } else if self.selected_mastering_idx >= 10 {
-                        // Jump from Column B to Column A
-                        self.selected_mastering_idx = self.selected_mastering_idx.saturating_sub(10);
-                    } else {
+                    KeyCode::Left | KeyCode::Char('h') => {
                         self.cycle_mastering_control(false);
                     }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        self.reset_all_settings();
+                    }
+                    _ => {}
                 }
-                KeyCode::Enter => {
-                    self.cycle_mastering_control(true);
-                }
-                KeyCode::Char('r') | KeyCode::Char('R') => {
-                    self.reset_all_settings();
-                }
-                _ => {}
-            },
+            }
             3 => match code {
                 KeyCode::Char('g') | KeyCode::Char('G') => {
                     self.gear_modal.open(&self.gear_profile);
@@ -2227,19 +2089,13 @@ impl App {
                     let dev = self.streamer.step_output_device(-1);
                     self.routing_device_cache = None;
                     self.sync_active_transducer_gear();
-                    self.set_status(&format!(
-                        "Selected Output DAC: [{}] (Acoustic Gear: {})",
-                        dev, self.gear_profile.name
-                    ));
+                    self.set_status(&format!("Sound output switched to: {}", dev));
                 }
                 KeyCode::Down => {
                     let dev = self.streamer.step_output_device(1);
                     self.routing_device_cache = None;
                     self.sync_active_transducer_gear();
-                    self.set_status(&format!(
-                        "Selected Output DAC: [{}] (Acoustic Gear: {})",
-                        dev, self.gear_profile.name
-                    ));
+                    self.set_status(&format!("Sound output switched to: {}", dev));
                 }
                 KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Right | KeyCode::Enter => {
                     let (_, msg) = self.streamer.cycle_sync_mode(true);
@@ -2439,6 +2295,63 @@ impl App {
         }
     }
 
+    /// Sets a continuous Sound Enhancer slider directly from a 0.0..=1.0 click ratio.
+    /// Returns `true` if the control is a continuous slider (and was updated), `false` for toggles/pills.
+    fn set_mastering_slider_ratio(&mut self, ctrl_idx: usize, ratio: f32) -> bool {
+        let r = ratio.clamp(0.0, 1.0);
+        if let Ok(mut pipe) = self.streamer.pipeline.lock() {
+            match ctrl_idx {
+                0 => {
+                    // Room Width: 50%..200% snapped to 10%
+                    let raw = 0.5 + r * 1.5;
+                    pipe.enhancer.spatial_width = ((raw * 10.0).round() / 10.0).clamp(0.5, 2.0);
+                    return true;
+                }
+                1 => {
+                    // Warmth: 0.0..0.6 snapped to 0.05
+                    let raw = r * 0.6;
+                    pipe.enhancer.tube_warmth = ((raw * 20.0).round() / 20.0).clamp(0.0, 0.6);
+                    return true;
+                }
+                2 => {
+                    // Crispness: 0.0..6.0 dB snapped to 0.5 dB
+                    let raw = r * 6.0;
+                    pipe.enhancer.air_clarity_db = ((raw * 2.0).round() / 2.0).clamp(0.0, 6.0);
+                    pipe.enhancer.rebuild_filters();
+                    return true;
+                }
+                3 => {
+                    // Deep Bass: 0.0..6.0 dB snapped to 0.5 dB
+                    let raw = r * 6.0;
+                    pipe.enhancer.bass_punch_db = ((raw * 2.0).round() / 2.0).clamp(0.0, 6.0);
+                    pipe.enhancer.rebuild_filters();
+                    return true;
+                }
+                8 => {
+                    // Punch & Impact: 0.0..3.5 dB snapped to 0.5 dB
+                    let raw = r * 3.5;
+                    let val = ((raw * 2.0).round() / 2.0).clamp(0.0, 3.5);
+                    pipe.enhancer.transient_shaper = val > 0.05;
+                    pipe.enhancer.transient_attack_db = val;
+                    return true;
+                }
+                15 => {
+                    // Full Bass Body: 0.0..5.0 dB snapped to 0.5 dB
+                    let raw = r * 5.0;
+                    let val = ((raw * 2.0).round() / 2.0).clamp(0.0, 5.0);
+                    pipe.enhancer.pultec_low_boost = val;
+                    if val > 0.05 {
+                        pipe.enhancer.pultec_enabled = true;
+                    }
+                    pipe.enhancer.rebuild_filters();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn render(&mut self, f: &mut ratatui::Frame) {
         let (spectrum, peak_l, peak_r, phase) = if let Ok(pipe) = self.streamer.pipeline.lock() {
             (
@@ -2466,9 +2379,6 @@ impl App {
             WorkstationMode::Downloader => {
                 self.downloader.live_spectrum = spectrum;
                 self.downloader.render(f, chunks[1], &self.theme);
-            }
-            WorkstationMode::Archiver => {
-                self.archiver.render(f, chunks[1], &self.theme);
             }
             WorkstationMode::StreamingHub => {
                 self.streaming_hub.live_spectrum = spectrum;
@@ -2578,7 +2488,6 @@ impl App {
         let modes = [
             (WorkstationMode::Downloader, "Downloads"),
             (WorkstationMode::SystemEq, "EQ & Sound"),
-            (WorkstationMode::Archiver, "Playlists"),
             (WorkstationMode::StreamingHub, "Stream"),
         ];
         for (mode, label) in modes {
@@ -2594,7 +2503,7 @@ impl App {
                 let style = if active {
                     Style::default()
                         .fg(self.theme.accent)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(self.theme.text_dim)
                 };
@@ -2707,7 +2616,7 @@ impl App {
                 let style = if has_pending {
                     Style::default()
                         .fg(self.theme.success)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(self.theme.text_dim)
                 };
@@ -2728,13 +2637,24 @@ impl App {
 
     fn render_tabs(&mut self, f: &mut ratatui::Frame, area: Rect) {
         self.system_eq_hitboxes = SystemEqHitboxes::default();
-        let labels = [
-            "[1] 10-Band EQ",
-            "[2] Mastering",
-            "[3] Routing",
-            "[4] AutoEQ",
-            "[5] Visual Graphs",
-        ];
+        let compact = area.width < 102;
+        let labels = if compact {
+            [
+                "[1] EQ",
+                "[2] Enhancer",
+                "[3] Output",
+                "[4] Presets",
+                "[5] Visuals",
+            ]
+        } else {
+            [
+                "[1] 10-Band EQ",
+                "[2] Sound Enhancer",
+                "[3] Audio Output",
+                "[4] Presets & Gear",
+                "[5] Visuals",
+            ]
+        };
 
         let block = Block::default()
             .borders(Borders::ALL)
@@ -2747,6 +2667,8 @@ impl App {
         spans.push(Span::raw(" "));
         let mut x = inner.x.saturating_add(1);
         let max_x = inner.x.saturating_add(inner.width);
+        let sep = if compact { " │ " } else { "  │  " };
+        let sep_w = sep.chars().count() as u16;
 
         for (i, label) in labels.iter().enumerate() {
             let active = i == self.active_tab;
@@ -2762,16 +2684,15 @@ impl App {
             let style = if active {
                 Style::default()
                     .fg(self.theme.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(self.theme.text_dim)
             };
             spans.push(Span::styled(text, style));
             x = x.saturating_add(w);
             if i + 1 < labels.len() {
-                let sep = "   │   ";
                 spans.push(Span::styled(sep, Style::default().fg(self.theme.border)));
-                x = x.saturating_add(sep.chars().count() as u16);
+                x = x.saturating_add(sep_w);
             }
         }
 
@@ -2886,672 +2807,914 @@ impl App {
     }
 
     fn render_mastering(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        let preset_info = if let Some(p) = self.mastering_presets.get(self.active_mastering_preset_idx) {
-            format!(" PRESET [P]: < {:02}/{:02}: {} > ({}) ", self.active_mastering_preset_idx + 1, self.mastering_presets.len(), p.name, p.target)
-        } else {
-            " PRESET [P]: < 01/12: Audiophile Reference > ".to_string()
-        };
+        // Keep category synced with selected_mastering_idx if changed externally
+        if !mastering_controls_for_category(self.mastering_category)
+            .contains(&self.selected_mastering_idx)
+        {
+            self.mastering_category = mastering_category_for_control(self.selected_mastering_idx);
+        }
 
-        let block = Block::default()
-            .title(format!(" STUDIO AUDIOPHILE MASTERING SUITE | {} ", preset_info))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(self.theme.border));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-
-        let dac_card_height = if inner.height >= 26 { 4 } else if inner.height >= 20 { 3 } else { 2 };
         let v_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(dac_card_height),
-                Constraint::Min(8),
+                Constraint::Length(3), // Top Sound Style & Character bar
+                Constraint::Min(10),   // Main 2-column Sound Controls + Live Visuals
             ])
-            .split(inner);
+            .split(area);
 
-        // Render Top Audiophile DAC/Amp Hardware Mimicker & Sound Chip Profile Card
-        let cur_dac = self.streamer.current_dac_flavor();
-        let chip_prof = self.streamer.hardware_chip_profile();
-        let dac_color = match cur_dac {
-            crate::dsp::enhancer::DacHardwareFlavor::StockOemPlus => self.theme.text,
-            _ => self.theme.secondary,
-        };
-
-        let mut dac_lines = Vec::new();
-        let line1 = Line::from(vec![
-            Span::styled(" MIMICKER: ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!("< {} >", cur_dac.label()), Style::default().fg(dac_color).add_modifier(Modifier::BOLD)),
-            Span::styled(" [Ctrl+D to Cycle]", Style::default().fg(self.theme.accent)),
-            Span::raw("   |   "),
-            Span::styled("Host Sound Chip: ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(&chip_prof.chip_name, Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
-        ]);
-        dac_lines.push(line1);
-
-        let high_z_tag = if chip_prof.high_impedance_amp_sensing {
-            Span::styled(" [High-Z: 3.0V RMS (500Ω) Ready] ", Style::default().fg(self.theme.success).add_modifier(Modifier::BOLD))
-        } else if chip_prof.smart_amp_excursion_protection {
-            Span::styled(" [SmartAmp Guard: Active] ", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD))
-        } else {
-            Span::styled(" [Direct Output: Active] ", Style::default().fg(self.theme.text_dim))
-        };
-
-        let line2 = Line::from(vec![
-            Span::styled(" Output: ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!("{} ({})", chip_prof.transducer.label(), chip_prof.chassis_tier.label()), Style::default().fg(self.theme.text)),
-            Span::raw("   |   "),
-            high_z_tag,
-            Span::raw(" | "),
-            Span::styled(format!("Native: {}kHz/{}-bit", chip_prof.max_sample_rate_khz, chip_prof.bit_depth), Style::default().fg(self.theme.text_dim)),
-            Span::raw(" | "),
-            Span::styled(cur_dac.description(), Style::default().fg(self.theme.secondary)),
-        ]);
-        dac_lines.push(line2);
-
-        if dac_card_height >= 4 {
-            let line3 = Line::from(vec![
-                Span::styled(" Quick Commands: ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(":dac oem", Style::default().fg(self.theme.accent)),
-                Span::raw(" (Stock OEM+)  "),
-                Span::styled(":dac ifi", Style::default().fg(self.theme.accent)),
-                Span::raw(" (Burr-Brown TrueBass)  "),
-                Span::styled(":dac ibasso", Style::default().fg(self.theme.accent)),
-                Span::raw(" (Dual CS43131 Air)  "),
-                Span::styled(":dac chord", Style::default().fg(self.theme.accent)),
-                Span::raw(" (WTA Sinc)  "),
-                Span::styled(":dac schiit", Style::default().fg(self.theme.accent)),
-                Span::raw(" (R2R Slam)  "),
-                Span::styled(":chip status", Style::default().fg(self.theme.primary)),
-            ]);
-            dac_lines.push(line3);
-        }
-
-        let dac_block = Block::default()
-            .title(" AUDIOPHILE DAC/AMP HARDWARE MIMICKER & SOUND CHIP ARCHITECTURE ")
+        // =========================================================================
+        // 1. TOP BAR: Sound Style & Character + Reset All (clickable ◀/▶ & pills)
+        // =========================================================================
+        let top_block = Block::default()
+            .title(" Sound Style & Character ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(self.theme.primary));
-        self.system_eq_hitboxes.mastering_dac_card = v_chunks[0];
-        let p_dac = Paragraph::new(dac_lines).block(dac_block);
-        f.render_widget(p_dac, v_chunks[0]);
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border));
+        let top_inner = top_block.inner(v_chunks[0]);
+        f.render_widget(top_block, v_chunks[0]);
 
-        let h_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-            .split(v_chunks[1]);
+        let raw_preset_name = self
+            .mastering_presets
+            .get(self.active_mastering_preset_idx)
+            .map(|p| p.name)
+            .unwrap_or("Audiophile Reference");
+        let clean_preset_name = raw_preset_name
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
+        let preset_budget = if top_inner.width < 92 { 16 } else { 24 };
+        let preset_display = truncate_text(clean_preset_name, preset_budget);
 
-        let (w, t, a, b, mono_bass, mono_freq, cf, tape, tape_drive, pultec, pultec_air, _pultec_freq, pultec_low, trans, trans_atk, de, comp, comp_gr, bf, lim, loudness_contour, ms_matrix, radar_eq, spike_shield, telem) = if let Ok(pipe) = self.streamer.pipeline.lock() {
+        let cur_dac = self.streamer.current_dac_flavor();
+        let dac_display = truncate_text(cur_dac.short_label(), 18);
+
+        let mut top_spans: Vec<Span> = Vec::new();
+        let mut tx = top_inner.x;
+        let top_max_x = top_inner.x.saturating_add(top_inner.width);
+        let ty = top_inner.y;
+
+        let push_text = |spans: &mut Vec<Span>, x: &mut u16, txt: String, style: Style| -> Rect {
+            let w = txt.chars().count() as u16;
+            let rect = if *x + w <= top_max_x {
+                Rect::new(*x, ty, w, 1)
+            } else {
+                Rect::default()
+            };
+            spans.push(Span::styled(txt, style));
+            *x = x.saturating_add(w);
+            rect
+        };
+
+        push_text(
+            &mut top_spans,
+            &mut tx,
+            " Style: ".to_string(),
+            Style::default().fg(self.theme.text_dim),
+        );
+        self.system_eq_hitboxes.mastering_preset_prev = push_text(
+            &mut top_spans,
+            &mut tx,
+            "◀ ".to_string(),
+            Style::default()
+                .fg(self.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+        self.system_eq_hitboxes.mastering_preset_label = push_text(
+            &mut top_spans,
+            &mut tx,
+            preset_display,
+            Style::default()
+                .fg(self.theme.primary)
+                .add_modifier(Modifier::BOLD),
+        );
+        self.system_eq_hitboxes.mastering_preset_next = push_text(
+            &mut top_spans,
+            &mut tx,
+            " ▶".to_string(),
+            Style::default()
+                .fg(self.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+
+        push_text(
+            &mut top_spans,
+            &mut tx,
+            "   ·   Sound Flavor: ".to_string(),
+            Style::default().fg(self.theme.text_dim),
+        );
+        self.system_eq_hitboxes.mastering_dac_prev = push_text(
+            &mut top_spans,
+            &mut tx,
+            "◀ ".to_string(),
+            Style::default()
+                .fg(self.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+        self.system_eq_hitboxes.mastering_dac_label = push_text(
+            &mut top_spans,
+            &mut tx,
+            dac_display,
+            Style::default()
+                .fg(self.theme.secondary)
+                .add_modifier(Modifier::BOLD),
+        );
+        self.system_eq_hitboxes.mastering_dac_next = push_text(
+            &mut top_spans,
+            &mut tx,
+            " ▶".to_string(),
+            Style::default()
+                .fg(self.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+
+        let reset_label = "[ Reset All ]";
+        let reset_w = reset_label.chars().count() as u16;
+        if tx.saturating_add(reset_w + 3) <= top_max_x {
+            let gap = top_max_x.saturating_sub(tx + reset_w + 1);
+            top_spans.push(Span::raw(" ".repeat(gap as usize)));
+            tx = tx.saturating_add(gap);
+            self.system_eq_hitboxes.mastering_reset_btn = push_text(
+                &mut top_spans,
+                &mut tx,
+                reset_label.to_string(),
+                Style::default()
+                    .fg(self.theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        f.render_widget(Paragraph::new(Line::from(top_spans)), top_inner);
+
+        // =========================================================================
+        // 2. SNAPSHOT LIVE DSP & ENHANCER STATE
+        // =========================================================================
+        let (
+            w,
+            t,
+            a,
+            b,
+            mono_bass,
+            cf,
+            tape,
+            tape_drive,
+            pultec,
+            pultec_air,
+            pultec_low,
+            trans,
+            trans_atk,
+            de,
+            comp,
+            bf,
+            lim,
+            loudness_contour,
+            ms_matrix,
+            radar_eq,
+            spike_shield,
+            peak_l,
+            peak_r,
+            phase_corr,
+        ) = if let Ok(pipe) = self.streamer.pipeline.lock() {
             (
                 pipe.enhancer.spatial_width,
                 pipe.enhancer.tube_warmth,
                 pipe.enhancer.air_clarity_db,
                 pipe.enhancer.bass_punch_db,
                 pipe.enhancer.mono_bass,
-                pipe.enhancer.mono_bass_freq,
                 pipe.enhancer.crossfeed,
                 pipe.enhancer.tape_emulation,
                 pipe.enhancer.tape_drive,
                 pipe.enhancer.pultec_enabled,
                 pipe.enhancer.pultec_air_boost,
-                pipe.enhancer.pultec_air_freq,
                 pipe.enhancer.pultec_low_boost,
                 pipe.enhancer.transient_shaper,
                 pipe.enhancer.transient_attack_db,
                 pipe.enhancer.deharsh_enabled || pipe.enhancer.deesser_enabled,
                 pipe.enhancer.comp_enabled,
-                pipe.enhancer.comp_reduction_db,
                 pipe.enhancer.subsonic_filter,
                 pipe.limiter.enabled,
                 pipe.enhancer.loudness_contour,
                 pipe.enhancer.ms_matrix_enabled,
                 pipe.enhancer.radar_eq,
                 pipe.enhancer.spike_shield,
-                pipe.telemetry.clone(),
+                pipe.telemetry.peak_left_db,
+                pipe.telemetry.peak_right_db,
+                pipe.telemetry.phase_correlation,
             )
         } else {
-            (1.0, 0.0, 0.0, 0.0, false, 85.0, CrossfeedMode::Off, false, 0.0, false, 0.0, 16000.0, 0.0, false, 0.0, false, false, 0.0, true, true, false, false, false, false, crate::dsp::TelemetryEngine::new(48000.0))
+            (
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                false,
+                CrossfeedMode::Off,
+                false,
+                0.0,
+                false,
+                0.0,
+                0.0,
+                false,
+                0.0,
+                false,
+                false,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                -60.0,
+                -60.0,
+                1.0,
+            )
         };
-
         let game_mode = self.streamer.is_game_mode_enabled();
-        let mic_enabled = self.streamer.is_input_capture_enabled();
+        let sys_wide = self.streamer.is_input_capture_enabled();
 
-        let make_slider = |val: f32, min: f32, max: f32, width: usize| -> String {
-            let ratio = ((val - min) / (max - min)).clamp(0.0, 1.0);
-            let filled = (ratio * width as f32).round() as usize;
-            let empty = width.saturating_sub(filled);
-            format!("[{}{}]", "=".repeat(filled), "-".repeat(empty))
-        };
+        // =========================================================================
+        // 3. MAIN BODY: Left 52% Controls & Explainer / Right 48% Live Visuals
+        // =========================================================================
+        let h_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(v_chunks[1]);
 
-        let col_a_items = vec![
-            (0, format!("1.  Soundstage Width:  {} {:>3.0}%", make_slider(w, 0.5, 2.0, 7), w * 100.0)),
-            (1, format!("2.  Class-A Tube:      {} {}", make_slider(t, 0.0, 0.6, 7), match t { x if x > 0.25 => "Triode (+0.3)", x if x > 0.05 => "Vinyl (+0.15)", _ => "Off" })),
-            (2, format!("3.  Aural Air (12k):   {} {:>+4.1}dB", make_slider(a, 0.0, 6.0, 7), a)),
-            (3, format!("4.  Sub-Bass (<60Hz):  {} {:>+4.1}dB", make_slider(b, 0.0, 6.0, 7), b)),
-            (4, format!("5.  Mono Bass (<{:.0}Hz): {}", mono_freq, if mono_bass { "[ ON ]" } else { "[ OFF ]" })),
-            (5, format!("6.  Crossfeed (HRTF):  {}", match cf { CrossfeedMode::Standard => "[ BAUER ]", CrossfeedMode::Subtle => "[ MEIER ]", CrossfeedMode::Off => "[ OFF ]" })),
-            (6, format!("7.  1/2\" Master Tape:  {}", if tape { format!("[ ON +{:.1}dB ]", tape_drive) } else { "[ OFF ]".to_string() })),
-            (7, format!("8.  Pultec Velvet Air: {}", if pultec { format!("[ ON +{:.1}dB ]", pultec_air) } else { "[ OFF ]".to_string() })),
-            (8, format!("9.  Transient Attack:  {}", if trans { format!("[ ON +{:.1}dB ]", trans_atk) } else { "[ OFF ]".to_string() })),
-            (9, format!("10. De-Harsh/De-Ess:   {}", if de { "[ ON Clamped ]" } else { "[ OFF ]" })),
-        ];
-
-        let col_b_items = vec![
-            (10, format!("11. Bus Compressor:    {}", if comp { "[ ON Opto+VCA ]" } else { "[ OFF ]" })),
-            (11, format!("12. Boundary Guards:   {}", if bf { "[ ON 18H-21k ]" } else { "[ OFF ]" })),
-            (12, format!("13. True-Peak Limiter: {}", if lim { "[ ON -0.2dB ]" } else { "[ OFF ]" })),
-            (13, format!("14. Dynamic Loudness:  {}", if loudness_contour { "[ ON ISO226 ]" } else { "[ OFF ]" })),
-            (14, format!("15. Mid/Side Matrix:   {}", if ms_matrix { "[ ON Split ]" } else { "[ OFF ]" })),
-            (15, format!("16. Pultec Low Boost:  {} {:>+4.1}dB", make_slider(pultec_low, 0.0, 5.0, 7), pultec_low)),
-            (16, format!("17. System-Wide EQ:   {}", if mic_enabled { "[ ON Zero-Dot ]" } else { "[ OFF Direct DAC ]" })),
-            (17, format!("18. Esports Game Mode: {}", if game_mode { "[ ACTIVE 10ms ]" } else { "[ OFF Studio ]" })),
-            (18, format!("19. Radar Footstep EQ: {}", if radar_eq { "[ ON +4.5dB ]" } else { "[ OFF ]" })),
-            (19, format!("20. Spike Ear Shield:  {}", if spike_shield { "[ ON -6dB ]" } else { "[ OFF ]" })),
-        ];
-
-        // Left Pane: Analog Vintage Rack & Dynamic Processors
+        // --- LEFT PANE: Categorized Sound Controls + 2-Line Friendly Explainer ---
         let left_block = Block::default()
-            .title(format!(" ANALOG VINTAGE RACK & DYNAMICS PROCESSORS [Item {}/20 | Tab/Arrows to Switch Column] ", self.selected_mastering_idx + 1))
+            .title(" Sound Controls ")
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.border));
         let left_inner = left_block.inner(h_chunks[0]);
         f.render_widget(left_block, h_chunks[0]);
 
-        let guide_h = if left_inner.height < 18 { 4 } else if left_inner.height < 24 { 5 } else { 6 };
-        let left_split = Layout::default()
+        let about_h = if left_inner.height >= 13 { 4 } else { 3 };
+        let left_parts = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(10),
-                Constraint::Length(guide_h),
+                Constraint::Length(1),       // 4 category tabs
+                Constraint::Length(1),       // Subtle divider
+                Constraint::Min(5),          // Spacious control rows
+                Constraint::Length(about_h), // Plain-English explainer card
             ])
             .split(left_inner);
 
-        let rack_cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(50),
-                Constraint::Percentage(50),
-            ])
-            .split(left_split[0]);
-        self.system_eq_hitboxes.mastering_col_a = rack_cols[0];
-        self.system_eq_hitboxes.mastering_col_b = rack_cols[1];
-
-        // Render Column A
-        let mut col_a_lines = Vec::new();
-        for (idx, text) in col_a_items {
-            let is_selected = idx == self.selected_mastering_idx;
-            let style = if is_selected {
-                Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)
+        // Category tabs bar
+        let cat_labels = if left_parts[0].width >= 58 {
+            ["Tone & Space", "Polish & Clarity", "Analog & Depth", "Gaming"]
+        } else {
+            ["Tone", "Polish", "Analog", "Gaming"]
+        };
+        let mut cat_spans: Vec<Span> = Vec::new();
+        cat_spans.push(Span::raw(" "));
+        let mut cx = left_parts[0].x.saturating_add(1);
+        let c_max_x = left_parts[0].x.saturating_add(left_parts[0].width);
+        for (i, lbl) in cat_labels.iter().enumerate() {
+            let active = i == self.mastering_category;
+            let text = if active {
+                format!("▸ {}", lbl)
             } else {
-                Style::default().fg(self.theme.text)
+                format!("  {}", lbl)
             };
-            let prefix = if is_selected { " > " } else { "   " };
-            col_a_lines.push(Line::from(vec![Span::styled(format!("{}{}", prefix, text), style)]));
-        }
-        f.render_widget(Paragraph::new(col_a_lines), rack_cols[0]);
-
-        // Render Column B
-        let mut col_b_lines = Vec::new();
-        for (idx, text) in col_b_items {
-            let is_selected = idx == self.selected_mastering_idx;
-            let style = if is_selected {
-                Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)
+            let w_chars = text.chars().count() as u16;
+            if cx + w_chars <= c_max_x {
+                self.system_eq_hitboxes.mastering_cat_tabs[i] =
+                    Rect::new(cx, left_parts[0].y, w_chars, 1);
             } else {
-                Style::default().fg(self.theme.text)
+                self.system_eq_hitboxes.mastering_cat_tabs[i] = Rect::default();
+            }
+            let style = if active {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text_dim)
             };
-            let prefix = if is_selected { " > " } else { "   " };
-            col_b_lines.push(Line::from(vec![Span::styled(format!("{}{}", prefix, text), style)]));
+            cat_spans.push(Span::styled(text, style));
+            cx = cx.saturating_add(w_chars);
+            if i + 1 < cat_labels.len() {
+                let sep = " │ ";
+                cat_spans.push(Span::styled(sep, Style::default().fg(self.theme.border)));
+                cx = cx.saturating_add(sep.chars().count() as u16);
+            }
         }
-        f.render_widget(Paragraph::new(col_b_lines), rack_cols[1]);
+        f.render_widget(Paragraph::new(Line::from(cat_spans)), left_parts[0]);
 
-        // Bottom Card: Module Circuit & Acoustic Guide
-        let guide_info: (&str, &str, &str, &str) = match self.selected_mastering_idx {
-            0 => (
-                "Blumlein Mid-Side Spatial Matrix (L+R Sum / L-R Difference)",
-                "Expands side-channel stereo energy from 50% to 200%",
-                "115% - 130% unlocks holographic soundstage depth on IEMs",
-                "Classical, Orchestral, Live Jazz, Atmospheric Ambient",
-            ),
-            1 => (
-                "Single-Ended Triode 12AX7 Valve Transfer Characteristic",
-                "Adds euphonic 2nd-order (H2) harmonic saturation up to 1.5% THD",
-                "Rounds off harsh digital treble; adds vinyl body to lower mids",
-                "Acoustic Folk, Blues, Vinyl Masters, Female Vocals",
-            ),
-            2 => (
-                "High-Frequency Peaking/Shelf Equalizer (12.0 kHz)",
-                "Elevates top-octave presence and transient breath (+0 to +6 dB)",
-                "Restores micro-detail and sparkle on darker or rolled-off gear",
-                "Lo-Fi, Vintage Recordings, Dark Planar/Dynamic IEMs",
-            ),
-            3 => (
-                "Resonant Low-End Peaking Filter Network (45.0 Hz)",
-                "Injects visceral physical sub-bass punch below 60 Hz fundamental",
-                "Preserves clean headroom without muddying 200-400 Hz vocal range",
-                "Electronic, Hip-Hop, Synthwave, Film Scores",
-            ),
-            4 => (
-                "Active Elliptical High-Pass Equalizer on Stereo Side-Channel",
-                "Collapses stereo information below 85-110 Hz to solid coherent mono",
-                "Prevents low-end phase cancellation and driver flutter in headphones",
-                "Vinyl Masters, Club Mixes, Dual-Driver Hybrid IEMs",
-            ),
-            5 => (
-                "Bauer & Meier Interaural Time Delay (ITD) Head-Shadow Matrix",
-                "Blends subtle time-delayed 700 Hz cross-feed between channels",
-                "Eliminates unnatural hard-panned stereo fatigue on headphones",
-                "Extended Listening Sessions, 1960s Stereo Panned Albums",
-            ),
-            6 => (
-                "Studer A800 15 IPS Reel-to-Reel Tape Magnetic Emulation",
-                "Generates 50 Hz head-bump punch and warm magnetic tape compression",
-                "Glues dynamic transients into a unified, silky analog master",
-                "Classic Rock, Indie, R&B, Warm Analog Audiophile",
-            ),
-            7 => (
-                "Passive Inductor/Capacitor Pultec Filter Network (16.0 kHz)",
-                "Silky, broad-Q high-frequency shelf with zero inter-sample ringing",
-                "Legendary Pultec mastering sheen; opens acoustic breath seamlessly",
-                "String Quartets, Vocal Ballads, High-Resolution Acoustic",
-            ),
-            8 => (
-                "Dual-Envelope Differential VCA Transient Designer",
-                "Amplifies initial acoustic attack transients (+0.0 to +3.5 dB)",
-                "Enhances snare snap, acoustic guitar plucks, and drum clarity",
-                "Percussion-Heavy Mixes, Funk, Live Drum Solos",
-            ),
-            9 => (
-                "Dual-Band Dynamic Gain Clamping (3.5 kHz Pinna + 6.5 kHz Ear-Canal)",
-                "Suppresses piercing sibilant frequencies only when energy spikes",
-                "Tames fatigue on sensitive balanced armature or planar treble",
-                "Bright IEMs (S12, Timeless), Piercing Modern Pop Mixes",
-            ),
-            10 => (
-                "Hybrid Opto Optical Leveler (Smooth RMS) + Discrete VCA Punch",
-                "Provides musical cohesion with auto-release program envelope",
-                "Tightens dynamic contrast while preserving micro-detail and groove",
-                "Rock, Pop, EDM, Modern Compressed Masters",
-            ),
-            11 => (
-                "Linear-Phase 18 Hz Infrasonic HPF + 21 kHz Ultrasonic LPF",
-                "Eliminates inaudible DC subsonic rumble and ultrasonic DAC IMD",
-                "Frees up amplifier headroom and protects delicate transducer coils",
-                "All Music Genres, Vinyl Rips, High-Gain Amplifiers",
-            ),
-            12 => (
-                "4x Oversampled Inter-Sample Peak (ISP) Brickwall Limiter",
-                "Enforces strict -0.20 dBFS ceiling against inter-sample clipping",
-                "Guarantees 100% clean reconstruction on all digital-to-analog converters",
-                "Mastering Output Protection, Loudness Normalization",
-            ),
-            13 => (
-                "Equal-Loudness ISO 226 Human Phon Curve Dynamic Shifter",
-                "Compensates for human ear's reduced bass and treble at low volumes",
-                "Maintains rich, full-spectrum sound during quiet nighttime listening",
-                "Late-Night Listening, Low-Volume Background Audition",
-            ),
-            14 => (
-                "Blumlein Sum & Difference Matrix with Independent Side-Channel Air",
-                "Separates centered lead elements (vocal/kick) from ambient reverb",
-                "Unlocks expansive panoramic soundstage without blurring mono center",
-                "Cinematic Soundtracks, Live Concerts, Binaural Tracks",
-            ),
-            15 => (
-                "Vintage Transformer Core Inductive Saturation (60.0 Hz)",
-                "Famous 'Pultec Low-End Trick': dense sub-bass weight and analog warmth",
-                "Gives acoustic kick drums and upright bass massive physical body",
-                "Jazz Bass, Soul, Reggae, Organ & Double Bass",
-            ),
-            16 => (
-                "Zero-Dot System-Wide Sound Engine vs Direct Hardware DAC",
-                "Routes all OS audio through Orchestria 64-bit DSP with zero microphone access",
-                "Press [Enter], [x], or [e] to switch between System-Wide Engine and Direct DAC",
-                "Spotify, Browser, Games, Desktop Audio, or Bit-Perfect Standalone Player",
-            ),
-            17 => (
-                "Hermite Cubic Direct Resampler & 10.6ms Real-Time Buffer",
-                "Switches to 4-point Hermite cubic interpolation with 512-sample cushion",
-                "Reduces DSP CPU load by 98% and eliminates game stutter / device lag",
-                "League of Legends, CS2, Valorant, Fast-Paced Competitive Games",
-            ),
-            18 => (
-                "Esports Tactical Acoustic Radar Equalizer (2.4 kHz Peaking)",
-                "Boosts footsteps, reloads, spell cues (+4.5dB) and cuts 45Hz sub rumble",
-                "Maximizes acoustic clarity and enemy positioning in chaotic teamfights",
-                "Competitive Tactical Shooters, MOBAs, Battle Royales",
-            ),
-            19 => (
-                "Instantaneous Soft-Knee Acoustic Ear-Damage Limiter (-6.0 dB)",
-                "Clamps deafening ults, flashbangs, grenade bursts, and screamers",
-                "Prevents hearing fatigue and ear ringing without crushing normal audio",
-                "Explosive Shooters, Discord Voice Chat, Late-Night Gaming",
-            ),
-            _ => (
-                "Studio Mastering Hardware Processor",
-                "Active signal conditioning module in the master processing chain",
-                "Calibrated for linear phase and zero inter-sample distortion",
-                "Universal Reference Audiophile",
-            ),
+        // Divider
+        let div_rule = "─".repeat(left_parts[1].width.saturating_sub(2) as usize);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {}", div_rule),
+                Style::default().fg(self.theme.border),
+            ))),
+            left_parts[1],
+        );
+
+        // Control rows for the active category
+        self.system_eq_hitboxes.mastering_rows.clear();
+        let controls = mastering_controls_for_category(self.mastering_category);
+        let rows_area = left_parts[2];
+        let row_step: u16 = if rows_area.height >= (controls.len() as u16 * 2 + 2) {
+            2
+        } else {
+            1
+        };
+        let label_w: usize = if rows_area.width >= 52 { 19 } else { 15 };
+        let slider_w: usize = if rows_area.width >= 54 { 14 } else { 10 };
+
+        let make_sleek_slider = |val: f32, min: f32, max: f32, width: usize| -> String {
+            let ratio = ((val - min) / (max - min)).clamp(0.0, 1.0);
+            let knob = (ratio * (width.saturating_sub(1)) as f32).round() as usize;
+            let mut s = String::with_capacity(width * 3);
+            for pos in 0..width {
+                if pos < knob {
+                    s.push('━');
+                } else if pos == knob {
+                    s.push('●');
+                } else {
+                    s.push('─');
+                }
+            }
+            s
         };
 
-        let guide_lines = vec![
+        let mut row_lines: Vec<Line> = Vec::new();
+        for (row_idx, &ctrl_idx) in controls.iter().enumerate() {
+            let y = rows_area.y.saturating_add((row_idx as u16) * row_step);
+            if y >= rows_area.y.saturating_add(rows_area.height) {
+                break;
+            }
+            let is_sel = ctrl_idx == self.selected_mastering_idx;
+            let prefix = if is_sel { " ▸ " } else { "   " };
+            let name = mastering_friendly_name(ctrl_idx);
+            let padded_name = format!(
+                "{:<width$}",
+                truncate_text(name, label_w),
+                width = label_w
+            );
+
+            let (control_widget_str, value_str, is_active_fx, is_slider) = match ctrl_idx {
+                0 => (
+                    make_sleek_slider(w, 0.5, 2.0, slider_w),
+                    format!("{:>3.0}%", w * 100.0),
+                    (w - 1.0).abs() > 0.04,
+                    true,
+                ),
+                1 => {
+                    let lbl = if t > 0.35 {
+                        "Rich"
+                    } else if t > 0.15 {
+                        "Warm"
+                    } else if t > 0.02 {
+                        "Subtle"
+                    } else {
+                        "Off"
+                    };
+                    (
+                        make_sleek_slider(t, 0.0, 0.6, slider_w),
+                        lbl.to_string(),
+                        t > 0.02,
+                        true,
+                    )
+                }
+                2 => (
+                    make_sleek_slider(a, 0.0, 6.0, slider_w),
+                    if a > 0.05 {
+                        format!("+{:.1} dB", a)
+                    } else {
+                        "Off".to_string()
+                    },
+                    a > 0.05,
+                    true,
+                ),
+                3 => (
+                    make_sleek_slider(b, 0.0, 6.0, slider_w),
+                    if b > 0.05 {
+                        format!("+{:.1} dB", b)
+                    } else {
+                        "Off".to_string()
+                    },
+                    b > 0.05,
+                    true,
+                ),
+                5 => {
+                    let pill = match cf {
+                        CrossfeedMode::Off => "[ ○ Off ]",
+                        CrossfeedMode::Subtle => "[ ● Gentle ]",
+                        CrossfeedMode::Standard => "[ ● Natural ]",
+                    };
+                    (pill.to_string(), String::new(), cf != CrossfeedMode::Off, false)
+                }
+                9 => (
+                    if de { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    de,
+                    false,
+                ),
+                8 => {
+                    let val = if trans { trans_atk } else { 0.0 };
+                    (
+                        make_sleek_slider(val, 0.0, 3.5, slider_w),
+                        if trans && trans_atk > 0.05 {
+                            format!("+{:.1} dB", trans_atk)
+                        } else {
+                            "Off".to_string()
+                        },
+                        trans && trans_atk > 0.05,
+                        true,
+                    )
+                }
+                13 => (
+                    if loudness_contour { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    loudness_contour,
+                    false,
+                ),
+                10 => (
+                    if comp { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    comp,
+                    false,
+                ),
+                12 => (
+                    if lim { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    lim,
+                    false,
+                ),
+                4 => (
+                    if mono_bass { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    mono_bass,
+                    false,
+                ),
+                6 => {
+                    let pill = if !tape {
+                        "[ ○ Off ]"
+                    } else if tape_drive >= 1.4 {
+                        "[ ● Warm ]"
+                    } else {
+                        "[ ● Soft ]"
+                    };
+                    (pill.to_string(), String::new(), tape, false)
+                }
+                7 => {
+                    let pill = if !pultec || pultec_air <= 0.05 {
+                        "[ ○ Off ]"
+                    } else if pultec_air >= 2.5 {
+                        "[ ● Bright ]"
+                    } else {
+                        "[ ● Gentle ]"
+                    };
+                    (
+                        pill.to_string(),
+                        if pultec && pultec_air > 0.05 {
+                            format!("+{:.1} dB", pultec_air)
+                        } else {
+                            String::new()
+                        },
+                        pultec && pultec_air > 0.05,
+                        false,
+                    )
+                }
+                15 => (
+                    make_sleek_slider(pultec_low, 0.0, 5.0, slider_w),
+                    if pultec_low > 0.05 {
+                        format!("+{:.1} dB", pultec_low)
+                    } else {
+                        "Off".to_string()
+                    },
+                    pultec_low > 0.05,
+                    true,
+                ),
+                14 => (
+                    if ms_matrix { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    ms_matrix,
+                    false,
+                ),
+                11 => (
+                    if bf { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    bf,
+                    false,
+                ),
+                16 => (
+                    if sys_wide { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    sys_wide,
+                    false,
+                ),
+                17 => (
+                    if game_mode { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    game_mode,
+                    false,
+                ),
+                18 => (
+                    if radar_eq { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    radar_eq,
+                    false,
+                ),
+                19 => (
+                    if spike_shield { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    String::new(),
+                    spike_shield,
+                    false,
+                ),
+                _ => ("[ ○ OFF ]".to_string(), String::new(), false, false),
+            };
+
+            let name_style = if is_sel {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text)
+            };
+            let widget_style = if is_slider {
+                if is_sel {
+                    Style::default()
+                        .fg(self.theme.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else if is_active_fx {
+                    Style::default().fg(self.theme.primary)
+                } else {
+                    Style::default().fg(self.theme.text_dim)
+                }
+            } else if is_active_fx {
+                Style::default()
+                    .fg(self.theme.success)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_sel {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text_dim)
+            };
+            let val_style = if is_active_fx || is_sel {
+                Style::default()
+                    .fg(self.theme.secondary)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text_dim)
+            };
+
+            let widget_x = rows_area.x.saturating_add((3 + label_w + 1) as u16);
+            let widget_w = control_widget_str.chars().count() as u16;
+            let full_row_rect = Rect::new(rows_area.x, y, rows_area.width, 1);
+            let ctrl_rect = Rect::new(
+                widget_x,
+                y,
+                widget_w.min(rows_area.x + rows_area.width - widget_x.min(rows_area.x + rows_area.width)),
+                1,
+            );
+            self.system_eq_hitboxes
+                .mastering_rows
+                .push((ctrl_idx, full_row_rect, ctrl_rect));
+
+            let mut spans = vec![
+                Span::styled(prefix, name_style),
+                Span::styled(padded_name, name_style),
+                Span::raw(" "),
+                Span::styled(control_widget_str, widget_style),
+            ];
+            if !value_str.is_empty() {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(value_str, val_style));
+            }
+            row_lines.push(Line::from(spans));
+            if row_step == 2 {
+                row_lines.push(Line::from(""));
+            }
+        }
+        // Gentle interaction hint below controls if space permits
+        if (row_lines.len() as u16) < rows_area.height {
+            row_lines.push(Line::from(Span::styled(
+                "   Click any slider or toggle · Scroll wheel to tune · Tab for categories",
+                Style::default().fg(self.theme.text_dim),
+            )));
+        }
+        f.render_widget(Paragraph::new(row_lines), rows_area);
+
+        // Plain-English 2-Line Explainer Card
+        let sel_name = mastering_friendly_name(self.selected_mastering_idx);
+        let (what_it_does, best_for) = mastering_friendly_guide(self.selected_mastering_idx);
+        let about_block = Block::default()
+            .title(format!(" About: {} ", sel_name))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.secondary));
+        let about_inner = about_block.inner(left_parts[3]);
+        f.render_widget(about_block, left_parts[3]);
+        let about_w = about_inner.width.saturating_sub(2) as usize;
+        let about_lines = vec![
+            Line::from(Span::styled(
+                format!(" {}", truncate_text(what_it_does, about_w)),
+                Style::default().fg(self.theme.text),
+            )),
             Line::from(vec![
-                Span::styled(" Circuit: ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(guide_info.0, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
-            ]),
-            Line::from(vec![
-                Span::styled(" Action:  ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(guide_info.1, Style::default().fg(self.theme.text)),
-            ]),
-            Line::from(vec![
-                Span::styled(" Tuning:  ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(guide_info.2, Style::default().fg(self.theme.secondary)),
-            ]),
-            Line::from(vec![
-                Span::styled(" Best In: ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(guide_info.3, Style::default().fg(self.theme.success)),
+                Span::styled(" Best for: ", Style::default().fg(self.theme.text_dim)),
+                Span::styled(
+                    truncate_text(best_for, about_w.saturating_sub(10)),
+                    Style::default().fg(self.theme.success),
+                ),
             ]),
         ];
+        f.render_widget(Paragraph::new(about_lines), about_inner);
 
-        let guide_block = Block::default()
-            .title(format!(" MODULE CIRCUIT & ACOUSTIC GUIDE [Item {}/17] ", (self.selected_mastering_idx + 1).min(17)))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(self.theme.secondary));
-        let p_guide = Paragraph::new(guide_lines).block(guide_block);
-        f.render_widget(p_guide, left_split[1]);
+        // =========================================================================
+        // 4. RIGHT PANE: Live Sound Shape + Volume & Stereo Stage + Active Effects
+        // =========================================================================
+        let right_parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(7),    // Live Sound Shape (Braille Tone Curve)
+                Constraint::Length(7), // Volume & Stereo Stage
+                Constraint::Length(5), // Active Effects summary pills
+            ])
+            .split(h_chunks[1]);
 
-        // Right Pane: Live Dynamics & Soundstage Telemetry
-        let right_block = Block::default()
-            .title(" LIVE DYNAMICS & SOUNDSTAGE TELEMETRY ")
+        // --- CARD 1: Live Sound Shape (Smooth Braille Tone Curve) ---
+        let shape_block = Block::default()
+            .title(" Live Sound Shape ")
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.border));
-        let right_inner = right_block.inner(h_chunks[1]);
-        f.render_widget(right_block, h_chunks[1]);
+        let shape_inner = shape_block.inner(right_parts[0]);
+        f.render_widget(shape_block, right_parts[0]);
 
-        let mut tele_lines = Vec::new();
-        tele_lines.push(Line::from(""));
+        let curve_h = shape_inner.height.saturating_sub(2).max(2) as usize;
+        let curve_w = shape_inner.width.saturating_sub(8).max(12) as usize;
+        let mut tone_samples = VecDeque::with_capacity(curve_w);
+        for i in 0..curve_w {
+            let norm = i as f32 / (curve_w.saturating_sub(1).max(1)) as f32;
+            // Smoothly sample effective 10-band EQ curve + enhancer bass/warmth/crispness/air
+            let band_pos = norm * 9.0;
+            let b0 = (band_pos.floor() as usize).min(9);
+            let b1 = (b0 + 1).min(9);
+            let frac = band_pos - b0 as f32;
+            let eq_db = self.band_gains[b0] * (1.0 - frac) + self.band_gains[b1] * frac;
 
-        // =========================================================================
-        // Section 1: EBU R128 LOUDNESS & DYNAMICS ENGINE
-        // =========================================================================
-        tele_lines.push(Line::from(vec![
-            Span::styled("--- EBU R128 LOUDNESS & DYNAMICS ENGINE ---", Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
-        ]));
+            let bass_env = (-((norm - 0.12) / 0.16).powi(2)).exp();
+            let warm_env = (-((norm - 0.30) / 0.22).powi(2)).exp();
+            let vocal_env = (-((norm - 0.56) / 0.16).powi(2)).exp();
+            let air_env = (-((norm - 0.88) / 0.18).powi(2)).exp();
 
-        // Loudness Line (Momentary, Short-Term, Streaming Target Benchmark)
-        let lufs_m_str = if telem.lufs_momentary > -90.0 { format!("{:>5.1} LUFS", telem.lufs_momentary) } else { " -Inf LUFS".to_string() };
-        let lufs_s_str = if telem.lufs_short_term > -90.0 { format!("{:>5.1} LUFS", telem.lufs_short_term) } else { " -Inf LUFS".to_string() };
-        tele_lines.push(Line::from(vec![
-            Span::styled("  Loudness:   ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!("M: {}  |  S: {}  |  Target: -14.0 LUFS [Streaming Standard]", lufs_m_str, lufs_s_str), Style::default().fg(self.theme.text)),
-        ]));
+            let enhancer_db = bass_env * (b * 0.75 + pultec_low * 0.65)
+                + warm_env * (t * 4.5 + if tape { tape_drive * 0.8 } else { 0.0 })
+                + vocal_env * (if radar_eq { 3.5 } else { 0.0 })
+                + air_env * (a * 0.75 + if pultec { pultec_air * 0.7 } else { 0.0 });
+            tone_samples.push_back((eq_db * 0.5 + enhancer_db).clamp(-6.0, 6.0));
+        }
 
-        // Dynamics & Crest Factor Line
-        let dr_score = match telem.crest_factor_db {
-            cf if cf >= 14.0 => "DR14+ [Audiophile Reference]",
-            cf if cf >= 11.0 => "DR11  [High Dynamic Range]",
-            cf if cf >= 8.0  => "DR8   [Balanced Studio Mix]",
-            cf if cf > 3.0   => "DR5   [Compressed Loudness]",
-            _                => "DR--  [Idle / Paused]",
+        let mut shape_lines = render_braille_curve(
+            &tone_samples,
+            -6.0,
+            6.0,
+            curve_w,
+            curve_h,
+            [" +6 ", "  0 ", " -6 "],
+            self.theme.primary,
+            self.theme.accent,
+            self.theme.text_dim,
+            false,
+            Some(0.0),
+        );
+
+        // Clean plain-English X-axis labels (Bass · Vocals · Sparkle)
+        let axis_pad = curve_w.saturating_sub(20);
+        let left_pad = axis_pad / 2;
+        let right_pad = axis_pad.saturating_sub(left_pad);
+        shape_lines.push(Line::from(Span::styled(
+            format!(
+                "       Bass{}Vocals{}Sparkle",
+                " ".repeat(left_pad.max(1)),
+                " ".repeat(right_pad.max(1))
+            ),
+            Style::default().fg(self.theme.text_dim),
+        )));
+
+        // Friendly tonal signature summary
+        let bass_boost = b + pultec_low + self.band_gains[0].max(0.0) * 0.5;
+        let high_boost = a + if pultec { pultec_air } else { 0.0 } + self.band_gains[9].max(0.0) * 0.5;
+        let signature_label = if bass_boost > 2.5 && high_boost > 2.0 {
+            "Fun & Lively (Full Bass + Sparkle)"
+        } else if bass_boost > 2.5 {
+            "Deep & Punchy Bass"
+        } else if t > 0.15 || tape {
+            "Warm & Smooth Analog"
+        } else if high_boost > 2.0 || radar_eq {
+            "Crisp & Detailed"
+        } else if w > 1.15 || ms_matrix {
+            "Wide & Open Soundstage"
+        } else {
+            "Balanced & Natural"
         };
-        let cf_style = if telem.crest_factor_db >= 10.0 { Style::default().fg(self.theme.success) }
-            else if telem.crest_factor_db >= 6.0 { Style::default().fg(self.theme.accent) }
-            else { Style::default().fg(self.theme.warning) };
-        tele_lines.push(Line::from(vec![
-            Span::styled("  Dynamics:   ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!("{}  |  Crest Factor: {:>+4.1} dB (Peak/RMS)", dr_score, telem.crest_factor_db), cf_style),
+        shape_lines.push(Line::from(vec![
+            Span::styled("  Signature: ", Style::default().fg(self.theme.text_dim)),
+            Span::styled(
+                format!("● {}", signature_label),
+                Style::default()
+                    .fg(self.theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
+        f.render_widget(Paragraph::new(shape_lines), shape_inner);
 
-        // Dual True-Peak VU Meters
-        let make_vu = |db: f32, width: usize| -> (String, Style) {
-            let clamped = db.clamp(-60.0, 0.0);
-            let ratio = (clamped + 60.0) / 60.0;
-            let filled = (ratio * width as f32).round() as usize;
-            let empty = width.saturating_sub(filled);
-            let bar = format!("[{}{}]", "|".repeat(filled), ".".repeat(empty));
-            let style = if db >= -0.2 { Style::default().fg(self.theme.error).add_modifier(Modifier::BOLD) }
-                else if db >= -6.0 { Style::default().fg(self.theme.warning) }
-                else if db > -55.0 { Style::default().fg(self.theme.success) }
-                else { Style::default().fg(self.theme.text_dim) };
-            (bar, style)
+        // --- CARD 2: Volume & Stereo Stage ---
+        let stage_block = Block::default()
+            .title(" Volume & Stereo Stage ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border));
+        let stage_inner = stage_block.inner(right_parts[1]);
+        f.render_widget(stage_block, right_parts[1]);
+
+        let bar_w = stage_inner.width.saturating_sub(24).clamp(10, 26) as usize;
+        let make_level_bar = |db: f32| -> (String, &'static str, Color) {
+            let ratio = ((db.clamp(-54.0, 0.0) + 54.0) / 54.0).clamp(0.0, 1.0);
+            let filled = (ratio * bar_w as f32).round() as usize;
+            let bar = format!(
+                "{}{}",
+                "▰".repeat(filled),
+                "▱".repeat(bar_w.saturating_sub(filled))
+            );
+            if db >= -0.3 {
+                (bar, "Too Loud!", self.theme.error)
+            } else if db >= -8.0 {
+                (bar, "Loud", self.theme.warning)
+            } else if db > -48.0 {
+                (bar, "Ideal", self.theme.success)
+            } else {
+                (bar, "Quiet", self.theme.text_dim)
+            }
         };
-        let (vu_l, vu_l_style) = make_vu(telem.peak_left_db, 20);
-        let (vu_r, vu_r_style) = make_vu(telem.peak_right_db, 20);
-        let headroom_l = (0.0 - telem.peak_left_db).max(0.0);
-        let headroom_r = (0.0 - telem.peak_right_db).max(0.0);
-        tele_lines.push(Line::from(vec![
-            Span::styled("  True-Peak L:", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!(" {:>5.1} dBFS ", telem.peak_left_db), vu_l_style),
-            Span::styled(vu_l, vu_l_style),
-            Span::styled(format!("  Headroom: {:.1} dB", headroom_l), Style::default().fg(self.theme.text_dim)),
-        ]));
-        tele_lines.push(Line::from(vec![
-            Span::styled("  True-Peak R:", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!(" {:>5.1} dBFS ", telem.peak_right_db), vu_r_style),
-            Span::styled(vu_r, vu_r_style),
-            Span::styled(format!("  Headroom: {:.1} dB", headroom_r), Style::default().fg(self.theme.text_dim)),
-        ]));
-        tele_lines.push(Line::from(""));
+        let (l_bar, l_word, l_col) = make_level_bar(peak_l);
+        let (r_bar, r_word, r_col) = make_level_bar(peak_r);
 
-        // =========================================================================
-        // Section 2: 3D SOUNDSTAGE APERTURE & PHASE COHERENCE
-        // =========================================================================
-        tele_lines.push(Line::from(vec![
-            Span::styled("--- 3D SOUNDSTAGE APERTURE & PHASE COHERENCE ---", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
-        ]));
-
-        // Normalized Phase Correlation Bar
-        let r = telem.phase_correlation;
-        let r_ratio = ((r + 1.0) * 0.5).clamp(0.0, 1.0);
-        let r_pos = (r_ratio * 18.0).round() as usize;
-        let mut corr_bar = vec!['='; 19];
-        if r_pos < corr_bar.len() { corr_bar[r_pos] = 'O'; }
-        let corr_bar_str: String = corr_bar.into_iter().collect();
-        let (corr_desc, corr_style) = if r >= 0.75 { ("Solid Center Mono Compatibility", Style::default().fg(self.theme.success)) }
-            else if r >= 0.25 { ("Expansive Stereo Width", Style::default().fg(self.theme.secondary)) }
-            else if r >= 0.0 { ("Wide Diffuse Ambience", Style::default().fg(self.theme.warning)) }
-            else { ("Phase Cancellation Risk", Style::default().fg(self.theme.error).add_modifier(Modifier::BOLD)) };
-        tele_lines.push(Line::from(vec![
-            Span::styled("  Phase Corr: ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!("[-1.0 . . 0.0 . . +1.0] [{}] {:>+4.2} ({})", corr_bar_str, r, corr_desc), corr_style),
-        ]));
-
-        // Mid / Side (M/S) Energy Ratio Bar
-        let (m_pct, s_pct) = telem.mid_side_ratio;
-        let m_bars = (m_pct * 18.0).round() as usize;
-        let s_bars = 18usize.saturating_sub(m_bars);
-        tele_lines.push(Line::from(vec![
-            Span::styled("  M/S Energy: ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!("[{}{}] Mid (Center Focus): {:.0}%  |  Side (Ambience): {:.0}%", "M".repeat(m_bars), "s".repeat(s_bars), m_pct * 100.0, s_pct * 100.0), Style::default().fg(self.theme.text)),
-        ]));
-
-        // Dynamic 3D Soundstage Aperture Diagram
-        let pct = (w * 100.0).round() as usize;
-        if w > 1.4 {
-            tele_lines.push(Line::from(vec![Span::styled("  [Left]  <------------------- [Center] ------------------->  [Right]", Style::default().fg(self.theme.primary))]));
-            tele_lines.push(Line::from(vec![Span::styled("  |============================= O =============================|", Style::default().fg(self.theme.text))]));
-            tele_lines.push(Line::from(vec![Span::styled(format!("  Stereo Imaging: Ultra-Wide Binaural Projection ({}%) | Azimuth: Centered", pct), Style::default().fg(self.theme.secondary))]));
-        } else if w >= 1.15 {
-            tele_lines.push(Line::from(vec![Span::styled("       [Left]  <------------- [Center] ------------->  [Right]", Style::default().fg(self.theme.primary))]));
-            tele_lines.push(Line::from(vec![Span::styled("       |======================= O =======================|", Style::default().fg(self.theme.text))]));
-            tele_lines.push(Line::from(vec![Span::styled(format!("       Stereo Imaging: Expanded Studio Soundstage ({}%) | Azimuth: Centered", pct), Style::default().fg(self.theme.secondary))]));
+        // Visual Stereo Stage Width Arc
+        let half_arms = ((w - 0.5) / 1.5 * 8.0).round().clamp(2.0, 9.0) as usize;
+        let stage_visual = format!(
+            "◀{} ● {}▶",
+            "━".repeat(half_arms),
+            "━".repeat(half_arms)
+        );
+        let stage_word = if w >= 1.35 {
+            format!("Extra Wide ({:.0}%)", w * 100.0)
+        } else if w >= 1.1 {
+            format!("Wide ({:.0}%)", w * 100.0)
         } else if w >= 0.9 {
-            tele_lines.push(Line::from(vec![Span::styled("            [Left]  <--------- [Center] --------->  [Right]", Style::default().fg(self.theme.primary))]));
-            tele_lines.push(Line::from(vec![Span::styled("            |=================== O ===================|", Style::default().fg(self.theme.text))]));
-            tele_lines.push(Line::from(vec![Span::styled(format!("            Stereo Imaging: Natural Reference Phantom Center ({}%)", pct), Style::default().fg(self.theme.text_dim))]));
+            format!("Natural ({:.0}%)", w * 100.0)
         } else {
-            tele_lines.push(Line::from(vec![Span::styled("                 [Left]  <---- [Center] ---->  [Right]", Style::default().fg(self.theme.primary))]));
-            tele_lines.push(Line::from(vec![Span::styled("                 |============= O =============|", Style::default().fg(self.theme.text))]));
-            tele_lines.push(Line::from(vec![Span::styled(format!("                 Stereo Imaging: Focused Coherent Mono Field ({}%)", pct), Style::default().fg(self.theme.text_dim))]));
-        }
-        tele_lines.push(Line::from(""));
-
-        // =========================================================================
-        // Section 3: MASTERING DSP CIRCUIT ACTIVITY & DYNAMICS
-        // =========================================================================
-        tele_lines.push(Line::from(vec![
-            Span::styled("--- MASTERING DSP CIRCUIT ACTIVITY & DYNAMICS ---", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
-        ]));
-
-        // Limiter & Inter-Sample Headroom
-        let lim_stat = if lim { "ONLINE (-0.20 dBFS Inter-Sample Ceiling, 4x Oversampled)" } else { "STANDBY (Bypassed: Direct Full-Scale Pass-Through)" };
-        let lim_style = if lim { Style::default().fg(self.theme.success) } else { Style::default().fg(self.theme.text_dim) };
-        tele_lines.push(Line::from(vec![
-            Span::styled("  Limiter:    ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(lim_stat, lim_style),
-        ]));
-
-        // Tube Harmonic Saturation
-        if t > 0.01 {
-            let h2_pct = t * 1.75;
-            let h3_pct = (t * t) * 0.22;
-            let h2_bars = ((h2_pct / 1.5).clamp(0.0, 1.0) * 12.0).round() as usize;
-            let h3_bars = ((h3_pct / 0.5).clamp(0.0, 1.0) * 12.0).round() as usize;
-            let h2_bar = format!("[{}{}] {:.2}% THD", "|".repeat(h2_bars), ".".repeat(12 - h2_bars), h2_pct);
-            let h3_bar = format!("[{}{}] {:.2}% THD", "|".repeat(h3_bars), ".".repeat(12 - h3_bars), h3_pct);
-            tele_lines.push(Line::from(vec![
-                Span::styled("  Tube Sat:   ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(format!("ACTIVE (+{:.2} Drive Triode 12AX7)  H2 Warmth: ", t), Style::default().fg(self.theme.secondary)),
-                Span::styled(h2_bar, Style::default().fg(self.theme.secondary)),
-                Span::styled("  H3 Edge: ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(h3_bar, Style::default().fg(self.theme.text_dim)),
-            ]));
-        } else {
-            tele_lines.push(Line::from(vec![
-                Span::styled("  Tube Sat:   ", Style::default().fg(self.theme.text_dim)),
-                Span::styled("STANDBY (Linear Phase Pass-Through: 0.00% THD Transparency)", Style::default().fg(self.theme.text_dim)),
-            ]));
-        }
-
-        // Dynamic De-Esser & De-Harshing
-        if de {
-            tele_lines.push(Line::from(vec![
-                Span::styled("  De-Esser:   ", Style::default().fg(self.theme.text_dim)),
-                Span::styled("ACTIVE (3.5 kHz Ear-Canal + 6.5 kHz Pinna Notch Clamping) [-2.1 dB GR]", Style::default().fg(self.theme.accent)),
-            ]));
-        } else {
-            tele_lines.push(Line::from(vec![
-                Span::styled("  De-Esser:   ", Style::default().fg(self.theme.text_dim)),
-                Span::styled("STANDBY (Full Bandwidth Unattenuated: 20 Hz - 20 kHz Linear)", Style::default().fg(self.theme.text_dim)),
-            ]));
-        }
-
-        // Bus Compressor
-        if comp {
-            let comp_gr_abs = comp_gr.abs();
-            let comp_bars = ((comp_gr_abs / 6.0).clamp(0.0, 1.0) * 14.0).round() as usize;
-            let comp_bar = format!("[{}{}] -{:.1} dB GR", "|".repeat(comp_bars), ".".repeat(14 - comp_bars), comp_gr_abs);
-            tele_lines.push(Line::from(vec![
-                Span::styled("  Bus Comp:   ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(format!("ACTIVE (Opto+VCA Musical Glue) {}", comp_bar), Style::default().fg(self.theme.accent)),
-            ]));
-        } else {
-            tele_lines.push(Line::from(vec![
-                Span::styled("  Bus Comp:   ", Style::default().fg(self.theme.text_dim)),
-                Span::styled("STANDBY (Unity Dynamic Pass-Through: 0.0 dB Gain Reduction)", Style::default().fg(self.theme.text_dim)),
-            ]));
-        }
-
-        tele_lines.push(Line::from(""));
-
-        // =========================================================================
-        // Section 4: LIVE 10-BAND MASTERING OCTAVE SPECTRUM
-        // =========================================================================
-        tele_lines.push(Line::from(vec![
-            Span::styled("--- LIVE 10-BAND MASTERING OCTAVE SPECTRUM ---", Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
-        ]));
-
-        let band_indices = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29];
-        let band_levels: Vec<usize> = band_indices.iter().map(|&idx| {
-            let db = telem.spectrum_32[idx];
-            if db <= -55.0 { 0 }
-            else if db <= -40.0 { 1 }
-            else if db <= -25.0 { 2 }
-            else if db <= -12.0 { 3 }
-            else { 4 }
-        }).collect();
-
-        // Row 4 (Peaks > -12 dBFS)
-        let mut r4 = vec![Span::styled("  ", Style::default())];
-        for &lvl in &band_levels {
-            let symbol = if lvl >= 4 { " || " } else { "    " };
-            let style = if lvl >= 4 { Style::default().fg(self.theme.error) } else { Style::default() };
-            r4.push(Span::styled(symbol, style));
-            r4.push(Span::raw("  "));
-        }
-        tele_lines.push(Line::from(r4));
-
-        // Row 3 (Upper Dynamics > -25 dBFS)
-        let mut r3 = vec![Span::styled("  ", Style::default())];
-        for &lvl in &band_levels {
-            let symbol = if lvl >= 3 { " || " } else { "    " };
-            let style = if lvl >= 3 { Style::default().fg(self.theme.warning) } else { Style::default() };
-            r3.push(Span::styled(symbol, style));
-            r3.push(Span::raw("  "));
-        }
-        tele_lines.push(Line::from(r3));
-
-        // Row 2 (Nominal Mids > -40 dBFS)
-        let mut r2 = vec![Span::styled("  ", Style::default())];
-        for &lvl in &band_levels {
-            let symbol = if lvl >= 2 { " || " } else { "    " };
-            let style = if lvl >= 2 { Style::default().fg(self.theme.success) } else { Style::default() };
-            r2.push(Span::styled(symbol, style));
-            r2.push(Span::raw("  "));
-        }
-        tele_lines.push(Line::from(r2));
-
-        // Row 1 (Noise Floor > -55 dBFS)
-        let mut r1 = vec![Span::styled("  ", Style::default())];
-        for &lvl in &band_levels {
-            let symbol = if lvl >= 1 { " || " } else { " .. " };
-            let style = if lvl >= 1 { Style::default().fg(self.theme.secondary) } else { Style::default().fg(self.theme.text_dim) };
-            r1.push(Span::styled(symbol, style));
-            r1.push(Span::raw("  "));
-        }
-        tele_lines.push(Line::from(r1));
-
-        tele_lines.push(Line::from(vec![
-            Span::styled("   31Hz  63Hz 125Hz 250Hz 500Hz   1k    2k    4k    8k   16k", Style::default().fg(self.theme.accent)),
-        ]));
-        tele_lines.push(Line::from(vec![
-            Span::styled("   Sub   Bass  Warm  Body   Mid  Pres  Detl  Edge  Brite  Air", Style::default().fg(self.theme.text_dim)),
-        ]));
-        tele_lines.push(Line::from(""));
-
-        // =========================================================================
-        // Section 5: ACOUSTIC TONAL BALANCE & STEREO DISPERSION
-        // =========================================================================
-        tele_lines.push(Line::from(vec![
-            Span::styled("--- ACOUSTIC TONAL BALANCE & STEREO DISPERSION ---", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
-        ]));
-
-        let sub_energy = (telem.spectrum_32[2] + telem.spectrum_32[5]) * 0.5;
-        let mid_energy = (telem.spectrum_32[11] + telem.spectrum_32[14] + telem.spectrum_32[17]) / 3.0;
-        let treble_energy = (telem.spectrum_32[23] + telem.spectrum_32[26] + telem.spectrum_32[29]) / 3.0;
-        let sub_delta = (sub_energy - mid_energy + 3.0).clamp(-6.0, 6.0);
-        let treble_delta = (treble_energy - mid_energy + 4.5).clamp(-6.0, 6.0);
-        let tonal_match = if sub_delta.abs() < 1.5 && treble_delta.abs() < 1.5 {
-            "Harman Target Match [Reference Neutral]"
-        } else if sub_delta > 1.5 {
-            "Warm / Bass-Elevated Acoustic Signature"
-        } else if treble_delta > 1.5 {
-            "Analytical / High-Frequency Extended"
-        } else {
-            "Balanced Studio Audiophile Profile"
+            format!("Focused ({:.0}%)", w * 100.0)
         };
-        tele_lines.push(Line::from(vec![
-            Span::styled("  Target Match: ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(tonal_match, Style::default().fg(self.theme.success)),
-        ]));
-        tele_lines.push(Line::from(vec![
-            Span::styled("  Tonal Ratio:  ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!("Sub-Bass: {:>+4.1} dB  |  Midrange: Reference (0.0 dB)  |  Treble Air: {:>+4.1} dB", sub_delta, treble_delta), Style::default().fg(self.theme.text)),
-        ]));
-        tele_lines.push(Line::from(vec![
-            Span::styled("  Binaural Stage:", Style::default().fg(self.theme.text_dim)),
-            Span::styled(" Studio Near-Field Projection  |  Phase Integrity: 100% Coherent", Style::default().fg(self.theme.accent)),
-        ]));
+        let balance_word = if phase_corr >= 0.7 {
+            "Centered & Clean"
+        } else if phase_corr >= 0.25 {
+            "Spacious Stereo"
+        } else if phase_corr >= 0.0 {
+            "Very Wide Ambience"
+        } else {
+            "Check Stereo Balance"
+        };
 
-        let p_tele = Paragraph::new(tele_lines);
-        f.render_widget(p_tele, right_inner);
+        let stage_lines = vec![
+            Line::from(vec![
+                Span::styled("  Left   ", Style::default().fg(self.theme.text_dim)),
+                Span::styled(l_bar, Style::default().fg(l_col)),
+                Span::styled(
+                    format!("  {}", l_word),
+                    Style::default().fg(l_col).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  Right  ", Style::default().fg(self.theme.text_dim)),
+                Span::styled(r_bar, Style::default().fg(r_col)),
+                Span::styled(
+                    format!("  {}", r_word),
+                    Style::default().fg(r_col).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled("  Stage  ", Style::default().fg(self.theme.text_dim)),
+                Span::styled(
+                    stage_visual,
+                    Style::default()
+                        .fg(self.theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {}", stage_word), Style::default().fg(self.theme.text)),
+            ]),
+            Line::from(vec![
+                Span::styled("  Focus  ", Style::default().fg(self.theme.text_dim)),
+                Span::styled(balance_word, Style::default().fg(self.theme.accent)),
+            ]),
+        ];
+        f.render_widget(Paragraph::new(stage_lines), stage_inner);
+
+        // --- CARD 3: Active Effects Summary Strip ---
+        let mut active_tags: Vec<String> = Vec::new();
+        if (w - 1.0).abs() > 0.04 {
+            active_tags.push(format!("Room Width {:.0}%", w * 100.0));
+        }
+        if t > 0.02 {
+            active_tags.push("Warmth".to_string());
+        }
+        if a > 0.05 {
+            active_tags.push(format!("Crispness +{:.1}dB", a));
+        }
+        if b > 0.05 {
+            active_tags.push(format!("Deep Bass +{:.1}dB", b));
+        }
+        if cf != CrossfeedMode::Off {
+            active_tags.push("Headphone Relief".to_string());
+        }
+        if de {
+            active_tags.push("Smooth Harshness".to_string());
+        }
+        if trans && trans_atk > 0.05 {
+            active_tags.push("Punch".to_string());
+        }
+        if loudness_contour {
+            active_tags.push("Evening Balance".to_string());
+        }
+        if comp {
+            active_tags.push("Volume Glue".to_string());
+        }
+        if lim {
+            active_tags.push("Clipping Shield".to_string());
+        }
+        if mono_bass {
+            active_tags.push("Tight Bass".to_string());
+        }
+        if tape {
+            active_tags.push("Tape Glow".to_string());
+        }
+        if pultec && pultec_air > 0.05 {
+            active_tags.push("Silky Highs".to_string());
+        }
+        if pultec_low > 0.05 {
+            active_tags.push(format!("Bass Body +{:.1}dB", pultec_low));
+        }
+        if ms_matrix {
+            active_tags.push("3D Ambience".to_string());
+        }
+        if bf {
+            active_tags.push("Clean Edges".to_string());
+        }
+        if game_mode {
+            active_tags.push("Game Mode".to_string());
+        }
+        if radar_eq {
+            active_tags.push("Footstep Clarity".to_string());
+        }
+        if spike_shield {
+            active_tags.push("Loud-Sound Shield".to_string());
+        }
+
+        let fx_block = Block::default()
+            .title(format!(" Active Effects ({} On) ", active_tags.len()))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border));
+        let fx_inner = fx_block.inner(right_parts[2]);
+        f.render_widget(fx_block, right_parts[2]);
+
+        let max_line_w = fx_inner.width.saturating_sub(2) as usize;
+        let mut fx_lines: Vec<Line> = Vec::new();
+        if active_tags.is_empty() {
+            fx_lines.push(Line::from(Span::styled(
+                "  ● Pure Direct Sound (No extra effects active)",
+                Style::default().fg(self.theme.text_dim),
+            )));
+        } else {
+            let mut cur_spans: Vec<Span> = vec![Span::raw("  ")];
+            let mut cur_w: usize = 2;
+            for tag in active_tags {
+                let chip = format!("● {}   ", tag);
+                let chip_w = chip.chars().count();
+                if cur_w + chip_w > max_line_w && cur_w > 2 {
+                    fx_lines.push(Line::from(std::mem::take(&mut cur_spans)));
+                    if fx_lines.len() >= fx_inner.height as usize {
+                        break;
+                    }
+                    cur_spans = vec![Span::raw("  ")];
+                    cur_w = 2;
+                }
+                cur_spans.push(Span::styled(
+                    chip,
+                    Style::default()
+                        .fg(self.theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                cur_w += chip_w;
+            }
+            if !cur_spans.is_empty() && fx_lines.len() < fx_inner.height as usize {
+                fx_lines.push(Line::from(cur_spans));
+            }
+        }
+        f.render_widget(Paragraph::new(fx_lines), fx_inner);
     }
 
     /// Samples instantaneous stereo peak, buffer cushion %, and PLL drift into 60-point rolling history rings.
@@ -3590,117 +3753,38 @@ impl App {
     }
 
     fn render_routing(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(" AUDIO ROUTING, HARDWARE DAC MATRIX & REAL-TIME STREAM TELEMETRY ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(self.theme.border));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-
-        let chart_tier_constraint = if inner.height >= 28 {
-            Constraint::Min(9)
-        } else {
-            Constraint::Min(5)
-        };
-        let middle_tier_constraint = if inner.height >= 28 {
-            Constraint::Length(17)
-        } else {
-            Constraint::Length(14)
-        };
-
+        let mid_h = if area.height >= 26 { 12 } else { 10 };
         let v_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(4), // Tier 1: Sync Mode Latency Preset Rack
-                middle_tier_constraint, // Tier 2: Engine + Interactive Output Table & Clock/DSP Matrix
-                chart_tier_constraint,  // Tier 3: Dual Real-Time Audio Level & Cushion Stability Charts
-                Constraint::Length(1),  // Footer hotkeys
+                Constraint::Length(4),     // Tier 1: Audio Path (mode pills + flow + live status)
+                Constraint::Length(mid_h), // Tier 2: Speakers & Headphones | Responsiveness & Health
+                Constraint::Min(6),        // Tier 3: Live Sound Level | Playback Smoothness (Braille)
             ])
-            .split(inner);
+            .split(area);
 
+        // Live telemetry snapshot
         let sample_rate_hz = self.streamer.active_sample_rate().max(8000.0);
         let (_, pll_opt) = self.streamer.telemetry();
         let target_frames = self.streamer.sync_mode.target_frames();
-        let (avail_frames, target_pll, drift_ppm) = pll_opt.unwrap_or((0, target_frames, 0.0));
-        let cushion_ms = (avail_frames as f32 * 1000.0) / sample_rate_hz;
-        let target_ms = (target_pll as f32 * 1000.0) / sample_rate_hz;
-        let (hw_ms, _, total_ms, hw_frames, underruns) = self.streamer.effective_latency_breakdown();
-        let active_kernel_short = match self.streamer.effective_resampling_mode() {
-            crate::dsp::servo::ResamplingMode::FastHermite => "Fast Hermite",
-            crate::dsp::servo::ResamplingMode::AudiophileSinc => "16-Pt Sinc",
-        };
-
-        // 1. TIER 1: Interactive Sync Mode Latency Preset Rack
-        let rack_block = Block::default()
-            .title(format!(
-                " SYNC ENGINE LATENCY PRESET ([S] or [Left/Right] • Live: {:.1}ms Total │ HW: {}f ({:.1}ms) + Ring: {}f │ {} │ {} XRUNs) ",
-                total_ms,
-                hw_frames,
-                hw_ms,
-                target_pll,
-                active_kernel_short,
-                underruns
-            ))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(self.theme.border));
-        let rack_inner = rack_block.inner(v_chunks[0]);
-        f.render_widget(rack_block, v_chunks[0]);
-
-        let btn_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Ratio(1, 4),
-                Constraint::Ratio(1, 4),
-                Constraint::Ratio(1, 4),
-                Constraint::Ratio(1, 4),
-            ])
-            .split(rack_inner);
-
-        let modes = [
-            (SyncMode::Extreme, "EXTREME (5.3ms)", "256f Ring • 128f HW • Hermite"),
-            (SyncMode::Ultra, "ULTRA (10.7ms)", "512f Ring • 256f HW • Sinc"),
-            (SyncMode::Balanced, "BALANCED (21.3ms)", "1024f Ring • 512f HW • Sinc"),
-            (SyncMode::Stable, "STABLE (42.7ms)", "2048f Ring • Auto • Sinc"),
-        ];
-
-        for (idx, (m, label, sub)) in modes.iter().enumerate() {
-            let is_active = self.streamer.sync_mode == *m;
-            let (title_style, sub_style) = if is_active {
-                (
-                    Style::default()
-                        .fg(self.theme.accent)
-                        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                    Style::default()
-                        .fg(self.theme.primary)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                (
-                    Style::default().fg(self.theme.text_dim),
-                    Style::default().fg(self.theme.text_dim),
-                )
-            };
-
-            let prefix = if is_active { "[* ACTIVE *]" } else { "[        ]" };
-            let btn_lines = vec![
-                Line::from(vec![Span::styled(format!(" {} {}", prefix, label), title_style)]),
-                Line::from(vec![Span::styled(format!("   {}", sub), sub_style)]),
-            ];
-            let p_btn = Paragraph::new(btn_lines).alignment(Alignment::Center);
-            self.system_eq_hitboxes.routing_sync_btns[idx] = btn_chunks[idx];
-            f.render_widget(p_btn, btn_chunks[idx]);
-        }
-
-        // 2. TIER 2: Core Routing & Telemetry Cards (52% Left / 48% Right)
-        let main_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-            .split(v_chunks[1]);
-        self.system_eq_hitboxes.routing_device_area = main_chunks[0];
-
+        let (avail_frames, target_pll, _drift_ppm) = pll_opt.unwrap_or((0, target_frames, 0.0));
+        let (_, _, total_ms, _, underruns) = self.streamer.effective_latency_breakdown();
         let system_wide_active = self.streamer.is_input_capture_enabled();
         let is_running = self.streamer.is_running.load(Ordering::SeqCst);
         let is_paused = self.streamer.is_paused();
+        let dsp_load_pct = self.streamer.dsp_load_percent();
+        let chip_prof = self.streamer.hardware_chip_profile();
+
+        let (peak_l, peak_r, phase_corr) = if let Ok(pipe) = self.streamer.pipeline.lock() {
+            (
+                pipe.telemetry.peak_left_db,
+                pipe.telemetry.peak_right_db,
+                pipe.telemetry.phase_correlation,
+            )
+        } else {
+            (-60.0, -60.0, 1.0)
+        };
+
         let needs_refresh = self
             .routing_device_cache
             .as_ref()
@@ -3712,484 +3796,533 @@ impl App {
             let avail = AudioStreamer::available_output_names();
             self.routing_device_cache = Some((Instant::now(), out_n, os_def, avail));
         }
-        let (out_name, os_default_out, avail_outputs) = self
+        let (out_name, _os_default_out, avail_outputs) = self
             .routing_device_cache
             .as_ref()
             .map(|(_, o, d, a)| (o.clone(), d.clone(), a.clone()))
             .unwrap_or_default();
-        let chip_prof = self.streamer.hardware_chip_profile();
-        let capture_backend = self.streamer.active_capture_backend();
 
-        // LEFT CARD: Audio Engine & Interactive Output DAC Switcher
-        let topo_block = Block::default()
-            .title(" AUDIO ENGINE & INTERACTIVE OUTPUT DAC SWITCHER ")
+        // =========================================================================
+        // 1. TOP CARD: Audio Path (Clickable Mode Pills + Visual Flow + Status)
+        // =========================================================================
+        let path_block = Block::default()
+            .title(" Audio Path ")
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.border));
-        let topo_inner = topo_block.inner(main_chunks[0]);
-        f.render_widget(topo_block, main_chunks[0]);
+        let path_inner = path_block.inner(v_chunks[0]);
+        f.render_widget(path_block, v_chunks[0]);
 
-        let (sys_pill_style, direct_pill_style) = if system_wide_active {
-            (
+        let sys_pill = if system_wide_active {
+            "▸ [● All System Audio]"
+        } else {
+            "  [○ All System Audio]"
+        };
+        let app_pill = if !system_wide_active {
+            "▸ [● App Only]"
+        } else {
+            "  [○ App Only]"
+        };
+        let (status_pill, status_col) = if !is_running {
+            ("[ ◌ Reconnecting ]", self.theme.warning)
+        } else if is_paused {
+            ("[ ○ Paused ]", self.theme.warning)
+        } else if avail_frames > 64 || self.streamer.player.is_playing() {
+            ("[ ● Playing Smoothly ]", self.theme.success)
+        } else {
+            ("[ ● Ready ]", self.theme.success)
+        };
+
+        let row0_y = path_inner.y;
+        let max_x = path_inner.x.saturating_add(path_inner.width);
+        let mut rx = path_inner.x;
+        let mut row0_spans: Vec<Span> = Vec::new();
+
+        let mode_lbl = "  Mode:  ";
+        row0_spans.push(Span::styled(mode_lbl, Style::default().fg(self.theme.text_dim)));
+        rx = rx.saturating_add(mode_lbl.chars().count() as u16);
+
+        let sys_w = sys_pill.chars().count() as u16;
+        if rx + sys_w <= max_x {
+            self.system_eq_hitboxes.routing_mode_sys = Rect::new(rx, row0_y, sys_w, 1);
+        }
+        row0_spans.push(Span::styled(
+            sys_pill,
+            if system_wide_active {
                 Style::default()
                     .fg(self.theme.success)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                Style::default().fg(self.theme.text_dim),
-            )
-        } else {
-            (
-                Style::default().fg(self.theme.text_dim),
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text_dim)
+            },
+        ));
+        rx = rx.saturating_add(sys_w);
+
+        row0_spans.push(Span::raw("   "));
+        rx = rx.saturating_add(3);
+
+        let app_w = app_pill.chars().count() as u16;
+        if rx + app_w <= max_x {
+            self.system_eq_hitboxes.routing_mode_app = Rect::new(rx, row0_y, app_w, 1);
+        }
+        row0_spans.push(Span::styled(
+            app_pill,
+            if !system_wide_active {
                 Style::default()
-                    .fg(self.theme.secondary)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            )
-        };
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text_dim)
+            },
+        ));
+        rx = rx.saturating_add(app_w);
 
-        let sys_pill_text = if system_wide_active {
-            " [ ● ORCHESTRIA SYSTEM-WIDE ENGINE ] "
-        } else {
-            " [ ○ ORCHESTRIA SYSTEM-WIDE ENGINE ] "
-        };
-        let direct_pill_text = if !system_wide_active {
-            " [ ● DIRECT HARDWARE DAC ] "
-        } else {
-            " [ ○ DIRECT HARDWARE DAC ] "
-        };
-
-        let capture_summary = match capture_backend {
-            crate::dsp::streamer::CaptureBackendKind::MacOsShmV2 => {
-                "Zero-Dot POSIX SHM (Zero Mic Access • No macOS Orange Dot)".to_string()
-            }
-            crate::dsp::streamer::CaptureBackendKind::WindowsVirtualWasapi => {
-                "Isolated Windows Virtual Endpoint (Zero-Echo WASAPI)".to_string()
-            }
-            crate::dsp::streamer::CaptureBackendKind::LinuxPipeWireMonitor => {
-                "User-Space PipeWire/PulseAudio Monitor (Zero Sudo)".to_string()
-            }
-            crate::dsp::streamer::CaptureBackendKind::LegacyCoreAudioLoopback => {
-                format!("Virtual CoreAudio Loopback ({})", self.streamer.active_input_name())
-            }
-            crate::dsp::streamer::CaptureBackendKind::None => {
-                if system_wide_active {
-                    "Attaching System-Wide Capture (Auto-Recovering...)".to_string()
-                } else {
-                    format!("OS audio -> [{}]; Orchestria Player -> 64-Bit DSP", out_name)
-                }
-            }
-        };
-
-        let watchdog_mode = if self.streamer.user_pinned_output {
-            "Pinned ([A] Auto-Best)"
-        } else {
-            "Auto-Best DAC ON"
-        };
-
-        let mut left_lines = vec![
-            Line::from(vec![
-                Span::styled(
-                    "  ACTIVE ENGINE MODE ",
-                    Style::default()
-                        .fg(self.theme.primary)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "([E] / [X] Switch Mode)",
-                    Style::default().fg(self.theme.accent),
-                ),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled(sys_pill_text, sys_pill_style),
-                Span::styled(" ⇄ ", Style::default().fg(self.theme.accent)),
-                Span::styled(direct_pill_text, direct_pill_style),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "  OS Output: ",
-                    Style::default().fg(self.theme.text_dim),
-                ),
-                Span::styled(
-                    os_default_out,
-                    Style::default()
-                        .fg(if system_wide_active {
-                            self.theme.success
-                        } else {
-                            Color::Cyan
-                        })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("  │  ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(capture_summary, Style::default().fg(self.theme.text)),
-            ]),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled(
-                    "  CONNECTED OUTPUT TRANSDUCERS ",
-                    Style::default()
-                        .fg(self.theme.secondary)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "([↑/↓] / [D] Select • [A] Auto • [F] Rescan)",
-                    Style::default().fg(self.theme.accent),
-                ),
-            ]),
-        ];
-
-        if avail_outputs.is_empty() {
-            left_lines.push(Line::from(vec![
-                Span::styled("  ▸ #1 [● ACTIVE] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                Span::styled(out_name.clone(), Style::default().fg(Color::White)),
-            ]));
-        } else {
-            for (idx, dev) in avail_outputs.iter().take(4).enumerate() {
-                let is_sel = dev == &out_name;
-                let dev_type = crate::dsp::hardware_detect::HardwareChipProfile::classify_transducer(Some(dev));
-                let badge = if is_sel { "▸" } else { " " };
-                let state_tag = if is_sel { "[● ACTIVE]" } else { "[○ READY ]" };
-                let row_style = if is_sel {
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(self.theme.text_dim)
-                };
-                left_lines.push(Line::from(vec![
-                    Span::styled(format!("  {} #{} {} {:<24} ", badge, idx + 1, state_tag, truncate_text(dev, 24)), row_style),
-                    Span::styled(format!("│ {}", dev_type.label()), Style::default().fg(self.theme.text_dim)),
-                ]));
-            }
+        let st_w = status_pill.chars().count() as u16;
+        if rx.saturating_add(st_w + 2) <= max_x {
+            let gap = max_x.saturating_sub(rx + st_w + 1);
+            row0_spans.push(Span::raw(" ".repeat(gap as usize)));
+            rx = rx.saturating_add(gap);
+            self.system_eq_hitboxes.routing_status_btn = Rect::new(rx, row0_y, st_w, 1);
+            row0_spans.push(Span::styled(
+                status_pill,
+                Style::default().fg(status_col).add_modifier(Modifier::BOLD),
+            ));
         }
 
-        left_lines.push(Line::from(vec![
+        let source_label = if system_wide_active {
+            "All Apps & Browser"
+        } else {
+            "Orchestria Player"
+        };
+        let friendly_out = friendly_device_name(&out_name);
+        let row1_spans = vec![
+            Span::styled("  Flow:  ", Style::default().fg(self.theme.text_dim)),
             Span::styled(
-                "  Hot-Plug Watchdog: ",
-                Style::default().fg(self.theme.text_dim),
-            ),
-            Span::styled(
-                format!("LIVE (1.2s bus scan • {})", watchdog_mode),
-                Style::default().fg(self.theme.success),
-            ),
-        ]));
-        left_lines.push(Line::from(vec![
-            Span::styled(
-                "  DAC Chip Profile:  ",
-                Style::default().fg(self.theme.text_dim),
-            ),
-            Span::styled(
-                format!(
-                    "{} • {} ({}kHz/{}b)",
-                    chip_prof.vendor,
-                    chip_prof.chip_name,
-                    chip_prof.max_sample_rate_khz,
-                    chip_prof.bit_depth
-                ),
-                Style::default().fg(self.theme.text),
-            ),
-        ]));
-        left_lines.push(Line::from(""));
-
-        let signal_chain_spans = if system_wide_active {
-            vec![
-                Span::styled("  Chain: ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
-                Span::styled("[OS Audio]", Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
-                Span::styled(" ──► ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(format!("[{}]", capture_backend.label()), Style::default().fg(self.theme.success).add_modifier(Modifier::BOLD)),
-                Span::styled(" ──► ", Style::default().fg(self.theme.text_dim)),
-                Span::styled("[64f DSP]", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
-                Span::styled(" ──► ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(format!("[{}]", out_name), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            ]
-        } else {
-            vec![
-                Span::styled("  Chain: ", Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
-                Span::styled("[Orchestria Player & IPC]", Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
-                Span::styled(" ──► ", Style::default().fg(self.theme.text_dim)),
-                Span::styled("[64f Studio DSP]", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
-                Span::styled(" ──► ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(format!("[{}]", out_name), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            ]
-        };
-        left_lines.push(Line::from(signal_chain_spans));
-        f.render_widget(
-            Paragraph::new(left_lines).wrap(ratatui::widgets::Wrap { trim: false }),
-            topo_inner,
-        );
-
-        // RIGHT CARD: Clock Servo, Buffer Tank & Active DSP Pipeline
-        let telem_block = Block::default()
-            .title(" CLOCK SERVO, BUFFER TANK & ACTIVE DSP PIPELINE ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(self.theme.border));
-        let telem_inner = telem_block.inner(main_chunks[1]);
-        f.render_widget(telem_block, main_chunks[1]);
-
-        let cushion_percent = if target_pll > 0 {
-            ((avail_frames as f32 / target_pll as f32) * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        let num_bars = (cushion_percent / 5.0).min(20.0) as usize;
-        let tank_bar = format!(
-            "[{}{}] {:>3.0}% Cushion",
-            "█".repeat(num_bars),
-            "░".repeat(20 - num_bars),
-            cushion_percent
-        );
-
-        let stream_state_str = if !is_running {
-            "RECOVERING / STOPPED (Press [Space] or [F] Rescan)"
-        } else if is_paused {
-            "PAUSED (Press [Space] to Resume Stream)"
-        } else if avail_frames > 64 || self.streamer.player.is_playing() {
-            "ACTIVE • Phase-Locked Streaming (0 Dropouts)"
-        } else if system_wide_active {
-            "ACTIVE • Listening for Desktop Audio"
-        } else {
-            "ACTIVE • Direct Hardware DAC Ready"
-        };
-        let stream_state_color = if !is_running || is_paused {
-            Color::Yellow
-        } else {
-            self.theme.success
-        };
-
-        let (bypass_active, active_dac_label, game_mode_active, lim_enabled, active_eq_count, peak_l, peak_r, phase_corr, lufs_m) =
-            if let Ok(pipe) = self.streamer.pipeline.lock() {
-                (
-                    pipe.bypass,
-                    pipe.current_dac_flavor().short_label().to_string(),
-                    pipe.enhancer.game_mode,
-                    pipe.limiter.enabled,
-                    self.band_gains.iter().filter(|&&g| g.abs() > 0.05).count(),
-                    pipe.telemetry.peak_left_db,
-                    pipe.telemetry.peak_right_db,
-                    pipe.telemetry.phase_correlation,
-                    pipe.telemetry.lufs_momentary,
-                )
-            } else {
-                (false, "OEM+".to_string(), false, true, 0, -60.0, -60.0, 1.0, -70.0)
-            };
-
-        let total_frames = self.streamer.total_streamed_frames();
-        let total_mb = (total_frames * 8) as f64 / 1_048_576.0;
-        let resampler_label = if game_mode_active {
-            "4-Point Fast Hermite (Esports Low-Latency)"
-        } else {
-            "16-Point Blackman-Harris Sinc (-100 dB)"
-        };
-
-        let dsp_load_pct = self.streamer.dsp_load_percent();
-        let load_bars = ((dsp_load_pct / 5.0).round() as usize)
-            .clamp(usize::from(is_running && !is_paused), 20);
-        let load_bar_str = format!(
-            "[{}{}] {:>4.1}% / 100%",
-            "█".repeat(load_bars),
-            "░".repeat(20 - load_bars),
-            dsp_load_pct
-        );
-        let vol_pct = (f32::from_bits(self.streamer.system_volume_bits.load(Ordering::Relaxed)) * 100.0).round() as u32;
-
-        let right_lines = vec![
-            Line::from(vec![Span::styled(
-                "  BUFFER CUSHION & STREAM HEALTH",
+                source_label,
                 Style::default()
                     .fg(self.theme.primary)
                     .add_modifier(Modifier::BOLD),
-            )]),
-            Line::from(vec![
-                Span::styled("  Tank Level:      ", Style::default().fg(self.theme.text_dim)),
+            ),
+            Span::styled("  ──►  ", Style::default().fg(self.theme.border)),
+            Span::styled(
+                "Orchestria EQ & Sound",
+                Style::default()
+                    .fg(self.theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  ──►  ", Style::default().fg(self.theme.border)),
+            Span::styled(
+                truncate_text(&friendly_out, path_inner.width.saturating_sub(54).max(12) as usize),
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ];
+
+        f.render_widget(
+            Paragraph::new(vec![Line::from(row0_spans), Line::from(row1_spans)]),
+            path_inner,
+        );
+
+        // =========================================================================
+        // 2. MIDDLE ROW: Speakers & Headphones (52%) | Responsiveness & Health (48%)
+        // =========================================================================
+        let mid_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+            .split(v_chunks[1]);
+
+        // --- LEFT CARD: Speakers & Headphones (Individually Clickable Rows) ---
+        let dev_block = Block::default()
+            .title(" Speakers & Headphones ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border));
+        let dev_inner = dev_block.inner(mid_chunks[0]);
+        f.render_widget(dev_block, mid_chunks[0]);
+
+        self.system_eq_hitboxes.routing_device_rows.clear();
+        let mut dev_lines: Vec<Line> = Vec::new();
+        dev_lines.push(Line::from(Span::styled(
+            "  Click any device to switch sound output:",
+            Style::default().fg(self.theme.text_dim),
+        )));
+
+        let max_dev_rows = dev_inner.height.saturating_sub(4).clamp(1, 5) as usize;
+        let devices_to_show: Vec<String> = if avail_outputs.is_empty() {
+            vec![out_name.clone()]
+        } else {
+            avail_outputs.iter().take(max_dev_rows).cloned().collect()
+        };
+
+        let dev_name_w = dev_inner.width.saturating_sub(26).clamp(14, 30) as usize;
+        for (idx, raw_dev) in devices_to_show.iter().enumerate() {
+            let is_active = raw_dev == &out_name || (avail_outputs.is_empty() && idx == 0);
+            let y = dev_inner.y.saturating_add(1 + idx as u16);
+            if y < dev_inner.y.saturating_add(dev_inner.height.saturating_sub(2)) {
+                self.system_eq_hitboxes.routing_device_rows.push((
+                    raw_dev.clone(),
+                    Rect::new(dev_inner.x, y, dev_inner.width, 1),
+                ));
+            }
+            let dev_type =
+                crate::dsp::hardware_detect::HardwareChipProfile::classify_transducer(Some(raw_dev));
+            let nice_name = friendly_device_name(raw_dev);
+            let marker = if is_active { "  ▸ ● " } else { "    ○ " };
+            let row_style = if is_active {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text)
+            };
+            dev_lines.push(Line::from(vec![
+                Span::styled(marker, row_style),
                 Span::styled(
-                    tank_bar,
-                    Style::default().fg(if cushion_percent > 25.0 {
-                        self.theme.success
-                    } else {
-                        Color::Cyan
-                    }),
+                    format!("{:<width$}", truncate_text(&nice_name, dev_name_w), width = dev_name_w),
+                    row_style,
                 ),
-            ]),
-            Line::from(vec![
-                Span::styled("  Buffer Latency:  ", Style::default().fg(self.theme.text_dim)),
                 Span::styled(
-                    format!("{} / {} frames ({:.1} / {:.1} ms)", avail_frames, target_pll, cushion_ms, target_ms),
-                    Style::default().fg(self.theme.text),
+                    format!("  {}", dev_type.label()),
+                    Style::default().fg(self.theme.text_dim),
                 ),
-            ]),
-            Line::from(vec![
-                Span::styled("  Engine State:    ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(
-                    stream_state_str,
-                    Style::default().fg(stream_state_color).add_modifier(Modifier::BOLD),
+            ]));
+        }
+
+        // Pad to place Hardware line + Action buttons neatly at the bottom of the card
+        let target_before_footer = dev_inner.height.saturating_sub(2) as usize;
+        while dev_lines.len() < target_before_footer {
+            dev_lines.push(Line::from(""));
+        }
+
+        // Clean hardware summary line
+        let hw_line = format!(
+            "  Active Hardware: {} · {} kHz {}-bit",
+            truncate_text(&chip_prof.vendor, 22),
+            chip_prof.max_sample_rate_khz,
+            chip_prof.bit_depth
+        );
+        dev_lines.push(Line::from(Span::styled(
+            truncate_text(&hw_line, dev_inner.width as usize),
+            Style::default().fg(self.theme.text_dim),
+        )));
+
+        // Action pills: [ Auto-Pick Best: ON/OFF ]  [ Refresh Devices ]
+        let btn_y = dev_inner.y.saturating_add(dev_lines.len() as u16);
+        let auto_on = !self.streamer.user_pinned_output;
+        let auto_lbl = if auto_on {
+            "[ Auto-Pick Best: ON ]"
+        } else {
+            "[ Auto-Pick Best: OFF ]"
+        };
+        let refresh_lbl = "[ Refresh Devices ]";
+        let mut bx = dev_inner.x.saturating_add(2);
+        let b_max_x = dev_inner.x.saturating_add(dev_inner.width);
+        let auto_w = auto_lbl.chars().count() as u16;
+        if btn_y < dev_inner.y.saturating_add(dev_inner.height) && bx + auto_w <= b_max_x {
+            self.system_eq_hitboxes.routing_auto_btn = Rect::new(bx, btn_y, auto_w, 1);
+        }
+        bx = bx.saturating_add(auto_w + 3);
+        let ref_w = refresh_lbl.chars().count() as u16;
+        if btn_y < dev_inner.y.saturating_add(dev_inner.height) && bx + ref_w <= b_max_x {
+            self.system_eq_hitboxes.routing_refresh_btn = Rect::new(bx, btn_y, ref_w, 1);
+        }
+        dev_lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                auto_lbl,
+                Style::default()
+                    .fg(if auto_on { self.theme.success } else { self.theme.text_dim })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                refresh_lbl,
+                Style::default()
+                    .fg(self.theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        f.render_widget(Paragraph::new(dev_lines), dev_inner);
+
+        // --- RIGHT CARD: Responsiveness & Health (4 Plain-English Delay Presets) ---
+        let health_block = Block::default()
+            .title(" Responsiveness & Health ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.border));
+        let health_inner = health_block.inner(mid_chunks[1]);
+        f.render_widget(health_block, mid_chunks[1]);
+
+        let speed_presets: [(SyncMode, &str, &str, &str); 4] = [
+            (SyncMode::Extreme, "Instant", "5 ms", "Best for fast competitive gaming"),
+            (SyncMode::Ultra, "Fast", "11 ms", "Great for gaming & watching videos"),
+            (SyncMode::Balanced, "Balanced", "21 ms", "Recommended for everyday music & apps"),
+            (SyncMode::Stable, "Extra Smooth", "43 ms", "Best for Bluetooth & zero crackles"),
+        ];
+        let compact_pills = health_inner.width < 56;
+        let pill_y = health_inner.y.saturating_add(1);
+        let mut px = health_inner.x.saturating_add(2);
+        let p_max_x = health_inner.x.saturating_add(health_inner.width);
+        let mut preset_spans: Vec<Span> = vec![Span::raw("  ")];
+        let mut active_desc = ("21 ms", "Recommended for everyday music & apps");
+
+        for (idx, (mode, full_lbl, ms_lbl, desc)) in speed_presets.iter().enumerate() {
+            let is_act = self.streamer.sync_mode == *mode;
+            if is_act {
+                active_desc = (ms_lbl, desc);
+            }
+            let short = if compact_pills && *full_lbl == "Extra Smooth" {
+                "Smooth"
+            } else {
+                full_lbl
+            };
+            let pill = if is_act {
+                format!("▸[{}]", short)
+            } else {
+                format!("[{}]", short)
+            };
+            let pw = pill.chars().count() as u16;
+            if pill_y < health_inner.y.saturating_add(health_inner.height) && px + pw <= p_max_x {
+                self.system_eq_hitboxes.routing_sync_btns[idx] = Rect::new(px, pill_y, pw, 1);
+            } else {
+                self.system_eq_hitboxes.routing_sync_btns[idx] = Rect::default();
+            }
+            let style = if is_act {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text_dim)
+            };
+            preset_spans.push(Span::styled(pill, style));
+            px = px.saturating_add(pw);
+            if idx < 3 {
+                preset_spans.push(Span::raw(" "));
+                px = px.saturating_add(1);
+            }
+        }
+
+        let (health_word, health_col) = if !is_running {
+            ("◌ Reconnecting audio...", self.theme.warning)
+        } else if is_paused {
+            ("○ Paused (Click Resume to play)", self.theme.warning)
+        } else if underruns > 25 && avail_frames > 0 {
+            ("▲ Occasional hiccups — try Extra Smooth", self.theme.warning)
+        } else {
+            ("● Smooth & Stable", self.theme.success)
+        };
+
+        let khz_str = format!("{:.1}", sample_rate_hz / 1000.0);
+        let khz_clean = khz_str.trim_end_matches(".0");
+        let quality_word = if self.streamer.is_game_mode_enabled() {
+            format!("{} kHz · Fast Low-Delay Mode", khz_clean)
+        } else {
+            format!("{} kHz · High-Precision Sound", khz_clean)
+        };
+
+        let cpu_bars = ((dsp_load_pct / 10.0).round() as usize)
+            .clamp(usize::from(is_running && !is_paused), 10);
+        let cpu_bar_str = format!("{}{}", "▰".repeat(cpu_bars), "▱".repeat(10 - cpu_bars));
+        let cpu_word = if dsp_load_pct < 3.0 {
+            "Very Light"
+        } else if dsp_load_pct < 12.0 {
+            "Light"
+        } else {
+            "Moderate"
+        };
+
+        let mut health_lines: Vec<Line> = vec![
+            Line::from(Span::styled(
+                "  Audio Delay Preset (Click to choose):",
+                Style::default().fg(self.theme.text_dim),
+            )),
+            Line::from(preset_spans),
+            Line::from(Span::styled(
+                format!(
+                    "  {} · {}",
+                    active_desc.0,
+                    truncate_text(active_desc.1, health_inner.width.saturating_sub(12) as usize)
                 ),
-            ]),
+                Style::default().fg(self.theme.secondary),
+            )),
             Line::from(""),
             Line::from(vec![
+                Span::styled("  Health  : ", Style::default().fg(self.theme.text_dim)),
                 Span::styled(
-                    "  MASTER CLOCK PLL & RESAMPLER ",
-                    Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("([R] Force Re-Sync)", Style::default().fg(self.theme.accent)),
-            ]),
-            Line::from(vec![
-                Span::styled("  Master Clock PLL:", Style::default().fg(self.theme.text_dim)),
-                Span::styled(
-                    format!(" {:+6.2} PPM (PID Servo Phase-Locked)", drift_ppm),
-                    Style::default().fg(if drift_ppm.abs() < 50.0 {
-                        self.theme.success
-                    } else {
-                        Color::Yellow
-                    }),
+                    truncate_text(health_word, health_inner.width.saturating_sub(13) as usize),
+                    Style::default().fg(health_col).add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("  Sinc Resampler:  ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(resampler_label, Style::default().fg(self.theme.text)),
+                Span::styled("  Quality : ", Style::default().fg(self.theme.text_dim)),
+                Span::styled(quality_word, Style::default().fg(self.theme.text)),
             ]),
             Line::from(vec![
-                Span::styled("  PCM Streamed:    ", Style::default().fg(self.theme.text_dim)),
+                Span::styled("  CPU Use : ", Style::default().fg(self.theme.text_dim)),
+                Span::styled(cpu_bar_str, Style::default().fg(self.theme.success)),
                 Span::styled(
-                    format!("{:.2} MB ({} frames)  │  Load: {}", total_mb, total_frames, load_bar_str),
-                    Style::default().fg(self.theme.text),
-                ),
-            ]),
-            Line::from(""),
-            Line::from(vec![Span::styled(
-                "  ACTIVE 64-BIT DSP STAGE MATRIX",
-                Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
-            )]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    if bypass_active {
-                        " [BYPASS ON] "
-                    } else if active_eq_count > 0 {
-                        " [EQ: ACTIVE] "
-                    } else {
-                        " [EQ: FLAT] "
-                    },
-                    Style::default()
-                        .fg(if bypass_active { self.theme.warning } else { self.theme.success })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(
-                    format!(" [DAC: {}] ", active_dac_label),
-                    Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled(
-                    if lim_enabled { " [LIMITER: -0.2dB] " } else { " [LIMITER: OFF] " },
-                    Style::default().fg(self.theme.text),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("  Gear Profile:    ", Style::default().fg(self.theme.text_dim)),
-                Span::styled(
-                    format!("{}  │  1:1 Vol: {}%  │  Game: {}", self.gear_profile.name, vol_pct, if game_mode_active { "ON" } else { "OFF" }),
-                    Style::default().fg(self.theme.text),
+                    format!("  {:.1}% ({})", dsp_load_pct, cpu_word),
+                    Style::default().fg(self.theme.text_dim),
                 ),
             ]),
         ];
-        f.render_widget(
-            Paragraph::new(right_lines).wrap(ratatui::widgets::Wrap { trim: false }),
-            telem_inner,
-        );
 
-        // 3. TIER 3: Dual Real-Time Charts Filling Lower Half of Screen
+        let target_h_footer = health_inner.height.saturating_sub(1) as usize;
+        while health_lines.len() < target_h_footer {
+            health_lines.push(Line::from(""));
+        }
+
+        // Action pills: [ Re-Sync Audio ]  [ Pause / Resume ]
+        let act_y = health_inner.y.saturating_add(health_lines.len() as u16);
+        let resync_lbl = "[ Re-Sync Audio ]";
+        let pause_lbl = if is_paused { "[ Resume ]" } else { "[ Pause ]" };
+        let mut ax = health_inner.x.saturating_add(2);
+        let a_max_x = health_inner.x.saturating_add(health_inner.width);
+        let rsw = resync_lbl.chars().count() as u16;
+        if act_y < health_inner.y.saturating_add(health_inner.height) && ax + rsw <= a_max_x {
+            self.system_eq_hitboxes.routing_resync_btn = Rect::new(ax, act_y, rsw, 1);
+        }
+        ax = ax.saturating_add(rsw + 3);
+        let paw = pause_lbl.chars().count() as u16;
+        if act_y < health_inner.y.saturating_add(health_inner.height) && ax + paw <= a_max_x {
+            self.system_eq_hitboxes.routing_pause_btn = Rect::new(ax, act_y, paw, 1);
+        }
+        health_lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                resync_lbl,
+                Style::default()
+                    .fg(self.theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                pause_lbl,
+                Style::default()
+                    .fg(if is_paused { self.theme.success } else { self.theme.accent })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        f.render_widget(Paragraph::new(health_lines), health_inner);
+
+        // =========================================================================
+        // 3. BOTTOM ROW: Dual Smooth Braille Charts (Zero Bottom Keybind Clutter!)
+        // =========================================================================
         let chart_chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(v_chunks[2]);
 
-        // Left Chart: Live Stereo Output & Limiter Telemetry Chart
+        // Left Chart: Live Sound Level (Filled smooth Braille area curve)
         let lvl_block = Block::default()
-            .title(" LIVE STEREO OUTPUT & LIMITER TELEMETRY CHART (60-TICK HISTORY) ")
+            .title(" Live Sound Level ")
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.border));
         let lvl_inner = lvl_block.inner(chart_chunks[0]);
         f.render_widget(lvl_block, chart_chunks[0]);
 
-        let headroom_db = (0.0 - peak_l.max(peak_r)).clamp(0.0, 60.0);
-        let lufs_display = if lufs_m > -69.0 {
-            format!("{:>5.1} LUFS", lufs_m)
-        } else {
-            " -Inf LUFS".to_string()
-        };
-        let chart_h = lvl_inner.height.saturating_sub(2).max(2) as usize;
-        let chart_w = lvl_inner.width.saturating_sub(8).clamp(12, 60) as usize;
-        let mut lvl_lines = render_vertical_bar_chart(
+        let lvl_h = lvl_inner.height.saturating_sub(1).max(2) as usize;
+        let lvl_w = lvl_inner.width.saturating_sub(9).clamp(12, 64) as usize;
+        let mut lvl_lines = render_braille_curve(
             &self.routing_peak_history,
             -48.0,
             0.0,
-            chart_w,
-            chart_h,
-            &["  0dB", "-16dB", "-32dB", "-48dB"],
-            self.theme.primary,
+            lvl_w,
+            lvl_h,
+            ["Loud ", "Mid  ", "Quiet"],
             self.theme.success,
+            self.theme.primary,
             self.theme.text_dim,
+            true,
+            None,
         );
+
+        let stereo_summary = if peak_l <= -54.0 && peak_r <= -54.0 {
+            "Silent · Play music or video to see live sound".to_string()
+        } else {
+            let bal = if phase_corr >= 0.65 {
+                "Centered"
+            } else if phase_corr >= 0.2 {
+                "Wide Stereo"
+            } else {
+                "Spacious"
+            };
+            format!("Left / Right: {:>4.1} / {:>4.1} dB · {}", peak_l, peak_r, bal)
+        };
         lvl_lines.push(Line::from(vec![
-            Span::styled("  Peak L/R: ", Style::default().fg(self.theme.text_dim)),
+            Span::raw("  "),
             Span::styled(
-                format!("{:>5.1}/{:>5.1} dBFS", peak_l, peak_r),
-                Style::default().fg(self.theme.text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  │  ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(lufs_display, Style::default().fg(self.theme.secondary)),
-            Span::styled(
-                format!("  │  Headroom: {:.1}dB  │  Phase: {:+.2}", headroom_db, phase_corr),
-                Style::default().fg(self.theme.accent),
+                truncate_text(&stereo_summary, lvl_inner.width.saturating_sub(3) as usize),
+                Style::default().fg(self.theme.text_dim),
             ),
         ]));
         f.render_widget(Paragraph::new(lvl_lines), lvl_inner);
 
-        // Right Chart: Live Buffer Cushion & Clock PLL Stability Graph
-        let buf_block = Block::default()
-            .title(" LIVE BUFFER CUSHION & PLL CLOCK STABILITY GRAPH (60-TICK HISTORY) ")
+        // Right Chart: Playback Smoothness (Smooth Braille stability curve)
+        let smooth_block = Block::default()
+            .title(" Playback Smoothness ")
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(self.theme.border));
-        let buf_inner = buf_block.inner(chart_chunks[1]);
-        f.render_widget(buf_block, chart_chunks[1]);
+        let smooth_inner = smooth_block.inner(chart_chunks[1]);
+        f.render_widget(smooth_block, chart_chunks[1]);
 
-        let buf_chart_h = buf_inner.height.saturating_sub(2).max(2) as usize;
-        let buf_chart_w = buf_inner.width.saturating_sub(8).clamp(12, 60) as usize;
-        let mut buf_lines = render_vertical_bar_chart(
-            &self.routing_cushion_history,
+        let smooth_h = smooth_inner.height.saturating_sub(1).max(2) as usize;
+        let smooth_w = smooth_inner.width.saturating_sub(9).clamp(12, 64) as usize;
+        // Convert cushion history into a smooth, non-spiky playback stability percentage (0..100%)
+        let mut smooth_samples: VecDeque<f32> = VecDeque::with_capacity(60);
+        let raw_has_audio = self.routing_cushion_history.iter().any(|&v| v > 1.0);
+        let mut ema = if is_running && !is_paused { 98.0f32 } else { 0.0f32 };
+        for &c in &self.routing_cushion_history {
+            let instant_score = if !is_running || is_paused {
+                0.0
+            } else if !raw_has_audio {
+                100.0
+            } else {
+                (65.0 + c.clamp(0.0, 100.0) * 0.35).clamp(0.0, 100.0)
+            };
+            ema = ema * 0.72 + instant_score * 0.28;
+            smooth_samples.push_back(ema);
+        }
+        let mut smooth_lines = render_braille_curve(
+            &smooth_samples,
             0.0,
             100.0,
-            buf_chart_w,
-            buf_chart_h,
-            &[" 100%", "  66%", "  33%", "   0%"],
-            Color::Cyan,
+            smooth_w,
+            smooth_h,
+            ["100% ", " 50% ", "  0% "],
+            self.theme.secondary,
             self.theme.success,
             self.theme.text_dim,
+            false,
+            Some(50.0),
         );
-        let avg_cushion = if self.routing_cushion_history.is_empty() {
-            cushion_percent
+
+        let avg_smooth = if smooth_samples.is_empty() {
+            if is_running && !is_paused { 100.0 } else { 0.0 }
         } else {
-            self.routing_cushion_history.iter().sum::<f32>() / self.routing_cushion_history.len() as f32
+            smooth_samples.iter().sum::<f32>() / smooth_samples.len() as f32
         };
-        let min_drift = self.routing_drift_history.iter().copied().fold(0.0f32, f32::min);
-        let max_drift = self.routing_drift_history.iter().copied().fold(0.0f32, f32::max);
-        let jitter_ppm = (max_drift - min_drift).abs();
-        buf_lines.push(Line::from(vec![
-            Span::styled("  Cushion Avg: ", Style::default().fg(self.theme.text_dim)),
+        let smooth_note = if !is_running || is_paused {
+            format!("Paused · Target Delay: {:.0} ms", total_ms)
+        } else {
+            format!(
+                "Stability: {:.0}% Smooth · Delay: {:.0} ms ({})",
+                avg_smooth.clamp(0.0, 100.0),
+                total_ms.max(target_pll as f32 * 1000.0 / sample_rate_hz),
+                active_desc.0
+            )
+        };
+        smooth_lines.push(Line::from(vec![
+            Span::raw("  "),
             Span::styled(
-                format!("{:>3.0}% ({:.1}ms)", avg_cushion, cushion_ms),
-                Style::default().fg(self.theme.success).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  │  ", Style::default().fg(self.theme.text_dim)),
-            Span::styled(format!("PLL Jitter: ±{:.2} PPM", jitter_ppm), Style::default().fg(Color::Cyan)),
-            Span::styled(
-                format!("  │  DACs Connected: {}", avail_outputs.len().max(1)),
-                Style::default().fg(self.theme.accent),
+                truncate_text(&smooth_note, smooth_inner.width.saturating_sub(3) as usize),
+                Style::default().fg(self.theme.text_dim),
             ),
         ]));
-        f.render_widget(Paragraph::new(buf_lines), buf_inner);
-
-        // 4. FOOTER HOTKEYS
-        let help = Paragraph::new(
-            " [E] Switch Engine  [↑/↓ / D] Switch Output DAC  [A] Auto-Best DAC  [F] Rescan DACs  [S] Latency  [R] Re-Sync  [Space] Start/Pause  [B] Bypass",
-        )
-        .style(Style::default().fg(self.theme.accent));
-        f.render_widget(help, v_chunks[3]);
+        f.render_widget(Paragraph::new(smooth_lines), smooth_inner);
     }
 
     fn render_autoeq_browser(&mut self, f: &mut ratatui::Frame, area: Rect) {
@@ -4263,7 +4396,7 @@ impl App {
                 };
                 let text = format!("{} {} {:>2}. {}", sel_marker, act_marker, i + 1, display_name);
                 let style = if is_sel {
-                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)
                 } else if is_act {
                     Style::default().fg(self.theme.success).add_modifier(Modifier::BOLD)
                 } else {
@@ -4606,9 +4739,6 @@ impl App {
             WorkstationMode::Downloader if self.status_time.elapsed() > Duration::from_secs(6) => {
                 self.downloader.status_message.as_str()
             }
-            WorkstationMode::Archiver if self.status_time.elapsed() > Duration::from_secs(6) => {
-                self.archiver.status_message.as_str()
-            }
             WorkstationMode::StreamingHub if self.status_time.elapsed() > Duration::from_secs(6) => {
                 self.streaming_hub.status_message.as_str()
             }
@@ -4782,13 +4912,13 @@ impl App {
                 }
                 MouseEventKind::ScrollUp => {
                     self.mode_modal.selected_index = if self.mode_modal.selected_index == 0 {
-                        3
+                        2
                     } else {
                         self.mode_modal.selected_index - 1
                     };
                 }
                 MouseEventKind::ScrollDown => {
-                    self.mode_modal.selected_index = (self.mode_modal.selected_index + 1) % 4;
+                    self.mode_modal.selected_index = (self.mode_modal.selected_index + 1) % 3;
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some(idx) = self.mode_modal.option_at(col, row) {
@@ -5095,16 +5225,6 @@ impl App {
             }
             return false;
         }
-        if self.active_mode == WorkstationMode::Archiver && self.archiver.show_inspector_modal {
-            let ahb = self.archiver.hitboxes.clone();
-            if (matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-                && !rect_contains(ahb.inspector_modal_rect, col, row))
-                || matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
-            {
-                self.archiver.handle_key(KeyCode::Esc);
-            }
-            return false;
-        }
         if self.active_mode == WorkstationMode::StreamingHub && self.streaming_hub.account_modal.is_open {
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
@@ -5399,56 +5519,115 @@ impl App {
                                 }
                             }
                             1 => {
-                                // Mastering: DAC card cycles DAC; clicking module selects or toggles/steps
-                                if rect_contains(eq_hb.mastering_dac_card, col, row) {
-                                    let new_flavor = self.streamer.cycle_dac_flavor();
-                                    self.set_status(&format!("DAC: {}", new_flavor.label()));
-                                } else if rect_contains(eq_hb.mastering_col_a, col, row) {
-                                    let idx = row.saturating_sub(eq_hb.mastering_col_a.y) as usize;
-                                    if idx < 10 {
-                                        let already = self.selected_mastering_idx == idx;
-                                        self.selected_mastering_idx = idx;
-                                        if already || self.is_double_click(col, row) {
-                                            self.cycle_mastering_control(true);
+                                // Redesigned [2] Sound Enhancer: top bar, 4 category tabs, direct slider & toggle clicks
+                                if rect_contains(eq_hb.mastering_preset_prev, col, row) {
+                                    self.cycle_mastering_preset(false);
+                                } else if rect_contains(eq_hb.mastering_preset_next, col, row)
+                                    || rect_contains(eq_hb.mastering_preset_label, col, row)
+                                {
+                                    self.cycle_mastering_preset(true);
+                                } else if rect_contains(eq_hb.mastering_dac_prev, col, row) {
+                                    let flavor = self.streamer.cycle_dac_flavor_reverse();
+                                    self.set_status(&format!("Sound Flavor: {}", flavor.label()));
+                                } else if rect_contains(eq_hb.mastering_dac_next, col, row)
+                                    || rect_contains(eq_hb.mastering_dac_label, col, row)
+                                {
+                                    let flavor = self.streamer.cycle_dac_flavor();
+                                    self.set_status(&format!("Sound Flavor: {}", flavor.label()));
+                                } else if rect_contains(eq_hb.mastering_reset_btn, col, row) {
+                                    self.reset_all_settings();
+                                } else {
+                                    // Check 4 category tabs
+                                    for (cat_idx, cat_rect) in eq_hb.mastering_cat_tabs.iter().enumerate() {
+                                        if rect_contains(*cat_rect, col, row) {
+                                            self.mastering_category = cat_idx;
+                                            let ctrls = mastering_controls_for_category(cat_idx);
+                                            self.selected_mastering_idx = ctrls[0];
+                                            return false;
                                         }
                                     }
-                                } else if rect_contains(eq_hb.mastering_col_b, col, row) {
-                                    let idx = 10 + row.saturating_sub(eq_hb.mastering_col_b.y) as usize;
-                                    if idx < 20 {
-                                        let already = self.selected_mastering_idx == idx;
-                                        self.selected_mastering_idx = idx;
-                                        if already || self.is_double_click(col, row) {
-                                            self.cycle_mastering_control(true);
+                                    // Check individual control rows & sliders/toggles
+                                    for &(ctrl_idx, full_row, ctrl_rect) in &eq_hb.mastering_rows {
+                                        if rect_contains(full_row, col, row) {
+                                            let already = self.selected_mastering_idx == ctrl_idx;
+                                            self.selected_mastering_idx = ctrl_idx;
+                                            if rect_contains(ctrl_rect, col, row) && ctrl_rect.width > 1 {
+                                                let ratio = col.saturating_sub(ctrl_rect.x) as f32
+                                                    / ctrl_rect.width.saturating_sub(1).max(1) as f32;
+                                                if !self.set_mastering_slider_ratio(ctrl_idx, ratio) {
+                                                    self.cycle_mastering_control(true);
+                                                }
+                                            } else if already || self.is_double_click(col, row) {
+                                                self.cycle_mastering_control(true);
+                                            }
+                                            return false;
                                         }
                                     }
                                 }
                             }
                             2 => {
-                                // Routing: 4 Sync Mode preset buttons + output device switcher
-                                let target_modes = [
-                                    SyncMode::Extreme,
-                                    SyncMode::Ultra,
-                                    SyncMode::Balanced,
-                                    SyncMode::Stable,
-                                ];
-                                for (idx, btn) in eq_hb.routing_sync_btns.iter().enumerate() {
-                                    if rect_contains(*btn, col, row) {
-                                        let target = target_modes[idx];
-                                        for _ in 0..4 {
-                                            if self.streamer.sync_mode == target {
-                                                break;
-                                            }
-                                            let (_, msg) = self.streamer.cycle_sync_mode(true);
-                                            self.set_status(&msg);
-                                        }
-                                        return false;
+                                // Redesigned [3] Audio Output: mode pills, status pill, individual devices, actions, 4 speed presets
+                                if rect_contains(eq_hb.routing_mode_sys, col, row) {
+                                    let (_, msg) = self.streamer.set_input_capture(true);
+                                    self.routing_device_cache = None;
+                                    self.set_status(&msg);
+                                } else if rect_contains(eq_hb.routing_mode_app, col, row) {
+                                    let (_, msg) = self.streamer.set_input_capture(false);
+                                    self.routing_device_cache = None;
+                                    self.set_status(&msg);
+                                } else if rect_contains(eq_hb.routing_status_btn, col, row)
+                                    || rect_contains(eq_hb.routing_pause_btn, col, row)
+                                {
+                                    let paused = self.streamer.toggle_pause();
+                                    self.set_status(if paused {
+                                        "Audio playback paused."
+                                    } else {
+                                        "Audio playback resumed."
+                                    });
+                                } else if rect_contains(eq_hb.routing_auto_btn, col, row) {
+                                    if self.streamer.user_pinned_output {
+                                        let (dev, _) = self.streamer.rescan_output_devices(true);
+                                        self.routing_device_cache = None;
+                                        self.sync_active_transducer_gear();
+                                        self.set_status(&format!("Auto-Pick Best ON -> {}", dev));
+                                    } else {
+                                        self.streamer.user_pinned_output = true;
+                                        self.set_status("Auto-Pick Best OFF (Current speaker pinned).");
                                     }
-                                }
-                                if rect_contains(eq_hb.routing_device_area, col, row) {
-                                    let dev = self.streamer.step_output_device(1);
+                                } else if rect_contains(eq_hb.routing_refresh_btn, col, row) {
+                                    let (dev, _) = self.streamer.rescan_output_devices(false);
                                     self.routing_device_cache = None;
                                     self.sync_active_transducer_gear();
-                                    self.set_status(&format!("Selected Output DAC: [{}]", dev));
+                                    self.set_status(&format!("Refreshed audio devices (Active: {}).", dev));
+                                } else if rect_contains(eq_hb.routing_resync_btn, col, row) {
+                                    self.streamer.force_resync();
+                                    self.set_status("Audio engine re-synced cleanly.");
+                                } else {
+                                    // 4 plain-English delay presets
+                                    let target_modes = [
+                                        SyncMode::Extreme,
+                                        SyncMode::Ultra,
+                                        SyncMode::Balanced,
+                                        SyncMode::Stable,
+                                    ];
+                                    for (idx, btn) in eq_hb.routing_sync_btns.iter().enumerate() {
+                                        if rect_contains(*btn, col, row) {
+                                            let target = target_modes[idx];
+                                            self.streamer.set_sync_mode(target);
+                                            self.set_status(&format!("Audio Delay Preset: {}", target.label()));
+                                            return false;
+                                        }
+                                    }
+                                    // Individually clickable speaker / headphone rows
+                                    for (dev_name, dev_rect) in &eq_hb.routing_device_rows {
+                                        if rect_contains(*dev_rect, col, row) {
+                                            let chosen = self.streamer.select_output_device_by_name(dev_name);
+                                            self.routing_device_cache = None;
+                                            self.sync_active_transducer_gear();
+                                            self.set_status(&format!("Sound output switched to: {}", chosen));
+                                            return false;
+                                        }
+                                    }
                                 }
                             }
                             3 => {
@@ -5490,19 +5669,24 @@ impl App {
                             self.sync_graphic_eq();
                         }
                         1 => {
-                            if rect_contains(eq_hb.mastering_col_a, col, row)
-                                || rect_contains(eq_hb.mastering_col_b, col, row)
-                            {
-                                self.cycle_mastering_control(true);
-                            } else {
-                                self.selected_mastering_idx =
-                                    self.selected_mastering_idx.saturating_sub(1);
+                            let mut hit_row = false;
+                            for &(ctrl_idx, full_row, _) in &eq_hb.mastering_rows {
+                                if rect_contains(full_row, col, row) {
+                                    self.selected_mastering_idx = ctrl_idx;
+                                    self.cycle_mastering_control(true);
+                                    hit_row = true;
+                                    break;
+                                }
+                            }
+                            if !hit_row {
+                                self.handle_tab_key(KeyCode::Up);
                             }
                         }
                         2 => {
                             let dev = self.streamer.step_output_device(-1);
+                            self.routing_device_cache = None;
                             self.sync_active_transducer_gear();
-                            self.set_status(&format!("Selected Output DAC: [{}]", dev));
+                            self.set_status(&format!("Sound output switched to: {}", dev));
                         }
                         3 => {
                             self.selected_mastering_preset_idx =
@@ -5528,18 +5712,24 @@ impl App {
                             self.sync_graphic_eq();
                         }
                         1 => {
-                            if rect_contains(eq_hb.mastering_col_a, col, row)
-                                || rect_contains(eq_hb.mastering_col_b, col, row)
-                            {
-                                self.cycle_mastering_control(false);
-                            } else if self.selected_mastering_idx < 19 {
-                                self.selected_mastering_idx += 1;
+                            let mut hit_row = false;
+                            for &(ctrl_idx, full_row, _) in &eq_hb.mastering_rows {
+                                if rect_contains(full_row, col, row) {
+                                    self.selected_mastering_idx = ctrl_idx;
+                                    self.cycle_mastering_control(false);
+                                    hit_row = true;
+                                    break;
+                                }
+                            }
+                            if !hit_row {
+                                self.handle_tab_key(KeyCode::Down);
                             }
                         }
                         2 => {
                             let dev = self.streamer.step_output_device(1);
+                            self.routing_device_cache = None;
                             self.sync_active_transducer_gear();
-                            self.set_status(&format!("Selected Output DAC: [{}]", dev));
+                            self.set_status(&format!("Sound output switched to: {}", dev));
                         }
                         3 => {
                             if !self.mastering_presets.is_empty() {
@@ -5561,72 +5751,6 @@ impl App {
                             col,
                             row,
                         ));
-                    }
-                    _ => {}
-                }
-            }
-            WorkstationMode::Archiver => {
-                let ahb = self.archiver.hitboxes.clone();
-                if self.archiver.show_inspector_modal {
-                    if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-                        && !rect_contains(ahb.inspector_modal_rect, col, row)
-                    {
-                        self.archiver.handle_key(KeyCode::Esc);
-                    }
-                    return false;
-                }
-                match mouse.kind {
-                    MouseEventKind::ScrollUp => {
-                        self.archiver.scroll_tracks(-3);
-                    }
-                    MouseEventKind::ScrollDown => {
-                        self.archiver.scroll_tracks(3);
-                    }
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        if rect_contains(ahb.row_url, col, row) {
-                            self.archiver.is_editing_url = true;
-                            self.archiver.is_editing_path = false;
-                        } else if rect_contains(ahb.btn_hierarchy, col, row) {
-                            self.archiver.is_editing_url = false;
-                            self.archiver.is_editing_path = false;
-                            self.archiver.handle_key(KeyCode::Char('o'));
-                        } else if rect_contains(ahb.row_path, col, row) {
-                            self.archiver.is_editing_path = true;
-                            self.archiver.is_editing_url = false;
-                        } else if rect_contains(ahb.btn_quality, col, row) {
-                            self.archiver.is_editing_url = false;
-                            self.archiver.is_editing_path = false;
-                            self.archiver.handle_key(KeyCode::Char('l'));
-                        } else if rect_contains(ahb.btn_m3u8, col, row) {
-                            self.archiver.is_editing_url = false;
-                            self.archiver.is_editing_path = false;
-                            self.archiver.handle_key(KeyCode::Char('e'));
-                        } else if let Some(idx) = self.archiver.track_row_at(col, row) {
-                            self.archiver.is_editing_url = false;
-                            self.archiver.is_editing_path = false;
-                            self.archiver.selected_track_idx = idx;
-                            self.archiver.track_list_state.select(Some(idx));
-                            if self.is_double_click(col, row) {
-                                self.archiver.handle_key(KeyCode::Char(' '));
-                            }
-                        }
-                    }
-                    MouseEventKind::Down(MouseButton::Right) => {
-                        if let Some(idx) = self.archiver.track_row_at(col, row) {
-                            self.archiver.selected_track_idx = idx;
-                            self.archiver.track_list_state.select(Some(idx));
-                            self.context_menu = Some(ContextMenuState::open(
-                                ContextTarget::ArchiverTrack(idx),
-                                col,
-                                row,
-                            ));
-                        } else {
-                            self.context_menu = Some(ContextMenuState::open(
-                                ContextTarget::ArchiverCanvas,
-                                col,
-                                row,
-                            ));
-                        }
                     }
                     _ => {}
                 }
@@ -5884,42 +6008,6 @@ impl App {
                 self.reset_all_settings();
             }
 
-            // Playlists / Archiver
-            ContextAction::ArchiverPreviewTrack(idx) => {
-                if idx < self.archiver.tracks.len() {
-                    self.archiver.selected_track_idx = idx;
-                    self.archiver.handle_key(KeyCode::Char('p'));
-                }
-            }
-            ContextAction::ArchiverToggleSelect(idx) => {
-                if idx < self.archiver.tracks.len() {
-                    self.archiver.selected_track_idx = idx;
-                    self.archiver.handle_key(KeyCode::Char(' '));
-                }
-            }
-            ContextAction::ArchiverSelectAll => {
-                self.archiver.handle_key(KeyCode::Char('a'));
-            }
-            ContextAction::ArchiverDownloadSelected => {
-                self.archiver.handle_key(KeyCode::Char('b'));
-            }
-            ContextAction::ArchiverPastePlaylistLink => {
-                self.archiver.handle_key(KeyCode::Char('u'));
-            }
-            ContextAction::ArchiverOpenSaveFolder => {
-                let dir = self.archiver.storage_path.clone();
-                match open_folder_in_file_manager(&dir) {
-                    Ok(()) => self.set_status(&format!("Opened {}", dir.display())),
-                    Err(e) => self.set_status(&e),
-                }
-            }
-            ContextAction::ArchiverRemoveTrack(idx) => {
-                if idx < self.archiver.tracks.len() {
-                    self.archiver.selected_track_idx = idx;
-                    self.archiver.handle_key(KeyCode::Char('d'));
-                }
-            }
-
             // Streaming Hub
             ContextAction::StreamingPlayTrack(idx) => {
                 if idx < self.streaming_hub.queue.len() {
@@ -5985,75 +6073,272 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Controls grouped into 4 intuitive plain-English categories for `[2] Sound Enhancer`.
+fn mastering_controls_for_category(category: usize) -> &'static [usize] {
+    match category {
+        0 => &[0, 1, 2, 3, 5],          // Tone & Space
+        1 => &[9, 8, 13, 10, 12, 4],    // Polish & Clarity
+        2 => &[6, 7, 15, 14, 11],       // Analog & Depth
+        3 => &[16, 17, 18, 19],         // Gaming & Focus
+        _ => &[0, 1, 2, 3, 5],
+    }
+}
+
+fn mastering_category_for_control(ctrl_idx: usize) -> usize {
+    for cat in 0..4 {
+        if mastering_controls_for_category(cat).contains(&ctrl_idx) {
+            return cat;
+        }
+    }
+    0
+}
+
+fn mastering_friendly_name(ctrl_idx: usize) -> &'static str {
+    match ctrl_idx {
+        0 => "Room Width",
+        1 => "Warmth",
+        2 => "Crispness",
+        3 => "Deep Bass",
+        4 => "Tight Bass Center",
+        5 => "Headphone Relief",
+        6 => "Vintage Tape Glow",
+        7 => "Silky Highs",
+        8 => "Punch & Impact",
+        9 => "Smooth Harshness",
+        10 => "Volume Glue",
+        11 => "Clean Audio Edges",
+        12 => "Clipping Shield",
+        13 => "Evening Balance",
+        14 => "3D Room Ambience",
+        15 => "Full Bass Body",
+        16 => "System-Wide Sound",
+        17 => "Low-Delay Game Mode",
+        18 => "Footstep Clarity",
+        19 => "Loud-Sound Shield",
+        _ => "Sound Control",
+    }
+}
+
+fn mastering_friendly_guide(ctrl_idx: usize) -> (&'static str, &'static str) {
+    match ctrl_idx {
+        0 => (
+            "Makes music feel wider, more open, and more spacious.",
+            "Headphones, live concerts, orchestral & movies.",
+        ),
+        1 => (
+            "Adds cozy, smooth warmth and takes the sharp edge off vocals.",
+            "Acoustic music, jazz, vinyl feel & relaxed listening.",
+        ),
+        2 => (
+            "Adds gentle sparkle and fine detail to cymbals, strings & voices.",
+            "Darker headphones, older recordings & acoustic guitars.",
+        ),
+        3 => (
+            "Boosts deep, felt bass rumble without muddying vocals.",
+            "Hip-hop, electronic, pop & movie soundtracks.",
+        ),
+        4 => (
+            "Keeps deep bass centered and punchy instead of scattered.",
+            "Earbuds, headphones & bass-heavy electronic tracks.",
+        ),
+        5 => (
+            "Gently blends left and right channels so headphones feel like speakers.",
+            "Long listening sessions & reducing ear fatigue.",
+        ),
+        6 => (
+            "Adds subtle classic analog warmth that blends instruments smoothly.",
+            "Rock, indie, R&B & classic albums.",
+        ),
+        7 => (
+            "Adds airy, silky brightness to the very top of the music.",
+            "Vocals, strings, acoustic instruments & airy mixes.",
+        ),
+        8 => (
+            "Makes drums, snares, and guitar plucks feel snappier and livelier.",
+            "Rock, funk, drums & energetic playlists.",
+        ),
+        9 => (
+            "Softens sharp 'S' sounds and piercing treble automatically.",
+            "Bright earbuds/headphones & loud modern pop tracks.",
+        ),
+        10 => (
+            "Gently evens out quiet and loud parts so songs feel cohesive.",
+            "Everyday listening, podcasts & mixed playlists.",
+        ),
+        11 => (
+            "Trims inaudible rumble and hiss to keep sound clean and clear.",
+            "All music, older recordings & protecting speakers.",
+        ),
+        12 => (
+            "Prevents harsh distortion or crackling when music gets loud.",
+            "Always-on protection for every song and video.",
+        ),
+        13 => (
+            "Keeps bass and treble rich and full even at quiet volume levels.",
+            "Late-night listening & low-volume background music.",
+        ),
+        14 => (
+            "Expands background ambience while keeping lead vocals centered.",
+            "Live albums, movie scores & atmospheric tracks.",
+        ),
+        15 => (
+            "Adds rich, full-bodied low-end weight to kick drums and basslines.",
+            "Jazz bass, soul, electronic & thin laptop speakers.",
+        ),
+        16 => (
+            "Routes sound from all apps and browsers through Orchestria EQ.",
+            "YouTube, Spotify, movies, games & desktop audio.",
+        ),
+        17 => (
+            "Switches to ultra-fast audio response for zero noticeable delay.",
+            "Competitive games, rhythm games & fast action.",
+        ),
+        18 => (
+            "Highlights footsteps and important in-game sound cues clearly.",
+            "Shooters, battle royales & tactical multiplayer games.",
+        ),
+        19 => (
+            "Softens sudden loud explosions and screams to protect your ears.",
+            "Shooters, voice chat & late-night gaming sessions.",
+        ),
+        _ => (
+            "Fine-tunes your sound playback in real time.",
+            "Music, videos & everyday listening.",
+        ),
+    }
+}
+
+fn friendly_device_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Default Output".to_string();
+    }
+    match trimmed.to_lowercase().as_str() {
+        "pipewire" => "PipeWire System Output".to_string(),
+        "pulse" => "PulseAudio System Output".to_string(),
+        "default" => "System Default Output".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Renders a smooth, high-resolution 2×4 Unicode Braille curve (line or filled area)
+/// with zero colored backgrounds and clean plain-English Y-axis labels.
 #[allow(clippy::too_many_arguments)]
-fn render_vertical_bar_chart(
+fn render_braille_curve(
     samples: &VecDeque<f32>,
     min_val: f32,
     max_val: f32,
     width: usize,
     height: usize,
-    y_labels: &[&str; 4],
+    y_labels: [&str; 3],
+    line_color: Color,
     peak_color: Color,
-    bar_color: Color,
     dim_color: Color,
+    filled: bool,
+    ref_val: Option<f32>,
 ) -> Vec<Line<'static>> {
     let rows = height.max(2);
     let cols = width.max(8);
-    let span = (max_val - min_val).max(1.0);
+    let px_w = cols * 2;
+    let px_h = rows * 4;
+    let span = (max_val - min_val).max(0.001);
 
-    // Take the newest `cols` samples (left-padded with `min_val` if fewer exist)
-    let mut vals = vec![min_val; cols];
-    let len = samples.len();
-    let take = len.min(cols);
-    for (idx, val) in samples.iter().skip(len.saturating_sub(take)).enumerate() {
-        vals[cols - take + idx] = (*val).clamp(min_val, max_val);
+    // Resample input into `px_w` smooth sub-column points
+    let mut pts = vec![min_val; px_w];
+    if !samples.is_empty() {
+        let n = samples.len();
+        for x in 0..px_w {
+            let pos = if px_w > 1 {
+                (x as f32 / (px_w - 1) as f32) * (n.saturating_sub(1)) as f32
+            } else {
+                0.0
+            };
+            let i0 = (pos.floor() as usize).min(n - 1);
+            let i1 = (i0 + 1).min(n - 1);
+            let frac = pos - i0 as f32;
+            let v = samples[i0] * (1.0 - frac) + samples[i1] * frac;
+            pts[x] = v.clamp(min_val, max_val);
+        }
     }
 
-    let mut lines = Vec::with_capacity(rows + 1);
+    // Braille dot bitmask lookup [dy 0..4][dx 0..2]
+    const DOT_BITS: [[u8; 2]; 4] = [
+        [0x01, 0x08],
+        [0x02, 0x10],
+        [0x04, 0x20],
+        [0x40, 0x80],
+    ];
+
+    let mut mask_grid = vec![vec![0u8; cols]; rows];
+    let mut ref_grid = vec![vec![0u8; cols]; rows];
+
+    if let Some(rv) = ref_val {
+        let rnorm = ((rv - min_val) / span).clamp(0.0, 1.0);
+        let ry = ((1.0 - rnorm) * (px_h - 1) as f32).round() as usize;
+        let row = (ry / 4).min(rows - 1);
+        let dy = ry % 4;
+        for c in 0..cols {
+            ref_grid[row][c] |= DOT_BITS[dy][0];
+        }
+    }
+
+    let mut prev_py: Option<usize> = None;
+    for (x, &v) in pts.iter().enumerate() {
+        let norm = ((v - min_val) / span).clamp(0.0, 1.0);
+        let py = ((1.0 - norm) * (px_h - 1) as f32).round() as usize;
+        let col = x / 2;
+        let dx = x % 2;
+
+        if filled {
+            for y in py..px_h {
+                mask_grid[y / 4][col] |= DOT_BITS[y % 4][dx];
+            }
+        } else {
+            let y_start = prev_py.map(|p| p.min(py)).unwrap_or(py);
+            let y_end = prev_py.map(|p| p.max(py)).unwrap_or(py);
+            for y in y_start..=y_end {
+                mask_grid[y / 4][col] |= DOT_BITS[y % 4][dx];
+            }
+        }
+        prev_py = Some(py);
+    }
+
+    let mut lines = Vec::with_capacity(rows);
+    let mid_row = rows / 2;
     for row in 0..rows {
-        let label = if row == 0 {
+        let lbl = if row == 0 {
             y_labels[0]
         } else if row == rows - 1 {
-            y_labels[3]
-        } else if rows >= 4 && row == rows / 3 {
-            y_labels[1]
-        } else if rows >= 4 && row == (rows * 2) / 3 {
             y_labels[2]
+        } else if rows >= 3 && row == mid_row {
+            y_labels[1]
         } else {
             "     "
         };
+        let axis_glyph = if row == rows - 1 { "└" } else { "┤" };
+        let mut spans: Vec<Span<'static>> = vec![Span::styled(
+            format!(" {:>5} {}", lbl, axis_glyph),
+            Style::default().fg(dim_color),
+        )];
 
-        let mut spans = vec![
-            Span::styled(format!(" {:>5} ┤", label), Style::default().fg(dim_color)),
-        ];
-
-        // Each row covers a normalized vertical band in (0.0..=1.0)
-        let row_bottom = (rows - 1 - row) as f32 / rows as f32;
-        let row_top = (rows - row) as f32 / rows as f32;
-        let row_mid = (row_bottom + row_top) * 0.5;
-
-        for &v in &vals {
-            let norm = ((v - min_val) / span).clamp(0.0, 1.0);
-            if norm >= row_top - 0.02 {
-                let col_style = if row == 0 || norm > 0.85 {
-                    Style::default().fg(peak_color)
-                } else {
-                    Style::default().fg(bar_color)
-                };
-                spans.push(Span::styled("█", col_style));
-            } else if norm >= row_mid {
-                spans.push(Span::styled("▄", Style::default().fg(bar_color)));
+        for col in 0..cols {
+            let m = mask_grid[row][col];
+            let r = ref_grid[row][col];
+            if m != 0 {
+                let ch = char::from_u32(0x2800 + (m | r) as u32).unwrap_or('⣿');
+                let color = if row == 0 { peak_color } else { line_color };
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(color)));
+            } else if r != 0 {
+                let ch = char::from_u32(0x2800 + r as u32).unwrap_or('⠄');
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(dim_color)));
+            } else if row == rows - 1 {
+                spans.push(Span::styled("─", Style::default().fg(dim_color)));
             } else {
-                spans.push(Span::styled("·", Style::default().fg(dim_color)));
+                spans.push(Span::raw(" "));
             }
         }
         lines.push(Line::from(spans));
     }
-
-    lines.push(Line::from(vec![
-        Span::styled("       └", Style::default().fg(dim_color)),
-        Span::styled("─".repeat(cols), Style::default().fg(dim_color)),
-    ]));
     lines
 }
 
@@ -6249,115 +6534,6 @@ mod tests {
         // Now outside modal in navigation mode, typing 'a' opens accounts
         dispatch_key(key_a, &mut app);
         assert!(app.nicotine_modal.is_open);
-    }
-
-    #[test]
-    fn test_workstation3_archiver_mode_launch_and_input_capture() {
-        let mut app = App::new_test();
-        app.mode_modal.is_open = true;
-
-        // 1. Pressing '3' switches to WorkstationMode::Archiver
-        let key_3 = crossterm::event::KeyEvent::new(KeyCode::Char('3'), crossterm::event::KeyModifiers::NONE);
-        if app.mode_modal.is_open {
-            match key_3.code {
-                KeyCode::Char('3') => {
-                    app.active_mode = WorkstationMode::Archiver;
-                    app.mode_modal.is_open = false;
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(app.active_mode, WorkstationMode::Archiver);
-        assert!(!app.mode_modal.is_open);
-
-        // 2. Pressing 'u' enters editing URL mode
-        app.archiver.handle_key(KeyCode::Char('u'));
-        assert!(app.archiver.is_editing_url);
-        assert!(app.archiver.is_capturing_input());
-
-        // 3. Typing 'm' while editing URL must append 'm' and NOT open mode modal
-        let key_m = crossterm::event::KeyEvent::new(KeyCode::Char('m'), crossterm::event::KeyModifiers::NONE);
-        if app.active_mode == WorkstationMode::Archiver && app.archiver.is_capturing_input() {
-            app.archiver.handle_key(key_m.code);
-        } else if key_m.code == KeyCode::Char('m') {
-            app.mode_modal.toggle();
-        }
-        assert_eq!(app.archiver.url_input, "m");
-        assert!(!app.mode_modal.is_open);
-
-        // 4. Esc leaves editing URL
-        app.archiver.handle_key(KeyCode::Esc);
-        assert!(!app.archiver.is_editing_url);
-        assert!(!app.archiver.is_capturing_input());
-    }
-
-    #[test]
-    fn test_poll_archiver_batch_progression() {
-        let mut app = App::new_test();
-        app.active_mode = WorkstationMode::Archiver;
-
-        let temp_dir = std::env::temp_dir().join(format!("orchestria_batch_test_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        app.archiver.storage_path = temp_dir.clone();
-        app.archiver.generate_m3u8 = true;
-
-        app.archiver.set_loaded_playlist(crate::harvest::playlist_parser::ParsedPlaylist {
-            name: "Single Ingestion Test".to_string(),
-            description: None,
-            service: crate::harvest::playlist_parser::StreamingService::Spotify,
-            tracks: vec![
-                crate::harvest::playlist_parser::ParsedTrack {
-                    title: "Voyager".to_string(),
-                    artist: "Daft Punk".to_string(),
-                    album: "Discovery".to_string(),
-                    duration_secs: Some(227),
-                    isrc: Some("GBDUW0000062".to_string()),
-                    track_number: Some(10),
-                    cover_art_url: None,
-                    source_url: None,
-                }
-            ],
-        });
-
-        // Start batch
-        app.archiver.is_batch_active = true;
-
-        // Step 1: ResolvingSwarm
-        app.poll_archiver_batch();
-        assert_eq!(app.archiver.tracks[0].status, crate::ui::archiver::TrackArchiveStatus::ResolvingSwarm);
-
-        // Step 2: Downloading (0.25)
-        app.poll_archiver_batch();
-        assert!(matches!(app.archiver.tracks[0].status, crate::ui::archiver::TrackArchiveStatus::Downloading(pct, _) if (pct - 0.25).abs() < 0.01));
-
-        // Step 3: Downloading (0.60)
-        app.poll_archiver_batch();
-        assert!(matches!(app.archiver.tracks[0].status, crate::ui::archiver::TrackArchiveStatus::Downloading(pct, _) if (pct - 0.60).abs() < 0.01));
-
-        // Step 4: Downloading (0.95)
-        app.poll_archiver_batch();
-        assert!(matches!(app.archiver.tracks[0].status, crate::ui::archiver::TrackArchiveStatus::Downloading(pct, _) if (pct - 0.95).abs() < 0.01));
-
-        // Step 5: VerifyingSpectral
-        app.poll_archiver_batch();
-        assert_eq!(app.archiver.tracks[0].status, crate::ui::archiver::TrackArchiveStatus::VerifyingSpectral);
-
-        // Step 6: Complete & M3U8 written
-        app.poll_archiver_batch();
-        assert!(matches!(app.archiver.tracks[0].status, crate::ui::archiver::TrackArchiveStatus::Complete(_, _)));
-        assert!(!app.archiver.is_batch_active);
-
-        // Step 7: Completed track enters seeding swarm pool when batch is active
-        app.archiver.is_batch_active = true;
-        app.poll_archiver_batch();
-        assert!(matches!(app.archiver.tracks[0].status, crate::ui::archiver::TrackArchiveStatus::Seeding(ratio, _) if (ratio - 1.0).abs() < 0.01));
-
-        // Verify output file and M3U8 exist
-        let m3u8_file = temp_dir.join("Single Ingestion Test.m3u8");
-        assert!(m3u8_file.exists());
-        let m3u8_content = std::fs::read_to_string(&m3u8_file).unwrap();
-        assert!(m3u8_content.contains("Daft Punk - Voyager"));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -6671,42 +6847,39 @@ mod tests {
         assert!(!app.streamer.is_input_capture_enabled());
         assert!(msg2.contains("[OFF]"));
 
-        // 2. Workstation 2 (SystemEq), Tab 1 (Mastering Suite) navigation to Item 17 (idx 16)
+        // 2. Workstation 2 (EQ & Sound), Tab 1 (Sound Enhancer) Category 3 (Gaming & Focus)
         app.active_mode = WorkstationMode::SystemEq;
         app.active_tab = 1;
-        app.selected_mastering_idx = 15;
+        app.mastering_category = 3;
+        app.selected_mastering_idx = 16;
 
-        // Down arrow should advance to item 17 (idx 16)
-        app.handle_tab_key(KeyCode::Down);
-        assert_eq!(app.selected_mastering_idx, 16);
-
-        // Enter key on item 17 toggles microphone on
+        // Enter key on System-Wide Sound (idx 16) toggles system-wide capture on
         app.handle_tab_key(KeyCode::Enter);
         assert!(app.streamer.is_input_capture_enabled());
         assert!(app.status_message.contains("[ON]"));
 
-        // Enter key on item 17 toggles microphone back off
+        // Enter key on System-Wide Sound toggles back off
         app.handle_tab_key(KeyCode::Enter);
         assert!(!app.streamer.is_input_capture_enabled());
         assert!(app.status_message.contains("[OFF]"));
 
-        // Advance to items 18, 19, 20
+        // Down cycles cleanly through Gaming & Focus items (16 -> 17 -> 18 -> 19 -> wraps to 16)
         app.handle_tab_key(KeyCode::Down);
-        assert_eq!(app.selected_mastering_idx, 17); // Game Mode
+        assert_eq!(app.selected_mastering_idx, 17); // Low-Delay Game Mode
         app.handle_tab_key(KeyCode::Down);
-        assert_eq!(app.selected_mastering_idx, 18); // Radar EQ
+        assert_eq!(app.selected_mastering_idx, 18); // Footstep Clarity
         app.handle_tab_key(KeyCode::Down);
-        assert_eq!(app.selected_mastering_idx, 19); // Spike Shield
-        // Clamped at 19
+        assert_eq!(app.selected_mastering_idx, 19); // Loud-Sound Shield
         app.handle_tab_key(KeyCode::Down);
-        assert_eq!(app.selected_mastering_idx, 19);
+        assert_eq!(app.selected_mastering_idx, 16);
 
-        // Tab switches columns (19 -> 9)
+        // Tab switches categories (3 -> 0 -> 1)
         app.handle_tab_key(KeyCode::Tab);
+        assert_eq!(app.mastering_category, 0);
+        assert_eq!(app.selected_mastering_idx, 0);
+        app.handle_tab_key(KeyCode::Tab);
+        assert_eq!(app.mastering_category, 1);
         assert_eq!(app.selected_mastering_idx, 9);
-        // Tab switches back (9 -> 19)
-        app.handle_tab_key(KeyCode::Tab);
-        assert_eq!(app.selected_mastering_idx, 19);
     }
 
     #[test]
@@ -6978,7 +7151,6 @@ mod tests {
         for mode in [
             WorkstationMode::Downloader,
             WorkstationMode::SystemEq,
-            WorkstationMode::Archiver,
             WorkstationMode::StreamingHub,
         ] {
             app.active_mode = mode;
@@ -6995,8 +7167,8 @@ mod tests {
                     h
                 );
                 assert!(
-                    app.header_mode_hitboxes.len() == 4,
-                    "Expected 4 clickable workspace pills for {:?} at {}x{}",
+                    app.header_mode_hitboxes.len() == 3,
+                    "Expected 3 clickable workspace pills for {:?} at {}x{}",
                     mode,
                     w,
                     h
@@ -7237,10 +7409,10 @@ mod tests {
         terminal.draw(|f| app.render(f)).unwrap();
         let buf = terminal.backend().buffer();
         assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[0]).contains("[1] 10-Band EQ"));
-        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[1]).contains("[2] Mastering"));
-        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[2]).contains("[3] Routing"));
-        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[3]).contains("[4] AutoEQ"));
-        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[4]).contains("[5] Visual Graphs"));
+        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[1]).contains("[2] Sound Enhancer"));
+        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[2]).contains("[3] Audio Output"));
+        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[3]).contains("[4] Presets & Gear"));
+        assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[4]).contains("[5] Visuals"));
     }
 
     #[test]
@@ -7394,27 +7566,68 @@ mod tests {
         });
         assert_eq!(app.active_tab, 3);
 
-        // 2. Archiver (Playlists): click URL bar, Quality & M3U8
-        app.active_mode = WorkstationMode::Archiver;
+        // 2. Sound Enhancer & Audio Output mouse interactions
+        app.active_mode = WorkstationMode::SystemEq;
+        app.active_tab = 1; // [2] Sound Enhancer
         terminal.draw(|f| app.render(f)).unwrap();
-        let url_r = app.archiver.hitboxes.row_url;
-        app.handle_mouse_event(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: url_r.x + 2,
-            row: url_r.y,
-            modifiers: KeyModifiers::NONE,
-        });
-        assert!(app.archiver.is_editing_url);
 
-        let m3u8_before = app.archiver.generate_m3u8;
-        let m3u8_r = app.archiver.hitboxes.btn_m3u8;
+        // Click category 1 (Polish & Clarity)
+        let cat1 = app.system_eq_hitboxes.mastering_cat_tabs[1];
+        assert!(cat1.width > 0, "Category tab 1 hitbox should be populated");
         app.handle_mouse_event(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: m3u8_r.x + 2,
-            row: m3u8_r.y,
+            column: cat1.x + 1,
+            row: cat1.y,
             modifiers: KeyModifiers::NONE,
         });
-        assert_ne!(app.archiver.generate_m3u8, m3u8_before);
+        assert_eq!(app.mastering_category, 1);
+
+        // Click back to category 0 and directly click the Room Width slider near its right end
+        let cat0 = app.system_eq_hitboxes.mastering_cat_tabs[0];
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cat0.x + 1,
+            row: cat0.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.mastering_category, 0);
+        terminal.draw(|f| app.render(f)).unwrap();
+        let (ctrl_idx, _, slider_rect) = app.system_eq_hitboxes.mastering_rows[0];
+        assert_eq!(ctrl_idx, 0);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: slider_rect.x + slider_rect.width.saturating_sub(1),
+            row: slider_rect.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let width_after = app.streamer.pipeline.lock().unwrap().enhancer.spatial_width;
+        assert!(width_after >= 1.8, "Direct slider click should set Room Width near 200%, got {}", width_after);
+
+        // Click [ Reset All ] button
+        let reset_r = app.system_eq_hitboxes.mastering_reset_btn;
+        assert!(reset_r.width > 0);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: reset_r.x + 2,
+            row: reset_r.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let width_reset = app.streamer.pipeline.lock().unwrap().enhancer.spatial_width;
+        assert!((width_reset - 1.0).abs() < 0.05, "Reset All should restore Room Width to 100%");
+
+        // Switch to [3] Audio Output and click Extra Smooth (index 3) delay preset & App Only pill
+        app.active_tab = 2;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let smooth_btn = app.system_eq_hitboxes.routing_sync_btns[3];
+        assert!(smooth_btn.width > 0, "Extra Smooth button hitbox must exist");
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: smooth_btn.x + 2,
+            row: smooth_btn.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.streamer.sync_mode, SyncMode::Stable);
+        assert!(!app.system_eq_hitboxes.routing_device_rows.is_empty());
 
         // 3. StreamingHub: click Search bar, Shuffle & Loop
         app.active_mode = WorkstationMode::StreamingHub;
@@ -7497,6 +7710,14 @@ mod tests {
                             cell.symbol(),
                             label
                         );
+                        assert!(
+                            !cell.modifier.contains(Modifier::UNDERLINED),
+                            "Found forbidden UNDERLINED modifier at ({},{}) symbol {:?} in {}",
+                            x,
+                            y,
+                            cell.symbol(),
+                            label
+                        );
                     }
                 }
             }
@@ -7541,11 +7762,7 @@ mod tests {
             assert_transparent(&terminal, &format!("SystemEq Tab {}", tab));
         }
 
-        // Archiver & StreamingHub
-        app.active_mode = WorkstationMode::Archiver;
-        terminal.draw(|f| app.render(f)).unwrap();
-        assert_transparent(&terminal, "Archiver");
-
+        // StreamingHub
         app.active_mode = WorkstationMode::StreamingHub;
         terminal.draw(|f| app.render(f)).unwrap();
         assert_transparent(&terminal, "StreamingHub");

@@ -674,7 +674,7 @@ impl GearWizardModal {
                 Line::from(""),
                 Line::from(vec![
                     Span::styled(" Profile Name: ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!(" [ {}_ ] ", self.custom_name), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)),
+                    Span::styled(format!(" [ {}_ ] ", self.custom_name), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
                 ]),
                 Line::from(""),
                 Line::from(vec![

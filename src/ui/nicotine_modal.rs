@@ -709,7 +709,7 @@ impl NicotineModal {
                 };
 
                 let row_style = if is_selected {
-                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(palette.text)
                 };
@@ -1019,7 +1019,7 @@ impl NicotineModal {
                 let name_str = truncate_str(&c.filename, 35);
 
                 let row_style = if is_selected {
-                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(palette.text)
                 };

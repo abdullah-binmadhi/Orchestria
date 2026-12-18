@@ -18,17 +18,15 @@ pub enum KeybindsCategory {
     Downloads,
     ReleasePicker,
     SoundEq,
-    Playlists,
     Streaming,
     All,
 }
 
 impl KeybindsCategory {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Downloads,
         Self::ReleasePicker,
         Self::SoundEq,
-        Self::Playlists,
         Self::Streaming,
         Self::All,
     ];
@@ -38,7 +36,6 @@ impl KeybindsCategory {
             Self::Downloads => "Downloads",
             Self::ReleasePicker => "Pick a Download",
             Self::SoundEq => "Sound & EQ",
-            Self::Playlists => "Playlists",
             Self::Streaming => "Streaming",
             Self::All => "All",
         }
@@ -192,25 +189,13 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
         r.push(HelpRow::Binding("X", "Turn System-Wide Sound Engine ON or OFF"));
         r.push(HelpRow::Binding("← / →", "Select frequency band"));
         r.push(HelpRow::Binding("↑ / ↓", "Raise or lower selected EQ band"));
-        r.push(HelpRow::Binding("1 / 2 / 3 / 4", "Switch between EQ, Mastering, Routing, and Visuals"));
-        r.push(HelpRow::Binding("Ctrl+D", "Switch DAC sound profile"));
-        r.push(HelpRow::Binding("Shift+G", "Toggle Low-Latency Game Mode"));
+        r.push(HelpRow::Binding("1-5 / Click Tab", "Switch between 10-Band EQ, Sound Enhancer, Audio Output, Presets & Visuals"));
+        r.push(HelpRow::Binding("Tab / Click", "Switch Sound Enhancer categories (Tone, Polish, Analog, Gaming)"));
+        r.push(HelpRow::Binding("Ctrl+D", "Switch sound flavor (DAC character)"));
+        r.push(HelpRow::Binding("Shift+G", "Toggle Low-Delay Game Mode"));
         r.push(HelpRow::Binding("Shift+S", "Save current EQ settings as a preset"));
         r.push(HelpRow::Binding("Shift+R", "Reset EQ bands to flat"));
         r.push(HelpRow::Binding("Right-Click", "Open quick Sound & EQ actions menu"));
-    };
-
-    let push_playlists = |r: &mut Vec<HelpRow>| {
-        r.push(HelpRow::Section("Playlists & Batch Downloads"));
-        r.push(HelpRow::Binding("U", "Paste a Spotify, YouTube, or SoundCloud playlist link"));
-        r.push(HelpRow::Binding("↑ / ↓ / Scroll", "Navigate playlist tracks"));
-        r.push(HelpRow::Binding("Space", "Select or unselect track for download"));
-        r.push(HelpRow::Binding("A", "Select or unselect all tracks"));
-        r.push(HelpRow::Binding("B", "Download all selected tracks"));
-        r.push(HelpRow::Binding("P", "Preview selected track"));
-        r.push(HelpRow::Binding("D / Delete", "Remove track from list"));
-        r.push(HelpRow::Binding("C", "Clear completed / local tracks"));
-        r.push(HelpRow::Binding("Right-Click", "Open track actions menu"));
     };
 
     let push_streaming = |r: &mut Vec<HelpRow>| {
@@ -228,7 +213,7 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
 
     let push_general = |r: &mut Vec<HelpRow>| {
         r.push(HelpRow::Section("General & Navigation"));
-        r.push(HelpRow::Binding("M / Click Tab", "Switch workspace (Downloads, EQ, Playlists, Stream)"));
+        r.push(HelpRow::Binding("M / Click Tab", "Switch workspace (Downloads, EQ & Sound, Stream)"));
         r.push(HelpRow::Binding("? / [ Keybinds ]", "Open or close this shortcuts window"));
         r.push(HelpRow::Binding("T", "Switch color theme"));
         r.push(HelpRow::Binding(":", "Open quick command bar"));
@@ -252,11 +237,6 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
             rows.push(HelpRow::Blank);
             push_general(&mut rows);
         }
-        KeybindsCategory::Playlists => {
-            push_playlists(&mut rows);
-            rows.push(HelpRow::Blank);
-            push_general(&mut rows);
-        }
         KeybindsCategory::Streaming => {
             push_streaming(&mut rows);
             rows.push(HelpRow::Blank);
@@ -268,8 +248,6 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
             push_picker(&mut rows);
             rows.push(HelpRow::Blank);
             push_sound_eq(&mut rows);
-            rows.push(HelpRow::Blank);
-            push_playlists(&mut rows);
             rows.push(HelpRow::Blank);
             push_streaming(&mut rows);
             rows.push(HelpRow::Blank);
@@ -387,7 +365,7 @@ pub fn render_keybinds_modal(
             let style = if active {
                 Style::default()
                     .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(theme.text_dim)
             };

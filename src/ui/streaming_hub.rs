@@ -1461,7 +1461,7 @@ impl StreamingHubState {
                         };
                         let a_style = Style::default().fg(theme.text_dim);
                         let i_style = if is_selected {
-                            Style::default().fg(platform_color).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                            Style::default().fg(platform_color).add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(platform_color).add_modifier(Modifier::BOLD)
                         };
@@ -1845,7 +1845,7 @@ impl StreamingHubState {
             let active_mark = if is_active { " [ACTIVE]" } else { "" };
 
             let row_style = if is_sel {
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
             } else if is_active {
                 Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
             } else {
@@ -1890,8 +1890,8 @@ impl StreamingHubState {
             Span::styled(" [C] Platform Colors: ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {} ", self.platform_color_mode.label()), match self.platform_color_mode {
                 PlatformColorMode::None => Style::default().fg(theme.text_dim),
-                PlatformColorMode::Accent => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                PlatformColorMode::Full => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                PlatformColorMode::Accent => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                PlatformColorMode::Full => Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
             }),
         ]));
         lines.push(Line::from(vec![

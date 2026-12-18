@@ -4173,7 +4173,7 @@ impl DownloaderState {
             let style = if active {
                 Style::default()
                     .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(theme.text_dim)
             };

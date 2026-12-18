@@ -834,9 +834,9 @@ impl AccountSyncModal {
         let focus_field = self.focused_field;
 
         // 1. Settings Bar & Link Bank Access
-        let browser_style = if focus_field == 3 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { Style::default().fg(theme.accent) };
-        let dedup_style = if focus_field == 4 { Style::default().fg(theme.success).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { Style::default().fg(theme.success) };
-        let sort_style = if focus_field == 5 { Style::default().fg(theme.primary).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { Style::default().fg(theme.primary) };
+        let browser_style = if focus_field == 3 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.accent) };
+        let dedup_style = if focus_field == 4 { Style::default().fg(theme.success).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.success) };
+        let sort_style = if focus_field == 5 { Style::default().fg(theme.primary).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.primary) };
 
         let bank_total = self.link_bank_modal.store.entries.len();
         let bank_active = self.link_bank_modal.store.active_entries().len();

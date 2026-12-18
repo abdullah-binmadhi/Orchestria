@@ -2,7 +2,6 @@
 
 pub mod account_modal;
 pub mod app;
-pub mod archiver;
 pub mod context_menu;
 pub mod downloader;
 pub mod gear_modal;
@@ -20,7 +19,6 @@ pub mod visuals;
 pub use account_modal::{AccountModalAction, AccountSyncModal};
 
 pub use app::App;
-pub use archiver::{ArchiverState, FolderTemplate, TargetQuality};
 pub use context_menu::{
     copy_to_clipboard, open_folder_in_file_manager, render_context_menu, ContextAction,
     ContextMenuState, ContextTarget,

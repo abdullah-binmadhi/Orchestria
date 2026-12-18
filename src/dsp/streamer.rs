@@ -933,6 +933,27 @@ impl AudioStreamer {
         chosen
     }
 
+    /// Directly selects a specific connected output device by name (e.g., from a mouse click).
+    pub fn select_output_device_by_name(&mut self, name: &str) -> String {
+        let outputs = Self::available_output_names();
+        let chosen = if outputs.iter().any(|n| n == name) {
+            name.to_string()
+        } else if let Some(first) = outputs.first() {
+            first.clone()
+        } else {
+            return "No Outputs Found".to_string();
+        };
+        self.selected_output_name = Some(chosen.clone());
+        self.user_pinned_output = true;
+        self.known_output_devices = outputs;
+        let new_chip = super::hardware_detect::HardwareChipProfile::detect(Some(&chosen));
+        self.update_chip_profile(new_chip);
+        if self.is_running.load(Ordering::SeqCst) || self.want_running.load(Ordering::SeqCst) {
+            let _ = self.restart();
+        }
+        chosen
+    }
+
     pub fn active_input_name(&self) -> String {
         if self.active_capture_backend == CaptureBackendKind::MacOsShmV2 {
             return "Orchestria Audio (Zero-Dot SHM v2)".to_string();
