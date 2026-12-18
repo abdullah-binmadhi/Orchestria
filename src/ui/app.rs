@@ -5321,6 +5321,21 @@ impl App {
             return false;
         }
         if self.active_mode == WorkstationMode::StreamingHub && self.streaming_hub.account_modal.is_open {
+            if self.streaming_hub.account_modal.link_bank_modal.is_open {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        self.streaming_hub.account_modal.link_bank_modal.handle_key(KeyCode::Up);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.streaming_hub.account_modal.link_bank_modal.handle_key(KeyCode::Down);
+                    }
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        self.streaming_hub.account_modal.link_bank_modal.handle_key(KeyCode::Esc);
+                    }
+                    _ => {}
+                }
+                return false;
+            }
             let ahb = self.streaming_hub.account_modal.hitboxes.clone();
             match mouse.kind {
                 MouseEventKind::ScrollUp => {

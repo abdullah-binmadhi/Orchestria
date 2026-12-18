@@ -1094,9 +1094,16 @@ impl LibrarySyncEngine {
         }
 
         // Cross-Platform Local Discovery:
-        // 1. macOS: Query Music.app via AppleScript
+        // 1. macOS: Query Music.app via AppleScript ONLY if Music.app is already running
+        // (never force-launch Music.app on users who don't use it or stall headless CI runners).
         #[cfg(target_os = "macos")]
         {
+            let music_running = Command::new("pgrep")
+                .args(["-x", "Music"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+
             let batch_script = r#"tell application "Music"
                 set res to ""
                 repeat with p in playlists
@@ -1108,30 +1115,32 @@ impl LibrarySyncEngine {
                 return res
             end tell"#;
 
-            if let Ok(output) = Command::new("osascript")
-                .args(["-e", batch_script])
-                .output()
-            {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    for (i, item) in text.split("|||").enumerate() {
-                        let trimmed_item = item.trim();
-                        if trimmed_item.is_empty() {
-                            continue;
-                        }
-                        let mut parts = trimmed_item.split(":::");
-                        let name = parts.next().unwrap_or("").trim();
-                        let count = parts.next().and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(25);
+            if music_running {
+                if let Ok(output) = Command::new("osascript")
+                    .args(["-e", batch_script])
+                    .output()
+                {
+                    if output.status.success() {
+                        let text = String::from_utf8_lossy(&output.stdout);
+                        for (i, item) in text.split("|||").enumerate() {
+                            let trimmed_item = item.trim();
+                            if trimmed_item.is_empty() {
+                                continue;
+                            }
+                            let mut parts = trimmed_item.split(":::");
+                            let name = parts.next().unwrap_or("").trim();
+                            let count = parts.next().and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(25);
 
-                        if !name.is_empty() {
-                            collections.push(DiscoveredCollection {
-                                id: format!("apple_local_{}", i),
-                                title: format!("Music.app: {}", name),
-                                service: StreamingService::AppleMusic,
-                                track_count: count,
-                                url: format!("local://music.app/{}", name),
-                                is_selected: true,
-                            });
+                            if !name.is_empty() {
+                                collections.push(DiscoveredCollection {
+                                    id: format!("apple_local_{}", i),
+                                    title: format!("Music.app: {}", name),
+                                    service: StreamingService::AppleMusic,
+                                    track_count: count,
+                                    url: format!("local://music.app/{}", name),
+                                    is_selected: true,
+                                });
+                            }
                         }
                     }
                 }
@@ -1436,10 +1445,16 @@ impl LibrarySyncEngine {
         Ok(Vec::new())
     }
 
-    /// Fetches and formats individual tracks as selectable items for the 2-pane drill-down UI.
+    /// Fetches and formats individual tracks as selectable items for the 2-pane drill-down UI,
+    /// preserving the true scraped playlist title in `library_name` and persisting metadata to LinkBankStore.
     pub fn fetch_track_items_for_collection(collection: &DiscoveredCollection, browser: &str) -> Vec<DiscoveredTrackItem> {
         let mut items = Vec::new();
-        if let Ok(tracks) = Self::fetch_tracks_for_collection(collection, browser) {
+        if let Ok((resolved_title, tracks)) = Self::scrape_collection_with_metadata(collection, browser) {
+            let count = tracks.len();
+            if count > 0 {
+                let mut bank = crate::harvest::link_bank::LinkBankStore::load();
+                bank.update_metadata(&collection.url, &resolved_title, count);
+            }
             for (idx, t) in tracks.into_iter().enumerate() {
                 let track_id = t.source_url.clone().unwrap_or_else(|| format!("{}_{}", collection.id, idx));
                 items.push(DiscoveredTrackItem {
@@ -1449,7 +1464,7 @@ impl LibrarySyncEngine {
                     album: t.album,
                     duration_secs: t.duration_secs.map(|d| d as u32),
                     is_selected: true,
-                    library_name: collection.title.clone(),
+                    library_name: resolved_title.clone(),
                     service: collection.service,
                     added_order: idx as u64,
                 });
@@ -1844,11 +1859,15 @@ mod tests {
 
     #[test]
     fn test_zen_browser_detection_and_auto_detect() {
-        let _sources = LibrarySyncEngine::auto_detect_all_sources();
-        #[cfg(target_os = "macos")]
-        {
-            assert!(!_sources.is_empty(), "Should auto-detect local macOS sources (Music.app and/or Zen)");
-        }
+        // Zero-app guarantee: auto_detect_all_sources() must complete cleanly without
+        // hanging (e.g. launching Music.app on headless macOS CI) and without inventing
+        // fake placeholder libraries when no local apps or user links exist.
+        let sources = LibrarySyncEngine::auto_detect_all_sources();
+        assert!(
+            !sources.iter().any(|c| c.id == "apple_default" || c.id == "spotify_liked" || c.id == "zen_yt_liked"),
+            "Must not fabricate fake placeholder libraries when no local apps exist"
+        );
+        assert!(LibrarySyncEngine::scan_spotify("").unwrap().is_empty());
     }
 
     #[test]

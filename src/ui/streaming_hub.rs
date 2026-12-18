@@ -1309,6 +1309,20 @@ impl StreamingHubState {
                         });
                     }
                     self.account_modal.link_bank_modal.store.reload();
+                    if !self.account_modal.discovered_collections.is_empty() {
+                        if let Some(existing) = self
+                            .account_modal
+                            .discovered_collections
+                            .iter_mut()
+                            .find(|c| c.url.trim().eq_ignore_ascii_case(_url.trim()))
+                        {
+                            existing.title = pl_name.clone();
+                            existing.track_count = count;
+                        } else {
+                            self.account_modal.discovered_collections =
+                                LibrarySyncEngine::load_saved_playlists();
+                        }
+                    }
                     self.status_message = format!(
                         "Loaded {} songs from {} playlist '{}' (saved to Saved Playlists).",
                         count,
@@ -1470,13 +1484,18 @@ impl StreamingHubState {
         let import_w = import_lbl.chars().count() as u16;
         let mode_w = mode_lbl.chars().count() as u16;
         let right_edge = area.x.saturating_add(area.width).saturating_sub(2);
-        if area.width > saved_w + import_w + mode_w + 18 {
+        let min_left = area.x.saturating_add(16);
+        if right_edge > min_left.saturating_add(saved_w) {
             let saved_x = right_edge.saturating_sub(saved_w);
             self.hitboxes.btn_saved_playlists = Rect::new(saved_x, area.y, saved_w, 1);
-            let import_x = saved_x.saturating_sub(2 + import_w);
-            self.hitboxes.btn_import_playlist = Rect::new(import_x, area.y, import_w, 1);
-            let mode_x = import_x.saturating_sub(2 + mode_w);
-            self.hitboxes.btn_paste_mode = Rect::new(mode_x, area.y, mode_w, 1);
+            if saved_x > min_left.saturating_add(2 + import_w) {
+                let import_x = saved_x.saturating_sub(2 + import_w);
+                self.hitboxes.btn_import_playlist = Rect::new(import_x, area.y, import_w, 1);
+                if import_x > min_left.saturating_add(2 + mode_w) {
+                    let mode_x = import_x.saturating_sub(2 + mode_w);
+                    self.hitboxes.btn_paste_mode = Rect::new(mode_x, area.y, mode_w, 1);
+                }
+            }
         }
 
         let block = Block::default()

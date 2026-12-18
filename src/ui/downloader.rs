@@ -486,13 +486,16 @@ pub fn clean_album_track_title(filename: &str, album_dir: &str) -> String {
     let normalized = filename.replace('\\', "/");
     let leaf = normalized.rsplit_once('/').map(|(_, l)| l).unwrap_or(&normalized);
 
-    // Strip common audio extensions
+    // Strip common audio extensions (char-boundary safe against Unicode case folding)
     let mut stem = leaf.to_string();
     for ext in [
         ".flac", ".wav", ".alac", ".aiff", ".aif", ".mp3", ".m4a", ".ogg", ".opus",
     ] {
-        if stem.to_lowercase().ends_with(ext) {
-            stem.truncate(stem.len().saturating_sub(ext.len()));
+        if stem.len() >= ext.len()
+            && stem.is_char_boundary(stem.len() - ext.len())
+            && stem[stem.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            stem.truncate(stem.len() - ext.len());
             break;
         }
     }

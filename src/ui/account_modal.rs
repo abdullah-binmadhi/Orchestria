@@ -623,6 +623,8 @@ impl AccountSyncModal {
                     LibrarySyncProgress::Done(msg) => {
                         self.is_scanning = false;
                         self.is_syncing = false;
+                        self.is_loading_tracks = false;
+                        self.active_fetches.clear();
                         self.sync_progress_pct = 100;
                         self.status_message = msg;
                     }
@@ -647,10 +649,16 @@ impl AccountSyncModal {
                     self.tracks_cache.insert(col_id.clone(), items.clone());
                     if let Some(col) = self.discovered_collections.iter_mut().find(|c| c.id == col_id) {
                         col.track_count = items.len();
-                        if !items[0].album.is_empty() && items[0].album != "Spotify Collection" && items[0].album != "Spotify Target Playlist" {
-                            col.title = items[0].album.clone();
+                        let resolved_name = items[0].library_name.trim();
+                        if !resolved_name.is_empty()
+                            && resolved_name != "Spotify Collection"
+                            && resolved_name != "Spotify Target Playlist"
+                            && resolved_name != "Shared Collection"
+                        {
+                            col.title = resolved_name.to_string();
                         }
                     }
+                    self.link_bank_modal.store.reload();
                 }
                 if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
                     if col.id == col_id {
