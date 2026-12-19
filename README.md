@@ -19,13 +19,13 @@
 
 Works with **mouse & keyboard** · Runs on **macOS, Windows & Linux** · **Updates itself** automatically
 
-[Install](#-install-in-seconds) · [The 3 Workspaces](#-the-3-workspaces-at-a-glance) · [Sound Flavors](#-pick-a-sound-flavor-ctrld) · [Shortcuts](#-handy-keyboard-shortcuts)
+[Install](#install-in-seconds) · [The 3 Workspaces](#the-3-workspaces-at-a-glance) · [Sound Flavors](#pick-a-sound-flavor-ctrld) · [Shortcuts](#handy-keyboard-shortcuts)
 
 </div>
 
 ---
 
-## ✨ The 3 Workspaces at a Glance
+## The 3 Workspaces at a Glance
 
 Press **`M`** anytime (or click) to jump between Orchestria's three focused workspaces:
 
@@ -52,13 +52,13 @@ flowchart TD
     classDef w3 fill:#7c3aed,stroke:#5b21b6,color:#ffffff
     classDef leaf fill:#f1f5f9,stroke:#94a3b8,color:#0f172a
 
-    START(["▶ Open 'orchestria' anywhere"]):::start --> CHECK{"First time?"}:::decision
-    CHECK -- "Yes" --> SETUP["✨ 1-Click Guided Setup"]:::setup --> PICK
-    CHECK -- "No" --> PICK(["🧭 Choose Workspace (Press M)"]):::hub
+    START(["Open 'orchestria' anywhere"]):::start --> CHECK{"First time?"}:::decision
+    CHECK -- "Yes" --> SETUP["1-Click Guided Setup"]:::setup --> PICK
+    CHECK -- "No" --> PICK(["Choose Workspace (Press M)"]):::hub
 
-    PICK --> W1["⬇ 1 · Downloads"]:::w1
-    PICK --> W2["🎚 2 · EQ & Sound"]:::w2
-    PICK --> W3["🎧 3 · Stream"]:::w3
+    PICK --> W1["1 · Downloads"]:::w1
+    PICK --> W2["2 · EQ & Sound"]:::w2
+    PICK --> W3["3 · Stream"]:::w3
 
     W1 --> W1A["Exact-match search & full albums"]:::leaf
     W1 --> W1B["Fake-quality check (V)"]:::leaf
@@ -75,7 +75,7 @@ flowchart TD
 
 ---
 
-## ⚡ Install in Seconds
+## Install in Seconds
 
 Every option adds `orchestria` straight to your computer so you can run it from **anywhere** just by typing `orchestria`.
 
@@ -99,7 +99,7 @@ Every option adds `orchestria` straight to your computer so you can run it from 
 
 ---
 
-## 🔊 How Orchestria Makes Everything Sound Better
+## How Orchestria Makes Everything Sound Better
 
 On first launch, a quick guided screen turns on system-wide sound so **Spotify, YouTube, browsers, movies, and games** all pass cleanly through your custom sound settings.
 
@@ -118,10 +118,10 @@ flowchart LR
     classDef tune fill:#059669,stroke:#065f46,color:#ffffff
     classDef out fill:#0284c7,stroke:#075985,color:#ffffff
 
-    A["🎵 Spotify · YouTube<br/>Games · Browsers"]:::src
-    B["🔗 Orchestria<br/>Sound Bridge"]:::bridge
-    C["🎚 Your Tuning<br/>EQ · Preset · Flavor"]:::tune
-    D["🎧 Headphones<br/>AirPods · Speakers"]:::out
+    A["Spotify · YouTube<br/>Games · Browsers"]:::src
+    B["Orchestria<br/>Sound Bridge"]:::bridge
+    C["Your Tuning<br/>EQ · Preset · Flavor"]:::tune
+    D["Headphones<br/>AirPods · Speakers"]:::out
 
     A --> B --> C --> D
 ```
@@ -136,7 +136,7 @@ flowchart LR
 
 ---
 
-## 🧰 Inside Each Workspace
+## Inside Each Workspace
 
 ### 1 · Downloads — Real High-Quality Music, Zero Guesswork
 
@@ -150,15 +150,15 @@ flowchart LR
     classDef mid fill:#0284c7,stroke:#075985,color:#ffffff
     classDef fast fill:#64748b,stroke:#334155,color:#ffffff
 
-    Q["🔍 Search song<br/>or album"]:::q --> M{"Quality Rule"}:::mode
-    M -- "Lossless Only" --> HI["💎 Highest quality<br/>only"]:::hi
+    Q["Search song<br/>or album"]:::q --> M{"Quality Rule"}:::mode
+    M -- "Lossless Only" --> HI["Highest quality<br/>only"]:::hi
     M -- "Fallback" --> C{"Found?"}:::mode
     C -- "Yes" --> HI
-    C -- "No" --> MP3["✨ Clean 320k MP3<br/>alternative"]:::mid
-    M -- "Standard MP3" --> FAST["⚡ Fast, compact<br/>download"]:::fast
+    C -- "No" --> MP3["Clean 320k MP3<br/>alternative"]:::mid
+    M -- "Standard MP3" --> FAST["Fast, compact<br/>download"]:::fast
 ```
 
-#### 🔎 Spot Fake High-Quality Files Before Downloading (`V`)
+#### Spot Fake High-Quality Files Before Downloading (`V`)
 
 Some files claim to be studio-quality when they are really just low-quality MP3s in disguise. Press **`V`** on any song or album to check its real sound detail first:
 
@@ -186,15 +186,15 @@ flowchart LR
     classDef b fill:#0284c7,stroke:#075985,color:#ffffff
     classDef c fill:#6366f1,stroke:#312e81,color:#ffffff
 
-    G["⌨ Press G"]:::a --> T["🎧 Pick Headphones,<br/>Speakers or Laptop"]:::b
-    T --> M["📋 Choose from<br/>5,000+ Models"]:::b
-    M --> D["✅ Balanced Sound<br/>Applied Instantly"]:::c
+    G["Press G"]:::a --> T["Pick Headphones,<br/>Speakers or Laptop"]:::b
+    T --> M["Choose from<br/>5,000+ Models"]:::b
+    M --> D["Balanced Sound<br/>Applied Instantly"]:::c
 ```
 
 - **Gaming Mode (`Shift+G`):** Boosts quiet footsteps and cues while gently softening sudden explosions — smooth, snappy, and low delay.
 - **Live Visualizer:** Watch your audio dance across **32 visual styles** and themes (Cyberpunk, Matrix, Retrowave, Vaporwave, Lo-Fi, Tokyo Night).
 
-#### 🎨 Pick a Sound Flavor (`Ctrl+D`)
+#### Pick a Sound Flavor (`Ctrl+D`)
 
 Cycle through **5 crafted sound personalities** anytime to match your mood or headphones:
 
@@ -227,9 +227,9 @@ flowchart LR
     classDef p3 fill:#059669,stroke:#065f46,color:#ffffff
     classDef p4 fill:#f59e0b,stroke:#92400e,color:#1f2937
 
-    IN["🔗 Paste Link or<br/>Import Browser (L)"]:::p1 --> PICK["☑ Pick Playlists<br/>with Checkboxes"]:::p2
-    PICK --> QUEUE["📋 Unified Queue<br/>Sort · Group · Jump"]:::p3
-    QUEUE --> PLAY["▶ Instant Play<br/>with Live EQ"]:::p4
+    IN["Paste Link or<br/>Import Browser (L)"]:::p1 --> PICK["Pick Playlists<br/>with Checkboxes"]:::p2
+    PICK --> QUEUE["Unified Queue<br/>Sort · Group · Jump"]:::p3
+    QUEUE --> PLAY["Instant Play<br/>with Live EQ"]:::p4
 ```
 
 - **Multi-playlist checkboxes:** Load and mix several playlists together in one click.
@@ -239,15 +239,15 @@ flowchart LR
 
 ---
 
-## 🔄 Automatic Updates & One-Command Undo
+## Automatic Updates & One-Command Undo
 
 Every verified release delivers a **plain-English "What's New" popup** — no confusing technical logs.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant App as 🎧 Orchestria
-    participant Rel as ☁ Verified Release
+    participant App as Orchestria
+    participant Rel as Verified Release
     actor You
 
     App->>Rel: Checks on launch & every 30 min
@@ -256,7 +256,7 @@ sequenceDiagram
     You->>App: Press Enter (or Ctrl+U anytime)
     App->>Rel: Downloads & verifies safety checksum
     App-->>App: Backs up old copy, swaps in & restarts cleanly
-    App-->>You: Right back where you left off ✨
+    App-->>You: Right back where you left off
 ```
 
 - **Never interrupts your typing:** A subtle badge waits quietly in the top bar until you press **`Ctrl+U`**.
@@ -264,7 +264,7 @@ sequenceDiagram
 
 ---
 
-## 🖥 Live App Preview
+## Live App Preview
 
 ```text
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────╮
@@ -286,7 +286,7 @@ sequenceDiagram
 
 ---
 
-## ⌨ Handy Keyboard Shortcuts
+## Handy Keyboard Shortcuts
 
 *(Everything works with your **mouse** too — click any tab, button, checkbox, or row!)*
 
@@ -303,7 +303,7 @@ sequenceDiagram
 | `Q` | Quit (asks to confirm first and restores your speakers/headphones) |
 
 <details>
-<summary><b>⬇ Downloads (Workspace 1) shortcuts</b></summary>
+<summary><b>Downloads (Workspace 1) shortcuts</b></summary>
 
 | Key | What it does |
 | :--- | :--- |
@@ -317,7 +317,7 @@ sequenceDiagram
 </details>
 
 <details>
-<summary><b>🎚 EQ & Sound (Workspace 2) shortcuts</b></summary>
+<summary><b>EQ & Sound (Workspace 2) shortcuts</b></summary>
 
 | Key | What it does |
 | :--- | :--- |
@@ -332,7 +332,7 @@ sequenceDiagram
 </details>
 
 <details>
-<summary><b>🎧 Stream (Workspace 3) shortcuts</b></summary>
+<summary><b>Stream (Workspace 3) shortcuts</b></summary>
 
 | Key | What it does |
 | :--- | :--- |
@@ -350,7 +350,7 @@ sequenceDiagram
 
 ---
 
-## ✅ Tested on Every Platform
+## Tested on Every Platform
 
 Orchestria includes **~380 automated checks** run across **macOS, Windows, and Linux** before every release — covering playback, safety, fake-file checks, album grouping, streaming, and updates.
 
