@@ -6,6 +6,7 @@ pub mod context_menu;
 pub mod downloader;
 pub mod exit_modal;
 pub mod gear_modal;
+pub mod hearing_modal;
 pub mod keybinds_modal;
 pub mod link_bank_modal;
 pub mod mode_modal;

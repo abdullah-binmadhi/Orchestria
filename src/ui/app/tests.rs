@@ -1421,6 +1421,23 @@ fn test_zero_colored_backgrounds_across_all_screens_and_popups() {
         assert_transparent(&terminal, &format!("SystemEq Tab {}", tab));
     }
 
+    // SystemEq Tab 2 Hearing Safety: TooLoud state + Digital toggle + HearingSafetyModal
+    app.active_tab = 2;
+    app.hearing_safety.smoothed_spl_db = Some(88.0);
+    app.hearing_safety.zone = crate::dsp::hearing_safety::HearingLevelZone::TooLoud;
+    app.hearing_safety.sustained_over_secs = 5.0;
+    app.routing_spl_history = std::collections::VecDeque::from(vec![88.0; 60]);
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "SystemEq Tab 2 Hearing Safety (TooLoud)");
+    app.hearing_modal.open();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "HearingSafetyModal (Open)");
+    app.hearing_modal.close();
+    app.hearing_safety.config.show_digital_view = true;
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "SystemEq Tab 2 Digital dB View");
+    app.hearing_safety.config.show_digital_view = false;
+
     // StreamingHub across all 3 visualizer styles with active spectrum data
     app.active_mode = WorkstationMode::StreamingHub;
     app.streaming_hub.live_spectrum = [-18.0; 32];
@@ -2947,4 +2964,98 @@ fn test_is_capturing_text_input_excludes_mode_selector_only() {
 
     app.open_exit_confirm();
     assert!(app.is_capturing_text_input());
+}
+
+#[tokio::test]
+async fn test_stream_jump_input_blocks_mode_modal_on_m() {
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.jump_input = "01312".to_string();
+
+    let key_m = crossterm::event::KeyEvent::new(
+        KeyCode::Char('m'),
+        crossterm::event::KeyModifiers::NONE,
+    );
+    let _ = app.handle_key_event(key_m).await;
+    assert!(
+        !app.mode_modal.is_open,
+        "Bare 'm' must not open Choose a Workspace while Stream jump_input is active"
+    );
+
+    // Clearing jump_input restores normal 'm' shortcut
+    app.streaming_hub.jump_input.clear();
+    let _ = app.handle_key_event(key_m).await;
+    assert!(app.mode_modal.is_open);
+}
+
+#[test]
+fn test_hearing_safety_modal_and_lower_to_safe_flow() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use crate::dsp::hearing_safety::GearDriveProfile;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 2;
+    assert_eq!(app.hearing_safety.config.safe_limit_db, 75);
+
+    // Simulate loud listening at 80% volume
+    app.streamer.system_volume_bits.store(0.80f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    app.hearing_safety.smoothed_spl_db = Some(89.0);
+    app.hearing_safety.zone = crate::dsp::hearing_safety::HearingLevelZone::TooLoud;
+    app.hearing_safety.sustained_over_secs = 4.0;
+    app.routing_spl_history = std::collections::VecDeque::from(vec![89.0; 60]);
+
+    let backend = TestBackend::new(120, 34);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // Volume must NEVER auto-lower just by rendering or updating
+    let vol_before = f32::from_bits(app.streamer.system_volume_bits.load(std::sync::atomic::Ordering::Relaxed));
+    assert!((vol_before - 0.80).abs() < 1e-4);
+
+    // Click [ Adjust Safety ] to open popup
+    let adj = app.system_eq_hitboxes.routing_hearing_adjust_btn;
+    assert!(adj.width > 0);
+    let _ = app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: adj.x,
+        row: adj.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.hearing_modal.is_open);
+
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // Select Hard to Drive
+    let hard_row = app.hearing_modal.hitboxes.drive_rows[2].1;
+    let _ = app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hard_row.x,
+        row: hard_row.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let dev = app.active_routing_device_name();
+    assert_eq!(
+        app.hearing_safety.active_calibration(&dev, &app.gear_profile).drive_profile,
+        GearDriveProfile::HardToDrive
+    );
+
+    // Click [ Lower to Safe (75 dB) ] explicitly
+    let lower = app.hearing_modal.hitboxes.btn_lower_to_safe;
+    assert!(lower.width > 0, "Expected [ Lower to Safe ] button while over limit");
+    let _ = app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: lower.x,
+        row: lower.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let vol_after = f32::from_bits(app.streamer.system_volume_bits.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(vol_after < 0.80 && vol_after >= 0.05);
+    assert_eq!(app.hearing_safety.sustained_over_secs, 0.0);
+
+    // Clean up test temp config
+    let _ = std::fs::remove_file(crate::dsp::hearing_safety::HearingSafetyConfig::path());
 }

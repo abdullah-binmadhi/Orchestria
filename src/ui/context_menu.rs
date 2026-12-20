@@ -24,6 +24,7 @@ pub enum ContextTarget {
     DownloadJob(usize),
     DownloaderCanvas,
     SystemEqCanvas,
+    HearingSafetyPanel,
     VisualsTile(usize),
     StreamingTrack(usize),
     StreamingCanvas,
@@ -75,6 +76,11 @@ pub enum ContextAction {
     ToggleTestSound,
     SavePreset,
     ResetEq,
+
+    // Hearing Safety
+    OpenHearingSafety,
+    LowerVolumeToSafe,
+    ToggleHearingDigitalView,
 
     // Visuals Studio
     VisualsOpenPicker(usize),
@@ -416,6 +422,30 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
                     "Keybinds",
                     "?",
                     ContextAction::OpenKeybinds,
+                    EntryTone::Normal,
+                ),
+            ],
+        ),
+        ContextTarget::HearingSafetyPanel => (
+            " Hearing Safety ".to_string(),
+            vec![
+                entry(
+                    "Adjust Safe Limit & Gear Power...",
+                    "H",
+                    ContextAction::OpenHearingSafety,
+                    EntryTone::Primary,
+                ),
+                entry(
+                    "Lower Volume to Safe Limit",
+                    "L",
+                    ContextAction::LowerVolumeToSafe,
+                    EntryTone::Accent,
+                ),
+                ContextMenuItem::Divider,
+                entry(
+                    "Toggle Ear Safety / Digital dB View",
+                    "V",
+                    ContextAction::ToggleHearingDigitalView,
                     EntryTone::Normal,
                 ),
             ],

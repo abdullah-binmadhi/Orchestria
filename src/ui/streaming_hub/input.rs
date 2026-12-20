@@ -153,21 +153,6 @@ impl StreamingHubState {
                 if !self.queue.is_empty() && self.selected_idx > 0 {
                     self.selected_idx -= 1;
                 }
-                while let Ok(true) = crossterm::event::poll(std::time::Duration::from_millis(0)) {
-                    if let Ok(crossterm::event::Event::Key(k)) = crossterm::event::read() {
-                        if k.kind == crossterm::event::KeyEventKind::Press && (k.code == KeyCode::Up || k.code == KeyCode::Char('k')) {
-                            if !self.queue.is_empty() && self.selected_idx > 0 {
-                                self.selected_idx -= 1;
-                            }
-                        } else {
-                            self.queue_list_state.select(Some(self.selected_idx));
-                            self.handle_key(k.code);
-                            return;
-                        }
-                    } else {
-                        break;
-                    }
-                }
                 self.queue_list_state.select(Some(self.selected_idx));
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -175,41 +160,12 @@ impl StreamingHubState {
                 if !self.queue.is_empty() && self.selected_idx + 1 < self.queue.len() {
                     self.selected_idx += 1;
                 }
-                while let Ok(true) = crossterm::event::poll(std::time::Duration::from_millis(0)) {
-                    if let Ok(crossterm::event::Event::Key(k)) = crossterm::event::read() {
-                        if k.kind == crossterm::event::KeyEventKind::Press && (k.code == KeyCode::Down || k.code == KeyCode::Char('j')) {
-                            if !self.queue.is_empty() && self.selected_idx + 1 < self.queue.len() {
-                                self.selected_idx += 1;
-                            }
-                        } else {
-                            self.queue_list_state.select(Some(self.selected_idx));
-                            self.handle_key(k.code);
-                            return;
-                        }
-                    } else {
-                        break;
-                    }
-                }
                 self.queue_list_state.select(Some(self.selected_idx));
             }
             KeyCode::PageDown | KeyCode::Char('J') => {
                 self.jump_input.clear();
                 if !self.queue.is_empty() {
                     self.selected_idx = (self.selected_idx + 10).min(self.queue.len() - 1);
-                    while let Ok(true) = crossterm::event::poll(std::time::Duration::from_millis(0)) {
-                        if let Ok(crossterm::event::Event::Key(k)) = crossterm::event::read() {
-                            if k.kind == crossterm::event::KeyEventKind::Press && (k.code == KeyCode::PageDown || k.code == KeyCode::Char('J')) {
-                                self.selected_idx = (self.selected_idx + 10).min(self.queue.len() - 1);
-                            } else {
-                                self.queue_list_state.select(Some(self.selected_idx));
-                                self.status_message = format!("Jumped to track #{}/{}", self.selected_idx + 1, self.queue.len());
-                                self.handle_key(k.code);
-                                return;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
                     self.queue_list_state.select(Some(self.selected_idx));
                     self.status_message = format!("Jumped to track #{}/{}", self.selected_idx + 1, self.queue.len());
                 }
@@ -218,20 +174,6 @@ impl StreamingHubState {
                 self.jump_input.clear();
                 if !self.queue.is_empty() {
                     self.selected_idx = self.selected_idx.saturating_sub(10);
-                    while let Ok(true) = crossterm::event::poll(std::time::Duration::from_millis(0)) {
-                        if let Ok(crossterm::event::Event::Key(k)) = crossterm::event::read() {
-                            if k.kind == crossterm::event::KeyEventKind::Press && (k.code == KeyCode::PageUp || k.code == KeyCode::Char('K')) {
-                                self.selected_idx = self.selected_idx.saturating_sub(10);
-                            } else {
-                                self.queue_list_state.select(Some(self.selected_idx));
-                                self.status_message = format!("Jumped to track #{}/{}", self.selected_idx + 1, self.queue.len());
-                                self.handle_key(k.code);
-                                return;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
                     self.queue_list_state.select(Some(self.selected_idx));
                     self.status_message = format!("Jumped to track #{}/{}", self.selected_idx + 1, self.queue.len());
                 }

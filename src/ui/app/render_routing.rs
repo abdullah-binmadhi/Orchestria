@@ -45,6 +45,30 @@ impl App {
             self.routing_drift_history.pop_front();
         }
         self.routing_drift_history.push_back(drift);
+
+        let lufs_input = if snap.lufs_short_term > -65.0 {
+            snap.lufs_short_term
+        } else if peak_db > -55.0 {
+            (peak_db - 10.0).clamp(-65.0, 0.0)
+        } else {
+            -96.0
+        };
+        let os_vol = self.current_os_output_volume_scalar();
+        let dev_name = self.active_routing_device_name();
+        let gear = self.gear_profile.clone();
+        let allow_cross_tab = !(self.active_mode == crate::ui::mode_modal::WorkstationMode::SystemEq
+            && self.active_tab == 2);
+        let notice = self
+            .hearing_safety
+            .update(lufs_input, os_vol, &dev_name, &gear, allow_cross_tab);
+        if self.routing_spl_history.len() >= 60 {
+            self.routing_spl_history.pop_front();
+        }
+        self.routing_spl_history
+            .push_back(self.hearing_safety.smoothed_spl_db.unwrap_or(35.0));
+        if let Some(msg) = notice {
+            self.set_status(&msg);
+        }
     }
 
     pub(super) fn render_routing(&mut self, f: &mut ratatui::Frame, area: Rect) {
@@ -506,51 +530,217 @@ impl App {
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(v_chunks[2]);
 
-        // Left Chart: Live Sound Level (Filled smooth Braille area curve)
-        let lvl_block = Block::default()
-            .title(" Live Sound Level ")
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(self.theme.border));
-        let lvl_inner = lvl_block.inner(chart_chunks[0]);
-        f.render_widget(lvl_block, chart_chunks[0]);
+        // Left Chart: Live Sound Level · Hearing Safety (or classic Digital dB view)
+        self.system_eq_hitboxes.routing_hearing_card = chart_chunks[0];
+        self.system_eq_hitboxes.routing_hearing_limit_btn = Rect::default();
+        self.system_eq_hitboxes.routing_hearing_adjust_btn = Rect::default();
+        self.system_eq_hitboxes.routing_hearing_lower_btn = Rect::default();
 
-        let lvl_h = lvl_inner.height.saturating_sub(1).max(2) as usize;
-        let lvl_w = lvl_inner.width.saturating_sub(9).clamp(12, 64) as usize;
-        let mut lvl_lines = render_braille_curve(
-            &self.routing_peak_history,
-            -48.0,
-            0.0,
-            lvl_w,
-            lvl_h,
-            ["Loud ", "Mid  ", "Quiet"],
-            self.theme.success,
-            self.theme.primary,
-            self.theme.text_dim,
-            true,
-            None,
-        );
+        if !self.hearing_safety.config.show_digital_view {
+            use crate::dsp::hearing_safety::HearingLevelZone;
 
-        let stereo_summary = if peak_l <= -54.0 && peak_r <= -54.0 {
-            "Silent · Play music or video to see live sound".to_string()
-        } else {
-            let bal = if phase_corr >= 0.65 {
-                "Centered"
-            } else if phase_corr >= 0.2 {
-                "Wide Stereo"
-            } else {
-                "Spacious"
+            let limit = self.hearing_safety.config.safe_limit_db;
+            let zone = self.hearing_safety.zone;
+            let border_color = match zone {
+                HearingLevelZone::TooLoud => self.theme.error,
+                HearingLevelZone::GettingLoud => self.theme.warning,
+                _ => self.theme.border,
             };
-            format!("Left / Right: {:>4.1} / {:>4.1} dB · {}", peak_l, peak_r, bal)
-        };
-        lvl_lines.push(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                truncate_text(&stereo_summary, lvl_inner.width.saturating_sub(3) as usize),
-                Style::default().fg(self.theme.text_dim),
-            ),
-        ]));
-        f.render_widget(Paragraph::new(lvl_lines), lvl_inner);
+            let limit_pill = format!(" [ {} dB Limit ] ", limit);
+            let pill_w = limit_pill.chars().count() as u16;
+            if chart_chunks[0].width > pill_w + 18 {
+                let px = chart_chunks[0].x + chart_chunks[0].width.saturating_sub(pill_w + 1);
+                self.system_eq_hitboxes.routing_hearing_limit_btn =
+                    Rect::new(px, chart_chunks[0].y, pill_w, 1);
+            }
+
+            let lvl_block = Block::default()
+                .title(" Live Sound Level · Hearing Safety ")
+                .title_top(
+                    Line::from(Span::styled(
+                        limit_pill,
+                        Style::default()
+                            .fg(match zone {
+                                HearingLevelZone::TooLoud => self.theme.error,
+                                HearingLevelZone::GettingLoud => self.theme.warning,
+                                _ => self.theme.accent,
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                    .right_aligned(),
+                )
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(border_color));
+            let lvl_inner = lvl_block.inner(chart_chunks[0]);
+            f.render_widget(lvl_block, chart_chunks[0]);
+
+            let lvl_h = lvl_inner.height.saturating_sub(1).max(2) as usize;
+            let lvl_w = lvl_inner.width.saturating_sub(9).clamp(12, 64) as usize;
+            let max_y = (limit as f32 + 15.0).max(95.0);
+            let top_lbl = format!("{:>3.0}dB", max_y);
+            let mid_lbl = format!("{:>3}dB", limit);
+            let over_color = if zone == HearingLevelZone::TooLoud {
+                self.theme.error
+            } else {
+                self.theme.warning
+            };
+            let mut lvl_lines = render_hearing_braille_curve(
+                &self.routing_spl_history,
+                45.0,
+                max_y,
+                limit as f32,
+                lvl_w,
+                lvl_h,
+                [top_lbl, mid_lbl, " 45dB".to_string()],
+                self.theme.success,
+                over_color,
+                self.theme.text_dim,
+            );
+
+            let dev_key = self.active_routing_device_name();
+            let cal = self
+                .hearing_safety
+                .active_calibration(&dev_key, &self.gear_profile);
+            let footer_y = lvl_inner.y + lvl_inner.height.saturating_sub(1);
+            let adjust_lbl = "[ Adjust Safety ]";
+            let short_adj_lbl = "[ Adjust ]";
+            let lower_lbl = "[ Lower to Safe ]";
+            let excess = self.hearing_safety.excess_db();
+
+            let (status_txt, status_col, show_lower) = match (zone, self.hearing_safety.smoothed_spl_db) {
+                (HearingLevelZone::TooLoud, Some(spl)) => (
+                    format!("! Too Loud (~{:.0} dB) · -{:.0} dB", spl.round(), excess.ceil().max(1.0)),
+                    self.theme.error,
+                    true,
+                ),
+                (HearingLevelZone::GettingLoud, Some(spl)) => (
+                    format!("^ Getting Loud (~{:.0} dB)", spl.round()),
+                    self.theme.warning,
+                    excess > 0.5,
+                ),
+                (HearingLevelZone::Safe, Some(spl)) => (
+                    format!("* Safe (~{:.0} dB) · {}", spl.round(), cal.drive_profile.short_label()),
+                    self.theme.success,
+                    false,
+                ),
+                _ => (
+                    "* Quiet · Play music to check ear safety".to_string(),
+                    self.theme.text_dim,
+                    false,
+                ),
+            };
+
+            let inner_w = lvl_inner.width as usize;
+            let adj_choice = if show_lower && inner_w < status_txt.len() + lower_lbl.len() + adjust_lbl.len() + 6 {
+                short_adj_lbl
+            } else {
+                adjust_lbl
+            };
+            let right_w = if show_lower && inner_w > lower_lbl.len() + adj_choice.len() + 18 {
+                lower_lbl.len() + 1 + adj_choice.len()
+            } else {
+                adj_choice.len()
+            };
+            let left_budget = inner_w.saturating_sub(right_w + 4).max(8);
+            let left_str = format!("  {}", truncate_text(&status_txt, left_budget));
+            let left_w = left_str.chars().count();
+            let gap = inner_w.saturating_sub(left_w + right_w + 1);
+
+            let mut fspans = vec![
+                Span::styled(left_str, Style::default().fg(status_col).add_modifier(if show_lower { Modifier::BOLD } else { Modifier::empty() })),
+                Span::raw(" ".repeat(gap)),
+            ];
+            let mut cur_x = lvl_inner.x + (left_w + gap) as u16;
+            if show_lower && inner_w > lower_lbl.len() + adj_choice.len() + 18 {
+                self.system_eq_hitboxes.routing_hearing_lower_btn =
+                    Rect::new(cur_x, footer_y, lower_lbl.len() as u16, 1);
+                fspans.push(Span::styled(
+                    lower_lbl,
+                    Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+                ));
+                fspans.push(Span::raw(" "));
+                cur_x = cur_x.saturating_add(lower_lbl.len() as u16 + 1);
+            }
+            self.system_eq_hitboxes.routing_hearing_adjust_btn =
+                Rect::new(cur_x, footer_y, adj_choice.len() as u16, 1);
+            fspans.push(Span::styled(
+                adj_choice,
+                Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD),
+            ));
+
+            lvl_lines.push(Line::from(fspans));
+            f.render_widget(Paragraph::new(lvl_lines), lvl_inner);
+        } else {
+            // Classic Digital dB view (opt-in toggle)
+            let ear_pill = " [ Ear Safety ] ";
+            let pill_w = ear_pill.chars().count() as u16;
+            if chart_chunks[0].width > pill_w + 18 {
+                let px = chart_chunks[0].x + chart_chunks[0].width.saturating_sub(pill_w + 1);
+                self.system_eq_hitboxes.routing_hearing_limit_btn =
+                    Rect::new(px, chart_chunks[0].y, pill_w, 1);
+            }
+            let lvl_block = Block::default()
+                .title(" Live Sound Level · Digital ")
+                .title_top(
+                    Line::from(Span::styled(
+                        ear_pill,
+                        Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD),
+                    ))
+                    .right_aligned(),
+                )
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(self.theme.border));
+            let lvl_inner = lvl_block.inner(chart_chunks[0]);
+            f.render_widget(lvl_block, chart_chunks[0]);
+
+            let lvl_h = lvl_inner.height.saturating_sub(1).max(2) as usize;
+            let lvl_w = lvl_inner.width.saturating_sub(9).clamp(12, 64) as usize;
+            let mut lvl_lines = render_braille_curve(
+                &self.routing_peak_history,
+                -48.0,
+                0.0,
+                lvl_w,
+                lvl_h,
+                ["Loud ", "Mid  ", "Quiet"],
+                self.theme.success,
+                self.theme.primary,
+                self.theme.text_dim,
+                true,
+                None,
+            );
+
+            let stereo_summary = if peak_l <= -54.0 && peak_r <= -54.0 {
+                "Silent · Play music or video to see live sound".to_string()
+            } else {
+                let bal = if phase_corr >= 0.65 {
+                    "Centered"
+                } else if phase_corr >= 0.2 {
+                    "Wide Stereo"
+                } else {
+                    "Spacious"
+                };
+                format!("Left / Right: {:>4.1} / {:>4.1} dB · {}", peak_l, peak_r, bal)
+            };
+            let adj_lbl = "[ Adjust ]";
+            let footer_y = lvl_inner.y + lvl_inner.height.saturating_sub(1);
+            let inner_w = lvl_inner.width as usize;
+            let left_str = format!("  {}", truncate_text(&stereo_summary, inner_w.saturating_sub(adj_lbl.len() + 4).max(8)));
+            let gap = inner_w.saturating_sub(left_str.chars().count() + adj_lbl.len() + 1);
+            self.system_eq_hitboxes.routing_hearing_adjust_btn = Rect::new(
+                lvl_inner.x + (left_str.chars().count() + gap) as u16,
+                footer_y,
+                adj_lbl.len() as u16,
+                1,
+            );
+            lvl_lines.push(Line::from(vec![
+                Span::styled(left_str, Style::default().fg(self.theme.text_dim)),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(adj_lbl, Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
+            ]));
+            f.render_widget(Paragraph::new(lvl_lines), lvl_inner);
+        }
 
         // Right Chart: Playback Smoothness (Smooth Braille stability curve)
         let smooth_block = Block::default()
@@ -1123,6 +1313,125 @@ pub(super) fn render_braille_curve(
                 spans.push(Span::styled(ch.to_string(), Style::default().fg(color)));
             } else if r != 0 {
                 let ch = char::from_u32(0x2800 + r as u32).unwrap_or('⠄');
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(dim_color)));
+            } else if row == rows - 1 {
+                spans.push(Span::styled("─", Style::default().fg(dim_color)));
+            } else {
+                spans.push(Span::raw(" "));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+/// Renders a threshold-aware 2x4 Unicode Braille curve for Hearing Safety.
+/// Cells above `limit_val` are highlighted in `over_color`, cells at/below stay in `safe_color`.
+fn render_hearing_braille_curve(
+    samples: &VecDeque<f32>,
+    min_val: f32,
+    max_val: f32,
+    limit_val: f32,
+    width: usize,
+    height: usize,
+    y_labels: [String; 3],
+    safe_color: Color,
+    over_color: Color,
+    dim_color: Color,
+) -> Vec<Line<'static>> {
+    let rows = height.max(2);
+    let cols = width.max(8);
+    let px_w = cols * 2;
+    let px_h = rows * 4;
+    let span = (max_val - min_val).max(0.001);
+
+    let mut pts = vec![min_val; px_w];
+    if !samples.is_empty() {
+        let n = samples.len();
+        for (x, pt) in pts.iter_mut().enumerate() {
+            let pos = if px_w > 1 {
+                (x as f32 / (px_w - 1) as f32) * n.saturating_sub(1) as f32
+            } else {
+                0.0
+            };
+            let i0 = (pos.floor() as usize).min(n - 1);
+            let i1 = (i0 + 1).min(n - 1);
+            let frac = pos - i0 as f32;
+            *pt = (samples[i0] * (1.0 - frac) + samples[i1] * frac).clamp(min_val, max_val);
+        }
+    }
+
+    const DOT_BITS: [[u8; 2]; 4] = [
+        [0x01, 0x08],
+        [0x02, 0x10],
+        [0x04, 0x20],
+        [0x40, 0x80],
+    ];
+
+    let lim_norm = ((limit_val - min_val) / span).clamp(0.0, 1.0);
+    let lim_py = ((1.0 - lim_norm) * (px_h - 1) as f32).round() as usize;
+    let lim_row = (lim_py / 4).min(rows - 1);
+    let lim_dy = lim_py % 4;
+
+    let mut safe_grid = vec![vec![0u8; cols]; rows];
+    let mut over_grid = vec![vec![0u8; cols]; rows];
+    let mut ref_grid = vec![vec![0u8; cols]; rows];
+
+    for c in 0..cols {
+        ref_grid[lim_row][c] |= DOT_BITS[lim_dy][0];
+    }
+
+    for (x, &v) in pts.iter().enumerate() {
+        let norm = ((v - min_val) / span).clamp(0.0, 1.0);
+        let py = ((1.0 - norm) * (px_h - 1) as f32).round() as usize;
+        let col = x / 2;
+        let dx = x % 2;
+        for y in py..px_h {
+            let r = y / 4;
+            let dy = y % 4;
+            if y < lim_py {
+                over_grid[r][col] |= DOT_BITS[dy][dx];
+            } else {
+                safe_grid[r][col] |= DOT_BITS[dy][dx];
+            }
+        }
+    }
+
+    let mut lines = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let lbl = if row == 0 {
+            y_labels[0].as_str()
+        } else if row == rows - 1 {
+            y_labels[2].as_str()
+        } else if row == lim_row {
+            y_labels[1].as_str()
+        } else {
+            "     "
+        };
+        let axis_glyph = if row == rows - 1 {
+            "└"
+        } else if row == lim_row {
+            "┼"
+        } else {
+            "┤"
+        };
+        let mut spans: Vec<Span<'static>> = vec![Span::styled(
+            format!(" {:>5} {}", lbl, axis_glyph),
+            Style::default().fg(if row == lim_row { over_color } else { dim_color }),
+        )];
+        for col in 0..cols {
+            let om = over_grid[row][col];
+            let sm = safe_grid[row][col];
+            let rm = ref_grid[row][col];
+            let combined = om | sm | rm;
+            if om != 0 {
+                let ch = char::from_u32(0x2800 + combined as u32).unwrap_or('⣿');
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(over_color)));
+            } else if sm != 0 {
+                let ch = char::from_u32(0x2800 + combined as u32).unwrap_or('⣿');
+                spans.push(Span::styled(ch.to_string(), Style::default().fg(safe_color)));
+            } else if rm != 0 {
+                let ch = char::from_u32(0x2800 + rm as u32).unwrap_or('⠄');
                 spans.push(Span::styled(ch.to_string(), Style::default().fg(dim_color)));
             } else if row == rows - 1 {
                 spans.push(Span::styled("─", Style::default().fg(dim_color)));

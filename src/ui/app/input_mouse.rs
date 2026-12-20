@@ -330,6 +330,13 @@ impl App {
             return Some(false);
         }
 
+        // 3f. Hearing Safety & Listening Comfort Popup: full mouse support
+        if self.hearing_modal.is_open {
+            let act = self.hearing_modal.handle_mouse(col, row, mouse.kind);
+            self.apply_hearing_modal_action(act);
+            return Some(false);
+        }
+
         // 4. Unified Search & Download Modal (Picture 4)
         if self.active_mode == WorkstationMode::Downloader && self.downloader.adv_search.is_open {
             match mouse.kind {
@@ -1078,6 +1085,14 @@ impl App {
                                 } else if rect_contains(eq_hb.routing_resync_btn, col, row) {
                                     self.streamer.force_resync();
                                     self.set_status("Audio engine re-synced cleanly.");
+                                } else if rect_contains(eq_hb.routing_hearing_lower_btn, col, row) {
+                                    let msg = self.lower_volume_to_safe_limit();
+                                    self.set_status(&msg);
+                                } else if rect_contains(eq_hb.routing_hearing_limit_btn, col, row)
+                                    || rect_contains(eq_hb.routing_hearing_adjust_btn, col, row)
+                                {
+                                    self.hearing_modal.open();
+                                    self.set_status("Opened Hearing Safety & Gear Calibration.");
                                 } else {
                                     // 4 plain-English delay presets
                                     let target_modes = [
@@ -1251,6 +1266,14 @@ impl App {
                             self.visuals.focus_tile(idx);
                             self.context_menu = Some(ContextMenuState::open(
                                 ContextTarget::VisualsTile(idx),
+                                col,
+                                row,
+                            ));
+                        } else if self.active_tab == 2
+                            && rect_contains(eq_hb.routing_hearing_card, col, row)
+                        {
+                            self.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::HearingSafetyPanel,
                                 col,
                                 row,
                             ));

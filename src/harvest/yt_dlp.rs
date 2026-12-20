@@ -112,7 +112,8 @@ pub fn configure_std_command(cmd: &mut std::process::Command) {
     let tmp = orchestria_ytdlp_tmp_dir();
     cmd.env("TMPDIR", &tmp)
         .env("TEMP", &tmp)
-        .env("TMP", &tmp);
+        .env("TMP", &tmp)
+        .stdin(Stdio::null());
 }
 
 /// Configures a `tokio::process::Command` to use Orchestria's isolated `yt-dlp` temp directory.
@@ -121,7 +122,8 @@ pub fn configure_tokio_command(cmd: &mut Command) {
     let tmp = orchestria_ytdlp_tmp_dir();
     cmd.env("TMPDIR", &tmp)
         .env("TEMP", &tmp)
-        .env("TMP", &tmp);
+        .env("TMP", &tmp)
+        .stdin(Stdio::null());
 }
 
 /// Builds a `std::process::Command` for `yt-dlp` with isolated `TMPDIR`/`TEMP`/`TMP`.

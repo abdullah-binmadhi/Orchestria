@@ -384,6 +384,24 @@ impl App {
                 self.reset_all_settings();
             }
 
+            // Hearing Safety
+            ContextAction::OpenHearingSafety => {
+                self.hearing_modal.open();
+                self.set_status("Opened Hearing Safety & Gear Calibration.");
+            }
+            ContextAction::LowerVolumeToSafe => {
+                let msg = self.lower_volume_to_safe_limit();
+                self.set_status(&msg);
+            }
+            ContextAction::ToggleHearingDigitalView => {
+                let digital = self.hearing_safety.toggle_digital_view();
+                self.set_status(if digital {
+                    "Switched Live Sound Level to Digital dB view."
+                } else {
+                    "Switched Live Sound Level to Hearing Safety view."
+                });
+            }
+
             // Visuals Studio
             ContextAction::VisualsOpenPicker(idx) => {
                 self.visuals.open_picker_visuals(idx);

@@ -3,6 +3,7 @@
 pub mod biquad;
 pub mod enhancer;
 pub mod hardware_detect;
+pub mod hearing_safety;
 pub mod limiter;
 pub mod player;
 pub mod restoration;

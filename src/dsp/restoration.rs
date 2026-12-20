@@ -159,6 +159,7 @@ pub fn enhance_audio_file(
     // 1. Decode input file to raw f32le stereo via ffmpeg
     let mut decode_proc = Command::new("ffmpeg")
         .args([
+            "-nostdin",
             "-v", "error",
             "-i", input_path.to_str().unwrap(),
             "-f", "f32le",
@@ -167,6 +168,7 @@ pub fn enhance_audio_file(
             "-ac", "2",
             "pipe:1",
         ])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

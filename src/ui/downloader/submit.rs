@@ -578,8 +578,9 @@ impl DownloaderState {
                     } else {
                         // Extract attached thumbnail to companion .jpg so Finder shows the artwork
                         let _ = tokio::process::Command::new("ffmpeg")
-                            .args(["-hide_banner", "-loglevel", "error", "-y", "-i", &path_str, "-an", "-vcodec", "copy"])
+                            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", &path_str, "-an", "-vcodec", "copy"])
                             .arg(&companion_art_path)
+                            .stdin(std::process::Stdio::null())
                             .output()
                             .await;
                     }

@@ -640,6 +640,7 @@ pub fn run_stream_cli(url: &str) -> Result<(), Box<dyn std::error::Error>> {
     let mut yt_dlp = crate::harvest::yt_dlp::build_ytdlp_command();
     let mut yt_dlp = yt_dlp
         .args(["-f", "bestaudio", "-o", "-", "--", url])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;

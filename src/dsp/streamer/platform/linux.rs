@@ -238,6 +238,7 @@ impl LinuxCaptureHandle {
                 "--latency-msec=15",
                 "--process-time-msec=5",
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

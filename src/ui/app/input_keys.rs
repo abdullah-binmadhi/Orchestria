@@ -220,6 +220,13 @@ impl App {
             return KeyOutcome::Continue;
         }
 
+        // 1f. If Hearing Safety & Listening Comfort Popup is open, intercept its keys
+        if self.active_modal() == Some(ActiveModal::HearingSafety) {
+            let act = self.hearing_modal.handle_key(key.code);
+            self.apply_hearing_modal_action(act);
+            return KeyOutcome::Continue;
+        }
+
         // Global Ctrl+U hotkey: open pending update popup or check for updates now
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && (key.code == KeyCode::Char('u') || key.code == KeyCode::Char('U'))
@@ -447,7 +454,12 @@ impl App {
                 self.set_status(&msg);
                 return KeyOutcome::Continue;
             }
-            KeyCode::Char('m') if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char('m')
+                if !key.modifiers.contains(KeyModifiers::SHIFT)
+                    && !self.is_capturing_text_input()
+                    && !(self.active_mode == WorkstationMode::StreamingHub
+                        && !self.streaming_hub.jump_input.is_empty()) =>
+            {
                 self.mode_modal.toggle();
                 return KeyOutcome::Continue;
             }
@@ -594,6 +606,13 @@ impl App {
                 } else {
                     self.set_status(&format!("Hardware bus rescanned: [{}] active ({} outputs detected)", dev, AudioStreamer::available_output_names().len()));
                 }
+                return KeyOutcome::Continue;
+            }
+            KeyCode::Char('h') | KeyCode::Char('H')
+                if self.active_mode == WorkstationMode::SystemEq && self.active_tab == 2 =>
+            {
+                self.hearing_modal.open();
+                self.set_status("Opened Hearing Safety & Gear Calibration.");
                 return KeyOutcome::Continue;
             }
             KeyCode::Char('a') | KeyCode::Char('A')

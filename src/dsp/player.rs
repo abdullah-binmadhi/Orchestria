@@ -138,6 +138,7 @@ impl TrackPlayer {
         let sr_str = format!("{}", self.target_sample_rate as u32);
         let mut decode_proc = Command::new("ffmpeg")
             .args([
+                "-nostdin",
                 "-v", "error",
                 "-i", path.to_str().ok_or("Invalid path")?,
                 "-f", "f32le",
@@ -146,6 +147,7 @@ impl TrackPlayer {
                 "-ac", "2",
                 "pipe:1",
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

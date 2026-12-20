@@ -1055,6 +1055,7 @@ impl SlskdClient {
             .env("DOTNET_GCHeapHardLimit", "0x18000000") // 384 MB hard memory ceiling
             .env("DOTNET_GCLargeObjectHeapCompactionMode", "1")
             .env("DOTNET_EnableWriteXorExecute", "1")
+            .stdin(std::process::Stdio::null())
             .stdout(stdout_cfg)
             .stderr(stderr_cfg);
 

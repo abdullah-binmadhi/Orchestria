@@ -17,6 +17,7 @@ pub enum ActiveModal {
     SetupWizard,
     Update,
     VisualPicker,
+    HearingSafety,
     DownloaderOverlay,
     StreamingOverlay,
     Nicotine,
@@ -48,6 +49,8 @@ impl App {
             && self.visuals.picker.is_open
         {
             Some(ActiveModal::VisualPicker)
+        } else if self.hearing_modal.is_open {
+            Some(ActiveModal::HearingSafety)
         } else if self.active_mode == WorkstationMode::Downloader
             && self.downloader.is_capturing_input()
         {

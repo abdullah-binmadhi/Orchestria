@@ -13,8 +13,76 @@ pub const ORCHESTRIA_LINUX_SINK: &str = "Orchestria_Audio";
 
 fn pactl_cmd() -> Command {
     let mut cmd = Command::new("pactl");
-    cmd.env("LC_ALL", "C");
+    cmd.env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null());
     cmd
+}
+
+/// Parses `pactl get-sink-volume <sink>` output into a perceptual volume scalar (`0.0..=1.5`).
+pub fn parse_pactl_sink_volume_scalar(output: &str) -> Option<f32> {
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    for token in output.split_whitespace() {
+        if let Some(pct_str) = token.strip_suffix('%') {
+            if let Ok(pct) = pct_str.trim().parse::<f32>() {
+                sum += (pct / 100.0).clamp(0.0, 1.5);
+                count += 1;
+            }
+        }
+    }
+    if count > 0 {
+        Some((sum / count as f32).clamp(0.0, 1.5))
+    } else {
+        None
+    }
+}
+
+/// Reads the live PipeWire/PulseAudio volume scalar for a sink (safe no-op under tests).
+#[cfg(not(test))]
+pub fn get_sink_volume_scalar(sink_name: &str) -> Option<f32> {
+    let target = if sink_name.trim().is_empty() {
+        "@DEFAULT_SINK@"
+    } else {
+        sink_name.trim()
+    };
+    let out = pactl_cmd()
+        .args(["get-sink-volume", target])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_pactl_sink_volume_scalar(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(test)]
+pub fn get_sink_volume_scalar(_sink_name: &str) -> Option<f32> {
+    None
+}
+
+/// Sets the PipeWire/PulseAudio sink volume manually (clamped to `5..=100%`, only called on explicit user action).
+#[cfg(not(test))]
+pub fn set_sink_volume_scalar(sink_name: &str, scalar: f32) -> Result<(), String> {
+    let target = if sink_name.trim().is_empty() {
+        "@DEFAULT_SINK@"
+    } else {
+        sink_name.trim()
+    };
+    let pct = (scalar.clamp(0.05, 1.0) * 100.0).round() as u32;
+    let out = pactl_cmd()
+        .args(["set-sink-volume", target, &format!("{}%", pct)])
+        .output()
+        .map_err(|e| format!("Failed to invoke pactl: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("Could not set volume for '{}'.", target))
+    }
+}
+
+#[cfg(test)]
+pub fn set_sink_volume_scalar(_sink_name: &str, _scalar: f32) -> Result<(), String> {
+    Ok(())
 }
 
 /// Parses `pactl list short sinks` output into sink names.
@@ -493,5 +561,25 @@ Sink Input #19030
             parse_movable_user_sink_input_ids(sample, 99999),
             vec!["18502".to_string()]
         );
+    }
+
+    #[test]
+    fn test_parse_pactl_sink_volume_scalar() {
+        let stereo = "Volume: front-left: 42598 /  65% / -11.24 dB,   front-right: 42598 /  65% / -11.24 dB\n        balance 0.00";
+        assert!((parse_pactl_sink_volume_scalar(stereo).unwrap() - 0.65).abs() < 1e-4);
+
+        let asymmetric = "Volume: front-left: 39321 /  60% / -13.31 dB,   front-right: 52428 /  80% / -5.81 dB";
+        assert!((parse_pactl_sink_volume_scalar(asymmetric).unwrap() - 0.70).abs() < 1e-4);
+
+        let mono = "Volume: mono: 65536 / 100% / 0.00 dB";
+        assert!((parse_pactl_sink_volume_scalar(mono).unwrap() - 1.0).abs() < 1e-4);
+
+        let muted = "Volume: front-left: 0 /   0% / -inf dB";
+        assert!((parse_pactl_sink_volume_scalar(muted).unwrap() - 0.0).abs() < 1e-4);
+
+        let boosted = "Volume: front-left: 78643 / 120% / 4.75 dB";
+        assert!((parse_pactl_sink_volume_scalar(boosted).unwrap() - 1.2).abs() < 1e-4);
+
+        assert!(parse_pactl_sink_volume_scalar("invalid output").is_none());
     }
 }

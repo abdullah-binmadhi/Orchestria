@@ -192,6 +192,7 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
         r.push(HelpRow::Binding("← / →", "Select frequency band"));
         r.push(HelpRow::Binding("↑ / ↓", "Raise or lower selected EQ band"));
         r.push(HelpRow::Binding("1-5 / Click Tab", "Switch between 10-Band EQ, Sound Enhancer, Audio Output, Presets & Visuals"));
+        r.push(HelpRow::Binding("H (Audio Output)", "Open Hearing Safety, Safe dB Limit & Gear Power calibration"));
         r.push(HelpRow::Binding("Tab / Click", "Switch Sound Enhancer categories (Tone, Polish, Analog, Gaming)"));
         r.push(HelpRow::Binding("Ctrl+D", "Switch sound flavor (DAC character)"));
         r.push(HelpRow::Binding("Shift+G", "Toggle Low-Delay Game Mode"));
