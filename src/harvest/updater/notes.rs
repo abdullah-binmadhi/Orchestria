@@ -1,0 +1,341 @@
+/// Curated, jargon-free release highlights for the current Orchestria build.
+/// Also read by `.github/workflows/release.yml` to publish clean GitHub Release notes.
+pub const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[FIXED] YouTube Music Scraping & Stream Helper Temp Isolation: Isolated all yt-dlp runs to ~/.cache/orchestria/ytdlp_tmp/ with automatic stale _MEI* cleanup so a full /tmp never breaks scraping or triggers [PYI-... crashes, moved cached streams to ~/.cache/orchestria/streams/ (500 MB LRU cap), and added multi-renderer YTM + Innertube browse fallback.",
+    "[FIXED] Play Button & Double-Click Playback State: Guarded the audio player against empty-buffer fake playback, made [ ▶ Play ] / Space automatically resolve or retry unloaded and failed tracks instead of sticking at 00:00 / 00:00, and cleaned up failed track status badges.",
+    "[NEW] Exit Confirmation Popup on Quit (q / Q): Pressing q now opens a centered ◈ EXIT ORCHESTRIA? dialog with active-playback/download warnings, safe Cancel · Stay default, full mouse & keyboard support, and zero colored backgrounds.",
+];
+
+/// Returns curated plain-English release notes for the currently running Orchestria build.
+pub fn default_current_release_notes() -> Vec<String> {
+    BUILTIN_CURRENT_RELEASE_NOTES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Translates raw GitHub Release notes or commit messages into up to 5 plain-English,
+/// jargon-free bullet points prefixed with `[NEW]`, `[FIXED]`, or `[IMPROVED]`.
+pub fn simplify_release_notes(raw_body: &str) -> Vec<String> {
+    let mut bullets: Vec<String> = Vec::new();
+
+    // 1. If the release body contains an explicit <!-- orchestria-notes-start --> block, parse it first.
+    if let (Some(start_idx), Some(end_idx)) = (
+        raw_body.find("<!-- orchestria-notes-start -->"),
+        raw_body.find("<!-- orchestria-notes-end -->"),
+    ) {
+        let inner_start = start_idx + "<!-- orchestria-notes-start -->".len();
+        if inner_start < end_idx {
+            for line in raw_body[inner_start..end_idx].lines() {
+                if let Some(translated) = translate_single_note_line(line) {
+                    push_unique_bullet(&mut bullets, translated);
+                }
+            }
+        }
+    }
+
+    // 2. Also scan the rest of the release body if we still need bullets.
+    if bullets.is_empty() {
+        for line in raw_body.lines() {
+            if let Some(translated) = translate_single_note_line(line) {
+                push_unique_bullet(&mut bullets, translated);
+            }
+            if bullets.len() >= 12 {
+                break;
+            }
+        }
+    }
+
+    bullets.truncate(12);
+    if bullets.is_empty() {
+        bullets.push(
+            "[IMPROVED] Faster performance, cleaner sound routing, and stability improvements."
+                .to_string(),
+        );
+    }
+    bullets
+}
+
+fn push_unique_bullet(bullets: &mut Vec<String>, candidate: String) {
+    if bullets.len() >= 12 {
+        return;
+    }
+    let norm = candidate.to_ascii_lowercase();
+    if !bullets.iter().any(|b| b.to_ascii_lowercase() == norm) {
+        bullets.push(candidate);
+    }
+}
+
+fn translate_single_note_line(raw_line: &str) -> Option<String> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("<!--")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("Full Changelog")
+        || trimmed.starts_with("**Full Changelog**")
+    {
+        return None;
+    }
+
+    // Strip leading markdown list markers (`- `, `* `, `+ `, `• `, `1. `)
+    let mut line = trimmed
+        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '+' | '•'))
+        .trim();
+    if let Some((num, rest)) = line.split_once('.') {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            line = rest.trim();
+        }
+    }
+    if line.is_empty() {
+        return None;
+    }
+
+    // Honor explicit `Simple:` or `Note:` override lines from commit messages verbatim.
+    for prefix in ["Simple:", "simple:", "Note:", "note:"] {
+        if let Some(custom) = line.strip_prefix(prefix) {
+            let clean = custom.trim();
+            if !clean.is_empty() {
+                if clean.starts_with("[NEW]")
+                    || clean.starts_with("[FIXED]")
+                    || clean.starts_with("[IMPROVED]")
+                {
+                    return Some(ensure_period(clean));
+                }
+                return Some(format!("[IMPROVED] {}", ensure_period(clean)));
+            }
+        }
+    }
+
+    // Already formatted with our friendly badge?
+    for badge in ["[NEW]", "[FIXED]", "[IMPROVED]"] {
+        if let Some(rest) = line.strip_prefix(badge) {
+            let cleaned = strip_github_trailers(rest.trim());
+            if !cleaned.is_empty() {
+                return Some(format!("{} {}", badge, ensure_period(&cleaned)));
+            }
+        }
+    }
+
+    let lower = line.to_ascii_lowercase();
+
+    // Filter out non-user-facing noise (merges, chores, tests, CI, version bumps)
+    if lower.starts_with("merge pull request")
+        || lower.starts_with("merge branch")
+        || lower.starts_with("chore")
+        || lower.starts_with("ci:")
+        || lower.starts_with("ci(")
+        || lower.starts_with("test:")
+        || lower.starts_with("test(")
+        || lower.starts_with("tests:")
+        || lower.starts_with("docs:")
+        || lower.starts_with("docs(")
+        || lower.starts_with("style:")
+        || lower.starts_with("build:")
+        || lower.starts_with("bump ")
+    {
+        return None;
+    }
+
+    // Determine category badge from conventional commit prefix or verbs
+    let badge = if lower.starts_with("feat")
+        || lower.starts_with("add ")
+        || lower.starts_with("added ")
+        || lower.starts_with("introduce")
+    {
+        "[NEW]"
+    } else if lower.starts_with("fix")
+        || lower.starts_with("resolve")
+        || lower.starts_with("prevent")
+        || lower.starts_with("repair")
+        || lower.contains("bug")
+        || lower.contains("crash")
+    {
+        "[FIXED]"
+    } else {
+        "[IMPROVED]"
+    };
+
+    // Strip conventional commit prefix like `feat(audio):` or `fix:`
+    let stripped = strip_conventional_prefix(line);
+    let stripped = strip_github_trailers(&stripped);
+    if stripped.is_empty() {
+        return None;
+    }
+
+    let s_lower = stripped.to_ascii_lowercase();
+
+    // Domain-aware plain-English translation rules (zero technical jargon)
+    if s_lower.contains("orange dot")
+        || s_lower.contains("shm")
+        || (s_lower.contains("hal") && s_lower.contains("zero"))
+    {
+        return Some(format!(
+            "{} System-wide sound processing now runs silently in the background without triggering the macOS orange microphone indicator.",
+            badge
+        ));
+    }
+    if (s_lower.contains("input_capture") || s_lower.contains("x key") || s_lower.contains("airpods") || s_lower.contains("cycle_engine") || s_lower.contains("audio engine"))
+        && (s_lower.contains("restore") || s_lower.contains("output") || s_lower.contains("switch") || s_lower.contains("toggle") || s_lower.contains("dac"))
+    {
+        return Some(format!(
+            "{} Switching between the Orchestria Sound Engine and your external DAC or headphones now works smoothly in both directions.",
+            badge
+        ));
+    }
+    if s_lower.contains("sync") || s_lower.contains("underrun") || s_lower.contains("latency") || s_lower.contains("xrun") {
+        return Some(format!(
+            "{} Smoother sound latency presets with zero popping or clipping when switching audio engines.",
+            badge
+        ));
+    }
+    if (s_lower.contains("hotplug") || s_lower.contains("hot-plug") || s_lower.contains("dac") || s_lower.contains("rescan"))
+        && (s_lower.contains("output") || s_lower.contains("switch") || s_lower.contains("detect") || s_lower.contains("recover") || s_lower.contains("unplug"))
+    {
+        return Some(format!(
+            "{} Plugging in headphones or a USB DAC now switches automatically with no app restart needed.",
+            badge
+        ));
+    }
+    if s_lower.contains("routing") && (s_lower.contains("redesign") || s_lower.contains("layout") || s_lower.contains("audition") || s_lower.contains("chart")) {
+        return Some(format!(
+            "{} Upgraded the Audio Routing screen with live sound charts, connected device list, and instant DAC switching.",
+            badge
+        ));
+    }
+    if s_lower.contains("wasapi") || s_lower.contains("ipolicyconfig") || (s_lower.contains("windows") && s_lower.contains("eq")) {
+        return Some(format!(
+            "{} Smoother system-wide sound setup and automatic speaker routing on Windows.",
+            badge
+        ));
+    }
+    if s_lower.contains("pipewire") || s_lower.contains("pulseaudio") || s_lower.contains("pactl") {
+        return Some(format!(
+            "{} Instant system-wide audio routing on Linux with zero password prompts.",
+            badge
+        ));
+    }
+    if s_lower.contains("touch id")
+        || s_lower.contains("osascript")
+        || s_lower.contains("first-run")
+        || s_lower.contains("guided setup")
+        || s_lower.contains("onboarding")
+    {
+        return Some(format!(
+            "{} Easier one-click sound engine setup with native system permission prompts.",
+            badge
+        ));
+    }
+    if s_lower.contains("auto-update")
+        || s_lower.contains("autoupdate")
+        || s_lower.contains("rolling")
+        || s_lower.contains("self-update")
+        || s_lower.contains("what's new")
+    {
+        return Some(format!(
+            "{} Automatic background updates with simple summaries of what's new and fixed.",
+            badge
+        ));
+    }
+    if s_lower.contains("biquad")
+        || s_lower.contains("crossfader")
+        || s_lower.contains("pultec")
+        || s_lower.contains("enhancer")
+        || s_lower.contains("dac")
+        || s_lower.contains("autoeq")
+    {
+        return Some(format!(
+            "{} Cleaner, richer sound quality and smoother EQ adjustments across your headphones and speakers.",
+            badge
+        ));
+    }
+    if s_lower.contains("slskd")
+        || s_lower.contains("soulseek")
+        || s_lower.contains("nicotine")
+        || s_lower.contains("spectral")
+        || s_lower.contains("flac")
+    {
+        return Some(format!(
+            "{} Faster and more reliable high-quality music search and lossless verification.",
+            badge
+        ));
+    }
+    if s_lower.contains("yt-dlp") || s_lower.contains("ffmpeg") || s_lower.contains("stream") {
+        return Some(format!(
+            "{} More reliable music downloading and smoother cloud audio streaming.",
+            badge
+        ));
+    }
+
+    // Generic plain-English cleanup: remove file paths, module names, and code ticks
+    let humanized = humanize_free_text(&stripped);
+    if humanized.len() < 4 {
+        return None;
+    }
+    Some(format!("{} {}", badge, ensure_period(&humanized)))
+}
+
+fn strip_conventional_prefix(line: &str) -> String {
+    if let Some((head, tail)) = line.split_once(':') {
+        let h = head.trim().to_ascii_lowercase();
+        let known = [
+            "feat", "fix", "perf", "refactor", "ui", "audio", "dsp", "harvest", "driver",
+            "update", "updater", "improve",
+        ];
+        if known
+            .iter()
+            .any(|k| h == *k || h.starts_with(&format!("{}(", k)) || h.starts_with(&format!("{}!", k)))
+        {
+            return tail.trim().to_string();
+        }
+    }
+    line.trim().to_string()
+}
+
+fn strip_github_trailers(line: &str) -> String {
+    let mut s = line.trim().to_string();
+    // Strip ` by @user in https://...`
+    if let Some(idx) = s.find(" by @") {
+        s.truncate(idx);
+    }
+    if let Some(idx) = s.find(" in https://") {
+        s.truncate(idx);
+    }
+    // Strip trailing `(#123)` PR reference
+    if let Some(open) = s.rfind("(#") {
+        if s.ends_with(')') && s[open + 2..s.len() - 1].chars().all(|c| c.is_ascii_digit()) {
+            s.truncate(open);
+        }
+    }
+    s.trim().to_string()
+}
+
+fn humanize_free_text(input: &str) -> String {
+    let mut words = Vec::new();
+    for raw_word in input.split_whitespace() {
+        let clean = raw_word.trim_matches('`');
+        // Skip raw file paths or Rust module paths like `src/dsp/streamer.rs` or `foo::bar`
+        if clean.contains("src/")
+            || clean.contains(".rs")
+            || clean.contains("::")
+            || clean.starts_with("0x")
+        {
+            continue;
+        }
+        words.push(clean);
+    }
+    let joined = words.join(" ");
+    let mut chars = joined.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn ensure_period(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?') {
+        trimmed.to_string()
+    } else {
+        format!("{}.", trimmed)
+    }
+}

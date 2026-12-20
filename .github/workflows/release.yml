@@ -145,10 +145,10 @@ jobs:
           sha = os.environ.get("GITHUB_SHA", "")
           commit_ts = subprocess.check_output(["git", "show", "-s", "--format=%ct", "HEAD"], text=True).strip()
 
-          # 1. Prefer curated plain-English BUILTIN_CURRENT_RELEASE_NOTES from src/harvest/updater.rs (Phaenna pattern)
+          # 1. Prefer curated plain-English BUILTIN_CURRENT_RELEASE_NOTES from src/harvest/updater/notes.rs (Phaenna pattern)
           bullets = []
           try:
-              updater_src = open("src/harvest/updater.rs", encoding="utf-8").read()
+              updater_src = open("src/harvest/updater/notes.rs", encoding="utf-8").read()
               m = re.search(
                   r"pub\s+const\s+BUILTIN_CURRENT_RELEASE_NOTES\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
                   updater_src,
