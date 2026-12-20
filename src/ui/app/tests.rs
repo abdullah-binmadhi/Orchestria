@@ -1,0 +1,2794 @@
+use super::*;
+use crate::dsp::streamer::SyncMode;
+use crate::ui::context_menu::{ContextAction, ContextMenuState, ContextTarget};
+use crate::ui::keybinds_modal::{KeybindsCategory, KeybindsHit};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEvent};
+use ratatui::style::Modifier;
+
+#[test]
+fn test_master_factory_reset() {
+    let mut app = App::new_test();
+    // Mutate various parameters
+    app.band_gains[0] = 5.0;
+    app.band_gains[5] = -3.5;
+    if let Ok(mut pipe) = app.streamer.pipeline.lock() {
+        pipe.preamp_db = -6.0;
+        pipe.volume_boost_db = 3.0;
+        pipe.enhancer.tube_warmth = 0.5;
+        pipe.enhancer.spatial_width = 1.8;
+    }
+
+    // Perform master reset
+    app.reset_all_settings();
+
+    // Verify clean baseline defaults
+    assert_eq!(app.band_gains, [0.0; 10]);
+    if let Ok(pipe) = app.streamer.pipeline.lock() {
+        assert_eq!(pipe.preamp_db, 0.0);
+        assert_eq!(pipe.volume_boost_db, 0.0);
+        assert_eq!(pipe.balance, 0.0);
+        assert_eq!(pipe.enhancer.tube_warmth, 0.0);
+        assert_eq!(pipe.enhancer.spatial_width, 1.0);
+    }
+    assert!(app.status_message.contains("MASTER FACTORY RESET"));
+    assert!(!app.streamer.is_paused());
+    assert_eq!(app.selected_profile_idx, 0);
+}
+
+#[test]
+fn test_save_and_import_preset() {
+    let mut app = App::new_test();
+    let initial_count = app.profiles.len();
+    let initial_mastering_count = app.mastering_presets.len();
+
+    // 1. Save active custom settings as preset
+    app.band_gains[0] = 4.0;
+    app.band_gains[5] = -2.0;
+    app.save_active_settings_as_preset("Test Studio Custom");
+
+    // Verify AutoEQ profiles
+    assert_eq!(app.profiles.len(), initial_count + 1);
+    assert_eq!(app.selected_profile_idx, app.profiles.len() - 1);
+    let saved_prof = &app.profiles[app.selected_profile_idx];
+    assert_eq!(saved_prof.name, "Test Studio Custom");
+    assert_eq!(saved_prof.filters.len(), 10);
+    assert_eq!(saved_prof.filters[0].gain_db, 4.0);
+
+    // Verify PRESET LIBRARY (mastering presets)
+    assert_eq!(app.mastering_presets.len(), initial_mastering_count + 1);
+    assert_eq!(app.selected_mastering_preset_idx, app.mastering_presets.len() - 1);
+    assert_eq!(app.active_mastering_preset_idx, app.mastering_presets.len() - 1);
+    let saved_mastering = &app.mastering_presets[app.selected_mastering_preset_idx];
+    assert_eq!(saved_mastering.name, "Test Studio Custom");
+    assert_eq!(saved_mastering.eq_10_band[0], 4.0);
+    assert_eq!(saved_mastering.eq_10_band[5], -2.0);
+
+    // 2. Import raw Squiglink text
+    let squig_text = "Preamp: -5.0 dB\nFilter 1: ON PK Fc 64 Hz Gain 3.5 dB Q 1.41\nFilter 2: ON HSC Fc 8000 Hz Gain -2.0 dB Q 0.71";
+    app.import_squiglink_preset("Test Squiglink IEM", squig_text);
+
+    assert_eq!(app.profiles.len(), initial_count + 2);
+    assert_eq!(app.selected_profile_idx, app.profiles.len() - 1);
+    let squig_prof = &app.profiles[app.selected_profile_idx];
+    assert_eq!(squig_prof.name, "Test Squiglink IEM");
+    assert_eq!(squig_prof.preamp_db, -5.0);
+    assert_eq!(squig_prof.filters.len(), 2);
+
+    // Verify that load_all_user_mastering_presets loads the saved preset from disk
+    let reloaded = crate::autoeq::storage::load_all_user_mastering_presets();
+    assert!(reloaded.iter().any(|p| p.name == "Test Studio Custom"));
+
+    // Clean up disk files created during test
+    let _ = std::fs::remove_file(crate::autoeq::storage::get_mastering_presets_dir().join("Test_Studio_Custom.json"));
+    let _ = std::fs::remove_file(crate::autoeq::storage::get_presets_dir().join("Test_Studio_Custom.json"));
+    let _ = std::fs::remove_file(crate::autoeq::storage::get_mastering_presets_dir().join("Test_Squiglink_IEM.json"));
+    let _ = std::fs::remove_file(crate::autoeq::storage::get_presets_dir().join("Test_Squiglink_IEM.json"));
+}
+
+#[test]
+fn test_paste_in_downloader_does_not_open_mode_modal() {
+    let mut app = App::new_test();
+    app.active_mode = WorkstationMode::Downloader;
+    app.mode_modal.is_open = false;
+
+    // Paste a YouTube link containing 'm' — opens unified Search & Download modal
+    app.downloader.paste("https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert!(app.downloader.show_advanced_search_modal);
+    assert!(app.downloader.is_capturing_input());
+    assert!(!app.mode_modal.is_open);
+
+    // Typing 'm' while modal is open should type into link field, NOT open mode modal
+    if app.downloader.is_capturing_input() {
+        app.downloader.handle_key(KeyCode::Char('m'));
+    }
+    assert!(!app.mode_modal.is_open);
+    assert!(app.downloader.input_text.ends_with('m'));
+}
+
+#[test]
+fn test_lossless_selector_modal_does_not_open_mode_modal_on_m() {
+    let mut app = App::new_test();
+    app.active_mode = WorkstationMode::Downloader;
+    app.mode_modal.is_open = false;
+    app.downloader.show_lossless_selector = true;
+    app.downloader.lossless_filter_text.clear();
+    app.downloader.is_filtering_lossless = true;
+
+    // When in filter mode inside lossless selector, typing 'm' must append 'm' to filter, NOT open mode modal
+    let key_m = crossterm::event::KeyEvent::new(KeyCode::Char('m'), crossterm::event::KeyModifiers::NONE);
+    // Dispatch key following app's event loop precedence
+    if app.active_mode == WorkstationMode::Downloader
+        && app.downloader.is_capturing_input()
+    {
+        app.downloader.handle_key(key_m.code);
+    } else if key_m.code == KeyCode::Char('m') || key_m.code == KeyCode::Char('M') {
+        app.mode_modal.toggle();
+    }
+
+    assert!(!app.mode_modal.is_open);
+    assert_eq!(app.downloader.lossless_filter_text, "m");
+}
+
+#[test]
+fn test_advanced_search_modal_isolates_keys_and_prevents_popups() {
+    let mut app = App::new_test();
+    app.active_mode = WorkstationMode::Downloader;
+    app.downloader.show_advanced_search_modal = true;
+    app.downloader.adv_search_focused_field = 1; // Artist field
+    app.downloader.adv_search_artist.clear();
+    app.nicotine_modal.is_open = false;
+    app.mode_modal.is_open = false;
+    app.preset_modal = PresetModalState::Hidden;
+
+    assert!(app.downloader.is_capturing_input());
+
+    // Helper closure simulating app event loop key routing
+    let dispatch_key = |key: crossterm::event::KeyEvent, app: &mut App| {
+        if app.active_mode == WorkstationMode::Downloader
+            && app.downloader.is_capturing_input()
+        {
+            app.downloader.handle_key(key.code);
+            return;
+        }
+
+        // Global handlers that must NEVER be reached while in modal
+        if key.code == KeyCode::Char('a') || key.code == KeyCode::Char('A') {
+            app.nicotine_modal.open_accounts();
+        } else if key.code == KeyCode::Char('m') || key.code == KeyCode::Char('M') {
+            app.mode_modal.toggle();
+        } else if key.code == KeyCode::Char('S') {
+            app.preset_modal = PresetModalState::new_save_current();
+        }
+    };
+
+    // 1. Typing 'a' must append 'a' to artist and NOT open account discovery
+    let key_a = crossterm::event::KeyEvent::new(KeyCode::Char('a'), crossterm::event::KeyModifiers::NONE);
+    dispatch_key(key_a, &mut app);
+    assert_eq!(app.downloader.adv_search_artist, "a");
+    assert!(!app.nicotine_modal.is_open, "Account discovery must NOT open on 'a'");
+
+    // 2. Typing 'm' must append 'm' to artist and NOT open mode modal
+    let key_m = crossterm::event::KeyEvent::new(KeyCode::Char('m'), crossterm::event::KeyModifiers::NONE);
+    dispatch_key(key_m, &mut app);
+    assert_eq!(app.downloader.adv_search_artist, "am");
+    assert!(!app.mode_modal.is_open, "Mode modal must NOT open on 'm'");
+
+    // 3. Typing Shift+S must append 'S' to artist and NOT open preset modal
+    let key_s = crossterm::event::KeyEvent::new(KeyCode::Char('S'), crossterm::event::KeyModifiers::SHIFT);
+    dispatch_key(key_s, &mut app);
+    assert_eq!(app.downloader.adv_search_artist, "amS");
+    assert!(!app.preset_modal.is_active(), "Preset modal must NOT open on Shift+S");
+
+    // 4. Typing 'q' must append 'q' to artist
+    let key_q = crossterm::event::KeyEvent::new(KeyCode::Char('q'), crossterm::event::KeyModifiers::NONE);
+    dispatch_key(key_q, &mut app);
+    assert_eq!(app.downloader.adv_search_artist, "amSq");
+
+    // 5. Esc closes the modal and restores navigation mode
+    let key_esc = crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
+    dispatch_key(key_esc, &mut app);
+    assert!(!app.downloader.show_advanced_search_modal);
+    assert!(!app.downloader.is_capturing_input());
+
+    // Now outside modal in navigation mode, typing 'a' opens accounts
+    dispatch_key(key_a, &mut app);
+    assert!(app.nicotine_modal.is_open);
+}
+
+#[test]
+fn test_mastering_suite_presets_and_module_controls() {
+    let mut app = App::new_test();
+    assert_eq!(app.mastering_presets.len(), 35);
+    assert_eq!(app.active_mastering_preset_idx, 0);
+
+    // Advance to Preset 2: HD600/650
+    app.cycle_mastering_preset(true);
+    assert_eq!(app.active_mastering_preset_idx, 1);
+    assert!(app.status_message.contains("HD600/650"));
+
+    {
+        let pipe = app.streamer.pipeline.lock().unwrap();
+        assert_eq!(pipe.enhancer.spatial_width, 1.25);
+        assert_eq!(pipe.enhancer.tube_warmth, 0.15);
+        assert!(pipe.enhancer.mono_bass);
+    }
+
+    // Apply Genre Preset 22: Hip-Hop & Trap (Sub-Bass Precision)
+    app.apply_mastering_preset_index(21);
+    assert_eq!(app.active_mastering_preset_idx, 21);
+    assert!(app.status_message.contains("Hip-Hop"));
+    {
+        let pipe = app.streamer.pipeline.lock().unwrap();
+        assert_eq!(pipe.enhancer.spatial_width, 1.05);
+        assert_eq!(pipe.enhancer.bass_punch_db, 2.5);
+        assert!(pipe.enhancer.mono_bass);
+    }
+
+    // Apply Genre Preset 25: Electronic & Club (Subterranean & 3D M/S)
+    app.apply_mastering_preset_index(24);
+    assert_eq!(app.active_mastering_preset_idx, 24);
+    assert!(app.status_message.contains("Electronic"));
+    {
+        let pipe = app.streamer.pipeline.lock().unwrap();
+        assert_eq!(pipe.enhancer.spatial_width, 1.25);
+        assert_eq!(pipe.enhancer.bass_punch_db, 2.8);
+        assert!(pipe.enhancer.ms_matrix_enabled);
+    }
+
+    // Cycle backward to Preset 1: Reference Direct
+    app.apply_mastering_preset_index(0);
+    assert_eq!(app.active_mastering_preset_idx, 0);
+
+    // Adjust module 0 (Soundstage Width)
+    app.selected_mastering_idx = 0;
+    app.cycle_mastering_control(true);
+    {
+        let pipe = app.streamer.pipeline.lock().unwrap();
+        assert_eq!(pipe.enhancer.spatial_width, 1.1);
+    }
+
+    // Adjust module 1 (Class-A Tube Warmth)
+    app.selected_mastering_idx = 1;
+    app.cycle_mastering_control(true);
+    {
+        let pipe = app.streamer.pipeline.lock().unwrap();
+        assert_eq!(pipe.enhancer.tube_warmth, 0.05);
+    }
+
+    // Adjust module 6 (1/2-Inch Master Tape)
+    app.selected_mastering_idx = 6;
+    app.cycle_mastering_control(true);
+    {
+        let pipe = app.streamer.pipeline.lock().unwrap();
+        assert!(pipe.enhancer.tape_emulation);
+        assert_eq!(pipe.enhancer.tape_drive, 1.0);
+    }
+}
+
+#[test]
+fn test_autoeq_tab_preset_navigation_and_eq_sync() {
+    let mut app = App::new_test();
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 3; // Tab 4: AutoEQ
+    assert_eq!(app.autoeq_view_mode, 1);
+    assert_eq!(app.selected_mastering_preset_idx, 0);
+
+    // 1. Toggle view mode to Database with Tab and back to Presets
+    // 1. Navigate down to preset 3 (idx 2: planar magnetic master)
+    app.handle_tab_key(KeyCode::Down);
+    assert_eq!(app.selected_mastering_preset_idx, 1);
+    app.handle_tab_key(KeyCode::Down);
+    assert_eq!(app.selected_mastering_preset_idx, 2);
+
+    // 2. Press Enter to apply preset 3
+    app.handle_tab_key(KeyCode::Enter);
+    assert_eq!(app.active_mastering_preset_idx, 2);
+    let expected_eq = app.mastering_presets[2].eq_10_band;
+    assert_eq!(app.band_gains, expected_eq);
+
+    // 3. Switch to Tab 1 (10-Band EQ) and adjust band 0 (+0.5 dB)
+    app.active_tab = 0;
+    app.selected_band = 0;
+    let original_gain = app.band_gains[0];
+    app.handle_tab_key(KeyCode::Up);
+    assert!((app.band_gains[0] - (original_gain + 0.5)).abs() < 1e-4);
+
+    // 4. In Tab 2 (Mastering Suite), pressing 'p' does NOT cycle presets anymore
+    app.active_tab = 1;
+    let current_active_idx = app.active_mastering_preset_idx;
+    app.handle_tab_key(KeyCode::Char('p'));
+    assert_eq!(app.active_mastering_preset_idx, current_active_idx);
+}
+
+#[test]
+fn test_gear_wizard_modal_workflow_and_dsp_retuning() {
+    let mut app = App::new_test();
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 3; // Tab 4 AutoEQ
+
+    // 1. Press 'g' to open Gear Wizard modal
+    app.handle_tab_key(KeyCode::Char('g'));
+    assert!(app.gear_modal.is_open);
+
+    // Step 0: Form factor -> Select InEar (idx 2)
+    app.gear_modal.handle_key(KeyCode::Down);
+    app.gear_modal.handle_key(KeyCode::Down);
+    app.gear_modal.handle_key(KeyCode::Enter);
+    assert_eq!(app.gear_modal.current_step, 1);
+
+    // Step 1: Enclosure -> Select Closed (idx 2)
+    app.gear_modal.handle_key(KeyCode::Down);
+    app.gear_modal.handle_key(KeyCode::Down);
+    app.gear_modal.handle_key(KeyCode::Enter);
+    assert_eq!(app.gear_modal.current_step, 2);
+
+    // Step 2: Driver topology -> Multi-select BA + DD
+    // idx 0 (Dynamic) is already true by default. Move to idx 2 (Balanced Armature) -> press Space
+    app.gear_modal.handle_key(KeyCode::Down);
+    app.gear_modal.handle_key(KeyCode::Down);
+    app.gear_modal.handle_key(KeyCode::Char(' '));
+    app.gear_modal.handle_key(KeyCode::Enter);
+    assert_eq!(app.gear_modal.current_step, 3);
+
+    // Step 3: Coupling -> Silicone Eartips (idx 0)
+    app.gear_modal.handle_key(KeyCode::Enter);
+    assert_eq!(app.gear_modal.current_step, 4);
+
+    // Step 4: Tonal balance -> AnalyticalBright (idx 0)
+    app.gear_modal.handle_key(KeyCode::Enter);
+    assert_eq!(app.gear_modal.current_step, 5);
+
+    // Step 5: Source amp -> Portable Dongle DAC (idx 0)
+    app.gear_modal.handle_key(KeyCode::Enter);
+    assert_eq!(app.gear_modal.current_step, 6);
+
+    // Step 6: Custom name -> Rename to "My Custom IEMs" and commit
+    app.gear_modal.custom_name = "My Custom IEMs".to_string();
+    let res = app.gear_modal.handle_key(KeyCode::Enter);
+    assert!(res.is_some());
+    let profile = res.unwrap();
+    assert_eq!(profile.name, "My Custom IEMs");
+    assert_eq!(profile.form_factor, crate::dsp::enhancer::GearFormFactor::InEar);
+    assert_eq!(profile.enclosure, crate::dsp::enhancer::GearEnclosure::ClosedBack);
+    assert!(profile.drivers[0]); // Dynamic
+    assert!(profile.drivers[2]); // Balanced Armature
+    assert_eq!(profile.tonal_balance, crate::dsp::enhancer::GearTonalBalance::AnalyticalBright);
+
+    // Apply profile to app
+    app.gear_profile = profile;
+    app.apply_mastering_preset_index(1); // apply HD600/650 preset on IEM with bright signature
+    {
+        let pipe = app.streamer.pipeline.lock().unwrap();
+        // Air clarity should be reduced to tame bright signature on InEar
+        assert!(pipe.enhancer.air_clarity_db < app.mastering_presets[1].air_clarity_db);
+        // Deharsh should be active to protect against fatigue
+        assert!(pipe.enhancer.deharsh_enabled);
+    }
+}
+
+#[test]
+fn test_workstation4_streaming_hub_mode_and_actions() {
+    let mut app = App::new_test();
+    assert_eq!(app.active_mode, WorkstationMode::Downloader);
+
+    // Open mode modal and select Workstation 4 (index 3)
+    app.mode_modal.is_open = true;
+    app.mode_modal.selected_index = 3;
+    assert_eq!(app.mode_modal.current_mode(), WorkstationMode::StreamingHub);
+    app.active_mode = app.mode_modal.current_mode();
+    app.mode_modal.toggle();
+    assert!(!app.mode_modal.is_open);
+    assert_eq!(app.active_mode, WorkstationMode::StreamingHub);
+
+    // Add item to queue
+    app.streaming_hub.queue.push(crate::ui::streaming_hub::StreamQueueItem {
+        title: "Test Track 1".to_string(),
+        artist: "Test Artist".to_string(),
+        album: "Test Album".to_string(),
+        duration_secs: Some(180),
+        quality_tier: crate::harvest::stream_resolver::AudioQualityTier::CloudOpus160,
+        service: crate::harvest::StreamingService::YouTubeMusic,
+        source_query: "Test Track 1".to_string(),
+        status: crate::ui::streaming_hub::StreamItemStatus::Queued,
+        audio_file_path: None,
+        library_name: "Test Library".to_string(),
+        added_order: 1,
+    });
+    assert_eq!(app.streaming_hub.queue.len(), 1);
+
+    // Search edit toggle
+    app.streaming_hub.handle_key(KeyCode::Char('/'));
+    assert!(app.streaming_hub.is_editing_search);
+    app.streaming_hub.handle_key(KeyCode::Esc);
+    assert!(!app.streaming_hub.is_editing_search);
+
+    // Paste support
+    app.streaming_hub.paste("https://open.spotify.com/track/12345");
+    assert!(app.streaming_hub.is_editing_search);
+    assert_eq!(app.streaming_hub.search_input, "https://open.spotify.com/track/12345");
+}
+
+#[test]
+fn test_volume_persistence_roundtrip() {
+    use crate::dsp::volume_storage::VolumeConfig;
+
+    let mut cfg = VolumeConfig::default();
+    assert_eq!(cfg.player_volume_pct, 50);
+    assert!((cfg.system_volume_scalar - 0.50).abs() < 1e-4);
+
+    // Modify values
+    cfg.player_volume_pct = 72;
+    cfg.system_volume_scalar = 0.72;
+
+    let json = serde_json::to_string_pretty(&cfg).unwrap();
+    let loaded: VolumeConfig = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.player_volume_pct, 72);
+    assert!((loaded.system_volume_scalar - 0.72).abs() < 1e-4);
+}
+
+#[test]
+fn test_instant_dsp_telemetry_sync_on_preset_selection() {
+    let mut app = App::new_test();
+    assert_eq!(app.streaming_hub.dsp_telemetry.active_preset_name, "Audiophile Reference (Pure Direct)");
+
+    // 1. Select Preset 2: HD600/650 Soundstage & Veil Lifter
+    app.apply_mastering_preset_index(1);
+    assert_eq!(app.active_mastering_preset_idx, 1);
+    assert_eq!(app.streaming_hub.dsp_telemetry.active_preset_name, "HD600/650 Soundstage & Veil Lifter");
+    assert_eq!(app.streaming_hub.dsp_telemetry.target_curve, "Sennheiser HD 600 / HD 650 / HD 660S");
+    assert!((app.streaming_hub.dsp_telemetry.spatial_width - 1.25).abs() < 1e-3);
+
+    // 2. Select Preset 3: DT 770/990 Mount Beyer Treble Tamer
+    app.apply_mastering_preset_index(2);
+    assert_eq!(app.active_mastering_preset_idx, 2);
+    assert_eq!(app.streaming_hub.dsp_telemetry.active_preset_name, "DT 770/990 Mount Beyer Treble Tamer");
+    assert_eq!(app.streaming_hub.dsp_telemetry.target_curve, "Beyerdynamic DT 770 / DT 880 / DT 990 / DT 1990 Pro");
+
+    // 3. Cycle preset forward with cycle_mastering_preset
+    app.cycle_mastering_preset(true);
+    assert_eq!(app.active_mastering_preset_idx, 3);
+    assert_eq!(app.streaming_hub.dsp_telemetry.active_preset_name, "Planar Magnetic Fast Slam & Tactile Impact");
+}
+
+#[test]
+fn test_command_bar_execution_and_mic_commands() {
+    let mut app = App::new_test();
+    app.streamer.set_input_capture(false);
+    assert!(!app.streamer.is_input_capture_enabled());
+
+    // Test :mic on command
+    app.execute_command(":mic on");
+    assert!(app.streamer.is_input_capture_enabled());
+    assert!(app.status_message.contains("[ON]"));
+
+    // Test :mic off command
+    app.execute_command(":mic off");
+    assert!(!app.streamer.is_input_capture_enabled());
+    assert!(app.status_message.contains("[OFF]"));
+
+    // Test :mic toggle command
+    app.execute_command(":mic toggle");
+    assert!(app.streamer.is_input_capture_enabled());
+    app.execute_command(":mic");
+    assert!(!app.streamer.is_input_capture_enabled());
+
+    // Test CommandBarState typing and handling
+    let mut bar = CommandBarState::new();
+    bar.open();
+    assert!(bar.is_open);
+    bar.handle_key(KeyCode::Char('m'));
+    bar.handle_key(KeyCode::Char('i'));
+    bar.handle_key(KeyCode::Char('c'));
+    bar.handle_key(KeyCode::Char(' '));
+    bar.handle_key(KeyCode::Char('o'));
+    bar.handle_key(KeyCode::Char('n'));
+    assert_eq!(bar.input, "mic on");
+
+    let res = bar.handle_key(KeyCode::Enter);
+    assert_eq!(res, Some("mic on".to_string()));
+    assert!(!bar.is_open);
+}
+
+#[test]
+fn test_unassigned_key_x_and_mastering_rack_item17_mic_toggle() {
+    let mut app = App::new_test();
+    app.streamer.set_input_capture(false);
+    assert!(!app.streamer.is_input_capture_enabled());
+
+    // 1. Direct toggle to ON
+    let (enabled1, msg1) = app.streamer.toggle_input_capture();
+    assert!(enabled1);
+    assert!(app.streamer.is_input_capture_enabled());
+    assert!(msg1.contains("[ON]"));
+
+    let (enabled2, msg2) = app.streamer.toggle_input_capture();
+    assert!(!enabled2);
+    assert!(!app.streamer.is_input_capture_enabled());
+    assert!(msg2.contains("[OFF]"));
+
+    // 2. Workstation 2 (EQ & Sound), Tab 1 (Sound Enhancer) Category 3 (Gaming & Focus)
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 1;
+    app.mastering_category = 3;
+    app.selected_mastering_idx = 16;
+
+    // Enter key on System-Wide Sound (idx 16) toggles system-wide capture on
+    app.handle_tab_key(KeyCode::Enter);
+    assert!(app.streamer.is_input_capture_enabled());
+    assert!(app.status_message.contains("[ON]"));
+
+    // Enter key on System-Wide Sound toggles back off
+    app.handle_tab_key(KeyCode::Enter);
+    assert!(!app.streamer.is_input_capture_enabled());
+    assert!(app.status_message.contains("[OFF]"));
+
+    // Down cycles cleanly through Gaming & Focus items (16 -> 17 -> 18 -> 19 -> wraps to 16)
+    app.handle_tab_key(KeyCode::Down);
+    assert_eq!(app.selected_mastering_idx, 17); // Low-Delay Game Mode
+    app.handle_tab_key(KeyCode::Down);
+    assert_eq!(app.selected_mastering_idx, 18); // Footstep Clarity
+    app.handle_tab_key(KeyCode::Down);
+    assert_eq!(app.selected_mastering_idx, 19); // Loud-Sound Shield
+    app.handle_tab_key(KeyCode::Down);
+    assert_eq!(app.selected_mastering_idx, 16);
+
+    // Tab switches categories (3 -> 0 -> 1)
+    app.handle_tab_key(KeyCode::Tab);
+    assert_eq!(app.mastering_category, 0);
+    assert_eq!(app.selected_mastering_idx, 0);
+    app.handle_tab_key(KeyCode::Tab);
+    assert_eq!(app.mastering_category, 1);
+    assert_eq!(app.selected_mastering_idx, 9);
+}
+
+#[test]
+fn test_game_mode_command_and_dsp_toggle() {
+    let mut app = App::new_test();
+    assert!(!app.streamer.is_game_mode_enabled());
+
+    // Test :game on command
+    app.execute_command(":game on");
+    assert!(app.streamer.is_game_mode_enabled());
+    assert!(app.status_message.contains("[ON]"));
+
+    // Test :game off command
+    app.execute_command(":game off");
+    assert!(!app.streamer.is_game_mode_enabled());
+    assert!(app.status_message.contains("[OFF]"));
+
+    // Test :game toggle command
+    app.execute_command(":game");
+    assert!(app.streamer.is_game_mode_enabled());
+
+    // Test Workstation 2 mastering rack item 18 (Game mode, idx 17)
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 1;
+    app.selected_mastering_idx = 17;
+    app.handle_tab_key(KeyCode::Enter);
+    assert!(!app.streamer.is_game_mode_enabled());
+
+    // Test item 19 (Radar EQ, idx 18)
+    app.selected_mastering_idx = 18;
+    app.handle_tab_key(KeyCode::Enter);
+    let is_radar = app.streamer.pipeline.lock().unwrap().enhancer.radar_eq;
+    assert!(is_radar);
+
+    // Test item 20 (Spike Shield, idx 19)
+    app.selected_mastering_idx = 19;
+    app.handle_tab_key(KeyCode::Enter);
+    let is_spike = app.streamer.pipeline.lock().unwrap().enhancer.spike_shield;
+    assert!(is_spike);
+}
+
+#[test]
+fn test_dac_mimicker_commands_and_shortcuts() {
+    let mut app = App::new_test();
+    app.streamer.set_dac_flavor(crate::dsp::enhancer::DacHardwareFlavor::StockOemPlus);
+    assert_eq!(app.streamer.current_dac_flavor(), crate::dsp::enhancer::DacHardwareFlavor::StockOemPlus);
+
+    // Test :dac ifi command
+    app.execute_command(":dac ifi");
+    assert_eq!(app.streamer.current_dac_flavor(), crate::dsp::enhancer::DacHardwareFlavor::IfiZenDac);
+    assert!(app.status_message.contains("iFi Zen DAC V2"));
+
+    // Test :dac ibasso command
+    app.execute_command(":dac ibasso");
+    assert_eq!(app.streamer.current_dac_flavor(), crate::dsp::enhancer::DacHardwareFlavor::IbassoDcPro);
+
+    // Test :dac chord command
+    app.execute_command(":dac chord");
+    assert_eq!(app.streamer.current_dac_flavor(), crate::dsp::enhancer::DacHardwareFlavor::ChordMojo2);
+
+    // Test :dac schiit command
+    app.execute_command(":dac schiit");
+    assert_eq!(app.streamer.current_dac_flavor(), crate::dsp::enhancer::DacHardwareFlavor::SchiitMultibit);
+
+    // Test :dac oem command
+    app.execute_command(":dac oem");
+    assert_eq!(app.streamer.current_dac_flavor(), crate::dsp::enhancer::DacHardwareFlavor::StockOemPlus);
+
+    // Test :dac cycle command
+    app.execute_command(":dac cycle");
+    assert_eq!(app.streamer.current_dac_flavor(), crate::dsp::enhancer::DacHardwareFlavor::IfiZenDac);
+
+    // Test :dac status command
+    app.execute_command(":dac status");
+    assert!(app.status_message.contains("Active DAC Mimicker"));
+
+    // Test :dac list command
+    app.execute_command(":dac list");
+    assert!(app.status_message.contains("Flavors:"));
+
+    // Test global shortcut simulation: Ctrl+D cycles forward
+    let key_ctrl_d = crossterm::event::KeyEvent::new(KeyCode::Char('d'), crossterm::event::KeyModifiers::CONTROL);
+    if key_ctrl_d.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+        && (key_ctrl_d.code == KeyCode::Char('d') || key_ctrl_d.code == KeyCode::Char('D'))
+    {
+        let new_flavor = if key_ctrl_d.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
+            app.streamer.cycle_dac_flavor_reverse()
+        } else {
+            app.streamer.cycle_dac_flavor()
+        };
+        app.set_status(&format!("DAC Mimicker: {}", new_flavor.label()));
+    }
+    assert_eq!(app.streamer.current_dac_flavor(), crate::dsp::enhancer::DacHardwareFlavor::IbassoDcPro);
+
+    // Test global shortcut simulation: Ctrl+Shift+D cycles reverse
+    let key_ctrl_shift_d = crossterm::event::KeyEvent::new(
+        KeyCode::Char('D'),
+        crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SHIFT,
+    );
+    if key_ctrl_shift_d.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+        && (key_ctrl_shift_d.code == KeyCode::Char('d') || key_ctrl_shift_d.code == KeyCode::Char('D'))
+    {
+        let new_flavor = if key_ctrl_shift_d.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
+            app.streamer.cycle_dac_flavor_reverse()
+        } else {
+            app.streamer.cycle_dac_flavor()
+        };
+        app.set_status(&format!("DAC Mimicker: {}", new_flavor.label()));
+    }
+    assert_eq!(app.streamer.current_dac_flavor(), crate::dsp::enhancer::DacHardwareFlavor::IfiZenDac);
+
+    // Test F6 cycles forward
+    let key_f6 = crossterm::event::KeyEvent::new(KeyCode::F(6), crossterm::event::KeyModifiers::NONE);
+    let is_dac_f6 = match key_f6.code {
+        KeyCode::F(6) => true,
+        KeyCode::Char('d') | KeyCode::Char('D') if key_f6.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => true,
+        KeyCode::Char('D') | KeyCode::Char('d') if key_f6.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) => true,
+        KeyCode::Char('D') => true,
+        _ => false,
+    };
+    assert!(is_dac_f6);
+    let new_flavor_f6 = app.streamer.cycle_dac_flavor();
+    assert_eq!(new_flavor_f6, crate::dsp::enhancer::DacHardwareFlavor::IbassoDcPro);
+
+    // Test Shift+D (KeyCode::Char('D')) cycles forward
+    let key_shift_d = crossterm::event::KeyEvent::new(KeyCode::Char('D'), crossterm::event::KeyModifiers::NONE);
+    let is_dac_shift_d = match key_shift_d.code {
+        KeyCode::F(6) => true,
+        KeyCode::Char('d') | KeyCode::Char('D') if key_shift_d.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => true,
+        KeyCode::Char('D') | KeyCode::Char('d') if key_shift_d.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) => true,
+        KeyCode::Char('D') => true,
+        _ => false,
+    };
+    assert!(is_dac_shift_d);
+    let new_flavor_d = app.streamer.cycle_dac_flavor();
+    assert_eq!(new_flavor_d, crate::dsp::enhancer::DacHardwareFlavor::ChordMojo2);
+}
+
+#[test]
+fn test_chip_detection_command_and_profile() {
+    let mut app = App::new_test();
+    let prof = app.streamer.hardware_chip_profile();
+    assert!(!prof.chip_name.is_empty());
+    assert!(!prof.hardware_model.is_empty());
+
+    // Test :chip status command
+    app.execute_command(":chip");
+    assert!(app.status_message.contains("Audio Hardware:"));
+    assert!(app.status_message.contains(&prof.hardware_model));
+
+    // Test :chip rescan command
+    app.streamer.selected_output_name = Some("iBasso DC03 Pro".to_string());
+    app.execute_command(":chip rescan");
+    assert!(app.status_message.contains("Hardware Rescanned:"));
+    assert!(app.status_message.contains("iBasso Audio"));
+    assert_eq!(app.streamer.hardware_chip_profile().recommended_flavor, crate::dsp::enhancer::DacHardwareFlavor::IbassoDcPro);
+}
+
+#[test]
+fn test_setup_wizard_command_and_modal() {
+    let mut app = App::new_test();
+    assert!(!app.setup_modal.is_open);
+
+    app.execute_command(":setup");
+    assert!(app.setup_modal.is_open);
+    assert!(app.status_message.contains("System Setup"));
+
+    app.setup_modal.handle_key(KeyCode::Esc);
+    assert!(!app.setup_modal.is_open);
+
+    // Test :update command
+    app.execute_command(":update");
+    assert!(app.setup_modal.is_open);
+    assert!(app.status_message.contains("self-update"));
+}
+
+#[test]
+fn test_mastering_suite_dac_card_rendering() {
+    let mut app = App::new_test();
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 1; // Mastering Suite
+
+    // Test rendering across different terminal heights (standard, compact, tall)
+    for (w, h) in [(140, 36), (100, 22), (180, 50)] {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        for flavor in crate::dsp::enhancer::DacHardwareFlavor::all() {
+            app.streamer.set_dac_flavor(*flavor);
+            let draw_res = terminal.draw(|f| {
+                app.render(f);
+            });
+            assert!(draw_res.is_ok(), "Rendering failed for flavor {:?} at {}x{}", flavor, w, h);
+        }
+    }
+}
+
+#[test]
+fn test_transducer_aware_gear_commands_and_switching() {
+    let mut app = App::new_test();
+
+    // 1. Switch to laptop speakers via command
+    app.execute_command(":gear speaker");
+    assert_eq!(app.gear_profile.form_factor, crate::dsp::enhancer::GearFormFactor::BuiltinLaptopSpeakers);
+    assert!(app.status_message.contains(&app.gear_profile.name));
+
+    // 2. Switch to desktop bookshelf monitors via command
+    app.execute_command(":gear bookshelf");
+    assert_eq!(app.gear_profile.form_factor, crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers);
+    assert!(app.status_message.contains(&app.gear_profile.name));
+
+    // 3. Switch back to headphones / IEMs
+    app.execute_command(":gear headphone");
+    assert!(app.gear_profile.form_factor != crate::dsp::enhancer::GearFormFactor::BuiltinLaptopSpeakers);
+    assert!(app.gear_profile.form_factor != crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers);
+
+    // 4. Test :gear status command
+    app.execute_command(":gear");
+    assert!(app.status_message.contains("Active Gear:"));
+
+    // 5. Test Step 0 wizard options include 7 choices
+    let mut wizard = crate::ui::gear_modal::GearWizardModal::new();
+    wizard.open(&app.gear_profile);
+    assert_eq!(wizard.current_step, 0);
+
+    // Select option 5 (Built-in Laptop Speakers)
+    wizard.selected_option = 5;
+    let _ = wizard.handle_key(ratatui::crossterm::event::KeyCode::Enter);
+    assert_eq!(wizard.form_factor, crate::dsp::enhancer::GearFormFactor::BuiltinLaptopSpeakers);
+
+    // Reset and select option 6 (Desktop Bookshelf Speakers)
+    wizard.current_step = 0;
+    wizard.selected_option = 6;
+    let _ = wizard.handle_key(ratatui::crossterm::event::KeyCode::Enter);
+    assert_eq!(wizard.form_factor, crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers);
+}
+
+#[test]
+fn test_routing_tab_redesign_rendering_and_engine_switch() {
+    let mut app = App::new_test();
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 2; // [3] Routing tab
+
+    for (w, h) in [(140, 36), (100, 24), (180, 50)] {
+        let backend = ratatui::backend::TestBackend::new(w, h);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        for system_wide in [false, true] {
+            let _ = app.streamer.set_input_capture(system_wide);
+            let draw_res = terminal.draw(|f| {
+                app.render(f);
+            });
+            assert!(
+                draw_res.is_ok(),
+                "Routing tab render failed for system_wide={} at {}x{}",
+                system_wide,
+                w,
+                h
+            );
+        }
+    }
+}
+
+#[test]
+fn test_ui_redesign_all_workspaces_render_with_keybinds_button_and_workspace_pills() {
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+
+    for mode in [
+        WorkstationMode::Downloader,
+        WorkstationMode::SystemEq,
+        WorkstationMode::StreamingHub,
+    ] {
+        app.active_mode = mode;
+        for (w, h) in [(140u16, 40u16), (90u16, 26u16)] {
+            let backend = ratatui::backend::TestBackend::new(w, h);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|f| app.render(f)).unwrap();
+
+            assert!(
+                app.keybinds_btn_rect.width > 0,
+                "[ Keybinds ] button hitbox missing for {:?} at {}x{}",
+                mode,
+                w,
+                h
+            );
+            assert!(
+                app.header_mode_hitboxes.len() == 3,
+                "Expected 3 clickable workspace pills for {:?} at {}x{}",
+                mode,
+                w,
+                h
+            );
+        }
+    }
+}
+
+#[test]
+fn test_ui_redesign_mouse_click_keybinds_and_search_modal_controls() {
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::Downloader;
+
+    let backend = ratatui::backend::TestBackend::new(140, 40);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // 1. Left-click bottom `[ Keybinds ]` button opens Keybinds popup on Downloads tab
+    let kb_rect = app.keybinds_btn_rect;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: kb_rect.x + 1,
+        row: kb_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.keybinds_modal.is_open);
+    assert_eq!(app.keybinds_modal.category, KeybindsCategory::Downloads);
+
+    // Render modal to populate Close button hitbox, then click Close
+    terminal.draw(|f| app.render(f)).unwrap();
+    let close_rect = app
+        .keybinds_modal
+        .hitboxes
+        .iter()
+        .find(|(_, h)| *h == KeybindsHit::Close)
+        .map(|(r, _)| *r)
+        .expect("Close button hitbox must exist");
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: close_rect.x + 1,
+        row: close_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.keybinds_modal.is_open);
+
+    // 2. Click `[ + Search & Download (S) ]` button opens unified modal
+    let search_btn = app.downloader.hitboxes.btn_search_download;
+    assert!(search_btn.width > 0);
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: search_btn.x + 1,
+        row: search_btn.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.downloader.show_advanced_search_modal);
+
+    // Render unified modal and click Format Next, Source Mode Lossless, Lyrics Toggle
+    terminal.draw(|f| app.render(f)).unwrap();
+    let initial_quality = app.downloader.selected_quality;
+    let initial_lyrics = app.downloader.download_lyrics;
+    let fmt_next = app.downloader.hitboxes.search_format_next;
+    let mode_lossless = app.downloader.hitboxes.search_mode_lossless;
+    let lyr_btn = app.downloader.hitboxes.search_lyrics_toggle;
+
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: fmt_next.x + 1,
+        row: fmt_next.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.downloader.selected_quality, initial_quality.next());
+
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: mode_lossless.x + 1,
+        row: mode_lossless.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(
+        app.downloader.adv_search_target_engine,
+        crate::ui::AcquisitionPolicy::LosslessOnly
+    );
+
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: lyr_btn.x + 1,
+        row: lyr_btn.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.downloader.download_lyrics, !initial_lyrics);
+}
+
+#[test]
+fn test_ui_redesign_right_click_context_menus_on_downloader_and_release_picker() {
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::Downloader;
+
+    let backend = ratatui::backend::TestBackend::new(140, 40);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // 1. Right-click empty Downloader canvas -> opens DownloaderCanvas menu
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 30,
+        row: 12,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.context_menu.is_some());
+
+    // Render context menu and left-click "New Search & Download"
+    terminal.draw(|f| app.render(f)).unwrap();
+    let search_item_rect = app
+        .context_menu
+        .as_ref()
+        .unwrap()
+        .hitboxes
+        .iter()
+        .find(|(_, _, act)| *act == ContextAction::OpenSearchModal)
+        .map(|(r, _, _)| *r)
+        .expect("OpenSearchModal context action must exist");
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: search_item_rect.x + 1,
+        row: search_item_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.context_menu.is_none());
+    assert!(app.downloader.show_advanced_search_modal);
+
+    // 2. Open Release Picker with 2 peers, right-click row 0, click "Block This Peer"
+    app.downloader.show_advanced_search_modal = false;
+    app.downloader.lossless_candidates = vec![
+        crate::harvest::nicotine::NicotineCandidate {
+            username: "bad_fake_peer".to_string(),
+            filename: "Music/Album/01 Track.flac".to_string(),
+            size_bytes: 35_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(2500.0),
+            in_queue: 0,
+            score: 95.0,
+            probed_verdict: None,
+        },
+        crate::harvest::nicotine::NicotineCandidate {
+            username: "good_peer".to_string(),
+            filename: "Music/Album/01 Track.flac".to_string(),
+            size_bytes: 38_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(1500.0),
+            in_queue: 0,
+            score: 90.0,
+            probed_verdict: None,
+        },
+    ];
+    app.downloader.show_lossless_selector = true;
+    app.downloader.selected_lossless_idx = 0;
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert!(app.downloader.hitboxes.picker_keybinds_btn.width > 0);
+    let list_area = app.downloader.hitboxes.picker_list_area;
+
+    // Right-click first row of Release Picker
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: list_area.x + 2,
+        row: list_area.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.context_menu.is_some());
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let block_rect = app
+        .context_menu
+        .as_ref()
+        .unwrap()
+        .hitboxes
+        .iter()
+        .find(|(_, _, act)| *act == ContextAction::ReleaseBlockPeer)
+        .map(|(r, _, _)| *r)
+        .expect("Block This Peer context action must exist");
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: block_rect.x + 1,
+        row: block_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.context_menu.is_none());
+    assert_eq!(app.downloader.lossless_candidates.len(), 1);
+    assert_eq!(app.downloader.lossless_candidates[0].username, "good_peer");
+}
+
+fn read_buffer_rect(buf: &ratatui::buffer::Buffer, rect: Rect) -> String {
+    let mut s = String::new();
+    for x in rect.x..rect.x.saturating_add(rect.width) {
+        if let Some(cell) = buf.cell((x, rect.y)) {
+            s.push_str(cell.symbol());
+        }
+    }
+    s
+}
+
+#[test]
+fn test_buffer_cell_hitbox_alignment_across_header_and_workspaces() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::Downloader;
+
+    let backend = TestBackend::new(140, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let buf = terminal.backend().buffer();
+    let sound_txt = read_buffer_rect(buf, app.header_hitboxes.btn_sound_engine);
+    let dac_txt = read_buffer_rect(buf, app.header_hitboxes.btn_dac);
+    let theme_txt = read_buffer_rect(buf, app.header_hitboxes.btn_theme);
+    let dsp_txt = read_buffer_rect(buf, app.header_hitboxes.btn_dsp_status);
+    let kb_txt = read_buffer_rect(buf, app.keybinds_btn_rect);
+    let search_txt = read_buffer_rect(buf, app.downloader.hitboxes.btn_search_download);
+
+    assert!(sound_txt.contains("Sound:"), "Expected Sound hitbox text, got {:?}", sound_txt);
+    assert!(dac_txt.contains("DAC:"), "Expected DAC hitbox text, got {:?}", dac_txt);
+    assert!(theme_txt.contains("Theme:"), "Expected Theme hitbox text, got {:?}", theme_txt);
+    assert!(dsp_txt.contains("Clean") || dsp_txt.contains("Bypass"), "Expected DSP hitbox text, got {:?}", dsp_txt);
+    assert!(kb_txt.contains("Keybinds"), "Expected Keybinds hitbox text, got {:?}", kb_txt);
+    assert!(search_txt.contains("Search & Download"), "Expected Search button text, got {:?}", search_txt);
+
+    // Verify SystemEq sub-tab hitboxes match their exact rendered text
+    app.active_mode = WorkstationMode::SystemEq;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let buf = terminal.backend().buffer();
+    assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[0]).contains("[1] 10-Band EQ"));
+    assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[1]).contains("[2] Sound Enhancer"));
+    assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[2]).contains("[3] Audio Output"));
+    assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[3]).contains("[4] Presets & Gear"));
+    assert!(read_buffer_rect(buf, app.system_eq_hitboxes.tabs[4]).contains("[5] Visuals"));
+}
+
+#[test]
+fn test_header_mouse_clicks_dac_theme_sound_and_dsp() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    let backend = TestBackend::new(140, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // 1. Click DAC left (forward) and right (reverse)
+    let dac_before = app.streamer.current_dac_flavor();
+    let dac_rect = app.header_hitboxes.btn_dac;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: dac_rect.x + 2,
+        row: dac_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_ne!(app.streamer.current_dac_flavor(), dac_before);
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let dac_rect = app.header_hitboxes.btn_dac;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: dac_rect.x + 2,
+        row: dac_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streamer.current_dac_flavor(), dac_before);
+
+    // 2. Click Theme left (forward) and right (reverse)
+    let theme_before = app.theme.kind;
+    let theme_rect = app.header_hitboxes.btn_theme;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: theme_rect.x + 2,
+        row: theme_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_ne!(app.theme.kind, theme_before);
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let theme_rect = app.header_hitboxes.btn_theme;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: theme_rect.x + 2,
+        row: theme_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.theme.kind, theme_before);
+
+    // 3. Click DSP Clean/Bypass
+    let dsp_rect = app.header_hitboxes.btn_dsp_status;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: dsp_rect.x + 1,
+        row: dsp_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.streamer.pipeline.lock().unwrap().bypass);
+}
+
+#[test]
+fn test_mode_modal_single_click_and_nicotine_modal_mouse_support() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = App::new_test();
+    assert!(app.mode_modal.is_open);
+
+    let backend = TestBackend::new(140, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // Single left-click on option #2 (EQ & Sound) launches it immediately
+    let eq_opt = app.mode_modal.option_rects[1];
+    assert!(eq_opt.width > 0);
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: eq_opt.x + 3,
+        row: eq_opt.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.mode_modal.is_open);
+    assert_eq!(app.active_mode, WorkstationMode::SystemEq);
+
+    // NicotineModal mouse interaction: open, click [M] Manual, click Password field, click Back
+    app.nicotine_modal.open_accounts();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let manual_btn = app.nicotine_modal.hitboxes.btn_manual;
+    assert!(manual_btn.width > 0);
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: manual_btn.x + 1,
+        row: manual_btn.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(
+        app.nicotine_modal.view_mode,
+        crate::ui::nicotine_modal::NicotineModalView::ManualEntry
+    );
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let pass_rect = app.nicotine_modal.hitboxes.manual_pass_rect;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pass_rect.x + 2,
+        row: pass_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.nicotine_modal.manual_field, 1);
+}
+
+#[test]
+fn test_full_mouse_support_on_all_four_workspaces_and_delete_job_cleanup() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    let backend = TestBackend::new(140, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    // 1. SystemEq: click sub-tabs & EQ slider
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 0;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let band3 = app.system_eq_hitboxes.eq_band_cols[3];
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: band3.x + 2,
+        row: band3.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.selected_band, 3);
+    assert!(app.band_gains[3] > 0.0);
+
+    let tab3 = app.system_eq_hitboxes.tabs[3];
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tab3.x + 2,
+        row: tab3.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.active_tab, 3);
+
+    // 2. Sound Enhancer & Audio Output mouse interactions
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 1; // [2] Sound Enhancer
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // Click category 1 (Polish & Clarity)
+    let cat1 = app.system_eq_hitboxes.mastering_cat_tabs[1];
+    assert!(cat1.width > 0, "Category tab 1 hitbox should be populated");
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: cat1.x + 1,
+        row: cat1.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.mastering_category, 1);
+
+    // Click back to category 0 and directly click the Room Width slider near its right end
+    let cat0 = app.system_eq_hitboxes.mastering_cat_tabs[0];
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: cat0.x + 1,
+        row: cat0.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.mastering_category, 0);
+    terminal.draw(|f| app.render(f)).unwrap();
+    let (ctrl_idx, _, slider_rect) = app.system_eq_hitboxes.mastering_rows[0];
+    assert_eq!(ctrl_idx, 0);
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: slider_rect.x + slider_rect.width.saturating_sub(1),
+        row: slider_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let width_after = app.streamer.pipeline.lock().unwrap().enhancer.spatial_width;
+    assert!(width_after >= 1.8, "Direct slider click should set Room Width near 200%, got {}", width_after);
+
+    // Click [ Reset All ] button
+    let reset_r = app.system_eq_hitboxes.mastering_reset_btn;
+    assert!(reset_r.width > 0);
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: reset_r.x + 2,
+        row: reset_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let width_reset = app.streamer.pipeline.lock().unwrap().enhancer.spatial_width;
+    assert!((width_reset - 1.0).abs() < 0.05, "Reset All should restore Room Width to 100%");
+
+    // Switch to [3] Audio Output and click Extra Smooth (index 3) delay preset & App Only pill
+    app.active_tab = 2;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let smooth_btn = app.system_eq_hitboxes.routing_sync_btns[3];
+    assert!(smooth_btn.width > 0, "Extra Smooth button hitbox must exist");
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: smooth_btn.x + 2,
+        row: smooth_btn.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streamer.sync_mode, SyncMode::Stable);
+    assert!(!app.system_eq_hitboxes.routing_device_rows.is_empty());
+
+    // 3. StreamingHub: click Search bar, Shuffle & Loop
+    app.active_mode = WorkstationMode::StreamingHub;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let search_r = app.streaming_hub.hitboxes.search_bar;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: search_r.x + 4,
+        row: search_r.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.streaming_hub.is_editing_search);
+
+    let shuf_r = app.streaming_hub.hitboxes.btn_shuffle;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shuf_r.x + 2,
+        row: shuf_r.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.streaming_hub.shuffle);
+
+    // 4. Downloader: deleting job after closing Release Picker cleans stale candidates cleanly
+    app.active_mode = WorkstationMode::Downloader;
+    app.downloader.jobs.push(crate::ui::downloader::DownloadJob {
+        id: 42,
+        source: "soulseek://test".to_string(),
+        display_name: "Test Track".to_string(),
+        quality: crate::ui::Mp3Quality::FlacLossless,
+        policy: crate::ui::AcquisitionPolicy::LosslessOnly,
+        phase: crate::ui::downloader::JobPhase::AwaitingSelection(Vec::new(), Vec::new()),
+        progress: 0.0,
+        speed: "-".to_string(),
+        eta: "-".to_string(),
+        output_path: None,
+        spectral_verdict: None,
+    });
+    app.downloader.selected_job_idx = 0;
+    app.downloader.pending_job_id = Some(42);
+    app.downloader.lossless_candidates.push(crate::harvest::nicotine::NicotineCandidate {
+        username: "peer1".to_string(),
+        filename: "01.flac".to_string(),
+        size_bytes: 30_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(1200.0),
+        in_queue: 0,
+        score: 90.0,
+        probed_verdict: None,
+    });
+    app.downloader.delete_selected_job();
+    assert!(app.downloader.jobs.is_empty());
+    assert!(app.downloader.pending_job_id.is_none());
+    assert!(app.downloader.lossless_candidates.is_empty());
+}
+
+#[test]
+fn test_zero_colored_backgrounds_across_all_screens_and_popups() {
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::Terminal;
+
+    let mut app = App::new_test();
+    let backend = ratatui::backend::TestBackend::new(140, 36);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+    let assert_transparent = |term: &Terminal<TestBackend>, label: &str| {
+        let buf = term.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                if let Some(cell) = buf.cell((x, y)) {
+                    assert_eq!(
+                        cell.bg,
+                        Color::Reset,
+                        "Found non-transparent background {:?} at ({},{}) symbol {:?} in {}",
+                        cell.bg,
+                        x,
+                        y,
+                        cell.symbol(),
+                        label
+                    );
+                    assert!(
+                        !cell.modifier.contains(Modifier::UNDERLINED),
+                        "Found forbidden UNDERLINED modifier at ({},{}) symbol {:?} in {}",
+                        x,
+                        y,
+                        cell.symbol(),
+                        label
+                    );
+                }
+            }
+        }
+    };
+
+    // Startup ModeModal
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "ModeModal");
+    app.mode_modal.is_open = false;
+
+    // Downloader + Search & Download modal + Keybinds + Context Menu
+    app.active_mode = WorkstationMode::Downloader;
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "Downloader");
+
+    app.downloader.open_search_modal();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "Search & Download Modal");
+    app.downloader.show_advanced_search_modal = false;
+
+    app.keybinds_modal.open(KeybindsCategory::Downloads);
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "KeybindsModal");
+    app.keybinds_modal.close();
+
+    app.context_menu = Some(ContextMenuState::open(ContextTarget::DownloaderCanvas, 10, 10));
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "ContextMenu");
+    app.context_menu = None;
+
+    // NicotineModal
+    app.nicotine_modal.open_accounts();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "NicotineModal");
+    app.nicotine_modal.is_open = false;
+
+    // SystemEq all 5 tabs
+    app.active_mode = WorkstationMode::SystemEq;
+    for tab in 0..5 {
+        app.active_tab = tab;
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, &format!("SystemEq Tab {}", tab));
+    }
+
+    // StreamingHub across all 3 visualizer styles with active spectrum data
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.live_spectrum = [-18.0; 32];
+    for viz in [
+        crate::ui::streaming_hub::NowPlayingVizMode::Wave,
+        crate::ui::streaming_hub::NowPlayingVizMode::Bars,
+        crate::ui::streaming_hub::NowPlayingVizMode::Mirror,
+    ] {
+        app.streaming_hub.viz_mode = viz;
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, &format!("StreamingHub ({:?})", viz));
+    }
+}
+
+#[test]
+fn test_v1_clean_header_removes_grey_telemetry_and_aligns_updates() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::Downloader;
+
+    for (w, h) in [(140u16, 36u16), (100u16, 28u16)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let header_row: String = (0..w)
+            .map(|x| buf[(x, 1)].symbol())
+            .collect();
+        assert!(
+            !header_row.contains("Level:") && !header_row.contains("Phase") && !header_row.contains("LUFS"),
+            "Header at {}x{} must not render grey telemetry text: {}",
+            w,
+            h,
+            header_row
+        );
+        assert!(
+            app.header_hitboxes.btn_update.width > 0,
+            "Header [Updates] hitbox must be populated at {}x{}",
+            w,
+            h
+        );
+        if w >= 120 {
+            assert!(
+                app.header_hitboxes.btn_update.x > w / 2,
+                "Header [Updates] pill should be right-aligned at {}x{}, got x={}",
+                w,
+                h,
+                app.header_hitboxes.btn_update.x
+            );
+        }
+    }
+}
+
+#[test]
+fn test_v1_stream_now_playing_redesign_visualizers_and_mouse() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.live_spectrum = [-20.0; 32];
+
+    for (w, h) in [(140u16, 36u16), (100u16, 28u16)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("♫ Now Playing"), "Missing Now Playing header at {}x{}", w, h);
+        assert!(screen.contains("Sound Profile"), "Missing Sound Profile card at {}x{}", w, h);
+        assert!(!screen.contains("UNIVERSAL PLAYBACK"), "Legacy jargon leaked at {}x{}", w, h);
+        assert!(!screen.contains("DSP Nodes"), "Legacy jargon leaked at {}x{}", w, h);
+        assert!(!screen.contains("Bit-Perfect"), "Legacy jargon leaked at {}x{}", w, h);
+        assert!(!screen.contains("Format 251"), "Legacy jargon leaked at {}x{}", w, h);
+    }
+
+    // Interactive mouse click checks at standard 140x36 size
+    let backend = ratatui::backend::TestBackend::new(140, 36);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let click = |app: &mut App, r: Rect| {
+        assert!(r.width > 0 && r.height > 0, "Expected non-empty hitbox, got {:?}", r);
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + r.width / 2,
+            row: r.y + r.height / 2,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+
+    let hb = app.streaming_hub.hitboxes.clone();
+
+    // 1. Clicking Live Visualizer cycles Wave -> Bars -> Mirror -> Wave
+    assert_eq!(app.streaming_hub.viz_mode, crate::ui::streaming_hub::NowPlayingVizMode::Wave);
+    click(&mut app, hb.viz_area);
+    assert_eq!(app.streaming_hub.viz_mode, crate::ui::streaming_hub::NowPlayingVizMode::Bars);
+    click(&mut app, hb.viz_area);
+    assert_eq!(app.streaming_hub.viz_mode, crate::ui::streaming_hub::NowPlayingVizMode::Mirror);
+    click(&mut app, hb.viz_area);
+    assert_eq!(app.streaming_hub.viz_mode, crate::ui::streaming_hub::NowPlayingVizMode::Wave);
+
+    // 2. Clicking Shuffle & Repeat pills updates playback state
+    let shuf_before = app.streaming_hub.shuffle;
+    click(&mut app, hb.btn_shuffle);
+    assert_ne!(app.streaming_hub.shuffle, shuf_before);
+    let loop_before = app.streaming_hub.loop_mode;
+    click(&mut app, hb.btn_loop);
+    assert_ne!(app.streaming_hub.loop_mode, loop_before);
+
+    // 3. Clicking Style ▶ / ◀ cycles live mastering presets
+    let preset_before = app.active_mastering_preset_idx;
+    click(&mut app, hb.btn_preset_next);
+    assert_ne!(app.active_mastering_preset_idx, preset_before);
+    click(&mut app, hb.btn_preset_prev);
+    assert_eq!(app.active_mastering_preset_idx, preset_before);
+
+    // 4. Clicking Engine toggle flips pipeline bypass
+    let bypass_before = app.streamer.pipeline.lock().unwrap().bypass;
+    click(&mut app, hb.btn_toggle_bypass);
+    assert_ne!(app.streamer.pipeline.lock().unwrap().bypass, bypass_before);
+
+    // 5. Clicking [ Tune EQ ▸ ] jumps to EQ & Sound -> Sound Enhancer (Tab 1)
+    click(&mut app, hb.btn_tune_eq);
+    assert_eq!(app.active_mode, WorkstationMode::SystemEq);
+    assert_eq!(app.active_tab, 1);
+}
+
+#[test]
+fn test_audit_regressions_utf8_command_bar_clean_quit_and_modal_isolation() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    // 1. UTF-8 multi-byte editing in CommandBar must never panic
+    let mut bar = CommandBarState::new();
+    bar.open();
+    bar.handle_key(KeyCode::Char('é'));
+    bar.handle_key(KeyCode::Char('🎵'));
+    bar.handle_key(KeyCode::Left);
+    bar.handle_key(KeyCode::Char('a'));
+    bar.handle_key(KeyCode::Backspace);
+    assert_eq!(bar.input, "é🎵");
+    let submitted = bar.handle_key(KeyCode::Enter);
+    assert_eq!(submitted.as_deref(), Some("é🎵"));
+
+    // 2. `:q` must request clean exit instead of calling process::exit(0)
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    assert!(!app.quit_requested);
+    app.execute_command("q");
+    assert!(app.quit_requested);
+
+    // 3. UTF-8 wrap_text_to_chunks must never panic on long non-ASCII words
+    let wrapped = crate::ui::downloader::wrap_text_to_chunks("あいうえおかきくけこさしすせそ", 10);
+    assert_eq!(wrapped.len(), 2);
+
+    // 4. Open StreamingHub account_modal must block clicks to Top Header pills
+    app.quit_requested = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.account_modal.is_open = true;
+    let backend = TestBackend::new(140, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let dl_pill = app.header_mode_hitboxes[0].0;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: dl_pill.x + 1,
+        row: dl_pill.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.active_mode, WorkstationMode::StreamingHub);
+}
+
+#[test]
+fn test_v1_1_release_pickers_song_first_instant_queue_donor_and_zero_jargon() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use crate::harvest::nicotine::NicotineCandidate;
+    use crate::harvest::slskd::SlskdFileResult;
+    use crate::ui::downloader::clean_album_track_title;
+
+    // 1. Smart album track title cleaning strips prefixes, extensions, and redundant album prefixes
+    assert_eq!(
+        clean_album_track_title(
+            r"music\Jane Remover\(2023) Census Designated [FLAC]\0105. Jane Remover - Backseat Girl.flac",
+            "(2023) Census Designated [FLAC]"
+        ),
+        "Backseat Girl"
+    );
+    assert_eq!(
+        clean_album_track_title(
+            "01. Jane Remover - Census Designated - Cage Girl.flac",
+            "Jane Remover - Census Designated"
+        ),
+        "Cage Girl"
+    );
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::Downloader;
+    app.downloader.show_lossless_selector = true;
+    app.downloader.download_entire_album = false;
+
+    app.downloader.lossless_candidates = vec![
+        NicotineCandidate {
+            username: "ccrackkk".to_string(),
+            filename: r"music\Jane Remover\(2023) Census Designated\01. Jane Remover - Backseat Girl.flac".to_string(),
+            size_bytes: 41_400_000,
+            bitrate_kbps: Some(1411),
+            bit_depth: Some(16),
+            sample_rate: Some(44100),
+            speed_kbps: Some(22_600.0),
+            in_queue: 0,
+            score: 100.0,
+            probed_verdict: None,
+        },
+        NicotineCandidate {
+            username: "larue".to_string(),
+            filename: r"music\Jane Remover\(2023) Census Designated\02. Jane Remover - Lips.flac".to_string(),
+            size_bytes: 34_000_000,
+            bitrate_kbps: Some(1411),
+            bit_depth: Some(16),
+            sample_rate: Some(44100),
+            speed_kbps: Some(15_300.0),
+            in_queue: 2,
+            score: 90.0,
+            probed_verdict: None,
+        },
+        NicotineCandidate {
+            username: "hayleox".to_string(),
+            filename: r"music\Jane Remover\(2023) Census Designated\03. Jane Remover - Fling.flac".to_string(),
+            size_bytes: 70_200_000,
+            bitrate_kbps: Some(2400),
+            bit_depth: Some(24),
+            sample_rate: Some(44100),
+            speed_kbps: Some(13_600.0),
+            in_queue: 9,
+            score: 85.0,
+            probed_verdict: None,
+        },
+    ];
+
+    app.downloader.all_peer_files = vec![
+        SlskdFileResult {
+            username: "ccrackkk".to_string(),
+            filename: r"music\Jane Remover\(2023) Census Designated\01. Jane Remover - Backseat Girl.flac".to_string(),
+            size: 41_400_000,
+            bitrate: Some(1411),
+            bit_depth: Some(16),
+            sample_rate: Some(44100),
+            upload_speed: Some(22_600_000),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        SlskdFileResult {
+            username: "ccrackkk".to_string(),
+            filename: r"music\Jane Remover\(2023) Census Designated\02. Jane Remover - Lips.flac".to_string(),
+            size: 27_400_000,
+            bitrate: Some(1411),
+            bit_depth: Some(16),
+            sample_rate: Some(44100),
+            upload_speed: Some(22_600_000),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        SlskdFileResult {
+            username: "hayleox".to_string(),
+            filename: r"music\Jane Remover\Census Designated\01. Jane Remover - Backseat Girl.flac".to_string(),
+            size: 70_200_000,
+            bitrate: Some(2400),
+            bit_depth: Some(24),
+            sample_rate: Some(44100),
+            upload_speed: Some(13_600_000),
+            queue_length: 9,
+            probed_verdict: None,
+        },
+        SlskdFileResult {
+            username: "hayleox".to_string(),
+            filename: r"music\Jane Remover\Census Designated\02. Jane Remover - Fling.flac".to_string(),
+            size: 68_100_000,
+            bitrate: Some(2400),
+            bit_depth: Some(24),
+            sample_rate: Some(44100),
+            upload_speed: Some(13_600_000),
+            queue_length: 9,
+            probed_verdict: None,
+        },
+    ];
+
+    let read_full = |buf: &ratatui::buffer::Buffer, w: u16, h: u16| -> String {
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    // Render Single Track picker at 140x36 and 100x28
+    for (w, h) in [(140, 36), (100, 28)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let full = read_full(terminal.backend().buffer(), w, h);
+
+        assert!(full.contains("Backseat Girl"), "Single Track must show song title prominently at {}x{}", w, h);
+        assert!(full.contains("Instant"), "Single Track must show Instant status at {}x{}", w, h);
+        assert!(full.contains("Queue: 2"), "Single Track must show Queue status at {}x{}", w, h);
+        assert!(full.contains("Donor (9)"), "Single Track must show Donor status at {}x{}", w, h);
+        assert!(full.contains("Track Details"), "Single Track must show Track Details pane");
+        assert!(!full.contains("Red Book"), "Zero Red Book jargon");
+        assert!(app.downloader.hitboxes.picker_check_quality_btn.width > 0);
+        assert!(app.downloader.hitboxes.picker_view_album_btn.width > 0);
+    }
+
+    // Clicking [ View Full Album ▸ ] switches cleanly to Full Album view!
+    let backend = ratatui::backend::TestBackend::new(140, 36);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let view_alb = app.downloader.hitboxes.picker_view_album_btn;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: view_alb.x + 1,
+        row: view_alb.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.downloader.download_entire_album, "Clicking [ View Full Album ▸ ] must switch to Full Album scope");
+
+    // Render Full Album picker and verify Instant/Donor badges, cleaned track names, zero legacy jargon
+    for (w, h) in [(140, 36), (100, 28)] {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let full = read_full(terminal.backend().buffer(), w, h);
+
+        assert!(full.contains("Instant"), "Full Album must show Instant status at {}x{}", w, h);
+        assert!(full.contains("Donor (9)"), "Full Album must show Donor status at {}x{}", w, h);
+        assert!(full.contains("Backseat Girl"), "Full Album right pane must show clean song titles at {}x{}", w, h);
+        assert!(full.contains("Album Info & What's Included"), "Full Album must show plain-English Album Info box");
+        assert!(!full.contains("COMPANION ASSETS"), "Zero COMPANION ASSETS jargon");
+        assert!(!full.contains("Swarm Dispersion"), "Zero Swarm Dispersion jargon");
+        assert!(!full.contains("[SWARM 20M]"), "Zero [SWARM 20M] jargon");
+        assert!(!full.contains("VBR Lossless"), "Zero VBR Lossless jargon");
+        assert!(!app.downloader.hitboxes.picker_album_track_rows.is_empty());
+    }
+}
+
+#[test]
+fn test_v1_1_stream_hybrid_preview_autoplay_and_mouse_modal() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use crate::harvest::library_sync::{DiscoveredCollection, DiscoveredTrackItem, PlaylistPasteMode};
+    use crate::harvest::StreamingService;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.account_modal.playlist_paste_mode = PlaylistPasteMode::PreviewFirst;
+
+    let backend = TestBackend::new(140, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let shb = app.streaming_hub.hitboxes.clone();
+    assert!(shb.btn_paste_mode.width > 0, "[ Paste: Preview ▾ ] hitbox must be recorded");
+    assert!(shb.btn_import_playlist.width > 0, "[ + Import Playlist ] hitbox must be recorded");
+    assert!(shb.btn_saved_playlists.width > 0, "[ Saved (N) ] hitbox must be recorded");
+
+    // 1. Click [ Paste: Preview ▾ ] -> toggles to Auto-Play and back to Preview
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb.btn_paste_mode.x + 1,
+        row: shb.btn_paste_mode.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streaming_hub.account_modal.playlist_paste_mode, PlaylistPasteMode::AutoPlay);
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb.btn_paste_mode.x + 1,
+        row: shb.btn_paste_mode.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streaming_hub.account_modal.playlist_paste_mode, PlaylistPasteMode::PreviewFirst);
+
+    // 2. Click [ + Import Playlist ] -> opens modal focused on universal Paste Link input (field 8)
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb.btn_import_playlist.x + 1,
+        row: shb.btn_import_playlist.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.streaming_hub.account_modal.is_open);
+    assert_eq!(app.streaming_hub.account_modal.focused_field, 8);
+
+    // 3. Populate two scraped playlists and render the redesigned Saved Playlists modal
+    app.streaming_hub.account_modal.discovered_collections = vec![
+        DiscoveredCollection {
+            id: "pl_1".to_string(),
+            title: "Late Night Drive".to_string(),
+            service: StreamingService::Spotify,
+            track_count: 2,
+            url: "https://open.spotify.com/playlist/test1".to_string(),
+            is_selected: true,
+        },
+        DiscoveredCollection {
+            id: "pl_2".to_string(),
+            title: "Gym Energy Mix".to_string(),
+            service: StreamingService::AppleMusic,
+            track_count: 1,
+            url: "https://music.apple.com/us/playlist/gym/pl.u-123".to_string(),
+            is_selected: false,
+        },
+    ];
+    let pl1_tracks = vec![
+        DiscoveredTrackItem {
+            id: "t1".to_string(),
+            title: "Backseat Girl".to_string(),
+            artist: "Jane Remover".to_string(),
+            album: "Census Designated".to_string(),
+            duration_secs: Some(252),
+            is_selected: true,
+            library_name: "Late Night Drive".to_string(),
+            service: StreamingService::Spotify,
+            added_order: 1,
+        },
+        DiscoveredTrackItem {
+            id: "t2".to_string(),
+            title: "Lips".to_string(),
+            artist: "Jane Remover".to_string(),
+            album: "Census Designated".to_string(),
+            duration_secs: Some(195),
+            is_selected: true,
+            library_name: "Late Night Drive".to_string(),
+            service: StreamingService::Spotify,
+            added_order: 2,
+        },
+    ];
+    app.streaming_hub.account_modal.tracks_cache.insert("pl_1".to_string(), pl1_tracks.clone());
+    app.streaming_hub.account_modal.current_tracks = pl1_tracks;
+    app.streaming_hub.account_modal.selected_collection_idx = 0;
+
+    terminal.draw(|f| app.render(f)).unwrap();
+    let mut full = String::new();
+    for y in 0..36 {
+        for x in 0..140 {
+            full.push_str(terminal.backend().buffer()[(x, y)].symbol());
+        }
+        full.push('\n');
+    }
+    assert!(full.contains("Import & Saved Playlists"));
+    assert!(full.contains("Late Night Drive"));
+    assert!(full.contains("Gym Energy Mix"));
+    assert!(full.contains("Backseat Girl"));
+    assert!(full.contains("[ ▶ Play Playlist (2 songs) ]"));
+    assert!(full.contains("[ + Add to Queue ]"));
+
+    // Verify zero colored backgrounds & zero underlines on the modal
+    let buf = terminal.backend().buffer();
+    for y in 0..36 {
+        for x in 0..140 {
+            let cell = &buf[(x, y)];
+            assert_eq!(cell.bg, ratatui::style::Color::Reset, "No colored backgrounds allowed");
+            assert!(!cell.modifier.contains(ratatui::style::Modifier::UNDERLINED), "No underlines allowed");
+        }
+    }
+
+    // 4. Click track row 1 to uncheck "Lips", then click Play -> loads only "Backseat Girl"!
+    let ahb = app.streaming_hub.account_modal.hitboxes.clone();
+    assert_eq!(ahb.track_rows.len(), 2);
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ahb.track_rows[1].0.x + 2,
+        row: ahb.track_rows[1].0.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.streaming_hub.account_modal.current_tracks[1].is_selected);
+
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ahb.btn_play_selected.x + 2,
+        row: ahb.btn_play_selected.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.streaming_hub.account_modal.is_open);
+    assert_eq!(app.streaming_hub.queue.len(), 1);
+    assert_eq!(app.streaming_hub.queue[0].title, "Backseat Girl");
+}
+
+#[test]
+fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
+    use crate::harvest::nicotine::NicotineCandidate;
+    use crate::harvest::slskd::SlskdFileResult;
+    use crate::ui::downloader::{build_deep_swarm_queries, JobPhase};
+
+    // 1. Query generator builds up to 8 distinct normalized queries
+    let q8 = build_deep_swarm_queries("Jane Remover", "Cage Girl", "Census Designated", 8);
+    assert_eq!(q8.len(), 8);
+    let uniq: std::collections::HashSet<String> = q8.iter().map(|s| s.to_lowercase()).collect();
+    assert_eq!(uniq.len(), 8, "All 8 swarm queries must be unique: {:?}", q8);
+    assert!(q8.iter().any(|q| q.contains("flac")));
+    assert!(q8.iter().any(|q| q.contains("24bit")));
+    assert!(q8.iter().any(|q| q.contains("Census Designated")));
+
+    // 2. Render Pick a Download, click [ Swarms: 3 ▾ ], pick 5 Swarms, verify zero bg / underline
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::Downloader;
+    app.downloader.show_lossless_selector = true;
+    app.downloader.target_search_artist = "Jane Remover".to_string();
+    app.downloader.target_search_title = "Cage Girl".to_string();
+    let c1 = NicotineCandidate {
+        username: "peer_a".to_string(),
+        filename: "/Music/Census Designated/01 Cage Girl.flac".to_string(),
+        size_bytes: 45_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(5000.0),
+        in_queue: 0,
+        score: 100.0,
+        probed_verdict: None,
+    };
+    app.downloader.lossless_candidates = vec![c1.clone()];
+    app.downloader.all_peer_files = vec![SlskdFileResult {
+        username: "peer_a".to_string(),
+        filename: c1.filename.clone(),
+        size: c1.size_bytes,
+        bitrate: c1.bitrate_kbps,
+        sample_rate: c1.sample_rate,
+        bit_depth: c1.bit_depth,
+        upload_speed: Some(5000 * 1024),
+        queue_length: 0,
+        probed_verdict: None,
+    }];
+    app.downloader.pending_job_id = Some(42);
+    app.downloader.jobs.push(crate::ui::downloader::DownloadJob {
+        id: 42,
+        display_name: "Jane Remover - Cage Girl".to_string(),
+        source: "Jane Remover - Cage Girl".to_string(),
+        quality: crate::ui::downloader::Mp3Quality::FlacLossless,
+        policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
+        phase: JobPhase::AwaitingSelection(
+            app.downloader.lossless_candidates.clone(),
+            app.downloader.all_peer_files.clone(),
+        ),
+        progress: 25.0,
+        speed: "Select".to_string(),
+        eta: "--:--".to_string(),
+        output_path: None,
+        spectral_verdict: None,
+    });
+
+    let backend = ratatui::backend::TestBackend::new(140, 36);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let hb = app.downloader.hitboxes.clone();
+    assert!(hb.picker_swarm_dropdown_btn.width > 0);
+    assert!(hb.picker_search_more_btn.width > 0);
+    assert_eq!(app.downloader.deep_search_swarm_count, 3);
+
+    // Click [ Swarms: 3 ▾ ] -> opens Swarm Depth dropdown
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hb.picker_swarm_dropdown_btn.x + 1,
+        row: hb.picker_swarm_dropdown_btn.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.downloader.show_swarm_dropdown);
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..36 {
+        for x in 0..140 {
+            let cell = &buf[(x, y)];
+            assert_eq!(cell.bg, ratatui::style::Color::Reset);
+            assert!(!cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
+            screen.push_str(cell.symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("Swarm Depth"));
+    assert!(screen.contains("5 Swarms"));
+
+    // Click option 3 ("5 Swarms") -> updates deep_search_swarm_count and closes dropdown
+    let hb2 = app.downloader.hitboxes.clone();
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hb2.picker_swarm_option_rects[3].x + 2,
+        row: hb2.picker_swarm_option_rects[3].y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.downloader.show_swarm_dropdown);
+    assert_eq!(app.downloader.deep_search_swarm_count, 5);
+
+    // 3. Merge new candidates with 1 duplicate + 1 new Hi-Res file -> deduplicates cleanly
+    let c_dup = c1.clone();
+    let c_new = NicotineCandidate {
+        username: "peer_b".to_string(),
+        filename: "/HiRes/Census Designated/01 Cage Girl (24bit).flac".to_string(),
+        size_bytes: 82_000_000,
+        bitrate_kbps: Some(2800),
+        sample_rate: Some(96000),
+        bit_depth: Some(24),
+        speed_kbps: Some(9000.0),
+        in_queue: 0,
+        score: 0.0,
+        probed_verdict: None,
+    };
+    let added = app.downloader.merge_deep_search_results(
+        vec![c_dup, c_new.clone()],
+        vec![SlskdFileResult {
+            username: "peer_b".to_string(),
+            filename: c_new.filename.clone(),
+            size: c_new.size_bytes,
+            bitrate: c_new.bitrate_kbps,
+            sample_rate: c_new.sample_rate,
+            bit_depth: c_new.bit_depth,
+            upload_speed: Some(9000 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        }],
+    );
+    assert_eq!(added, 1);
+    assert_eq!(app.downloader.lossless_candidates.len(), 2);
+    assert_eq!(app.downloader.all_peer_files.len(), 2);
+    assert!(app.downloader.show_lossless_selector);
+
+    // 4. Test active Deep Search banner & clickable [ Stop ] button
+    app.downloader.deep_search_running = true;
+    app.downloader.deep_search_progress = "Swarm 2 of 5 · +12 new".to_string();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let hb3 = app.downloader.hitboxes.clone();
+    assert!(hb3.picker_stop_search_btn.width > 0);
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hb3.picker_stop_search_btn.x + 1,
+        row: hb3.picker_stop_search_btn.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.downloader.deep_search_running);
+}
+
+#[test]
+fn test_v1_2_multi_playlist_checkboxes_combined_queue_and_all_none() {
+    use crate::harvest::library_sync::{DiscoveredCollection, DiscoveredTrackItem};
+    use crate::harvest::playlist_parser::StreamingService;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.account_modal.is_open = true;
+    app.streaming_hub.account_modal.discovered_collections = vec![
+        DiscoveredCollection {
+            id: "pl_sp".to_string(),
+            title: "My Spotify Mix".to_string(),
+            service: StreamingService::Spotify,
+            track_count: 2,
+            url: "https://open.spotify.com/playlist/sp1".to_string(),
+            is_selected: true,
+        },
+        DiscoveredCollection {
+            id: "pl_am".to_string(),
+            title: "Apple Chill".to_string(),
+            service: StreamingService::AppleMusic,
+            track_count: 1,
+            url: "https://music.apple.com/us/playlist/am1/pl.u-1".to_string(),
+            is_selected: true,
+        },
+        DiscoveredCollection {
+            id: "pl_yt".to_string(),
+            title: "YouTube OSTs".to_string(),
+            service: StreamingService::YouTubeMusic,
+            track_count: 1,
+            url: "https://www.youtube.com/playlist?list=PL123".to_string(),
+            is_selected: true,
+        },
+    ];
+
+    let sp_tracks = vec![
+        DiscoveredTrackItem {
+            id: "sp1".to_string(),
+            title: "Song Alpha".to_string(),
+            artist: "Artist One".to_string(),
+            album: "Album A".to_string(),
+            duration_secs: Some(200),
+            is_selected: true,
+            library_name: "My Spotify Mix".to_string(),
+            service: StreamingService::Spotify,
+            added_order: 1,
+        },
+        DiscoveredTrackItem {
+            id: "sp2".to_string(),
+            title: "Song Skip Me".to_string(),
+            artist: "Artist One".to_string(),
+            album: "Album A".to_string(),
+            duration_secs: Some(180),
+            is_selected: false, // Unchecked song must stay excluded!
+            library_name: "My Spotify Mix".to_string(),
+            service: StreamingService::Spotify,
+            added_order: 2,
+        },
+    ];
+    let am_tracks = vec![DiscoveredTrackItem {
+        id: "am1".to_string(),
+        title: "Apple Anthem".to_string(),
+        artist: "Apple Artist".to_string(),
+        album: "Album B".to_string(),
+        duration_secs: Some(210),
+        is_selected: true,
+        library_name: "Apple Chill".to_string(),
+        service: StreamingService::AppleMusic,
+        added_order: 1,
+    }];
+    let yt_tracks = vec![DiscoveredTrackItem {
+        id: "yt1".to_string(),
+        title: "YouTube Theme".to_string(),
+        artist: "YT Composer".to_string(),
+        album: "OST".to_string(),
+        duration_secs: Some(240),
+        is_selected: true,
+        library_name: "YouTube OSTs".to_string(),
+        service: StreamingService::YouTubeMusic,
+        added_order: 1,
+    }];
+    app.streaming_hub.account_modal.tracks_cache.insert("pl_sp".to_string(), sp_tracks.clone());
+    app.streaming_hub.account_modal.tracks_cache.insert("pl_am".to_string(), am_tracks);
+    app.streaming_hub.account_modal.tracks_cache.insert("pl_yt".to_string(), yt_tracks);
+    app.streaming_hub.account_modal.current_tracks = sp_tracks;
+    app.streaming_hub.account_modal.selected_collection_idx = 0;
+
+    let backend = ratatui::backend::TestBackend::new(140, 36);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let mut screen = String::new();
+    for y in 0..36 {
+        for x in 0..140 {
+            screen.push_str(terminal.backend().buffer()[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("Saved Playlists (3 of 3 selected)"));
+    assert!(screen.contains("[ ▶ Play 3 Playlists (3 songs) ]"));
+    assert!(screen.contains("[ + Add 3 Playlists ]"));
+
+    let ahb = app.streaming_hub.account_modal.hitboxes.clone();
+    assert_eq!(ahb.playlist_checkbox_rects.len(), 3);
+
+    // 1. Click [None] -> unchecks all 3 playlists
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ahb.btn_playlists_none.x + 1,
+        row: ahb.btn_playlists_none.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streaming_hub.account_modal.checked_collections_summary().0, 0);
+
+    // 2. Click [All] -> checks all 3 playlists back on
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ahb.btn_playlists_all.x + 1,
+        row: ahb.btn_playlists_all.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streaming_hub.account_modal.checked_collections_summary().0, 3);
+
+    // 3. Click [✓] on playlist #1 (Apple Chill) to uncheck it without changing preview (still #0)
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ahb.playlist_checkbox_rects[1].0.x + 2,
+        row: ahb.playlist_checkbox_rects[1].0.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.streaming_hub.account_modal.discovered_collections[1].is_selected);
+    assert_eq!(app.streaming_hub.account_modal.selected_collection_idx, 0);
+    assert_eq!(app.streaming_hub.account_modal.checked_collections_summary(), (2, 2));
+
+    // 4. Click Play -> combines Spotify (Song Alpha only) + YouTube (YouTube Theme), preserving platforms!
+    terminal.draw(|f| app.render(f)).unwrap();
+    let ahb2 = app.streaming_hub.account_modal.hitboxes.clone();
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: ahb2.btn_play_selected.x + 2,
+        row: ahb2.btn_play_selected.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.streaming_hub.account_modal.is_open);
+    assert_eq!(app.streaming_hub.queue.len(), 2);
+    assert!(app.streaming_hub.queue.iter().any(|t| t.title == "Song Alpha" && t.service == StreamingService::Spotify && t.library_name == "My Spotify Mix"));
+    assert!(app.streaming_hub.queue.iter().any(|t| t.title == "YouTube Theme" && t.service == StreamingService::YouTubeMusic && t.library_name == "YouTube OSTs"));
+    assert!(!app.streaming_hub.queue.iter().any(|t| t.title == "Song Skip Me"));
+    assert!(!app.streaming_hub.queue.iter().any(|t| t.title == "Apple Anthem"));
+}
+
+#[test]
+fn test_v1_2_play_queue_sort_and_partition_dropdown_mouse() {
+    use crate::harvest::library_sync::{
+        DividerPlatformPriority, DividerSubSort, PlatformColorMode, TrackSortMode,
+    };
+    use crate::harvest::playlist_parser::StreamingService;
+    use crate::harvest::stream_resolver::AudioQualityTier;
+    use crate::ui::streaming_hub::{StreamItemStatus, StreamQueueItem};
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.queue = vec![
+        StreamQueueItem {
+            title: "YT Song".to_string(),
+            artist: "Zed".to_string(),
+            album: "OST".to_string(),
+            duration_secs: Some(210),
+            quality_tier: AudioQualityTier::CloudOpus160,
+            service: StreamingService::YouTubeMusic,
+            source_query: "yt".to_string(),
+            status: StreamItemStatus::Queued,
+            audio_file_path: None,
+            library_name: "YT Mix".to_string(),
+            added_order: 1,
+        },
+        StreamQueueItem {
+            title: "Apple Song".to_string(),
+            artist: "Alpha".to_string(),
+            album: "EP".to_string(),
+            duration_secs: Some(180),
+            quality_tier: AudioQualityTier::CloudOpus160,
+            service: StreamingService::AppleMusic,
+            source_query: "am".to_string(),
+            status: StreamItemStatus::Queued,
+            audio_file_path: None,
+            library_name: "Apple Favs".to_string(),
+            added_order: 2,
+        },
+        StreamQueueItem {
+            title: "Spotify Song".to_string(),
+            artist: "Beta".to_string(),
+            album: "LP".to_string(),
+            duration_secs: Some(200),
+            quality_tier: AudioQualityTier::CloudOpus160,
+            service: StreamingService::Spotify,
+            source_query: "sp".to_string(),
+            status: StreamItemStatus::Queued,
+            audio_file_path: None,
+            library_name: "Spotify Top".to_string(),
+            added_order: 3,
+        },
+    ];
+
+    let backend = ratatui::backend::TestBackend::new(140, 36);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let shb = app.streaming_hub.hitboxes.clone();
+    assert!(shb.btn_queue_sort.width > 0, "[ Sort: ... ▾ ] hitbox must be populated");
+
+    // 1. Click [ Sort: ... ▾ ] on Play Queue top border -> opens anchored Sort & Partition dropdown
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb.btn_queue_sort.x + 2,
+        row: shb.btn_queue_sort.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.streaming_hub.sort_modal_open);
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let buf = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..36 {
+        for x in 0..140 {
+            let cell = &buf[(x, y)];
+            assert_eq!(cell.bg, ratatui::style::Color::Reset);
+            assert!(!cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
+            screen.push_str(cell.symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(screen.contains("Sort & Partition Queue"));
+    assert!(screen.contains("Partition by Platform & Playlist"));
+
+    // 2. Click Partition by Platform & Playlist (canonical row index 8)
+    let shb2 = app.streaming_hub.hitboxes.clone();
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb2.sort_mode_rows[8].x + 2,
+        row: shb2.sort_mode_rows[8].y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!app.streaming_hub.sort_modal_open);
+    assert_eq!(app.streaming_hub.sort_mode, TrackSortMode::PlatformDividers);
+
+    // 3. Re-open dropdown, click [Apple] platform pill, [Artist] inside pill, and [Accent] color pill!
+    terminal.draw(|f| app.render(f)).unwrap();
+    let shb3 = app.streaming_hub.hitboxes.clone();
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb3.btn_queue_sort.x + 2,
+        row: shb3.btn_queue_sort.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    terminal.draw(|f| app.render(f)).unwrap();
+    let shb4 = app.streaming_hub.hitboxes.clone();
+
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb4.sort_platform_pills[1].x + 1,
+        row: shb4.sort_platform_pills[1].y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streaming_hub.divider_platform_priority, DividerPlatformPriority::AppleMusicFirst);
+    assert_eq!(app.streaming_hub.queue[0].service, StreamingService::AppleMusic);
+
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb4.sort_subsort_pills[2].x + 1,
+        row: shb4.sort_subsort_pills[2].y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streaming_hub.divider_sub_sort, DividerSubSort::ArtistAZ);
+
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb4.sort_color_pills[1].x + 1,
+        row: shb4.sort_color_pills[1].y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streaming_hub.platform_color_mode, PlatformColorMode::Accent);
+}
+
+#[test]
+fn test_v1_2_stream_visualizer_wall_clock_invariance_and_hover_guard() {
+    let mut app = App::new_test();
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.mode_modal.is_open = false;
+    app.context_menu = None;
+    assert!(
+        !app.has_mouse_hover_target(),
+        "Normal Stream view must not trigger extra redraws on idle MouseEventKind::Moved"
+    );
+    app.mode_modal.is_open = true;
+    assert!(app.has_mouse_hover_target());
+    app.mode_modal.is_open = false;
+
+    let backend = ratatui::backend::TestBackend::new(140, 36);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+    // Render once to sync viz_last_tick, then burst-render 300 times rapidly (simulating frantic mouse motion)
+    terminal.draw(|f| app.render(f)).unwrap();
+    let phase_start = app.streaming_hub.viz_phase_rad;
+    let t0 = std::time::Instant::now();
+    for _ in 0..300 {
+        terminal.draw(|f| app.render(f)).unwrap();
+    }
+    let elapsed_secs = t0.elapsed().as_secs_f32();
+    let phase_delta = app.streaming_hub.viz_phase_rad - phase_start;
+
+    // Under the old frame-counted bug, 300 renders advanced phase by 300 * 0.14 = 42.0 rad!
+    // With wall-clock timing (0.9 rad/s idle, 2.8 rad/s playing), delta must stay tightly bounded by real elapsed time.
+    let max_allowed = (elapsed_secs * 3.0) + 0.35;
+    assert!(
+        phase_delta <= max_allowed,
+        "Visualizer phase accelerated with render count! delta={:.3}, elapsed={:.3}s, max_allowed={:.3}",
+        phase_delta,
+        elapsed_secs,
+        max_allowed
+    );
+}
+
+#[test]
+fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
+    use crate::harvest::nicotine::NicotineCandidate;
+    use crate::harvest::slskd::SlskdFileResult;
+    use crate::ui::downloader::{DeepSearchUpdate, DownloadJob, JobPhase};
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::Downloader;
+
+    let c_job1 = NicotineCandidate {
+        username: "peer_a".to_string(),
+        filename: "/Music/AlbumA/01 TrackA.flac".to_string(),
+        size_bytes: 40_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(2000.0),
+        in_queue: 0,
+        score: 100.0,
+        probed_verdict: None,
+    };
+    let c_job2 = NicotineCandidate {
+        username: "peer_b".to_string(),
+        filename: "/Music/AlbumB/01 Time.flac".to_string(),
+        size_bytes: 45_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(3000.0),
+        in_queue: 0,
+        score: 100.0,
+        probed_verdict: None,
+    };
+    app.downloader.jobs.push(DownloadJob {
+        id: 1,
+        display_name: "Radiohead - Creep".to_string(),
+        source: "Radiohead - Creep".to_string(),
+        quality: crate::ui::downloader::Mp3Quality::FlacLossless,
+        policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
+        phase: JobPhase::AwaitingSelection(vec![c_job1.clone()], vec![]),
+        progress: 25.0,
+        speed: "Select".to_string(),
+        eta: "--:--".to_string(),
+        output_path: None,
+        spectral_verdict: None,
+    });
+    app.downloader.jobs.push(DownloadJob {
+        id: 2,
+        display_name: "Pink Floyd - Time".to_string(),
+        source: "Pink Floyd - Time".to_string(),
+        quality: crate::ui::downloader::Mp3Quality::FlacLossless,
+        policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
+        phase: JobPhase::AwaitingSelection(vec![c_job2.clone()], vec![]),
+        progress: 25.0,
+        speed: "Select".to_string(),
+        eta: "--:--".to_string(),
+        output_path: None,
+        spectral_verdict: None,
+    });
+
+    // 1. Opening job 1 then switching to job 2 refreshes target_search_artist/title!
+    assert!(app.downloader.open_picker_for_job(0));
+    assert_eq!(app.downloader.target_search_artist, "Radiohead");
+    assert_eq!(app.downloader.target_search_title, "Creep");
+
+    assert!(app.downloader.open_picker_for_job(1));
+    assert_eq!(app.downloader.target_search_artist, "Pink Floyd");
+    assert_eq!(app.downloader.target_search_title, "Time");
+    assert_eq!(app.downloader.pending_job_id, Some(2));
+
+    // 2. Stale gen / wrong job_id batches are strictly rejected; dropped sender resets deep_search_running!
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.downloader.deep_search_running = true;
+    app.downloader.deep_search_rx = Some(rx);
+    let cur_gen = app.downloader.deep_search_gen;
+    let _ = tx.send(DeepSearchUpdate::MergedBatch {
+        gen: cur_gen.wrapping_sub(1),
+        job_id: Some(2),
+        candidates: vec![c_job1.clone()],
+        peer_files: vec![],
+    });
+    let _ = tx.send(DeepSearchUpdate::MergedBatch {
+        gen: cur_gen,
+        job_id: Some(1), // wrong job!
+        candidates: vec![c_job1.clone()],
+        peer_files: vec![],
+    });
+    drop(tx);
+    app.downloader.poll_updates();
+    assert_eq!(app.downloader.lossless_candidates.len(), 1, "Stale updates must not merge into Job 2");
+    assert!(!app.downloader.deep_search_running, "Disconnected sender must reset deep_search_running");
+
+    // 3. Duplicate-only Done reports 0 new (never inflated by raw swarm hits)
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    app.downloader.deep_search_running = true;
+    app.downloader.deep_search_added_total = 0;
+    app.downloader.deep_search_rx = Some(rx2);
+    let _ = tx2.send(DeepSearchUpdate::MergedBatch {
+        gen: cur_gen,
+        job_id: Some(2),
+        candidates: vec![c_job2.clone()], // exact duplicate
+        peer_files: vec![],
+    });
+    let _ = tx2.send(DeepSearchUpdate::Done {
+        gen: cur_gen,
+        job_id: Some(2),
+        cancelled: false,
+    });
+    app.downloader.poll_updates();
+    assert!(app.downloader.status_message.contains("No additional unique lossless files"));
+
+    // 4. Wide CJK query in Deep Search banner keeps `[ Stop ]` hitbox aligned 1:1 with rendered cells!
+    app.downloader.deep_search_running = true;
+    app.downloader.deep_search_progress = "Swarm 2 of 3 (\"澤野弘之 アルバム名テスト\") · 12 hits · +3 new".to_string();
+    let backend = ratatui::backend::TestBackend::new(120, 36);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    let stop_rect = app.downloader.hitboxes.picker_stop_search_btn;
+    assert_eq!(stop_rect.width, 8);
+    let mut rendered_stop = String::new();
+    for x in stop_rect.x..(stop_rect.x + stop_rect.width) {
+        rendered_stop.push_str(terminal.backend().buffer()[(x, stop_rect.y)].symbol());
+    }
+    assert_eq!(rendered_stop, "[ Stop ]", "Stop button hitbox must match exact rendered cells even with wide CJK query");
+
+    // 5. Full Album mode cursor preservation during live deep-search merge
+    app.downloader.selected_policy = crate::ui::downloader::AcquisitionPolicy::LosslessOnly;
+    app.downloader.download_entire_album = true;
+    app.downloader.all_peer_files = vec![
+        SlskdFileResult {
+            username: "peer_slow".to_string(),
+            filename: "/Music/TargetAlbum/01 Song.flac".to_string(),
+            size: 30_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(100 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        SlskdFileResult {
+            username: "peer_slow".to_string(),
+            filename: "/Music/TargetAlbum/02 Song.flac".to_string(),
+            size: 30_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(100 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+    ];
+    app.downloader.selected_lossless_idx = 0;
+    app.downloader.merge_deep_search_results(
+        vec![],
+        vec![
+            SlskdFileResult {
+                username: "peer_fast".to_string(),
+                filename: "/Music/FasterAlbum/01 Faster.flac".to_string(),
+                size: 30_000_000,
+                bitrate: Some(1411),
+                sample_rate: Some(44100),
+                bit_depth: Some(16),
+                upload_speed: Some(9000 * 1024),
+                queue_length: 0,
+                probed_verdict: None,
+            },
+            SlskdFileResult {
+                username: "peer_fast".to_string(),
+                filename: "/Music/FasterAlbum/02 Faster.flac".to_string(),
+                size: 30_000_000,
+                bitrate: Some(1411),
+                sample_rate: Some(44100),
+                bit_depth: Some(16),
+                upload_speed: Some(9000 * 1024),
+                queue_length: 0,
+                probed_verdict: None,
+            },
+        ],
+    );
+    let clusters = app.downloader.album_release_clusters();
+    assert_eq!(clusters.len(), 2);
+    assert_eq!(
+        clusters[app.downloader.selected_lossless_idx].directory,
+        "TargetAlbum",
+        "Full Album mode cursor must stay on the album user was viewing after live merge"
+    );
+}
+
+#[test]
+fn test_v1_2_audit_nonblocking_multi_playlist_deferred_auto_play_and_no_cache_poison() {
+    use crate::harvest::library_sync::{DiscoveredCollection, DiscoveredTrackItem, TrackSortMode};
+    use crate::harvest::StreamingService;
+    use crate::ui::account_modal::PendingPlaylistAction;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+
+    // Enable Partition mode on queue -> must stay synced into account_modal.sort_mode!
+    app.streaming_hub.apply_sort_mode(TrackSortMode::PlatformDividers);
+    assert_eq!(app.streaming_hub.account_modal.sort_mode, TrackSortMode::PlatformDividers);
+
+    app.streaming_hub.account_modal.is_open = true;
+    app.streaming_hub.account_modal.focused_field = 6;
+    app.streaming_hub.account_modal.discovered_collections = vec![
+        DiscoveredCollection {
+            id: "pl_cached".to_string(),
+            title: "Spotify Cached".to_string(),
+            service: StreamingService::Spotify,
+            track_count: 1,
+            url: "https://open.spotify.com/playlist/cached1".to_string(),
+            is_selected: true,
+        },
+        DiscoveredCollection {
+            id: "pl_loading".to_string(),
+            title: "Apple Loading".to_string(),
+            service: StreamingService::AppleMusic,
+            track_count: 1,
+            url: "https://music.apple.com/us/playlist/loading/pl.u-999".to_string(),
+            is_selected: true,
+        },
+    ];
+
+    // 1. Pressing Down while current_tracks is empty must NOT poison tracks_cache with empty Vec!
+    app.streaming_hub.account_modal.selected_collection_idx = 0;
+    app.streaming_hub.account_modal.current_tracks.clear();
+    app.streaming_hub.account_modal.active_fetches.insert("pl_loading".to_string());
+    app.streaming_hub.account_modal.handle_key(KeyCode::Down);
+    assert!(!app.streaming_hub.account_modal.tracks_cache.contains_key("pl_cached"));
+
+    // 2. Cache playlist #1, leave #2 in active_fetches -> trigger_play_selected must NOT block!
+    app.streaming_hub.account_modal.tracks_cache.insert(
+        "pl_cached".to_string(),
+        vec![DiscoveredTrackItem {
+            id: "t_sp".to_string(),
+            title: "Spotify Track".to_string(),
+            artist: "SP Artist".to_string(),
+            album: "SP Album".to_string(),
+            duration_secs: Some(180),
+            is_selected: true,
+            library_name: "Spotify Cached".to_string(),
+            service: StreamingService::Spotify,
+            added_order: 1,
+        }],
+    );
+    let immediate = app.streaming_hub.account_modal.trigger_play_selected();
+    assert!(immediate.is_none(), "Must defer asynchronously instead of blocking TUI thread");
+    assert_eq!(app.streaming_hub.account_modal.pending_auto_action, Some(PendingPlaylistAction::PlayNow));
+    assert!(app.streaming_hub.account_modal.pending_wait_ids.contains("pl_loading"));
+
+    // 3. Simulate background scraper finishing pl_loading -> poll_stream_worker auto-plays BOTH & preserves Partition mode!
+    if let Some(ref tx) = app.streaming_hub.account_modal.track_loader_tx {
+        let _ = tx.send((
+            "pl_loading".to_string(),
+            vec![DiscoveredTrackItem {
+                id: "t_am".to_string(),
+                title: "Apple Track".to_string(),
+                artist: "AM Artist".to_string(),
+                album: "AM Album".to_string(),
+                duration_secs: Some(200),
+                is_selected: true,
+                library_name: "Apple Loading".to_string(),
+                service: StreamingService::AppleMusic,
+                added_order: 1,
+            }],
+        ));
+    }
+    app.streaming_hub.poll_stream_worker();
+    assert!(!app.streaming_hub.account_modal.is_open);
+    assert_eq!(app.streaming_hub.queue.len(), 2);
+    assert_eq!(app.streaming_hub.sort_mode, TrackSortMode::PlatformDividers, "Deferred play must preserve Partition sort mode!");
+}
+
+#[test]
+fn test_v1_2_audit_empty_queue_clears_ghost_row_hitboxes_and_sort_idx_sync() {
+    use crate::harvest::library_sync::TrackSortMode;
+    use crate::harvest::StreamingService;
+    use crate::harvest::stream_resolver::AudioQualityTier;
+    use crate::ui::streaming_hub::{StreamItemStatus, StreamQueueItem};
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.queue.push(StreamQueueItem {
+        title: "Ghost Track".to_string(),
+        artist: "Ghost Artist".to_string(),
+        album: "Ghost Album".to_string(),
+        duration_secs: Some(180),
+        quality_tier: AudioQualityTier::CloudOpus160,
+        service: StreamingService::Spotify,
+        source_query: "ghost".to_string(),
+        status: StreamItemStatus::Queued,
+        audio_file_path: None,
+        library_name: "Mix".to_string(),
+        added_order: 1,
+    });
+
+    let backend = ratatui::backend::TestBackend::new(140, 36);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert!(!app.streaming_hub.queue_row_rects.is_empty());
+    let first_rect = app.streaming_hub.queue_row_rects[0].0;
+    assert_eq!(app.streaming_hub.queue_row_at(first_rect.x + 2, first_rect.y), Some(0));
+
+    // Clear queue & re-render -> ghost row hitboxes must be cleared!
+    app.streaming_hub.queue.clear();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert!(app.streaming_hub.queue_row_rects.is_empty());
+    assert_eq!(app.streaming_hub.queue_row_at(first_rect.x + 2, first_rect.y), None);
+
+    // Clicking [ Sort: Partitioned ▾ ] must sync sort_modal_selected_idx to active sort_mode (8)!
+    app.streaming_hub.apply_sort_mode(TrackSortMode::PlatformDividers);
+    app.streaming_hub.sort_modal_selected_idx = 0; // stale
+    terminal.draw(|f| app.render(f)).unwrap();
+    let sort_btn = app.streaming_hub.hitboxes.btn_queue_sort;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sort_btn.x + 2,
+        row: sort_btn.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.streaming_hub.sort_modal_open);
+    assert_eq!(app.streaming_hub.sort_modal_selected_idx, 8);
+}
+
+#[test]
+fn test_active_modal_precedence_order() {
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    assert_eq!(app.active_modal(), None);
+
+    app.mode_modal.is_open = true;
+    assert_eq!(app.active_modal(), Some(ActiveModal::ModeSelector));
+
+    app.nicotine_modal.is_open = true;
+    assert_eq!(app.active_modal(), Some(ActiveModal::Nicotine));
+
+    app.active_mode = WorkstationMode::Downloader;
+    app.downloader.show_lossless_selector = true;
+    assert_eq!(app.active_modal(), Some(ActiveModal::DownloaderOverlay));
+
+    app.update_modal.open_or_check_now();
+    app.setup_modal.open();
+    assert_eq!(app.active_modal(), Some(ActiveModal::SetupWizard));
+
+    app.gear_modal.is_open = true;
+    assert_eq!(app.active_modal(), Some(ActiveModal::GearWizard));
+
+    app.preset_modal = PresetModalState::new_save_current();
+    assert_eq!(app.active_modal(), Some(ActiveModal::Preset));
+
+    app.command_bar.open();
+    assert_eq!(app.active_modal(), Some(ActiveModal::CommandBar));
+
+    app.keybinds_modal.open(KeybindsCategory::Downloads);
+    assert_eq!(app.active_modal(), Some(ActiveModal::Keybinds));
+
+    app.context_menu = Some(ContextMenuState::open(ContextTarget::DownloaderCanvas, 0, 0));
+    assert_eq!(app.active_modal(), Some(ActiveModal::ContextMenu));
+
+    app.open_exit_confirm();
+    assert_eq!(app.active_modal(), Some(ActiveModal::ExitConfirm));
+}
+
+#[test]
+fn test_is_capturing_text_input_excludes_mode_selector_only() {
+    let mut app = App::new_test();
+    assert!(!app.is_capturing_text_input());
+
+    app.mode_modal.is_open = true;
+    assert!(!app.is_capturing_text_input());
+
+    app.nicotine_modal.is_open = true;
+    assert!(app.is_capturing_text_input());
+    app.nicotine_modal.is_open = false;
+
+    app.command_bar.open();
+    assert!(app.is_capturing_text_input());
+    app.command_bar.close();
+
+    app.open_exit_confirm();
+    assert!(app.is_capturing_text_input());
+}
