@@ -1,0 +1,2252 @@
+use super::*;
+use crossterm::event::KeyCode;
+use crate::harvest::nicotine::NicotineCandidate;
+
+#[test]
+fn test_downloader_tab_switching() {
+    let mut state = DownloaderState::new();
+    assert_eq!(state.active_tab, DownloaderTab::Queue);
+
+    // Switch to EQ tab via F2
+    state.handle_key(KeyCode::F(2));
+    assert_eq!(state.active_tab, DownloaderTab::Eq);
+
+    // Switch to Visuals tab via F3
+    state.handle_key(KeyCode::F(3));
+    assert_eq!(state.active_tab, DownloaderTab::Visuals);
+
+    // Switch back to Queue via F1
+    state.handle_key(KeyCode::F(1));
+    assert_eq!(state.active_tab, DownloaderTab::Queue);
+
+    // Switch via Tab from EQ
+    state.active_tab = DownloaderTab::Eq;
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.active_tab, DownloaderTab::Visuals);
+}
+
+#[test]
+fn test_eq_band_navigation_and_gain_clamping() {
+    let mut state = DownloaderState::new();
+    state.active_tab = DownloaderTab::Eq;
+    state.selected_band = 5; // 1kHz
+
+    // Navigate left
+    state.handle_key(KeyCode::Left);
+    assert_eq!(state.selected_band, 4);
+
+    // Boost gain
+    state.handle_key(KeyCode::Up);
+    assert!((state.band_gains[4] - 0.5).abs() < 1e-4);
+
+    // Boost to max limit (+12.0 dB)
+    for _ in 0..30 {
+        state.handle_key(KeyCode::Up);
+    }
+    assert!((state.band_gains[4] - 12.0).abs() < 1e-4);
+
+    // Zero band
+    state.handle_key(KeyCode::Char('0'));
+    assert!((state.band_gains[4] - 0.0).abs() < 1e-4);
+
+    // Cut to min limit (-12.0 dB)
+    for _ in 0..30 {
+        state.handle_key(KeyCode::Down);
+    }
+    assert!((state.band_gains[4] - (-12.0)).abs() < 1e-4);
+
+    // Reset all flat
+    state.handle_key(KeyCode::Char('r'));
+    for gain in state.band_gains {
+        assert!((gain - 0.0).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn test_eq_toggles() {
+    let mut state = DownloaderState::new();
+    state.active_tab = DownloaderTab::Eq;
+
+    assert!(!state.hpf_30hz);
+    state.handle_key(KeyCode::Char('h'));
+    assert!(state.hpf_30hz);
+
+    assert!(!state.air_boost);
+    state.handle_key(KeyCode::Char('a'));
+    assert!(state.air_boost);
+
+    assert!(!state.eq_bypass);
+    state.handle_key(KeyCode::Char('b'));
+    assert!(state.eq_bypass);
+}
+
+#[tokio::test]
+async fn test_trigger_enhancement_empty_and_keyed() {
+    let mut state = DownloaderState::new();
+    state.focused_field = 1; // Unfocus text box so hotkeys work
+    state.handle_key(KeyCode::Char('e'));
+    assert!(state.status_message.contains("No jobs in queue"));
+
+    // With job in queue
+    state.jobs.push(DownloadJob {
+        id: 1,
+        source: "https://example.com/audio".to_string(),
+        display_name: "Test Track".to_string(),
+        output_path: None,
+        quality: Mp3Quality::Mp3_320k,
+        policy: AcquisitionPolicy::StandardMp3,
+        phase: JobPhase::Completed,
+        progress: 100.0,
+        speed: "Done".to_string(),
+        eta: "00:00".to_string(),
+        spectral_verdict: None,
+    });
+
+    state.handle_key(KeyCode::Char('e'));
+    assert!(state.status_message.contains("Enhancing track #1"));
+}
+
+#[test]
+fn test_number_keys_switch_tabs_directly() {
+    let mut state = DownloaderState::new();
+    // User starts at Queue with focused_field == 0
+    assert_eq!(state.active_tab, DownloaderTab::Queue);
+    assert!(!state.is_editing_url);
+
+    // Pressing '2' switches directly to EQ tab!
+    state.handle_key(KeyCode::Char('2'));
+    assert_eq!(state.active_tab, DownloaderTab::Eq);
+
+    // Pressing '3' switches to Visuals tab!
+    state.handle_key(KeyCode::Char('3'));
+    assert_eq!(state.active_tab, DownloaderTab::Visuals);
+
+    // Pressing '1' switches back to Queue!
+    state.handle_key(KeyCode::Char('1'));
+    assert_eq!(state.active_tab, DownloaderTab::Queue);
+}
+
+#[test]
+fn test_url_edit_mode_and_escape() {
+    let mut state = DownloaderState::new();
+    assert!(!state.show_advanced_search_modal);
+
+    // Press Enter on empty queue opens the unified Search & Download modal on field 0
+    state.handle_key(KeyCode::Enter);
+    assert!(state.show_advanced_search_modal);
+    assert_eq!(state.adv_search_focused_field, 0);
+
+    // While inside modal, numbers type into Link / Quick Search instead of switching tabs
+    state.handle_key(KeyCode::Char('2'));
+    assert_eq!(state.input_text, "2");
+    assert_eq!(state.active_tab, DownloaderTab::Queue);
+
+    // Press Esc to close Search & Download modal
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.show_advanced_search_modal);
+
+    // Now pressing '2' switches to EQ tab
+    state.handle_key(KeyCode::Char('2'));
+    assert_eq!(state.active_tab, DownloaderTab::Eq);
+}
+
+#[test]
+fn test_paste_url_with_m_and_other_characters() {
+    let mut state = DownloaderState::new();
+    state.paste("https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert!(state.show_advanced_search_modal);
+    assert!(state.is_capturing_input());
+    assert_eq!(state.adv_search_focused_field, 0);
+    assert_eq!(state.input_text, "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert_eq!(state.active_tab, DownloaderTab::Queue);
+}
+
+#[tokio::test]
+async fn test_tab_navigation_out_of_url_editing() {
+    let mut state = DownloaderState::new();
+    state.paste("https://youtube.com/watch?v=example");
+    assert!(state.show_advanced_search_modal);
+    assert_eq!(state.adv_search_focused_field, 0);
+
+    // Tab through Artist (1) -> Song (2) -> Album (3) -> Source Mode (4) -> Format & Lyrics (5)
+    for expected in 1..=5 {
+        state.handle_key(KeyCode::Tab);
+        assert_eq!(state.adv_search_focused_field, expected);
+    }
+
+    // Right arrow changes Quality forward, Left arrow backward
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.selected_quality, Mp3Quality::Mp3_V0);
+    state.handle_key(KeyCode::Left);
+    assert_eq!(state.selected_quality, Mp3Quality::Mp3_320k);
+    state.handle_key(KeyCode::Left);
+    assert_eq!(state.selected_quality, Mp3Quality::Opus160k);
+
+    // BackTab returns to Source Mode (Field 4)
+    state.handle_key(KeyCode::BackTab);
+    assert_eq!(state.adv_search_focused_field, 4);
+    assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::StandardMp3);
+
+    // Right arrow cycles Policy: StandardMp3 -> LosslessOnly -> Fallback -> StandardMp3
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::LosslessOnly);
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::Fallback);
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::StandardMp3);
+
+    // Pressing Enter submits the job with the chosen Format & Source Mode!
+    state.handle_key(KeyCode::Enter);
+    assert!(!state.show_advanced_search_modal);
+    assert_eq!(state.jobs.len(), 1);
+    let queued = &state.jobs[0];
+    assert_eq!(queued.quality, Mp3Quality::Opus160k);
+    assert_eq!(queued.policy, AcquisitionPolicy::StandardMp3);
+}
+
+#[test]
+fn test_backtab_navigation_from_editing() {
+    let mut state = DownloaderState::new();
+    state.paste("https://soundcloud.com/test/track");
+    assert!(state.show_advanced_search_modal);
+    assert_eq!(state.adv_search_focused_field, 0);
+
+    // BackTab wraps around to Format & Lyrics (Field 5)
+    state.handle_key(KeyCode::BackTab);
+    assert_eq!(state.adv_search_focused_field, 5);
+}
+
+#[test]
+fn test_lyrics_toggle_and_navigation() {
+    let mut state = DownloaderState::new();
+    assert!(state.download_lyrics);
+
+    // Inside Search & Download modal on Field 5, Space toggles lyrics
+    state.open_search_modal();
+    state.adv_search_focused_field = 5;
+    state.handle_key(KeyCode::Char(' '));
+    assert!(!state.download_lyrics);
+
+    // Close modal and toggle with 'l' hotkey on queue screen
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('l'));
+    assert!(state.download_lyrics);
+}
+
+#[test]
+fn test_bidirectional_cycling() {
+    let q = Mp3Quality::Mp3_320k;
+    assert_eq!(q.next(), Mp3Quality::Mp3_V0);
+    assert_eq!(q.prev(), Mp3Quality::Opus160k);
+    assert_eq!(Mp3Quality::FlacLossless.prev(), Mp3Quality::Aac_256k);
+
+    let p = AcquisitionPolicy::StandardMp3;
+    assert_eq!(p.next(), AcquisitionPolicy::LosslessOnly);
+    assert_eq!(p.prev(), AcquisitionPolicy::Fallback);
+    assert_eq!(AcquisitionPolicy::LosslessOnly.next(), AcquisitionPolicy::Fallback);
+    assert_eq!(AcquisitionPolicy::Fallback.next(), AcquisitionPolicy::StandardMp3);
+    assert_eq!(AcquisitionPolicy::Fallback.prev(), AcquisitionPolicy::LosslessOnly);
+}
+
+#[test]
+fn test_nicotine_policy_renamed_label() {
+    assert_eq!(AcquisitionPolicy::LosslessOnly.label(), "Lossless Only");
+    assert_eq!(AcquisitionPolicy::Fallback.label(), "Fallback");
+    assert_eq!(AcquisitionPolicy::StandardMp3.label(), "Standard MP3");
+    assert!(AcquisitionPolicy::LosslessOnly.description().contains("FLAC"));
+    assert!(AcquisitionPolicy::Fallback.description().contains("lossless"));
+    assert!(AcquisitionPolicy::StandardMp3.description().contains("MP3"));
+}
+
+#[test]
+fn test_lossless_selector_modal_navigation_and_toggle() {
+    let mut state = DownloaderState::new();
+    state.lossless_candidates = vec![
+        NicotineCandidate {
+            username: "audiophile_peer1".to_string(),
+            filename: "Music/Artist/Album 1995/01. Track.flac".to_string(),
+            size_bytes: 40_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: None,
+            in_queue: 0,
+            score: 95.0,
+            probed_verdict: None,
+        },
+        NicotineCandidate {
+            username: "hi_res_vault".to_string(),
+            filename: "D:\\Shares\\Lossless\\Artist\\Album 1995 Hi-Res\\01. Track.flac".to_string(),
+            size_bytes: 85_000_000,
+            bitrate_kbps: Some(3200),
+            sample_rate: Some(96000),
+            bit_depth: Some(24),
+            speed_kbps: None,
+            in_queue: 0,
+            score: 99.0,
+            probed_verdict: None,
+        },
+    ];
+    state.show_lossless_selector = true;
+    state.selected_lossless_idx = 0;
+    state.download_entire_album = false;
+
+    // Down arrow advances to hi-res version
+    state.handle_key(KeyCode::Down);
+    assert_eq!(state.selected_lossless_idx, 1);
+
+    // Clamps at last item
+    state.handle_key(KeyCode::Down);
+    assert_eq!(state.selected_lossless_idx, 1);
+
+    // Up arrow moves back
+    state.handle_key(KeyCode::Up);
+    assert_eq!(state.selected_lossless_idx, 0);
+
+    // Tab toggles download scope to Entire Album
+    state.handle_key(KeyCode::Tab);
+    assert!(state.download_entire_album);
+
+    // Space toggles download scope back to Single Track
+    state.handle_key(KeyCode::Char(' '));
+    assert!(!state.download_entire_album);
+
+    // Esc cancels and closes modal
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.show_lossless_selector);
+}
+
+#[test]
+fn test_lossless_candidate_helpers() {
+    let flac16 = NicotineCandidate {
+        username: "peer1".to_string(),
+        filename: "Music/Band/Album/01. Track.flac".to_string(),
+        size_bytes: 35 * 1024 * 1024,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: None,
+        in_queue: 0,
+        score: 90.0,
+        probed_verdict: None,
+    };
+    assert_eq!(flac16.formatted_resolution(), "16-bit / 44.1 kHz");
+    assert_eq!(flac16.directory_name(), "Album");
+
+    let flac24 = NicotineCandidate {
+        username: "peer2".to_string(),
+        filename: "D:\\Lossless\\Master\\Track.flac".to_string(),
+        size_bytes: 80 * 1024 * 1024,
+        bitrate_kbps: Some(3000),
+        sample_rate: Some(96000),
+        bit_depth: Some(24),
+        speed_kbps: None,
+        in_queue: 0,
+        score: 98.0,
+        probed_verdict: None,
+    };
+    assert_eq!(flac24.formatted_resolution(), "24-bit / 96.0 kHz");
+    assert_eq!(flac24.directory_name(), "Master");
+}
+
+#[test]
+fn test_job_phase_labels() {
+    assert_eq!(JobPhase::Queued.label(), "[QUEUING]");
+    assert_eq!(JobPhase::Downloading.label(), "[DOWNLOADING]");
+    assert_eq!(JobPhase::AwaitingQueryOverride("test".into()).label(), "[OVERRIDE QUERY]");
+    assert_eq!(JobPhase::Auditing.label(), "[AUDITING]");
+    assert_eq!(JobPhase::Completed.label(), "[COMPLETE]");
+    assert_eq!(JobPhase::Failed("Error".into()).label(), "[FAILED: Error]");
+}
+
+#[test]
+fn test_query_override_modal_key_handling() {
+    let mut state = DownloaderState::new();
+    state.show_query_override_modal = true;
+    state.query_override_input = "hang".to_string();
+    state.query_override_job_id = Some(1);
+
+    // Typing character 'a' and 'r'
+    state.handle_key(KeyCode::Char('a'));
+    state.handle_key(KeyCode::Char('r'));
+    assert_eq!(state.query_override_input, "hangar");
+
+    // Backspace removes last character
+    state.handle_key(KeyCode::Backspace);
+    assert_eq!(state.query_override_input, "hanga");
+
+    // Esc cancels and closes modal
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.show_query_override_modal);
+}
+
+fn make_test_candidate(peer: &str, dir: &str, file: &str) -> NicotineCandidate {
+    NicotineCandidate {
+        username: peer.to_string(),
+        filename: format!("{}/{}", dir, file),
+        size_bytes: 30 * 1024 * 1024,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(500.0),
+        in_queue: 0,
+        score: 95.0,
+        probed_verdict: None,
+    }
+}
+
+#[test]
+fn test_lossless_selector_modal_scrolling() {
+    let mut state = DownloaderState::new();
+    state.show_lossless_selector = true;
+    for i in 0..40 {
+        state.lossless_candidates.push(make_test_candidate(
+            &format!("peer_{}", i),
+            "Album",
+            &format!("Track_{}.flac", i),
+        ));
+    }
+
+    assert_eq!(state.selected_lossless_idx, 0);
+
+    // Down arrow advances by 1
+    state.handle_key(KeyCode::Down);
+    assert_eq!(state.selected_lossless_idx, 1);
+    assert_eq!(state.lossless_list_state.selected(), Some(1));
+
+    // PageDown jumps by 15
+    state.handle_key(KeyCode::PageDown);
+    assert_eq!(state.selected_lossless_idx, 16);
+    assert_eq!(state.lossless_list_state.selected(), Some(16));
+
+    // PageDown again jumps to 31
+    state.handle_key(KeyCode::PageDown);
+    assert_eq!(state.selected_lossless_idx, 31);
+
+    // PageDown again clamps to 39 (last item)
+    state.handle_key(KeyCode::PageDown);
+    assert_eq!(state.selected_lossless_idx, 39);
+
+    // PageUp jumps up by 15
+    state.handle_key(KeyCode::PageUp);
+    assert_eq!(state.selected_lossless_idx, 24);
+
+    // Home jumps to top
+    state.handle_key(KeyCode::Home);
+    assert_eq!(state.selected_lossless_idx, 0);
+
+    // End jumps to bottom
+    state.handle_key(KeyCode::End);
+    assert_eq!(state.selected_lossless_idx, 39);
+    assert_eq!(state.lossless_list_state.selected(), Some(39));
+}
+
+#[test]
+fn test_lossless_selector_modal_filtering() {
+    let mut state = DownloaderState::new();
+    state.show_lossless_selector = true;
+    state.lossless_candidates = vec![
+        make_test_candidate("megafan", "Megadeth - Rust in Peace (1990)", "02 - Hangar 18.flac"),
+        make_test_candidate("soundtrack", "Ryuichi Sakamoto - 1996", "08 - Hangar.flac"),
+        make_test_candidate("indie", "SYML - Clean Eyes", "01 - Clean Eyes.flac"),
+        make_test_candidate("metal_head", "Megadeth - Rust in Peace (1990)", "01 - Holy Wars.flac"),
+    ];
+
+    // Initially all 4 match
+    assert_eq!(state.filtered_lossless_indices().len(), 4);
+
+    // Activate filter mode with '/'
+    state.handle_key(KeyCode::Char('/'));
+    assert!(state.is_filtering_lossless);
+
+    // Type "megadeth"
+    for c in "megadeth".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.lossless_filter_text, "megadeth");
+    let matches = state.filtered_lossless_indices();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches, vec![0, 3]);
+
+    // Add " 18" -> multi-token matches only Hangar 18
+    for c in " 18".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    let matches = state.filtered_lossless_indices();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0], 0);
+
+    // Backspace 3 times removes " 18"
+    state.handle_key(KeyCode::Backspace);
+    state.handle_key(KeyCode::Backspace);
+    state.handle_key(KeyCode::Backspace);
+    assert_eq!(state.filtered_lossless_indices().len(), 2);
+
+    // Esc clears filter text
+    state.handle_key(KeyCode::Esc);
+    assert!(state.lossless_filter_text.is_empty());
+    assert_eq!(state.filtered_lossless_indices().len(), 4);
+
+    // Second Esc exits filter mode
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.is_filtering_lossless);
+}
+
+#[test]
+fn test_lossless_selector_manual_entry_navigation() {
+    let mut state = DownloaderState::new();
+    state.show_lossless_selector = true;
+    state.lossless_candidates = vec![
+        make_test_candidate("peer1", "Megadeth - Rust in Peace", "02 - Hangar 18.flac"),
+        make_test_candidate("peer2", "SYML - Clean Eyes", "01 - Clean Eyes.flac"),
+    ];
+
+    // Press 'e' to open manual entry modal
+    state.handle_key(KeyCode::Char('e'));
+    assert!(state.show_manual_entry_modal);
+    assert_eq!(state.manual_entry_focused_field, 0);
+
+    // Type "Megadeth" into field 0 (Artist)
+    for c in "Megadeth".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.manual_entry_artist, "Megadeth");
+
+    // Tab moves to field 1 (Album)
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.manual_entry_focused_field, 1);
+    for c in "Rust in Peace".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.manual_entry_album, "Rust in Peace");
+
+    // Tab moves to field 2 (Track)
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.manual_entry_focused_field, 2);
+    for c in "Hangar 18".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.manual_entry_track, "Hangar 18");
+
+    // F1 applies the entered fields as an in-memory filter
+    state.handle_key(KeyCode::F(1));
+    assert!(!state.show_manual_entry_modal);
+    assert_eq!(state.lossless_filter_text, "Megadeth Rust in Peace Hangar 18");
+    assert_eq!(state.filtered_lossless_indices().len(), 1);
+    assert_eq!(state.filtered_lossless_indices()[0], 0);
+}
+
+#[test]
+fn test_album_release_clustering_and_target_identification() {
+    let mut state = DownloaderState::new();
+    state.target_search_title = "Hangar 18".to_string();
+
+    state.lossless_candidates = vec![
+        make_test_candidate("metal_head", "Megadeth - Rust in Peace", "02 - Hangar 18.flac"),
+        make_test_candidate("single_peer", "Singles", "Hangar 18 (Single).flac"),
+    ];
+
+    state.all_peer_files = vec![
+        crate::harvest::slskd::SlskdFileResult {
+            username: "metal_head".to_string(),
+            filename: "Music/Megadeth - Rust in Peace/01 - Holy Wars.flac".to_string(),
+            size: 45 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(500 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "metal_head".to_string(),
+            filename: "Music/Megadeth - Rust in Peace/02 - Hangar 18.flac".to_string(),
+            size: 50 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(500 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "metal_head".to_string(),
+            filename: "Music/Megadeth - Rust in Peace/cover.jpg".to_string(),
+            size: 1024 * 1024,
+            bitrate: None,
+            sample_rate: None,
+            bit_depth: None,
+            upload_speed: None,
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "single_peer".to_string(),
+            filename: "Singles/Hangar 18 (Single).flac".to_string(),
+            size: 48 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: None,
+            queue_length: 0,
+            probed_verdict: None,
+        },
+    ];
+
+    let clusters = state.album_release_clusters();
+    assert_eq!(clusters.len(), 2);
+
+    // metal_head cluster is sorted first because it has 2 tracks
+    let album_cluster = &clusters[0];
+    assert_eq!(album_cluster.username, "metal_head");
+    assert_eq!(album_cluster.directory, "Megadeth - Rust in Peace");
+    assert_eq!(album_cluster.tracks.len(), 2);
+    assert_eq!(album_cluster.companion_images.len(), 1);
+    assert_eq!(album_cluster.companion_images[0].filename, "Music/Megadeth - Rust in Peace/cover.jpg");
+    assert_eq!(album_cluster.total_size_bytes, (45 + 50 + 1) * 1024 * 1024);
+
+    // Target track index matches "02 - Hangar 18.flac"
+    assert_eq!(album_cluster.target_track_idx, Some(1));
+    assert!(album_cluster.tracks[1].filename.contains("Hangar 18"));
+
+    // Single peer cluster
+    let single_cluster = &clusters[1];
+    assert_eq!(single_cluster.username, "single_peer");
+    assert_eq!(single_cluster.tracks.len(), 1);
+    assert_eq!(single_cluster.target_track_idx, Some(0));
+}
+
+#[test]
+fn test_album_mode_toggle_and_navigation() {
+    let mut state = DownloaderState::new();
+    state.show_lossless_selector = true;
+    state.target_search_title = "Hangar 18".to_string();
+
+    state.lossless_candidates = vec![
+        make_test_candidate("metal_head", "Megadeth - Rust in Peace", "02 - Hangar 18.flac"),
+        make_test_candidate("single_peer", "Singles", "Hangar 18.flac"),
+    ];
+
+    state.all_peer_files = vec![
+        crate::harvest::slskd::SlskdFileResult {
+            username: "metal_head".to_string(),
+            filename: "Music/Megadeth - Rust in Peace/01 - Holy Wars.flac".to_string(),
+            size: 45 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: None,
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "metal_head".to_string(),
+            filename: "Music/Megadeth - Rust in Peace/02 - Hangar 18.flac".to_string(),
+            size: 50 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: None,
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "single_peer".to_string(),
+            filename: "Singles/Hangar 18.flac".to_string(),
+            size: 48 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: None,
+            queue_length: 0,
+            probed_verdict: None,
+        },
+    ];
+
+    // Initially in Single Track mode
+    assert!(!state.download_entire_album);
+    assert_eq!(state.filtered_lossless_indices().len(), 2);
+
+    // Tab toggles to Entire Album mode
+    state.handle_key(KeyCode::Tab);
+    assert!(state.download_entire_album);
+    assert_eq!(state.selected_lossless_idx, 0);
+    assert_eq!(state.filtered_lossless_indices().len(), 2);
+
+    // Down navigates to next cluster
+    state.handle_key(KeyCode::Down);
+    assert_eq!(state.selected_lossless_idx, 1);
+
+    // Up navigates back
+    state.handle_key(KeyCode::Up);
+    assert_eq!(state.selected_lossless_idx, 0);
+
+    // Tab toggles back to Single Track mode
+    state.handle_key(KeyCode::Tab);
+    assert!(!state.download_entire_album);
+    assert_eq!(state.selected_lossless_idx, 0);
+}
+
+#[test]
+fn test_safe_truncate_unicode_and_em_dash() {
+    // String shorter than max length is unmodified
+    assert_eq!(safe_truncate("hello", 10), "hello");
+
+    // String exactly at max length is unmodified
+    assert_eq!(safe_truncate("hello world!", 12), "hello world!");
+
+    // ASCII truncation
+    assert_eq!(safe_truncate("this is a very long string", 10), "this is...") ;
+
+    // String with 3-byte UTF-8 em-dash: "Ken Carson — xperiment (2026)"
+    // Previously panicked at byte index 13: "13 is not a char boundary; it is inside '-'"
+    let title_with_dash = "Ken Carson — xperiment (2026)";
+    let truncated = safe_truncate(title_with_dash, 16);
+    assert_eq!(truncated, "Ken Carson — ...");
+    assert!(truncated.ends_with("..."));
+
+    // Multibyte CJK characters
+    let japanese = "坂本龍一 - 1996 リマスター";
+    let truncated_jp = safe_truncate(japanese, 8);
+    assert_eq!(truncated_jp, "坂本龍一 ...") ;
+
+    // Extreme short max_chars
+    assert_eq!(safe_truncate("test", 2), "...");
+}
+
+#[test]
+fn test_controls_labels_fit_horizontal_constraints() {
+    // Quality select allocated Constraint::Length(30)
+    let qualities = [
+        Mp3Quality::Mp3_320k,
+        Mp3Quality::Mp3_V0,
+        Mp3Quality::Mp3_256k,
+        Mp3Quality::Mp3_128k,
+        Mp3Quality::Aac_256k,
+        Mp3Quality::FlacLossless,
+        Mp3Quality::Wav24,
+        Mp3Quality::Opus160k,
+    ];
+    for q in &qualities {
+        let text = format!(" Quality: < {} > ", q.label());
+        assert!(
+            text.chars().count() <= 30,
+            "Quality text '{}' (len {}) exceeds constraint 30",
+            text,
+            text.chars().count()
+        );
+        let focused = format!("[► Quality: {} ◄]", q.label());
+        assert!(
+            focused.chars().count() <= 30,
+            "Focused quality text '{}' (len {}) exceeds constraint 30",
+            focused,
+            focused.chars().count()
+        );
+    }
+
+    // Policy select allocated Constraint::Length(33)
+    let policies = [
+        AcquisitionPolicy::LosslessOnly,
+        AcquisitionPolicy::Fallback,
+        AcquisitionPolicy::StandardMp3,
+    ];
+    for p in &policies {
+        let text = format!(" Policy: < {} > ", p.label());
+        assert!(
+            text.chars().count() <= 33,
+            "Policy text '{}' (len {}) exceeds constraint 33",
+            text,
+            text.chars().count()
+        );
+        let focused = format!("[► Policy: {} ◄]", p.label());
+        assert!(
+            focused.chars().count() <= 33,
+            "Focused policy text '{}' (len {}) exceeds constraint 33",
+            focused,
+            focused.chars().count()
+        );
+    }
+}
+
+#[test]
+fn test_album_release_clusters_deterministic_zero_shuffling() {
+    let mut state = DownloaderState::new();
+    state.target_search_title = "None".to_string();
+
+    // 10 peers with identical track count (2 tracks), equal queue (0), and no target track
+    for i in 0..10 {
+        state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+            username: format!("peer_{:02}", i),
+            filename: format!("Album_{:02}/01.flac", i),
+            size: 20 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: None,
+            queue_length: 0,
+            probed_verdict: None,
+        });
+        state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+            username: format!("peer_{:02}", i),
+            filename: format!("Album_{:02}/02.flac", i),
+            size: 20 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: None,
+            queue_length: 0,
+            probed_verdict: None,
+        });
+    }
+
+    // Run 50 iterations to simulate 50 render frames
+    let initial_order: Vec<String> = state.album_release_clusters()
+        .into_iter()
+        .map(|c| format!("{}|{}", c.directory, c.username))
+        .collect();
+
+    assert_eq!(initial_order.len(), 10);
+
+    for _ in 0..50 {
+        let next_order: Vec<String> = state.album_release_clusters()
+            .into_iter()
+            .map(|c| format!("{}|{}", c.directory, c.username))
+            .collect();
+        assert_eq!(initial_order, next_order, "Cluster order shuffled between render iterations!");
+    }
+}
+
+#[test]
+fn test_album_release_clusters_filters_single_track_junk() {
+    let mut state = DownloaderState::new();
+    state.target_search_title = "Target Song".to_string();
+
+    // 1. Real album with 3 tracks
+    for t in 1..=3 {
+        state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+            username: "album_master".to_string(),
+            filename: format!("Great Album/0{}.flac", t),
+            size: 30 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: None,
+            queue_length: 0,
+            probed_verdict: None,
+        });
+    }
+
+    // 2. Single-track that matches target song
+    state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+        username: "single_ripper".to_string(),
+        filename: "Loose/Target Song (Single).flac".to_string(),
+        size: 25 * 1024 * 1024,
+        bitrate: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        upload_speed: None,
+        queue_length: 0,
+        probed_verdict: None,
+    });
+
+    // 3. Five random 1-track junk files from unrelated peers
+    for i in 1..=5 {
+        state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+            username: format!("random_peer_{}", i),
+            filename: format!("UnrelatedFolder_{}/random_track_{}.flac", i, i),
+            size: 15 * 1024 * 1024,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: None,
+            queue_length: 0,
+            probed_verdict: None,
+        });
+    }
+
+    let clusters = state.album_release_clusters();
+    // Only the real album and the matching target single track are retained (2 clusters); 5 junk folders are filtered out
+    assert_eq!(clusters.len(), 2);
+    let dir_names: Vec<&str> = clusters.iter().map(|c| c.directory.as_str()).collect();
+    assert!(dir_names.contains(&"Great Album"));
+    assert!(dir_names.contains(&"Loose"));
+}
+
+#[test]
+fn test_seed_expansion_underflow_triggers_modal() {
+    let mut state = DownloaderState::new();
+    assert_eq!(state.target_seeds, 20);
+
+    // Create 5 fake lossless candidates (fewer than target 20)
+    let mut candidates = Vec::new();
+    for i in 0..5 {
+        candidates.push(NicotineCandidate {
+            username: format!("peer_{}", i),
+            filename: format!("Track_{}.flac", i),
+            size_bytes: 20 * 1024 * 1024,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(500.0),
+            in_queue: 0,
+            score: 50.0,
+            probed_verdict: None,
+        });
+    }
+
+    // Simulate receiving AwaitingSelection with 5 candidates
+    state.tx.try_send((
+        1,
+        JobPhase::AwaitingSelection(candidates.clone(), Vec::new()),
+        25.0,
+        "Select Quality".into(),
+        "--:--".into(),
+        None,
+    )).unwrap();
+
+    state.poll_updates();
+
+    // Underflow: modal should activate, lossless selector should remain false
+    assert!(state.show_seed_expansion_modal);
+    assert!(!state.show_lossless_selector);
+    assert_eq!(state.seed_expansion_found_count, 5);
+    assert_eq!(state.seed_expansion_candidates.len(), 5);
+}
+
+#[test]
+fn test_seed_expansion_surplus_opens_selector_directly() {
+    let mut state = DownloaderState::new();
+    assert_eq!(state.target_seeds, 20);
+
+    // Create 20 fake lossless candidates (reaches target 20)
+    let mut candidates = Vec::new();
+    for i in 0..20 {
+        candidates.push(NicotineCandidate {
+            username: format!("peer_{}", i),
+            filename: format!("Track_{}.flac", i),
+            size_bytes: 20 * 1024 * 1024,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(500.0),
+            in_queue: 0,
+            score: 50.0,
+            probed_verdict: None,
+        });
+    }
+
+    state.tx.try_send((
+        1,
+        JobPhase::AwaitingSelection(candidates.clone(), Vec::new()),
+        25.0,
+        "Select Quality".into(),
+        "--:--".into(),
+        None,
+    )).unwrap();
+
+    state.poll_updates();
+
+    // Target reached: selector opens directly without expansion prompt
+    assert!(!state.show_seed_expansion_modal);
+    assert!(state.show_lossless_selector);
+    assert_eq!(state.lossless_candidates.len(), 20);
+}
+
+#[test]
+fn test_seed_expansion_key_actions() {
+    let mut state = DownloaderState::new();
+    state.target_seeds = 20;
+    state.show_seed_expansion_modal = true;
+    state.seed_expansion_found_count = 8;
+    state.seed_expansion_candidates = vec![NicotineCandidate {
+        username: "peer1".to_string(),
+        filename: "song.flac".to_string(),
+        size_bytes: 1000,
+        bitrate_kbps: None,
+        sample_rate: None,
+        bit_depth: None,
+        speed_kbps: None,
+        in_queue: 0,
+        score: 10.0,
+        probed_verdict: None,
+    }];
+
+    // Test 'p' key: increments target by 10 and closes modal
+    state.handle_key(KeyCode::Char('p'));
+    assert_eq!(state.target_seeds, 30);
+    assert!(!state.show_seed_expansion_modal);
+
+    // Re-activate modal with candidates and test 'u' key: uses current candidates
+    state.show_seed_expansion_modal = true;
+    state.seed_expansion_candidates = vec![NicotineCandidate {
+        username: "peer1".to_string(),
+        filename: "song.flac".to_string(),
+        size_bytes: 1000,
+        bitrate_kbps: None,
+        sample_rate: None,
+        bit_depth: None,
+        speed_kbps: None,
+        in_queue: 0,
+        score: 10.0,
+        probed_verdict: None,
+    }];
+    state.handle_key(KeyCode::Char('u'));
+    assert!(!state.show_seed_expansion_modal);
+    assert!(state.show_lossless_selector);
+    assert_eq!(state.lossless_candidates.len(), 1);
+
+    // Test 'a' / Esc key: aborts search
+    state.show_seed_expansion_modal = true;
+    state.show_lossless_selector = false;
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.show_seed_expansion_modal);
+    assert!(!state.show_lossless_selector);
+}
+
+#[test]
+fn test_seed_expansion_duration_adjustments() {
+    let mut state = DownloaderState::new();
+    assert_eq!(state.search_duration_secs, 30);
+    assert_eq!(state.seed_expansion_duration_secs, 30);
+
+    state.show_seed_expansion_modal = true;
+
+    // 1. Right arrow bumps +5s -> 35s
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.seed_expansion_duration_secs, 35);
+
+    // 2. Left arrow drops -5s -> 30s, and again -> 25s
+    state.handle_key(KeyCode::Left);
+    state.handle_key(KeyCode::Left);
+    assert_eq!(state.seed_expansion_duration_secs, 25);
+
+    // 3. Drop past minimum -> clamps to 10s
+    for _ in 0..10 {
+        state.handle_key(KeyCode::Left);
+    }
+    assert_eq!(state.seed_expansion_duration_secs, 10);
+
+    // 4. Test direct numeric typing mode: press 't', type '4', '5', Enter
+    state.handle_key(KeyCode::Char('t'));
+    assert!(state.seed_expansion_editing_time);
+
+    // Clear existing buffer with backspaces
+    state.handle_key(KeyCode::Backspace);
+    state.handle_key(KeyCode::Backspace);
+    state.handle_key(KeyCode::Char('4'));
+    state.handle_key(KeyCode::Char('5'));
+    state.handle_key(KeyCode::Enter);
+
+    assert!(!state.seed_expansion_editing_time);
+    assert_eq!(state.seed_expansion_duration_secs, 45);
+
+    // 5. Proceed with 'p': updates state.search_duration_secs to 45 and target_seeds to 30
+    state.handle_key(KeyCode::Char('p'));
+    assert_eq!(state.search_duration_secs, 45);
+    assert_eq!(state.target_seeds, 30);
+    assert!(!state.show_seed_expansion_modal);
+}
+
+#[test]
+fn test_advanced_search_modal_key_navigation_and_engine_cycling() {
+    let mut state = DownloaderState::new();
+    state.selected_policy = AcquisitionPolicy::LosslessOnly;
+    assert!(!state.show_advanced_search_modal);
+
+    // Press 's' to open unified Search & Download modal on field 0 (Link / Quick Search)
+    state.handle_key(KeyCode::Char('s'));
+    assert!(state.show_advanced_search_modal);
+    assert_eq!(state.adv_search_focused_field, 0);
+
+    // Tab to Artist (field 1)
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.adv_search_focused_field, 1);
+    for c in "Radiohead".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.adv_search_artist, "Radiohead");
+
+    // Tab to Song (field 2)
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.adv_search_focused_field, 2);
+    for c in "Weird Fishes".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.adv_search_track, "Weird Fishes");
+
+    // Tab to Album (field 3)
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.adv_search_focused_field, 3);
+    for c in "In Rainbows".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(state.adv_search_album, "In Rainbows");
+
+    // Tab to Source Mode (field 4)
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.adv_search_focused_field, 4);
+    assert_eq!(state.adv_search_target_engine, SearchTargetEngine::LosslessOnly);
+
+    // Right arrow cycles: LosslessOnly -> Fallback -> StandardMp3 -> LosslessOnly
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.adv_search_target_engine, SearchTargetEngine::Fallback);
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.adv_search_target_engine, SearchTargetEngine::StandardMp3);
+    state.handle_key(KeyCode::Right);
+    assert_eq!(state.adv_search_target_engine, SearchTargetEngine::LosslessOnly);
+
+    // Esc closes modal
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.show_advanced_search_modal);
+}
+
+#[tokio::test]
+async fn test_advanced_search_modal_submit_and_policy_selection() {
+    let mut state = DownloaderState::new();
+    state.show_advanced_search_modal = true;
+    state.adv_search_artist = "Kendrick Lamar".to_string();
+    state.adv_search_track = "Not Like Us".to_string();
+    state.adv_search_target_engine = SearchTargetEngine::LosslessOnly;
+
+    // Press Enter to submit search
+    state.handle_key(KeyCode::Enter);
+    assert!(!state.show_advanced_search_modal);
+    assert_eq!(state.selected_policy, AcquisitionPolicy::LosslessOnly);
+    assert_eq!(state.jobs.len(), 1);
+    assert_eq!(state.jobs[0].display_name, "Kendrick Lamar Not Like Us");
+}
+
+#[tokio::test]
+async fn test_smart_omnibox_plain_text_query() {
+    let mut state = DownloaderState::new();
+    state.input_text = "Deftones - Change".to_string();
+    state.submit_current();
+
+    assert_eq!(state.jobs.len(), 1);
+    assert_eq!(state.jobs[0].display_name, "Deftones - Change");
+    assert!(state.input_text.is_empty());
+}
+
+#[test]
+fn test_is_capturing_input_all_states() {
+    let mut state = DownloaderState::new();
+    assert!(!state.is_capturing_input());
+
+    state.is_editing_url = true;
+    assert!(state.is_capturing_input());
+    state.is_editing_url = false;
+
+    state.show_lossless_selector = true;
+    assert!(state.is_capturing_input());
+    state.show_lossless_selector = false;
+
+    state.show_manual_entry_modal = true;
+    assert!(state.is_capturing_input());
+    state.show_manual_entry_modal = false;
+
+    state.show_query_override_modal = true;
+    assert!(state.is_capturing_input());
+    state.show_query_override_modal = false;
+
+    state.show_seed_expansion_modal = true;
+    assert!(state.is_capturing_input());
+    state.show_seed_expansion_modal = false;
+
+    state.show_advanced_search_modal = true;
+    assert!(state.is_capturing_input());
+    state.show_advanced_search_modal = false;
+
+    assert!(!state.is_capturing_input());
+}
+
+#[test]
+fn test_paste_into_advanced_search_modal() {
+    let mut state = DownloaderState::new();
+    state.show_advanced_search_modal = true;
+
+    state.adv_search_focused_field = 1;
+    state.paste("Radiohead");
+    assert_eq!(state.adv_search_artist, "Radiohead");
+
+    state.adv_search_focused_field = 2;
+    state.paste("Creep");
+    assert_eq!(state.adv_search_track, "Creep");
+
+    state.adv_search_focused_field = 3;
+    state.paste("Pablo Honey");
+    assert_eq!(state.adv_search_album, "Pablo Honey");
+
+    // Field 0 pastes into link / quick search
+    state.adv_search_focused_field = 0;
+    state.paste("https://youtu.be/abc");
+    assert_eq!(state.input_text, "https://youtu.be/abc");
+}
+
+#[test]
+fn test_delete_selected_job_middle_and_index_adjustment() {
+    let mut state = DownloaderState::new();
+    for id in 1..=3 {
+        state.jobs.push(DownloadJob {
+            id,
+            source: format!("track-{}", id),
+            display_name: format!("Track #{}", id),
+            output_path: None,
+            quality: Mp3Quality::FlacLossless,
+            policy: AcquisitionPolicy::LosslessOnly,
+            phase: JobPhase::Queued,
+            progress: 0.0,
+            speed: "--".to_string(),
+            eta: "--:--".to_string(),
+            spectral_verdict: None,
+        });
+    }
+    state.selected_job_idx = 1; // pointing to Track #2
+    state.job_list_state.select(Some(1));
+
+    state.delete_selected_job();
+
+    assert_eq!(state.jobs.len(), 2);
+    assert_eq!(state.jobs[0].id, 1);
+    assert_eq!(state.jobs[1].id, 3);
+    assert_eq!(state.selected_job_idx, 1);
+    assert_eq!(state.job_list_state.selected(), Some(1));
+    assert!(state.status_message.contains("Deleted job #2"));
+}
+
+#[test]
+fn test_delete_selected_job_last() {
+    let mut state = DownloaderState::new();
+    for id in 1..=3 {
+        state.jobs.push(DownloadJob {
+            id,
+            source: format!("track-{}", id),
+            display_name: format!("Track #{}", id),
+            output_path: None,
+            quality: Mp3Quality::FlacLossless,
+            policy: AcquisitionPolicy::LosslessOnly,
+            phase: JobPhase::Queued,
+            progress: 0.0,
+            speed: "--".to_string(),
+            eta: "--:--".to_string(),
+            spectral_verdict: None,
+        });
+    }
+    state.selected_job_idx = 2; // pointing to Track #3 (last)
+    state.job_list_state.select(Some(2));
+
+    state.delete_selected_job();
+
+    assert_eq!(state.jobs.len(), 2);
+    assert_eq!(state.selected_job_idx, 1); // clamps to last remaining item
+    assert_eq!(state.job_list_state.selected(), Some(1));
+    assert!(state.status_message.contains("Deleted job #3"));
+}
+
+#[test]
+fn test_delete_selected_job_only_one_clears_selection() {
+    let mut state = DownloaderState::new();
+    state.jobs.push(DownloadJob {
+        id: 1,
+        source: "single".to_string(),
+        display_name: "Single Track".to_string(),
+        output_path: None,
+        quality: Mp3Quality::FlacLossless,
+        policy: AcquisitionPolicy::LosslessOnly,
+        phase: JobPhase::Queued,
+        progress: 0.0,
+        speed: "--".to_string(),
+        eta: "--:--".to_string(),
+        spectral_verdict: None,
+    });
+    state.selected_job_idx = 0;
+    state.job_list_state.select(Some(0));
+
+    state.delete_selected_job();
+
+    assert!(state.jobs.is_empty());
+    assert_eq!(state.selected_job_idx, 0);
+    assert_eq!(state.job_list_state.selected(), None);
+    assert!(state.status_message.contains("Deleted job #1"));
+
+    // Deleting when empty reports no jobs
+    state.delete_selected_job();
+    assert!(state.status_message.contains("No search or download jobs"));
+}
+
+#[test]
+fn test_delete_selected_job_clears_pending_modal() {
+    let mut state = DownloaderState::new();
+    state.jobs.push(DownloadJob {
+        id: 42,
+        source: "track-42".to_string(),
+        display_name: "Track 42".to_string(),
+        output_path: None,
+        quality: Mp3Quality::FlacLossless,
+        policy: AcquisitionPolicy::LosslessOnly,
+        phase: JobPhase::Queued,
+        progress: 25.0,
+        speed: "--".to_string(),
+        eta: "--:--".to_string(),
+        spectral_verdict: None,
+    });
+    state.pending_job_id = Some(42);
+    state.show_lossless_selector = true;
+    state.seed_expansion_job_id = Some(42);
+    state.show_seed_expansion_modal = true;
+
+    state.delete_selected_job();
+
+    assert!(!state.show_lossless_selector);
+    assert_eq!(state.pending_job_id, None);
+    assert!(!state.show_seed_expansion_modal);
+    assert_eq!(state.seed_expansion_job_id, None);
+}
+
+#[test]
+fn test_delete_keys_in_queue_tab() {
+    let mut state = DownloaderState::new();
+    state.jobs.push(DownloadJob {
+        id: 10,
+        source: "track-10".to_string(),
+        display_name: "Track 10".to_string(),
+        output_path: None,
+        quality: Mp3Quality::FlacLossless,
+        policy: AcquisitionPolicy::LosslessOnly,
+        phase: JobPhase::Queued,
+        progress: 0.0,
+        speed: "--".to_string(),
+        eta: "--:--".to_string(),
+        spectral_verdict: None,
+    });
+    state.jobs.push(DownloadJob {
+        id: 20,
+        source: "track-20".to_string(),
+        display_name: "Track 20".to_string(),
+        output_path: None,
+        quality: Mp3Quality::FlacLossless,
+        policy: AcquisitionPolicy::LosslessOnly,
+        phase: JobPhase::Queued,
+        progress: 0.0,
+        speed: "--".to_string(),
+        eta: "--:--".to_string(),
+        spectral_verdict: None,
+    });
+
+    // 'd' key deletes selected job (index 0)
+    state.handle_key(KeyCode::Char('d'));
+    assert_eq!(state.jobs.len(), 1);
+    assert_eq!(state.jobs[0].id, 20);
+
+    // 'Delete' key deletes remaining job
+    state.handle_key(KeyCode::Delete);
+    assert!(state.jobs.is_empty());
+}
+
+#[tokio::test]
+async fn test_audio_player_workflow_and_eq_persistence() {
+    let mut state = DownloaderState::new();
+    state.focused_field = 1; // Unfocus text box so hotkeys work
+
+    // Add a mock completed job
+    state.jobs.push(DownloadJob {
+        id: 1,
+        source: "mock_track.flac".to_string(),
+        display_name: "Mock Track".to_string(),
+        output_path: None,
+        quality: Mp3Quality::FlacLossless,
+        policy: AcquisitionPolicy::LosslessOnly,
+        phase: JobPhase::Completed,
+        progress: 100.0,
+        speed: "Done".to_string(),
+        eta: "00:00".to_string(),
+        spectral_verdict: None,
+    });
+
+    // Load mock audio samples so Space toggle has real audio frames to play
+    state.player.load_test_samples(vec![[0.1, 0.1]; 48000 * 10]);
+
+    // 1. Switch to Tab 3 (Audio Player) via '3'
+    state.handle_key(KeyCode::Char('3'));
+    assert_eq!(state.active_tab, DownloaderTab::Visuals);
+    assert_eq!(DownloaderTab::Visuals.label(), "[3] Player");
+
+    // 2. Audio Player hotkeys
+    // Space toggles playback
+    assert!(!state.player.is_playing());
+    state.handle_key(KeyCode::Char(' '));
+    assert!(state.player.is_playing());
+    assert!(state.status_message.contains("[PLAYING]"));
+
+    // Seek
+    state.handle_key(KeyCode::Right);
+    assert!(state.status_message.contains("Seek +5s"));
+    state.handle_key(KeyCode::Left);
+    assert!(state.status_message.contains("Seek -5s"));
+
+    // Restart
+    state.handle_key(KeyCode::Char('r'));
+    assert!(state.status_message.contains("Restarted from beginning"));
+
+    // 3. Option A: Switch to Tab 2 (10-Band EQ) while playback remains active
+    state.handle_key(KeyCode::Char('2'));
+    assert_eq!(state.active_tab, DownloaderTab::Eq);
+    // Playback remains active during live auditioning of EQ rails
+    assert!(state.player.is_playing());
+
+    // 4. Save enhanced master via 's' in Tab 2
+    state.handle_key(KeyCode::Char('s'));
+    assert!(state.status_message.contains("Enhancing track #1"));
+}
+
+#[tokio::test]
+async fn test_dynamic_title_replacement_and_saved_path_binding() {
+    let mut state = DownloaderState::new();
+    state.jobs.push(DownloadJob {
+        id: 99,
+        source: "https://www.youtube.com/watch?v=3_soA123456".to_string(),
+        display_name: "https://www.youtube.com/watch?v=3_soA...".to_string(),
+        output_path: None,
+        quality: Mp3Quality::Mp3_320k,
+        policy: AcquisitionPolicy::Fallback,
+        phase: JobPhase::Queued,
+        progress: 0.0,
+        speed: "--".to_string(),
+        eta: "--:--".to_string(),
+        spectral_verdict: None,
+    });
+
+    // 1. Worker sends resolved title
+    let _ = state.tx.send((
+        99,
+        JobPhase::Downloading,
+        20.0,
+        "1.2MB/s".into(),
+        "00:10".into(),
+        Some("RESOLVED_TITLE:Daft Punk - One More Time".into()),
+    )).await;
+
+    state.poll_updates();
+    assert_eq!(state.jobs[0].display_name, "Daft Punk - One More Time");
+
+    // 2. Create a temporary dummy audio file to simulate successful download
+    let temp_dir = std::env::temp_dir();
+    let dummy_audio = temp_dir.join("orchestria_test_daft_punk.flac");
+    let _ = std::fs::write(&dummy_audio, b"fLaC dummy content");
+
+    // 3. Worker sends completed status with Saved to path
+    let _ = state.tx.send((
+        99,
+        JobPhase::Completed,
+        100.0,
+        "Done".into(),
+        "00:00".into(),
+        Some(format!("LOSSLESS VERIFIED: True Lossless (Saved to {})", dummy_audio.display())),
+    )).await;
+
+    state.poll_updates();
+    assert_eq!(state.jobs[0].output_path, Some(dummy_audio.clone()));
+    assert_eq!(state.jobs[0].phase, JobPhase::Completed);
+
+    // Cleanup
+    let _ = std::fs::remove_file(dummy_audio);
+}
+
+#[tokio::test]
+async fn test_lossless_selector_immediate_name_and_quality_update() {
+    let mut state = DownloaderState::new();
+    state.jobs.push(DownloadJob {
+        id: 7,
+        source: "https://www.youtube.com/watch?v=sample123".to_string(),
+        display_name: "https://www.youtube.com/watch?v=sample...".to_string(),
+        output_path: None,
+        quality: Mp3Quality::Mp3_320k,
+        policy: AcquisitionPolicy::Fallback,
+        phase: JobPhase::AwaitingSelection(vec![], vec![]),
+        progress: 30.0,
+        speed: "--".to_string(),
+        eta: "--:--".to_string(),
+        spectral_verdict: None,
+    });
+    state.pending_job_id = Some(7);
+    state.lossless_candidates = vec![
+        NicotineCandidate {
+            username: "audiophile_peer".to_string(),
+            filename: "Shared/Music/Daft Punk/Discovery/01 - Daft Punk - One More Time (Lossless).flac".to_string(),
+            size_bytes: 45_000_000,
+            speed_kbps: Some(1500.0),
+            in_queue: 0,
+            score: 100.0,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            probed_verdict: None,
+        }
+    ];
+    state.show_lossless_selector = true;
+    state.selected_lossless_idx = 0;
+
+    // User hits Enter to select candidate 0
+    state.handle_key(KeyCode::Enter);
+
+    // Selector closes and job immediately updates
+    assert!(!state.show_lossless_selector);
+    assert_eq!(state.jobs[0].quality, Mp3Quality::FlacLossless);
+    assert_eq!(state.jobs[0].policy, AcquisitionPolicy::LosslessOnly);
+    assert!(state.jobs[0].display_name.contains("One More Time"));
+    assert!(!state.jobs[0].display_name.contains("http"));
+}
+
+#[test]
+fn test_wrap_text_to_chunks() {
+    let err = "Search failed: Failed to initiate search: error sending request for url (http://localhost:5030/api/v0/search)";
+    let chunks = wrap_text_to_chunks(err, 40);
+    assert!(chunks.len() >= 2);
+    for c in &chunks {
+        assert!(c.len() <= 40, "Chunk exceeded max_width: '{}'", c);
+    }
+    let joined = chunks.join(" ");
+    assert!(joined.contains("Search failed:"));
+    assert!(joined.contains("http://localhost:5030"));
+
+    // Single word longer than limit breaks cleanly without panic
+    let long_word = "abcdefghijklmnopqrstuvwxyz1234567890";
+    let word_chunks = wrap_text_to_chunks(long_word, 10);
+    assert_eq!(word_chunks.len(), 4);
+    assert_eq!(word_chunks[0], "abcdefghij");
+}
+
+#[test]
+fn test_job_phase_short_label_and_full_label() {
+    let long_err = "Soulseek daemon unreachable (slskd daemon unreachable: error sending request for url (http://localhost:5030))";
+    let phase = JobPhase::Failed(long_err.to_string());
+    assert_eq!(phase.short_label(), "[FAILED]");
+    assert!(phase.label().starts_with("[FAILED: Soulseek daemon unreachable"));
+}
+
+#[test]
+fn test_dynamic_spectrum_width_and_markers() {
+    let num_bands = 32;
+    let inner_w = 175;
+    let col_width = (inner_w / num_bands).max(3);
+    assert_eq!(col_width, 5);
+    let total_graph_w = col_width * num_bands;
+    assert_eq!(total_graph_w, 160);
+    let excess = inner_w - total_graph_w;
+    assert_eq!(excess, 15);
+    let left_pad = excess / 2;
+    assert_eq!(left_pad, 7);
+    let bar_w = col_width - 1;
+    assert_eq!(bar_w, 4);
+
+    // Marker position test
+    let center_band0 = left_pad + (bar_w / 2);
+    assert_eq!(center_band0, 9);
+    let center_band31 = left_pad + 31 * col_width + (bar_w / 2);
+    assert_eq!(center_band31, 7 + 155 + 2); // 164
+    assert!(center_band31 < inner_w);
+}
+
+#[test]
+fn test_audio_player_volume_keybindings() {
+    let mut state = DownloaderState::new();
+    state.active_tab = DownloaderTab::Visuals;
+    state.player.set_volume_pct(80);
+    assert_eq!(state.player.volume_pct(), 80);
+
+    // 1. Up key increases volume by 5%
+    state.handle_key(KeyCode::Up);
+    assert_eq!(state.player.volume_pct(), 85);
+    assert!(state.status_message.contains("85%"));
+
+    // 2. Down key decreases volume by 5%
+    state.handle_key(KeyCode::Down);
+    assert_eq!(state.player.volume_pct(), 80);
+
+    // 3. Plus/Minus keys
+    state.handle_key(KeyCode::Char('+'));
+    assert_eq!(state.player.volume_pct(), 85);
+    state.handle_key(KeyCode::Char('-'));
+    assert_eq!(state.player.volume_pct(), 80);
+
+    // 4. Mute toggle ('m')
+    state.handle_key(KeyCode::Char('m'));
+    assert_eq!(state.player.volume_pct(), 0);
+    assert!(state.status_message.contains("MUTED"));
+
+    // 5. Unmute restores to 100%
+    state.handle_key(KeyCode::Char('m'));
+    assert_eq!(state.player.volume_pct(), 100);
+    assert!(state.status_message.contains("UNMUTED"));
+}
+
+#[test]
+fn test_active_downloads_queue_stock_tape_ticker_and_width_bounds() {
+    // Test width calculation bounds
+    let calculate_widths = |avail_w: usize| -> (usize, usize) {
+        if avail_w < 95 {
+            (10, avail_w.saturating_sub(74).clamp(14, 30))
+        } else if avail_w < 120 {
+            (14, avail_w.saturating_sub(78).clamp(20, 36))
+        } else {
+            (16, avail_w.saturating_sub(82).clamp(24, 48))
+        }
+    };
+
+    // Narrow terminal (80 cols)
+    let (bar_w_narrow, title_w_narrow) = calculate_widths(80);
+    assert_eq!(bar_w_narrow, 10);
+    assert_eq!(title_w_narrow, 14);
+
+    // Medium terminal (110 cols)
+    let (bar_w_med, title_w_med) = calculate_widths(110);
+    assert_eq!(bar_w_med, 14);
+    assert_eq!(title_w_med, 32);
+
+    // Wide terminal (160 cols)
+    let (bar_w_wide, title_w_wide) = calculate_widths(160);
+    assert_eq!(bar_w_wide, 16);
+    assert_eq!(title_w_wide, 48);
+
+    // Test ticker generation for short title vs long title
+    let short_title = "Short Track";
+    let long_title = "Unknown - High Forever (Marlon Hoffstadt Remix) | Cyberpunk: Edgerunners 2 (Original Series Soundtrack)";
+
+    let format_title = |name: &str, title_col_w: usize, now_ms: u64| -> String {
+        let disp_chars: Vec<char> = name.chars().collect();
+        if disp_chars.len() <= title_col_w {
+            format!("{:<w$}", name, w = title_col_w)
+        } else {
+            let tape_content = format!("{}    ***    ", name);
+            let chars: Vec<char> = tape_content.chars().collect();
+            let tape_len = chars.len();
+            let step = (now_ms / 200) as usize;
+            let offset = step % tape_len;
+            let mut window = String::with_capacity(title_col_w);
+            for k in 0..title_col_w {
+                window.push(chars[(offset + k) % tape_len]);
+            }
+            window
+        }
+    };
+
+    // Short title stays exact column width and padded
+    let formatted_short = format_title(short_title, 24, 1000);
+    assert_eq!(formatted_short.chars().count(), 24);
+    assert!(formatted_short.starts_with("Short Track"));
+
+    // Long title ticker window matches title_col_w exactly
+    let formatted_long_step0 = format_title(long_title, 30, 0);
+    assert_eq!(formatted_long_step0.chars().count(), 30);
+    assert_eq!(formatted_long_step0, &long_title[..30]);
+
+    // Long title scrolls after time steps without overflowing width
+    let formatted_long_step5 = format_title(long_title, 30, 1000); // 1000ms / 200 = 5 steps
+    assert_eq!(formatted_long_step5.chars().count(), 30);
+    assert_eq!(formatted_long_step5, &long_title[5..35]);
+
+    // Multibyte unicode safety check
+    let unicode_title = "東京 ♫  — Cyber City [Lossless 24-bit/96kHz]";
+    let formatted_unicode = format_title(unicode_title, 20, 400);
+    assert_eq!(formatted_unicode.chars().count(), 20);
+}
+
+#[test]
+fn test_album_sort_mode_cycling_and_hotkey() {
+    let mut state = DownloaderState::new();
+    assert_eq!(state.album_sort_mode, AlbumSortMode::FastestPeer);
+    assert_eq!(state.album_sort_mode.label(), "Fastest Peer (Speed ↓)");
+
+    state.show_lossless_selector = true;
+    state.download_entire_album = true;
+
+    state.handle_key(KeyCode::Char('s'));
+    assert_eq!(state.album_sort_mode, AlbumSortMode::TargetAndTrackCount);
+
+    state.handle_key(KeyCode::Char('s'));
+    assert_eq!(state.album_sort_mode, AlbumSortMode::ShortestQueue);
+
+    state.handle_key(KeyCode::Char('s'));
+    assert_eq!(state.album_sort_mode, AlbumSortMode::HighestQuality);
+
+    state.handle_key(KeyCode::Char('s'));
+    assert_eq!(state.album_sort_mode, AlbumSortMode::ReleaseTitle);
+
+    state.handle_key(KeyCode::Char('s'));
+    assert_eq!(state.album_sort_mode, AlbumSortMode::FastestPeer);
+}
+
+#[test]
+fn test_album_release_clusters_sorting_fastest_peer() {
+    let mut state = DownloaderState::new();
+    state.download_entire_album = true;
+    state.all_peer_files = vec![
+        crate::harvest::slskd::SlskdFileResult {
+            username: "peerA".to_string(),
+            filename: "Album/01.flac".to_string(),
+            size: 20_000_000,
+            bitrate: Some(900),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(102_400),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "peerA".to_string(),
+            filename: "Album/02.flac".to_string(),
+            size: 20_000_000,
+            bitrate: Some(900),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(102_400),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "peerB".to_string(),
+            filename: "Album/01.flac".to_string(),
+            size: 25_000_000,
+            bitrate: Some(1000),
+            sample_rate: Some(48000),
+            bit_depth: Some(24),
+            upload_speed: Some(1_536_000),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "peerB".to_string(),
+            filename: "Album/02.flac".to_string(),
+            size: 25_000_000,
+            bitrate: Some(1000),
+            sample_rate: Some(48000),
+            bit_depth: Some(24),
+            upload_speed: Some(1_536_000),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+    ];
+
+    state.album_sort_mode = AlbumSortMode::FastestPeer;
+    let clusters = state.album_release_clusters();
+    assert_eq!(clusters.len(), 2);
+    assert_eq!(clusters[0].username, "peerB");
+    assert_eq!(clusters[1].username, "peerA");
+    assert_eq!(clusters[0].formatted_resolution(), "24-bit/48kHz");
+    assert_eq!(clusters[1].formatted_resolution(), "16-bit/44.1kHz");
+
+    state.album_sort_mode = AlbumSortMode::ReleaseTitle;
+    let clusters_title = state.album_release_clusters();
+    assert_eq!(clusters_title[0].username, "peerA");
+}
+
+#[test]
+fn test_single_file_sorting_modes() {
+    let mut state = DownloaderState::new();
+    state.download_entire_album = false;
+
+    let cand_slow_hires = NicotineCandidate {
+        username: "peer_slow".to_string(),
+        filename: "Jane Remover - 05 eyes off the wheel (24-192).flac".to_string(),
+        size_bytes: 110_000_000,
+        bitrate_kbps: Some(5600),
+        sample_rate: Some(192000),
+        bit_depth: Some(24),
+        speed_kbps: Some(200.0),
+        in_queue: 5,
+        score: 70.0,
+        probed_verdict: None,
+    };
+
+    let cand_fast_cd = NicotineCandidate {
+        username: "peer_fast".to_string(),
+        filename: "Jane Remover - 05 eyes off the wheel (CD).flac".to_string(),
+        size_bytes: 35_000_000,
+        bitrate_kbps: Some(900),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(2500.0),
+        in_queue: 0,
+        score: 85.0,
+        probed_verdict: None,
+    };
+
+    let cand_short_queue_mid = NicotineCandidate {
+        username: "peer_queue0".to_string(),
+        filename: "Jane Remover - 05 eyes off the wheel.flac".to_string(),
+        size_bytes: 50_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(48000),
+        bit_depth: Some(24),
+        speed_kbps: Some(1200.0),
+        in_queue: 0,
+        score: 90.0,
+        probed_verdict: None,
+    };
+
+    state.lossless_candidates = vec![cand_slow_hires, cand_fast_cd, cand_short_queue_mid];
+
+    // 1. FastestPeer sorting: peer_fast (2500 KB/s) must be first
+    state.album_sort_mode = AlbumSortMode::FastestPeer;
+    let indices_fast = state.filtered_lossless_indices();
+    assert_eq!(indices_fast[0], 1); // peer_fast
+
+    // 2. HighestQuality sorting: 24/192 FLAC must be first
+    state.album_sort_mode = AlbumSortMode::HighestQuality;
+    let indices_quality = state.filtered_lossless_indices();
+    assert_eq!(indices_quality[0], 0); // peer_slow (24/192)
+
+    // 3. ShortestQueue sorting: queue 0 items first
+    state.album_sort_mode = AlbumSortMode::ShortestQueue;
+    let indices_queue = state.filtered_lossless_indices();
+    assert_eq!(state.lossless_candidates[indices_queue[0]].in_queue, 0);
+    assert_eq!(indices_queue[2], 0); // peer_slow has queue 5, so last
+
+    // 4. ReleaseTitle sorting: alphabetical by filename
+    state.album_sort_mode = AlbumSortMode::ReleaseTitle;
+    let indices_title = state.filtered_lossless_indices();
+    let name0 = &state.lossless_candidates[indices_title[0]].filename;
+    let name1 = &state.lossless_candidates[indices_title[1]].filename;
+    assert!(name0 <= name1);
+}
+
+#[tokio::test]
+async fn test_authenticity_heuristics_and_safeguard() {
+    let mut state = DownloaderState::new();
+    state.download_entire_album = false;
+
+    let genuine_hires = NicotineCandidate {
+        username: "audiophile".to_string(),
+        filename: "Album/Track [24-192 FLAC].flac".to_string(),
+        size_bytes: 109_900_000,
+        bitrate_kbps: Some(5622),
+        sample_rate: Some(192000),
+        bit_depth: Some(24),
+        speed_kbps: Some(1100.0),
+        in_queue: 0,
+        score: 95.0,
+        probed_verdict: None,
+    };
+    assert_eq!(genuine_hires.evaluate_authenticity(), crate::harvest::nicotine::AuthenticityBadge::GenuineHiRes(24, 192));
+    assert!(!genuine_hires.evaluate_authenticity().is_suspect_or_fake());
+
+    let fake_transcode = NicotineCandidate {
+        username: "fake_uploader".to_string(),
+        filename: "Album/Track (Transcode from 128k).flac".to_string(),
+        size_bytes: 109_900_000,
+        bitrate_kbps: Some(128),
+        sample_rate: Some(192000),
+        bit_depth: Some(24),
+        speed_kbps: Some(1100.0),
+        in_queue: 0,
+        score: 80.0,
+        probed_verdict: None,
+    };
+    assert!(fake_transcode.evaluate_authenticity().is_suspect_or_fake());
+
+    state.lossless_candidates = vec![fake_transcode];
+    state.show_lossless_selector = true;
+    state.selected_lossless_idx = 0;
+
+    // First Enter key hits the fake lossless warning safeguard
+    state.handle_key(KeyCode::Enter);
+    assert!(state.show_lossless_selector); // Did not close selector
+    assert!(state.bypass_fake_warning); // Warning triggered
+    assert!(state.status_message.contains("WARNING:"));
+
+    // Second Enter key confirms user override
+    state.handle_key(KeyCode::Enter);
+    assert!(!state.show_lossless_selector); // Now closed/queued
+    assert!(!state.bypass_fake_warning);
+}
+
+#[test]
+fn test_probe_authenticity_key_v() {
+    let mut state = DownloaderState::new();
+    state.download_entire_album = false;
+
+    let hires_cand = NicotineCandidate {
+        username: "peer1".to_string(),
+        filename: "Track.flac".to_string(),
+        size_bytes: 100_000_000,
+        bitrate_kbps: Some(5000),
+        sample_rate: Some(192000),
+        bit_depth: Some(24),
+        speed_kbps: Some(1000.0),
+        in_queue: 0,
+        score: 90.0,
+        probed_verdict: None,
+    };
+
+    state.lossless_candidates = vec![hires_cand];
+    state.show_lossless_selector = true;
+    state.selected_lossless_idx = 0;
+
+    // Press 'V' to probe authenticity
+    state.handle_key(KeyCode::Char('v'));
+    let probed = state.lossless_candidates[0].probed_verdict.as_ref().expect("Candidate should be probed");
+    assert_eq!(probed.verdict, crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes);
+    assert!(state.status_message.contains("Probed authenticity"));
+    let auth = state.lossless_candidates[0].evaluate_authenticity();
+    assert_eq!(auth.label(), "[VERIFIED HI-RES]");
+    assert_eq!(auth.compact_label(), "[HI-RES]");
+    assert!(!auth.is_suspect_or_fake());
+}
+
+#[test]
+fn test_album_track_inspection_all_tracks_and_simplified_labels() {
+    let mut state = DownloaderState::new();
+    state.download_entire_album = true;
+    state.show_lossless_selector = true;
+    state.selected_lossless_idx = 0;
+
+    // Album with 3 tracks: 2 genuine CD tracks, 1 suspect transcode (128 kbps fake FLAC)
+    state.all_peer_files = vec![
+        crate::harvest::slskd::SlskdFileResult {
+            username: "audiophile_peer".to_string(),
+            filename: "Music/Pink Floyd - The Wall/01 - In the Flesh.flac".to_string(),
+            size: 35 * 1024 * 1024,
+            bitrate: Some(950),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(1500 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "audiophile_peer".to_string(),
+            filename: "Music/Pink Floyd - The Wall/02 - The Thin Ice.flac".to_string(),
+            size: 28 * 1024 * 1024,
+            bitrate: Some(920),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(1500 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        crate::harvest::slskd::SlskdFileResult {
+            username: "audiophile_peer".to_string(),
+            filename: "Music/Pink Floyd - The Wall/03 - Another Brick in the Wall (youtube transcode).flac".to_string(),
+            size: 12 * 1024 * 1024,
+            bitrate: Some(128),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(1500 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+    ];
+
+    let clusters = state.album_release_clusters();
+    assert_eq!(clusters.len(), 1);
+    assert_eq!(clusters[0].tracks.len(), 3);
+    assert!(!clusters[0].has_probed_tracks());
+
+    // Press 'V' to inspect ALL tracks in the album
+    state.handle_key(KeyCode::Char('v'));
+
+    // Verify status message warns user about the fake transcode
+    assert!(state.status_message.contains("Album inspection WARNING: 1 FAKE LOSSLESS transcode(s) detected"));
+    assert!(state.status_message.contains("(2 verified) out of 3 tracks"));
+
+    // Refresh clusters and verify probed verdicts were saved to all tracks
+    let refreshed_clusters = state.album_release_clusters();
+    let album = &refreshed_clusters[0];
+    assert!(album.has_probed_tracks());
+    let (total, verified, fakes) = album.inspected_counts();
+    assert_eq!(total, 3);
+    assert_eq!(verified, 2);
+    assert_eq!(fakes, 1);
+
+    // Verify individual track badges
+    assert_eq!(album.tracks[0].evaluate_authenticity().compact_label(), "[VERIFIED]");
+    assert_eq!(album.tracks[1].evaluate_authenticity().compact_label(), "[VERIFIED]");
+    assert_eq!(album.tracks[2].evaluate_authenticity().compact_label(), "[FAKE]");
+    assert_eq!(album.tracks[2].evaluate_authenticity().label(), "[FAKE LOSSLESS]");
+}
+
+#[tokio::test]
+async fn test_trigger_direct_cdn_ingest_modal_hotkey_and_state() {
+    let mut state = DownloaderState::new();
+    state.input_text = "Daft Punk - Get Lucky".to_string();
+    state.submit_current();
+    let job_id = state.jobs[0].id;
+    state.pending_job_id = Some(job_id);
+
+    let cand = NicotineCandidate {
+        username: "peer1".to_string(),
+        filename: "Get Lucky.flac".to_string(),
+        size_bytes: 50_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(800.0),
+        in_queue: 1,
+        score: 85.0,
+        probed_verdict: None,
+    };
+    state.lossless_candidates = vec![cand];
+    state.show_lossless_selector = true;
+
+    // Press 'T' to trigger line-rate direct CDN ingest
+    state.handle_key(KeyCode::Char('t'));
+    assert!(!state.show_lossless_selector);
+    assert_eq!(state.jobs[0].policy, AcquisitionPolicy::Fallback);
+    assert!(state.status_message.contains("Direct Line-Rate CDN Ingest"));
+}
+
+#[test]
+fn test_speed_tier_and_eta_diagnostics() {
+    use crate::harvest::nicotine::SpeedTier;
+
+    // 1. High-speed peer: 2500 KB/s, 0 queue
+    let fast_cand = NicotineCandidate {
+        username: "fast_box".to_string(),
+        filename: "Track.flac".to_string(),
+        size_bytes: 50_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(2500.0),
+        in_queue: 0,
+        score: 95.0,
+        probed_verdict: None,
+    };
+    assert_eq!(fast_cand.evaluate_speed_tier(), SpeedTier::HighSpeedPeer);
+    assert_eq!(fast_cand.formatted_eta(), "ETA: ~20s");
+
+    // 2. Congested queue: 8 in queue, with speed
+    let queued_cand = NicotineCandidate {
+        username: "slow_peer".to_string(),
+        filename: "Track.flac".to_string(),
+        size_bytes: 50_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(300.0),
+        in_queue: 8,
+        score: 40.0,
+        probed_verdict: None,
+    };
+    assert_eq!(queued_cand.evaluate_speed_tier(), SpeedTier::CongestedQueue);
+    assert_eq!(queued_cand.formatted_eta(), "ETA: ~2m 43s (Q:8)");
+
+    // 2b. Queued candidate without active speed sample
+    let queued_no_speed = NicotineCandidate {
+        username: "slow_peer2".to_string(),
+        filename: "Track.flac".to_string(),
+        size_bytes: 50_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: None,
+        in_queue: 8,
+        score: 40.0,
+        probed_verdict: None,
+    };
+    assert_eq!(queued_no_speed.evaluate_speed_tier(), SpeedTier::CongestedQueue);
+    assert_eq!(queued_no_speed.formatted_eta(), "ETA: ~49s (Q:8)");
+
+    // 3. Standard peer: 400 KB/s, 1 in queue
+    let std_cand = NicotineCandidate {
+        username: "norm_peer".to_string(),
+        filename: "Track.flac".to_string(),
+        size_bytes: 30_000_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(400.0),
+        in_queue: 1,
+        score: 70.0,
+        probed_verdict: None,
+    };
+    assert_eq!(std_cand.evaluate_speed_tier(), SpeedTier::StandardPeer);
+    assert_eq!(std_cand.formatted_eta(), "ETA: ~1m 13s (Q:1)");
+
+    // 4. SlskdFileResult parity
+    let slskd_fast = crate::harvest::slskd::SlskdFileResult {
+        username: "fast_box".to_string(),
+        filename: "Track.flac".to_string(),
+        size: 50_000_000,
+        bitrate: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        upload_speed: Some(2500 * 1024),
+        queue_length: 0,
+        probed_verdict: None,
+    };
+    assert_eq!(slskd_fast.evaluate_speed_tier(), SpeedTier::HighSpeedPeer);
+    assert_eq!(slskd_fast.formatted_eta(), "ETA: ~20s");
+}
+
+#[tokio::test]
+async fn test_f5_and_w_hotkey_triggers_daemon_refresh() {
+    let mut state = DownloaderState::new();
+    state.focused_field = 1;
+    state.is_editing_url = false;
+
+    state.handle_key(KeyCode::F(5));
+    assert!(state.status_message.contains("Reconnecting to Soulseek"));
+
+    state.handle_key(KeyCode::Char('w'));
+    assert!(state.status_message.contains("Reconnecting to Soulseek"));
+}
+
+#[test]
+fn test_disc_subfolder_resolution_preserves_album_name() {
+    use crate::harvest::slskd::SlskdFileResult;
+    let mut state = DownloaderState::new();
+    state.selected_policy = AcquisitionPolicy::LosslessOnly;
+    state.all_peer_files = vec![
+        SlskdFileResult {
+            username: "peer1".to_string(),
+            filename: "/Music/Radiohead - OK Computer (1997)/CD1/01 Airbag.flac".to_string(),
+            size: 30_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(500 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        SlskdFileResult {
+            username: "peer1".to_string(),
+            filename: "/Music/Radiohead - OK Computer (1997)/CD2/01 Polyethylene.flac".to_string(),
+            size: 32_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(500 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+    ];
+
+    let clusters = state.album_release_clusters();
+    assert_eq!(clusters.len(), 1, "Both CD1 and CD2 tracks should be grouped under a single parent release");
+    assert_eq!(clusters[0].directory, "Radiohead - OK Computer (1997)");
+    assert_eq!(clusters[0].tracks.len(), 2);
+}
+
+#[test]
+fn test_full_context_filtering_matches_across_release_hierarchy() {
+    use crate::harvest::slskd::SlskdFileResult;
+    let mut state = DownloaderState::new();
+    state.selected_policy = AcquisitionPolicy::LosslessOnly;
+    state.all_peer_files = vec![
+        SlskdFileResult {
+            username: "flac_collector".to_string(),
+            filename: "/Music/Radiohead/(2007) In Rainbows/01 15 Step.flac".to_string(),
+            size: 25_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(1000 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        SlskdFileResult {
+            username: "flac_collector".to_string(),
+            filename: "/Music/Radiohead/(2007) In Rainbows/02 Bodysnatchers.flac".to_string(),
+            size: 28_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(1000 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+    ];
+    state.lossless_candidates = vec![
+        NicotineCandidate {
+            username: "flac_collector".to_string(),
+            filename: "/Music/Radiohead/(2007) In Rainbows/01 15 Step.flac".to_string(),
+            size_bytes: 25_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(1000.0),
+            in_queue: 0,
+            score: 90.0,
+            probed_verdict: None,
+        },
+    ];
+
+    // Filtering for 'Radiohead In Rainbows' (artist in parent dir, album in sub dir)
+    state.lossless_filter_text = "Radiohead In Rainbows".to_string();
+    let clusters = state.album_release_clusters();
+    assert_eq!(clusters.len(), 1, "Should match release across full directory hierarchy");
+
+    let indices = state.filtered_lossless_indices();
+    assert_eq!(indices.len(), 1, "Track list filtering should also match full context");
+
+    // Negative test: unrelated filter
+    state.lossless_filter_text = "Pink Floyd The Wall".to_string();
+    let empty_clusters = state.album_release_clusters();
+    assert_eq!(empty_clusters.len(), 0);
+    let empty_indices = state.filtered_lossless_indices();
+    assert_eq!(empty_indices.len(), 0);
+}
+
+#[test]
+fn test_relevance_scoring_ranks_matching_album_above_fast_unrelated_peer() {
+    use crate::harvest::slskd::SlskdFileResult;
+    let mut state = DownloaderState::new();
+    state.selected_policy = AcquisitionPolicy::LosslessOnly;
+    state.target_search_artist = "Radiohead".to_string();
+    state.target_search_title = "In Rainbows".to_string();
+
+    state.all_peer_files = vec![
+        // Unrelated album from an ultra-fast peer (10 MB/s, 2 tracks)
+        SlskdFileResult {
+            username: "fast_peer".to_string(),
+            filename: "/Music/Other Artist/Super Hits 2020/01 Hit.flac".to_string(),
+            size: 40_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(10000 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        SlskdFileResult {
+            username: "fast_peer".to_string(),
+            filename: "/Music/Other Artist/Super Hits 2020/02 Hit.flac".to_string(),
+            size: 40_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(10000 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        // Relevant album from a moderate peer (500 KB/s, 2 tracks)
+        SlskdFileResult {
+            username: "indie_peer".to_string(),
+            filename: "/Music/Radiohead/In Rainbows (FLAC)/01 15 Step.flac".to_string(),
+            size: 25_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(500 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+        SlskdFileResult {
+            username: "indie_peer".to_string(),
+            filename: "/Music/Radiohead/In Rainbows (FLAC)/02 Bodysnatchers.flac".to_string(),
+            size: 28_000_000,
+            bitrate: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            upload_speed: Some(500 * 1024),
+            queue_length: 0,
+            probed_verdict: None,
+        },
+    ];
+
+    let clusters = state.album_release_clusters();
+    assert_eq!(clusters.len(), 2);
+    assert_eq!(clusters[0].directory, "In Rainbows (FLAC)", "Relevant album should rank #1 despite lower peer speed");
+    assert!(clusters[0].relevance_score("Radiohead", "In Rainbows") >= 100_000);
+    assert_eq!(clusters[1].relevance_score("Radiohead", "In Rainbows"), 0);
+}
