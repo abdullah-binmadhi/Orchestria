@@ -14,14 +14,111 @@ use crate::ui::preset_modal::PresetModalState;
 use super::{App, FREQS_10_BAND};
 
 impl App {
-    /// Automatically synchronizes the active acoustic gear profile to match the detected physical output transducer.
+    /// Automatically synchronizes the active acoustic gear profile to match the active output device
+    /// (checking saved linked gears first before falling back to transducer defaults).
     pub fn sync_active_transducer_gear(&mut self) {
+        let out_name = self.streamer.active_output_name();
+        if let Some(linked) = self.gear_library.find_gear_for_device(&out_name) {
+            self.activate_gear_profile(linked, false);
+            return;
+        }
         let detected = self.streamer.hardware_chip_profile().transducer;
         if let Some(matching_gear) = crate::autoeq::storage::load_gear_for_transducer(detected, false) {
             self.gear_profile = matching_gear;
             self.apply_mastering_preset_index(self.active_mastering_preset_idx);
             self.sync_dsp_telemetry();
         }
+    }
+
+    /// Activates a saved gear profile, re-applies DSP tuning, and gently aligns the Hearing Safety
+    /// power tier for the current output device if not yet manually calibrated.
+    pub fn activate_gear_profile(
+        &mut self,
+        mut gear: crate::dsp::enhancer::AcousticGearProfile,
+        persist_library: bool,
+    ) {
+        gear.ensure_id();
+        self.gear_library.active_gear_id = Some(gear.id.clone());
+        if persist_library {
+            let _ = crate::autoeq::storage::save_gear_library(&self.gear_library);
+        }
+        self.gear_profile = gear.clone();
+        self.apply_mastering_preset_index(self.active_mastering_preset_idx);
+
+        // Align hearing safety power profile only if the user hasn't run manual ear matching on this device
+        let out_name = self.streamer.active_output_name();
+        let has_manual_cal = self
+            .hearing_safety
+            .config
+            .devices
+            .get(&out_name)
+            .map(|c| c.personal_offset_db.abs() > 0.01)
+            .unwrap_or(false);
+        if !has_manual_cal && !out_name.is_empty() {
+            let recommended = gear.recommended_hearing_drive_profile();
+            let entry = self
+                .hearing_safety
+                .config
+                .devices
+                .entry(out_name)
+                .or_insert_with(|| {
+                    crate::dsp::hearing_safety::DeviceHearingCalibration::new(recommended)
+                });
+            entry.drive_profile = recommended;
+            self.hearing_safety.config.save();
+        }
+        self.sync_dsp_telemetry();
+    }
+
+    /// Saves a new or edited gear profile into the multi-gear library and activates it immediately.
+    pub fn save_gear_profile_to_library(
+        &mut self,
+        profile: crate::dsp::enhancer::AcousticGearProfile,
+    ) {
+        let _ = crate::autoeq::storage::save_gear_for_transducer(&profile);
+        let id = self.gear_library.upsert(profile.clone());
+        let mut stored = profile;
+        stored.id = id;
+        let _ = crate::autoeq::storage::save_gear_library(&self.gear_library);
+        self.activate_gear_profile(stored, false);
+        self.set_status(&format!(
+            "Saved & switched to \"{}\" ({} · {})",
+            self.gear_profile.name,
+            self.gear_profile.form_factor_label(),
+            self.gear_profile.tonal_label()
+        ));
+    }
+
+    /// Deletes a saved gear profile from the library (falling back safely if empty).
+    pub fn delete_gear_from_library(&mut self, id: &str) {
+        if self.gear_library.delete(id) {
+            let _ = crate::autoeq::storage::save_gear_library(&self.gear_library);
+            if let Some(active) = self.gear_library.active_gear().cloned() {
+                self.activate_gear_profile(active, false);
+            }
+            if self.gear_dropdown_idx >= self.gear_library.gears.len() {
+                self.gear_dropdown_idx = self.gear_library.gears.len().saturating_sub(1);
+            }
+            self.set_status("Removed saved gear profile.");
+        }
+    }
+
+    /// Opens the 4-step Gear Wizard pre-filled with smart suggestions for the current output device.
+    pub fn open_new_gear_wizard(&mut self) {
+        let out_name = self.streamer.active_output_name();
+        let suggested =
+            crate::dsp::hardware_detect::HardwareChipProfile::suggest_gear_profile_for_device(
+                &out_name,
+            );
+        self.gear_dropdown_open = false;
+        self.gear_modal.open_new(&suggested, &out_name);
+    }
+
+    /// Opens the 4-step Gear Wizard to edit an existing saved gear profile.
+    pub fn open_edit_gear_wizard(&mut self, gear: &crate::dsp::enhancer::AcousticGearProfile) {
+        let out_name = self.streamer.active_output_name();
+        self.gear_dropdown_open = false;
+        self.gear_modal.open_edit(gear, &out_name);
     }
 
     pub fn apply_mastering_preset_index(&mut self, idx: usize) {

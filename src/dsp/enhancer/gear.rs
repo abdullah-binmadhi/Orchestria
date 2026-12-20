@@ -46,6 +46,7 @@ pub enum GearTonalBalance {
     AnalyticalBright,
     DarkWarm,
     BassHeavy,
+    WeakBassThin,
     VShaped,
     NeutralStudio,
 }
@@ -82,6 +83,8 @@ pub enum SpeakerCalibrationTarget {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AcousticGearProfile {
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub form_factor: GearFormFactor,
     pub enclosure: GearEnclosure,
@@ -93,11 +96,14 @@ pub struct AcousticGearProfile {
     pub speaker_placement: SpeakerPlacement,
     #[serde(default)]
     pub speaker_target: SpeakerCalibrationTarget,
+    #[serde(default)]
+    pub linked_device: Option<String>,
 }
 
 impl Default for AcousticGearProfile {
     fn default() -> Self {
         Self {
+            id: "universal_reference".to_string(),
             name: "Universal Reference Gear".to_string(),
             form_factor: GearFormFactor::OverEar,
             enclosure: GearEnclosure::OpenBack,
@@ -107,6 +113,7 @@ impl Default for AcousticGearProfile {
             source_amp: GearSourceAmp::DesktopSolidState,
             speaker_placement: SpeakerPlacement::DeskSurface,
             speaker_target: SpeakerCalibrationTarget::FlatReference,
+            linked_device: None,
         }
     }
 }
@@ -125,8 +132,10 @@ impl AcousticGearProfile {
     }
 
     pub fn default_builtin_speakers(model: &str) -> Self {
-        Self {
-            name: format!("{} Built-in Speakers", model),
+        let name = format!("{} Built-in Speakers", model);
+        let mut profile = Self {
+            id: String::new(),
+            name,
             form_factor: GearFormFactor::BuiltinLaptopSpeakers,
             enclosure: GearEnclosure::OpenBack,
             drivers: [true, false, false, false, false, false],
@@ -135,11 +144,15 @@ impl AcousticGearProfile {
             source_amp: GearSourceAmp::DesktopSolidState,
             speaker_placement: SpeakerPlacement::DeskSurface,
             speaker_target: SpeakerCalibrationTarget::FlatReference,
-        }
+            linked_device: None,
+        };
+        profile.ensure_id();
+        profile
     }
 
     pub fn default_bookshelf_speakers() -> Self {
         Self {
+            id: "desktop_bookshelf_monitors".to_string(),
             name: "Desktop Bookshelf Monitors".to_string(),
             form_factor: GearFormFactor::DesktopBookshelfSpeakers,
             enclosure: GearEnclosure::PortedRear,
@@ -149,7 +162,74 @@ impl AcousticGearProfile {
             source_amp: GearSourceAmp::ActivePoweredMonitors,
             speaker_placement: SpeakerPlacement::ElevatedStand,
             speaker_target: SpeakerCalibrationTarget::FlatReference,
+            linked_device: None,
         }
+    }
+
+    /// Ensures this profile has a stable slug identifier for storage & dropdown selection.
+    pub fn ensure_id(&mut self) {
+        if !self.id.trim().is_empty() {
+            return;
+        }
+        let slug: String = self
+            .name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let trimmed = slug
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("_");
+        self.id = if trimmed.is_empty() {
+            format!("{:?}", self.form_factor).to_lowercase()
+        } else {
+            trimmed
+        };
+    }
+
+    /// Maps the gear form factor to a safe starting Hearing Safety drive profile.
+    pub fn recommended_hearing_drive_profile(&self) -> crate::dsp::hearing_safety::GearDriveProfile {
+        match self.form_factor {
+            GearFormFactor::InEar | GearFormFactor::Earbuds => {
+                crate::dsp::hearing_safety::GearDriveProfile::EasyToDrive
+            }
+            GearFormFactor::BuiltinLaptopSpeakers | GearFormFactor::DesktopBookshelfSpeakers => {
+                crate::dsp::hearing_safety::GearDriveProfile::Speakers
+            }
+            GearFormFactor::OverEar | GearFormFactor::OnEar | GearFormFactor::BoneConduction => {
+                crate::dsp::hearing_safety::GearDriveProfile::Standard
+            }
+        }
+    }
+
+    /// Plain-English summary of the real DSP adjustments this profile applies.
+    pub fn dsp_effect_summary(&self) -> String {
+        let mut notes: Vec<&'static str> = Vec::new();
+        match self.form_factor {
+            GearFormFactor::InEar => notes.push("Sub-bass focus & ear-canal smoothing"),
+            GearFormFactor::Earbuds => notes.push("Sub-bass seal recovery & gentle blend"),
+            GearFormFactor::OverEar => match self.enclosure {
+                GearEnclosure::ClosedBack | GearEnclosure::Anc => {
+                    notes.push("Wider soundstage & boxiness relief")
+                }
+                _ => notes.push("Gentle sub-bass depth & natural stage"),
+            },
+            GearFormFactor::OnEar => notes.push("Pad-leak bass support & smooth highs"),
+            GearFormFactor::BoneConduction => notes.push("Air clarity & punchy transients"),
+            GearFormFactor::BuiltinLaptopSpeakers => notes.push("Wider stereo & 45Hz bass guard"),
+            GearFormFactor::DesktopBookshelfSpeakers => notes.push("Near-field imaging & 35Hz guard"),
+        }
+        match self.tonal_balance {
+            GearTonalBalance::NeutralStudio => {}
+            GearTonalBalance::AnalyticalBright => notes.push("Softens sharp treble"),
+            GearTonalBalance::DarkWarm => notes.push("Adds vocal air & sparkle"),
+            GearTonalBalance::BassHeavy => notes.push("Trims muddy bass"),
+            GearTonalBalance::WeakBassThin => notes.push("Adds warm low end"),
+            GearTonalBalance::VShaped => notes.push("Brings forward recessed vocals"),
+        }
+        notes.join(" · ")
     }
 
     pub fn enclosure_label(&self) -> &'static str {
@@ -184,11 +264,12 @@ impl AcousticGearProfile {
 
     pub fn tonal_label(&self) -> &'static str {
         match self.tonal_balance {
-            GearTonalBalance::AnalyticalBright => "Bright/Analytical",
-            GearTonalBalance::DarkWarm => "Dark/Warm",
+            GearTonalBalance::AnalyticalBright => "Bright",
+            GearTonalBalance::DarkWarm => "Warm",
             GearTonalBalance::BassHeavy => "Bass-Heavy",
+            GearTonalBalance::WeakBassThin => "Thin / Weak Bass",
             GearTonalBalance::VShaped => "V-Shaped",
-            GearTonalBalance::NeutralStudio => "Studio Neutral",
+            GearTonalBalance::NeutralStudio => "Neutral",
         }
     }
 

@@ -326,29 +326,241 @@ impl HardwareChipProfile {
         }
     }
 
-    /// Categorizes active transducer from CoreAudio / CPAL device name.
+    /// Categorizes active transducer from CoreAudio / WASAPI / PipeWire device name.
     pub fn classify_transducer(device_name: Option<&str>) -> TransducerType {
         let Some(name) = device_name else {
             return TransducerType::BuiltinSpeakers;
         };
         let lower = name.to_lowercase();
-        if lower.contains("blackhole") || lower.contains("orchestria") || lower.contains("omnirip") || lower.contains("loopback") {
+        if lower.contains("blackhole")
+            || lower.contains("orchestria")
+            || lower.contains("omnirip")
+            || lower.contains("loopback")
+            || lower.contains("vb-audio")
+            || lower.contains("cable")
+        {
             TransducerType::VirtualLoopback
-        } else if lower.contains("ibasso") || lower.contains("dc03") || lower.contains("dc04") || lower.contains("dc05") || lower.contains("dc06") || lower.contains("dc07")
-            || lower.contains("ifi") || lower.contains("zen") || lower.contains("chord") || lower.contains("mojo")
-            || lower.contains("schiit") || lower.contains("fiio") || lower.contains("moondrop") || lower.contains("topping") || lower.contains("dac")
+        } else if lower.contains("ibasso")
+            || lower.contains("dc03")
+            || lower.contains("dc04")
+            || lower.contains("dc05")
+            || lower.contains("dc06")
+            || lower.contains("dc07")
+            || lower.contains("ifi")
+            || lower.contains("zen dac")
+            || lower.contains("chord")
+            || lower.contains("mojo")
+            || lower.contains("schiit")
+            || lower.contains("fiio")
+            || lower.contains("topping")
+            || lower.contains("qudelix")
+            || lower.contains("dragonfly")
+            || lower.contains("focusrite")
+            || lower.contains("scarlett")
+            || lower.contains("audient")
+            || lower.contains("motu")
+            || lower.contains("rme")
+            || lower.contains("smsl")
+            || lower.contains("apple usb-c")
+            || lower.contains("dongle")
+            || lower.contains("dac")
             || (lower.contains("usb") && !lower.contains("mic"))
         {
             TransducerType::UsbDacLineOut
-        } else if lower.contains("headphone") || lower.contains("external headphones") {
-            TransducerType::HeadphoneJack3_5mm
-        } else if lower.contains("airpods") || lower.contains("bluetooth") || lower.contains("wireless") {
+        } else if lower.contains("airpods")
+            || lower.contains("galaxy buds")
+            || lower.contains("pixel buds")
+            || lower.contains("nothing ear")
+            || lower.contains("sony wh")
+            || lower.contains("sony wf")
+            || lower.contains("bose")
+            || lower.contains("quietcomfort")
+            || lower.contains("beats")
+            || lower.contains("jabra")
+            || lower.contains("momentum")
+            || lower.contains("bluez")
+            || lower.contains("a2dp")
+            || lower.contains("bluetooth")
+            || lower.contains("wireless")
+        {
             TransducerType::BluetoothA2dp
-        } else if lower.contains("speaker") || lower.contains("built-in") || lower.contains("internal") || lower.contains("macbook") {
+        } else if lower.contains("headphone")
+            || lower.contains("external headphones")
+            || lower.contains("sennheiser")
+            || lower.contains("hd 6")
+            || lower.contains("hd6")
+            || lower.contains("beyerdynamic")
+            || lower.contains("dt 7")
+            || lower.contains("dt 8")
+            || lower.contains("dt 9")
+            || lower.contains("hifiman")
+            || lower.contains("audio-technica")
+            || lower.contains("ath-")
+            || lower.contains("akg")
+            || lower.contains("moondrop")
+            || lower.contains("truthear")
+            || lower.contains("shure")
+            || lower.contains("meze")
+            || lower.contains("focal")
+            || lower.contains("grado")
+            || lower.contains("iem")
+        {
+            TransducerType::HeadphoneJack3_5mm
+        } else if lower.contains("speaker")
+            || lower.contains("built-in")
+            || lower.contains("builtin")
+            || lower.contains("internal")
+            || lower.contains("macbook")
+            || lower.contains("apple silicon")
+            || lower.contains("asahi")
+            || lower.contains("j293")
+            || lower.contains("j313")
+            || lower.contains("j314")
+            || lower.contains("j413")
+            || lower.contains("j415")
+            || lower.contains("convolver")
+            || lower.contains("alc")
+            || lower.contains("realtek")
+            || lower.contains("hda intel")
+            || lower.contains("analog stereo")
+        {
             TransducerType::BuiltinSpeakers
         } else {
             TransducerType::Unknown
         }
+    }
+
+    /// Returns a smart pre-filled `AcousticGearProfile` for the given output device name.
+    pub fn suggest_gear_profile_for_device(
+        device_name: &str,
+    ) -> crate::dsp::enhancer::AcousticGearProfile {
+        use crate::dsp::enhancer::{
+            AcousticGearProfile, GearCoupling, GearEnclosure, GearFormFactor, GearSourceAmp,
+            GearTonalBalance, SpeakerCalibrationTarget, SpeakerPlacement,
+        };
+        let lower = device_name.to_lowercase();
+        let transducer = Self::classify_transducer(Some(device_name));
+
+        let (form_factor, enclosure, coupling, tonal_balance, source_amp, clean_name) =
+            if lower.contains("airpods")
+                || lower.contains("galaxy buds")
+                || lower.contains("pixel buds")
+                || lower.contains("nothing ear")
+                || lower.contains("sony wf")
+            {
+                let ff = if lower.contains("pro")
+                    || lower.contains("galaxy buds")
+                    || lower.contains("sony wf")
+                    || lower.contains("nothing ear")
+                {
+                    GearFormFactor::InEar
+                } else {
+                    GearFormFactor::Earbuds
+                };
+                (
+                    ff,
+                    GearEnclosure::Anc,
+                    GearCoupling::Silicone,
+                    GearTonalBalance::NeutralStudio,
+                    GearSourceAmp::BluetoothWireless,
+                    device_name.trim().to_string(),
+                )
+            } else if lower.contains("sony wh")
+                || lower.contains("bose")
+                || lower.contains("quietcomfort")
+                || lower.contains("momentum")
+            {
+                (
+                    GearFormFactor::OverEar,
+                    GearEnclosure::Anc,
+                    GearCoupling::LeatherPads,
+                    GearTonalBalance::BassHeavy,
+                    GearSourceAmp::BluetoothWireless,
+                    device_name.trim().to_string(),
+                )
+            } else if lower.contains("hd 6")
+                || lower.contains("hd6")
+                || lower.contains("hifiman")
+                || lower.contains("grado")
+            {
+                (
+                    GearFormFactor::OverEar,
+                    GearEnclosure::OpenBack,
+                    GearCoupling::VelourPads,
+                    GearTonalBalance::NeutralStudio,
+                    GearSourceAmp::DesktopSolidState,
+                    device_name.trim().to_string(),
+                )
+            } else if lower.contains("moondrop") || lower.contains("truthear") || lower.contains("iem")
+            {
+                (
+                    GearFormFactor::InEar,
+                    GearEnclosure::ClosedBack,
+                    GearCoupling::Silicone,
+                    GearTonalBalance::NeutralStudio,
+                    GearSourceAmp::PortableDongle,
+                    device_name.trim().to_string(),
+                )
+            } else {
+                match transducer {
+                    TransducerType::BuiltinSpeakers => (
+                        GearFormFactor::BuiltinLaptopSpeakers,
+                        GearEnclosure::OpenBack,
+                        GearCoupling::OpenAir,
+                        GearTonalBalance::NeutralStudio,
+                        GearSourceAmp::DesktopSolidState,
+                        "Built-in Speakers".to_string(),
+                    ),
+                    TransducerType::BluetoothA2dp => (
+                        GearFormFactor::OverEar,
+                        GearEnclosure::Anc,
+                        GearCoupling::LeatherPads,
+                        GearTonalBalance::NeutralStudio,
+                        GearSourceAmp::BluetoothWireless,
+                        device_name.trim().to_string(),
+                    ),
+                    TransducerType::UsbDacLineOut => (
+                        GearFormFactor::OverEar,
+                        GearEnclosure::OpenBack,
+                        GearCoupling::VelourPads,
+                        GearTonalBalance::NeutralStudio,
+                        GearSourceAmp::PortableDongle,
+                        device_name.trim().to_string(),
+                    ),
+                    _ => (
+                        GearFormFactor::OverEar,
+                        GearEnclosure::ClosedBack,
+                        GearCoupling::LeatherPads,
+                        GearTonalBalance::NeutralStudio,
+                        GearSourceAmp::DesktopSolidState,
+                        if device_name.trim().is_empty() {
+                            "My Headphones".to_string()
+                        } else {
+                            device_name.trim().to_string()
+                        },
+                    ),
+                }
+            };
+
+        let mut profile = AcousticGearProfile {
+            id: String::new(),
+            name: clean_name,
+            form_factor,
+            enclosure,
+            drivers: [true, false, false, false, false, false],
+            coupling,
+            tonal_balance,
+            source_amp,
+            speaker_placement: SpeakerPlacement::DeskSurface,
+            speaker_target: SpeakerCalibrationTarget::FlatReference,
+            linked_device: if device_name.trim().is_empty() {
+                None
+            } else {
+                Some(device_name.trim().to_string())
+            },
+        };
+        profile.ensure_id();
+        profile
     }
 
     fn classify_mac_architecture(model: &str, transducer: TransducerType) -> Self {
@@ -542,5 +754,35 @@ mod tests {
         assert!(specs.len() >= 9);
         assert_eq!(specs[0].0, "Hardware Model");
         assert_eq!(specs[0].1, "Mac14,2");
+    }
+
+    #[test]
+    fn test_expanded_transducer_classification_and_gear_suggestion() {
+        assert_eq!(
+            HardwareChipProfile::classify_transducer(Some("MacBook Pro J314 Built-in Convolver")),
+            TransducerType::BuiltinSpeakers
+        );
+        assert_eq!(
+            HardwareChipProfile::classify_transducer(Some("Sony WH-1000XM5")),
+            TransducerType::BluetoothA2dp
+        );
+        assert_eq!(
+            HardwareChipProfile::classify_transducer(Some("Galaxy Buds2 Pro")),
+            TransducerType::BluetoothA2dp
+        );
+        assert_eq!(
+            HardwareChipProfile::classify_transducer(Some("Sennheiser HD 650")),
+            TransducerType::HeadphoneJack3_5mm
+        );
+        assert_eq!(
+            HardwareChipProfile::classify_transducer(Some("Focusrite Scarlett Solo")),
+            TransducerType::UsbDacLineOut
+        );
+
+        let suggested = HardwareChipProfile::suggest_gear_profile_for_device("Sony WH-1000XM5");
+        assert_eq!(suggested.form_factor, crate::dsp::enhancer::GearFormFactor::OverEar);
+        assert_eq!(suggested.enclosure, crate::dsp::enhancer::GearEnclosure::Anc);
+        assert_eq!(suggested.linked_device.as_deref(), Some("Sony WH-1000XM5"));
+        assert!(!suggested.id.is_empty());
     }
 }

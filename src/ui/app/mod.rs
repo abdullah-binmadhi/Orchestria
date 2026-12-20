@@ -172,6 +172,11 @@ pub struct SystemEqHitboxes {
     pub routing_hearing_card: Rect,
     // [4] Presets & Gear + [5] Visuals
     pub autoeq_gear_btn: Rect,
+    pub autoeq_gear_new_btn: Rect,
+    pub gear_dropdown_area: Rect,
+    /// `(gear_id, select_row_rect, edit_btn_rect, delete_btn_rect)`
+    pub gear_dropdown_rows: Vec<(String, Rect, Rect, Rect)>,
+    pub gear_dropdown_new_row: Rect,
     pub autoeq_preset_list: Rect,
     pub autoeq_graph_area: Rect,
     pub visuals_area: Rect,
@@ -204,6 +209,9 @@ pub struct App {
     pub selected_mastering_preset_idx: usize,
     pub gear_modal: GearWizardModal,
     pub gear_profile: AcousticGearProfile,
+    pub gear_library: crate::autoeq::storage::GearLibrary,
+    pub gear_dropdown_open: bool,
+    pub gear_dropdown_idx: usize,
     pub autoeq_view_mode: usize,
     pub command_bar: CommandBarState,
     pub setup_modal: crate::ui::setup_modal::SetupModalState,
@@ -410,9 +418,20 @@ impl App {
         let mut streaming_hub = crate::ui::StreamingHubState::new();
         streaming_hub.player = Some(std::sync::Arc::clone(&streamer.player));
 
-        let detected = streamer.hardware_chip_profile().transducer;
-        let gear_profile = crate::autoeq::storage::load_gear_for_transducer(detected, false)
-            .unwrap_or_default();
+        let mut gear_library = crate::autoeq::storage::load_gear_library();
+        let active_out_name = streamer.active_output_name();
+        let gear_profile = if let Some(linked) = gear_library.find_gear_for_device(&active_out_name) {
+            gear_library.active_gear_id = Some(linked.id.clone());
+            linked
+        } else if let Some(active) = gear_library.active_gear().cloned() {
+            active
+        } else {
+            let detected = streamer.hardware_chip_profile().transducer;
+            let fallback = crate::autoeq::storage::load_gear_for_transducer(detected, false)
+                .unwrap_or_default();
+            gear_library.upsert(fallback.clone());
+            fallback
+        };
 
         let mut app = Self {
             active_tab: 0,
@@ -455,6 +474,9 @@ impl App {
             selected_mastering_preset_idx: 0,
             gear_modal: GearWizardModal::new(),
             gear_profile,
+            gear_library,
+            gear_dropdown_open: false,
+            gear_dropdown_idx: 0,
             autoeq_view_mode: 1,
             command_bar: CommandBarState::new(),
             setup_modal,
@@ -551,6 +573,13 @@ impl App {
             selected_mastering_preset_idx: 0,
             gear_modal: GearWizardModal::new(),
             gear_profile: AcousticGearProfile::default(),
+            gear_library: {
+                let mut lib = crate::autoeq::storage::GearLibrary::default();
+                lib.ensure_non_empty();
+                lib
+            },
+            gear_dropdown_open: false,
+            gear_dropdown_idx: 0,
             autoeq_view_mode: 1,
             command_bar: CommandBarState::new(),
             setup_modal: crate::ui::setup_modal::SetupModalState::new(),

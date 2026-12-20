@@ -307,6 +307,173 @@ pub fn load_gear_for_transducer(
     }
 }
 
+/// Multi-gear saved library persisted to `~/.config/orchestria/gears.json`.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct GearLibrary {
+    pub active_gear_id: Option<String>,
+    pub gears: Vec<crate::dsp::enhancer::AcousticGearProfile>,
+}
+
+impl GearLibrary {
+    pub fn ensure_non_empty(&mut self) {
+        if self.gears.is_empty() {
+            let def = crate::dsp::enhancer::AcousticGearProfile::default();
+            self.active_gear_id = Some(def.id.clone());
+            self.gears.push(def);
+        } else if self
+            .active_gear_id
+            .as_deref()
+            .map(|id| !self.gears.iter().any(|g| g.id == id))
+            .unwrap_or(true)
+        {
+            self.active_gear_id = self.gears.first().map(|g| g.id.clone());
+        }
+    }
+
+    pub fn active_gear(&self) -> Option<&crate::dsp::enhancer::AcousticGearProfile> {
+        let id = self.active_gear_id.as_deref()?;
+        self.gears.iter().find(|g| g.id == id)
+    }
+
+    pub fn find_gear_for_device(
+        &self,
+        device_name: &str,
+    ) -> Option<crate::dsp::enhancer::AcousticGearProfile> {
+        let needle = device_name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.gears
+            .iter()
+            .find(|g| {
+                g.linked_device
+                    .as_deref()
+                    .map(|d| d.trim().eq_ignore_ascii_case(needle))
+                    .unwrap_or(false)
+            })
+            .cloned()
+    }
+
+    pub fn upsert(&mut self, mut gear: crate::dsp::enhancer::AcousticGearProfile) -> String {
+        gear.ensure_id();
+        if let Some(existing) = self.gears.iter_mut().find(|g| g.id == gear.id) {
+            *existing = gear.clone();
+        } else {
+            // Avoid ID collisions if another gear with a different name normalized to the same slug
+            let base_id = gear.id.clone();
+            let mut suffix = 2usize;
+            while self.gears.iter().any(|g| g.id == gear.id) {
+                gear.id = format!("{}_{}", base_id, suffix);
+                suffix += 1;
+            }
+            self.gears.push(gear.clone());
+        }
+        self.active_gear_id = Some(gear.id.clone());
+        gear.id
+    }
+
+    pub fn delete(&mut self, id: &str) -> bool {
+        let before = self.gears.len();
+        self.gears.retain(|g| g.id != id);
+        let removed = self.gears.len() < before;
+        if removed {
+            self.ensure_non_empty();
+        }
+        removed
+    }
+
+    pub fn set_active(&mut self, id: &str) -> Option<crate::dsp::enhancer::AcousticGearProfile> {
+        if let Some(found) = self.gears.iter().find(|g| g.id == id).cloned() {
+            self.active_gear_id = Some(found.id.clone());
+            Some(found)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn gears_library_path() -> PathBuf {
+    #[cfg(test)]
+    {
+        return std::env::temp_dir().join(format!(
+            "orchestria_test_gears_{}_{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    }
+    #[allow(unreachable_code)]
+    let base_dir = get_presets_dir()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base_dir.join("gears.json")
+}
+
+/// Atomically persists the multi-gear library via a sibling temp file + rename.
+pub fn save_gear_library(lib: &GearLibrary) -> Result<PathBuf, String> {
+    let path = gears_library_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(lib)
+        .map_err(|e| format!("Gear library serialization error: {}", e))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("gears.json");
+    let tmp_path = path.with_file_name(format!("{}.{}.tmp", file_name, std::process::id()));
+    fs::write(&tmp_path, json.as_bytes()).map_err(|e| format!("Temp write error: {}", e))?;
+    if fs::rename(&tmp_path, &path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(&path, json.as_bytes()).map_err(|e| format!("Write error: {}", e))?;
+    }
+    Ok(path)
+}
+
+/// Loads `GearLibrary`, migrating legacy `active_gear_*.json` files on first run.
+pub fn load_gear_library() -> GearLibrary {
+    let path = gears_library_path();
+    if let Ok(content) = fs::read_to_string(&path) {
+        if let Ok(mut lib) = serde_json::from_str::<GearLibrary>(&content) {
+            for g in &mut lib.gears {
+                g.ensure_id();
+            }
+            lib.ensure_non_empty();
+            return lib;
+        }
+    }
+
+    let mut lib = GearLibrary::default();
+    #[cfg(not(test))]
+    {
+        let base_dir = path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        for fname in [
+            "active_gear_headphone.json",
+            "active_gear_speaker.json",
+            "active_gear_bookshelf.json",
+            "active_gear.json",
+        ] {
+            let legacy_path = base_dir.join(fname);
+            if let Ok(content) = fs::read_to_string(&legacy_path) {
+                if let Ok(mut gear) =
+                    serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content)
+                {
+                    gear.ensure_id();
+                    if !lib.gears.iter().any(|g| g.name == gear.name && g.form_factor == gear.form_factor) {
+                        lib.gears.push(gear);
+                    }
+                }
+            }
+        }
+    }
+    lib.ensure_non_empty();
+    let _ = save_gear_library(&lib);
+    lib
+}
+
 /// Save active acoustic gear profile to ~/.config/orchestria/active_gear.json (legacy wrapper).
 pub fn save_active_gear_to_disk(gear: &crate::dsp::enhancer::AcousticGearProfile) -> Result<PathBuf, String> {
     save_gear_for_transducer(gear)
@@ -591,5 +758,34 @@ mod tests {
 
         // Clean up test file so tests don't leave artifacts
         let _ = std::fs::remove_file(saved_path);
+    }
+
+    #[test]
+    fn test_gear_library_crud_and_device_lookup() {
+        use crate::dsp::enhancer::{AcousticGearProfile, GearFormFactor};
+
+        let mut lib = GearLibrary::default();
+        lib.ensure_non_empty();
+        assert_eq!(lib.gears.len(), 1);
+
+        let mut sony = AcousticGearProfile::default();
+        sony.id.clear();
+        sony.name = "Sony WH-1000XM5".to_string();
+        sony.form_factor = GearFormFactor::OverEar;
+        sony.linked_device = Some("Sony WH-1000XM5".to_string());
+        let sony_id = lib.upsert(sony);
+        assert_eq!(lib.active_gear_id.as_deref(), Some(sony_id.as_str()));
+
+        let found = lib.find_gear_for_device("sony wh-1000xm5");
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().id, sony_id);
+
+        save_gear_library(&lib).expect("save library");
+        let reloaded = load_gear_library();
+        assert!(reloaded.gears.iter().any(|g| g.id == sony_id));
+
+        assert!(lib.delete(&sony_id));
+        assert!(!lib.gears.iter().any(|g| g.id == sony_id));
+        assert!(!lib.gears.is_empty());
     }
 }

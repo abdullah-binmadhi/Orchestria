@@ -310,39 +310,23 @@ fn test_gear_wizard_modal_workflow_and_dsp_retuning() {
     app.handle_tab_key(KeyCode::Char('g'));
     assert!(app.gear_modal.is_open);
 
-    // Step 0: Form factor -> Select InEar (idx 2)
+    // Step 0: Device Type -> Select In-Ear Monitors (idx 2)
     app.gear_modal.handle_key(KeyCode::Down);
     app.gear_modal.handle_key(KeyCode::Down);
     app.gear_modal.handle_key(KeyCode::Enter);
     assert_eq!(app.gear_modal.current_step, 1);
 
-    // Step 1: Enclosure -> Select Closed (idx 2)
-    app.gear_modal.handle_key(KeyCode::Down);
-    app.gear_modal.handle_key(KeyCode::Down);
+    // Step 1: Fit & Design -> Select Closed-Back (idx 1)
+    app.gear_modal.selected_option = 1;
     app.gear_modal.handle_key(KeyCode::Enter);
     assert_eq!(app.gear_modal.current_step, 2);
 
-    // Step 2: Driver topology -> Multi-select BA + DD
-    // idx 0 (Dynamic) is already true by default. Move to idx 2 (Balanced Armature) -> press Space
-    app.gear_modal.handle_key(KeyCode::Down);
-    app.gear_modal.handle_key(KeyCode::Down);
-    app.gear_modal.handle_key(KeyCode::Char(' '));
+    // Step 2: Natural Sound -> Select Too Bright / Sharp (idx 1)
+    app.gear_modal.selected_option = 1;
     app.gear_modal.handle_key(KeyCode::Enter);
     assert_eq!(app.gear_modal.current_step, 3);
 
-    // Step 3: Coupling -> Silicone Eartips (idx 0)
-    app.gear_modal.handle_key(KeyCode::Enter);
-    assert_eq!(app.gear_modal.current_step, 4);
-
-    // Step 4: Tonal balance -> AnalyticalBright (idx 0)
-    app.gear_modal.handle_key(KeyCode::Enter);
-    assert_eq!(app.gear_modal.current_step, 5);
-
-    // Step 5: Source amp -> Portable Dongle DAC (idx 0)
-    app.gear_modal.handle_key(KeyCode::Enter);
-    assert_eq!(app.gear_modal.current_step, 6);
-
-    // Step 6: Custom name -> Rename to "My Custom IEMs" and commit
+    // Step 3: Name, Link & Save -> Rename to "My Custom IEMs" and commit
     app.gear_modal.custom_name = "My Custom IEMs".to_string();
     let res = app.gear_modal.handle_key(KeyCode::Enter);
     assert!(res.is_some());
@@ -350,8 +334,6 @@ fn test_gear_wizard_modal_workflow_and_dsp_retuning() {
     assert_eq!(profile.name, "My Custom IEMs");
     assert_eq!(profile.form_factor, crate::dsp::enhancer::GearFormFactor::InEar);
     assert_eq!(profile.enclosure, crate::dsp::enhancer::GearEnclosure::ClosedBack);
-    assert!(profile.drivers[0]); // Dynamic
-    assert!(profile.drivers[2]); // Balanced Armature
     assert_eq!(profile.tonal_balance, crate::dsp::enhancer::GearTonalBalance::AnalyticalBright);
 
     // Apply profile to app
@@ -764,14 +746,14 @@ fn test_transducer_aware_gear_commands_and_switching() {
     wizard.open(&app.gear_profile);
     assert_eq!(wizard.current_step, 0);
 
-    // Select option 5 (Built-in Laptop Speakers)
-    wizard.selected_option = 5;
+    // Select option 4 (Built-in Laptop Speakers)
+    wizard.selected_option = 4;
     let _ = wizard.handle_key(ratatui::crossterm::event::KeyCode::Enter);
     assert_eq!(wizard.form_factor, crate::dsp::enhancer::GearFormFactor::BuiltinLaptopSpeakers);
 
-    // Reset and select option 6 (Desktop Bookshelf Speakers)
+    // Reset and select option 5 (Desktop Speakers)
     wizard.current_step = 0;
-    wizard.selected_option = 6;
+    wizard.selected_option = 5;
     let _ = wizard.handle_key(ratatui::crossterm::event::KeyCode::Enter);
     assert_eq!(wizard.form_factor, crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers);
 }
@@ -1437,6 +1419,20 @@ fn test_zero_colored_backgrounds_across_all_screens_and_popups() {
     terminal.draw(|f| app.render(f)).unwrap();
     assert_transparent(&terminal, "SystemEq Tab 2 Digital dB View");
     app.hearing_safety.config.show_digital_view = false;
+
+    // SystemEq Tab 3: Open Saved Gear Dropdown + Redesigned 4-Step Gear Wizard
+    app.active_tab = 3;
+    app.gear_dropdown_open = true;
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "SystemEq Tab 3 Saved Gear Dropdown");
+    app.gear_dropdown_open = false;
+    app.open_new_gear_wizard();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "GearWizardModal (Step 1/4)");
+    app.gear_modal.current_step = 3;
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "GearWizardModal (Step 4/4)");
+    app.gear_modal.close();
 
     // StreamingHub across all 3 visualizer styles with active spectrum data
     app.active_mode = WorkstationMode::StreamingHub;

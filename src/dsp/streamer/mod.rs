@@ -73,6 +73,10 @@ pub struct AudioStreamer {
     started_at_epoch_ms: u64,
     fast_boot_retries: u8,
     last_underrun_sample: (u64, u64),
+    recent_underrun_buckets: [(u64, u64); 5],
+    recent_underrun_cursor: usize,
+    recent_underruns_10s: u64,
+    last_streamed_frames_sample: u64,
     pub(super) shm_capture: Option<ShmCaptureHandle>,
     pub(super) active_capture_backend: CaptureBackendKind,
     pub(super) platform: platform::PlatformState,
@@ -88,7 +92,7 @@ impl AudioStreamer {
         let initial_chip = super::hardware_detect::HardwareChipProfile::detect(default_output.as_deref());
         let now_ms = now_epoch_ms();
         Self {
-            sync_mode: SyncMode::Balanced,
+            sync_mode: crate::dsp::volume_storage::load_sync_mode_setting(),
             engine_type: AudioEngineType::PureRustIpc,
             is_running: Arc::new(AtomicBool::new(false)),
             want_running: Arc::new(AtomicBool::new(false)),
@@ -129,6 +133,10 @@ impl AudioStreamer {
             started_at_epoch_ms: 0,
             fast_boot_retries: 0,
             last_underrun_sample: (0, 0),
+            recent_underrun_buckets: [(0, 0); 5],
+            recent_underrun_cursor: 0,
+            recent_underruns_10s: 0,
+            last_streamed_frames_sample: 0,
             shm_capture: None,
             active_capture_backend: CaptureBackendKind::None,
             platform: platform::PlatformState::default(),
@@ -973,7 +981,7 @@ impl AudioStreamer {
 
         self.is_running.store(true, Ordering::SeqCst);
         self.started_at_epoch_ms = now_epoch_ms();
-        self.last_underrun_sample = (0, 0);
+        self.reset_underrun_window();
         self.health_state = AudioHealthState::Connecting;
 
         // Strictly honor `input_capture_enabled`: ONLY switch OS default output & capture when armed.

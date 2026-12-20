@@ -272,14 +272,46 @@ impl App {
         }
         if self.gear_modal.is_open {
             match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    match self.gear_modal.handle_click(col, row) {
+                        crate::ui::gear_modal::GearModalAction::None => {}
+                        crate::ui::gear_modal::GearModalAction::PreviewChanged(preview) => {
+                            self.gear_profile = preview;
+                            self.apply_mastering_preset_index(self.active_mastering_preset_idx);
+                        }
+                        crate::ui::gear_modal::GearModalAction::Saved(profile) => {
+                            self.save_gear_profile_to_library(profile);
+                        }
+                        crate::ui::gear_modal::GearModalAction::Cancelled(original) => {
+                            self.gear_profile = original;
+                            self.apply_mastering_preset_index(self.active_mastering_preset_idx);
+                            self.set_status("Gear setup cancelled — restored previous sound.");
+                        }
+                    }
+                }
                 MouseEventKind::ScrollUp => {
-                    let _ = self.gear_modal.handle_key(KeyCode::Up);
+                    if let crate::ui::gear_modal::GearModalAction::PreviewChanged(preview) =
+                        self.gear_modal.handle_key_action(KeyCode::Up)
+                    {
+                        self.gear_profile = preview;
+                        self.apply_mastering_preset_index(self.active_mastering_preset_idx);
+                    }
                 }
                 MouseEventKind::ScrollDown => {
-                    let _ = self.gear_modal.handle_key(KeyCode::Down);
+                    if let crate::ui::gear_modal::GearModalAction::PreviewChanged(preview) =
+                        self.gear_modal.handle_key_action(KeyCode::Down)
+                    {
+                        self.gear_profile = preview;
+                        self.apply_mastering_preset_index(self.active_mastering_preset_idx);
+                    }
                 }
                 MouseEventKind::Down(MouseButton::Right) => {
-                    let _ = self.gear_modal.handle_key(KeyCode::Esc);
+                    if let crate::ui::gear_modal::GearModalAction::Cancelled(original) =
+                        self.gear_modal.handle_key_action(KeyCode::Esc)
+                    {
+                        self.gear_profile = original;
+                        self.apply_mastering_preset_index(self.active_mastering_preset_idx);
+                    }
                 }
                 _ => {}
             }
@@ -1122,9 +1154,54 @@ impl App {
                                 }
                             }
                             3 => {
+                                // Saved Gear Dropdown overlay interaction
+                                if self.gear_dropdown_open {
+                                    if rect_contains(eq_hb.gear_dropdown_new_row, col, row) {
+                                        self.open_new_gear_wizard();
+                                        return;
+                                    }
+                                    for (id, sel_r, edit_r, del_r) in &eq_hb.gear_dropdown_rows {
+                                        if rect_contains(*edit_r, col, row) {
+                                            if let Some(gear) = self.gear_library.gears.iter().find(|g| g.id == *id).cloned() {
+                                                self.open_edit_gear_wizard(&gear);
+                                            }
+                                            return;
+                                        }
+                                        if rect_contains(*del_r, col, row) {
+                                            self.delete_gear_from_library(id);
+                                            return;
+                                        }
+                                        if rect_contains(*sel_r, col, row) {
+                                            if let Some(gear) = self.gear_library.gears.iter().find(|g| g.id == *id).cloned() {
+                                                self.activate_gear_profile(gear, true);
+                                                self.gear_dropdown_open = false;
+                                            }
+                                            return;
+                                        }
+                                    }
+                                    if !rect_contains(eq_hb.gear_dropdown_area, col, row) {
+                                        self.gear_dropdown_open = false;
+                                    }
+                                    if !rect_contains(eq_hb.autoeq_gear_btn, col, row)
+                                        && !rect_contains(eq_hb.autoeq_gear_new_btn, col, row)
+                                    {
+                                        return;
+                                    }
+                                }
                                 // AutoEQ & Presets Library
-                                if rect_contains(eq_hb.autoeq_gear_btn, col, row) {
-                                    self.gear_modal.open(&self.gear_profile);
+                                if rect_contains(eq_hb.autoeq_gear_new_btn, col, row) {
+                                    self.open_new_gear_wizard();
+                                } else if rect_contains(eq_hb.autoeq_gear_btn, col, row) {
+                                    self.gear_dropdown_open = !self.gear_dropdown_open;
+                                    if self.gear_dropdown_open {
+                                        let active_id = self.gear_library.active_gear_id.as_deref().unwrap_or("");
+                                        self.gear_dropdown_idx = self
+                                            .gear_library
+                                            .gears
+                                            .iter()
+                                            .position(|g| g.id == active_id)
+                                            .unwrap_or(0);
+                                    }
                                 } else if rect_contains(eq_hb.autoeq_preset_list, col, row) {
                                     let rel_y = row.saturating_sub(eq_hb.autoeq_preset_list.y) as usize;
                                     let idx = self.mastering_preset_list_state.offset() + rel_y;

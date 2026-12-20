@@ -164,11 +164,22 @@ impl AudioStreamer {
                 }
                 let (prev_ms, prev_count) = self.last_underrun_sample;
                 let current_count = ctrl.underrun_count();
+                let avail_frames = ctrl.pll_telemetry().0;
+                let streamed_now = self.total_streamed_frames();
+                let playback_active = avail_frames > 0 || streamed_now > self.last_streamed_frames_sample;
+                let mut window_delta: Option<u64> = None;
                 if prev_ms == 0 {
                     self.last_underrun_sample = (now_ms, current_count);
+                    self.last_streamed_frames_sample = streamed_now;
                 } else if now_ms.saturating_sub(prev_ms) >= 2000 {
-                    let delta = current_count.saturating_sub(prev_count);
+                    let delta = if playback_active {
+                        current_count.saturating_sub(prev_count)
+                    } else {
+                        0
+                    };
                     self.last_underrun_sample = (now_ms, current_count);
+                    self.last_streamed_frames_sample = streamed_now;
+                    window_delta = Some(delta);
                     if delta >= 3 {
                         if let Some(_next_frames) = ctrl.maybe_step_up_cushion(now_ms, delta) {
                             self.health_state = AudioHealthState::SmoothExtraCushion;
@@ -178,6 +189,9 @@ impl AudioStreamer {
                             );
                         }
                     }
+                }
+                if let Some(delta) = window_delta {
+                    self.record_underrun_window(now_ms, delta);
                 }
             } else if !matches!(self.health_state, AudioHealthState::AppOnlyFallback(_)) {
                 self.health_state = AudioHealthState::Smooth;
@@ -189,10 +203,37 @@ impl AudioStreamer {
         false
     }
 
+    pub fn recent_underruns_10s(&self) -> u64 {
+        self.recent_underruns_10s
+    }
+
+    pub fn record_underrun_window(&mut self, now_ms: u64, delta: u64) {
+        let idx = self.recent_underrun_cursor % self.recent_underrun_buckets.len();
+        self.recent_underrun_buckets[idx] = (now_ms, delta);
+        self.recent_underrun_cursor = (idx + 1) % self.recent_underrun_buckets.len();
+        self.recent_underruns_10s = self
+            .recent_underrun_buckets
+            .iter()
+            .filter(|(ts, _)| *ts > 0 && now_ms.saturating_sub(*ts) <= 10_000)
+            .map(|(_, count)| *count)
+            .sum();
+    }
+
+    pub fn reset_underrun_window(&mut self) {
+        self.last_underrun_sample = (0, 0);
+        self.recent_underrun_buckets = [(0, 0); 5];
+        self.recent_underrun_cursor = 0;
+        self.recent_underruns_10s = 0;
+        self.last_streamed_frames_sample = self.total_streamed_frames();
+        if let Some(ctrl) = &self.servo_control {
+            ctrl.reset_underrun_counter();
+        }
+    }
+
     pub fn set_sync_mode(&mut self, mode: SyncMode) {
-        let prev_hw = self.sync_mode.hardware_buffer_frames();
+        let prev_mode = self.sync_mode;
         self.sync_mode = mode;
-        let next_hw = mode.hardware_buffer_frames();
+        crate::dsp::volume_storage::save_sync_mode_setting(mode);
         let resampler = if self.is_game_mode_enabled() {
             crate::dsp::servo::ResamplingMode::FastHermite
         } else {
@@ -208,10 +249,11 @@ impl AudioStreamer {
             ctrl.set_user_target_frames(mode.target_frames(), max_auto, now_epoch_ms());
             ctrl.set_resampling_mode(resampler);
         }
+        self.reset_underrun_window();
 
-        // Rebuild OS audio stream cleanly whenever hardware quantum changes so latency
-        // changes immediately on CoreAudio / WASAPI / ALSA instead of remaining fixed at 512+.
-        if prev_hw != next_hw && self.is_running.load(Ordering::SeqCst) {
+        // Rebuild OS audio stream cleanly whenever preset changes so Linux pacat/parec
+        // and CoreAudio / WASAPI buffers reconfigure immediately.
+        if prev_mode != mode && self.is_running.load(Ordering::SeqCst) {
             let _ = self.restart();
         }
     }
@@ -329,7 +371,8 @@ impl AudioStreamer {
         (ipc, pll)
     }
 
-    pub fn force_resync(&self) {
+    pub fn force_resync(&mut self) {
+        self.reset_underrun_window();
         if let Some(ctrl) = &self.servo_control {
             ctrl.request_reset();
         }

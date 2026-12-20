@@ -7,7 +7,7 @@ use cpal::traits::StreamTrait;
 use cpal::{Device, Stream, StreamConfig};
 
 use super::super::callback::open_cpal_output_stream;
-use super::super::types::CaptureBackendKind;
+use super::super::types::{CaptureBackendKind, SyncMode};
 use super::super::AudioStreamer;
 use crate::dsp::servo::{ServoControl, ServoWriter};
 
@@ -49,6 +49,7 @@ impl LinuxOutputStream {
     /// so `Orchestria_Audio` capture never feeds back.
     fn start_pacat<F>(
         sample_rate: u32,
+        sync_mode: SyncMode,
         target_sink: Option<&str>,
         needs_rebuild: Arc<AtomicBool>,
         mut render_block: F,
@@ -59,14 +60,18 @@ impl LinuxOutputStream {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
+        let pacat_latency = sync_mode.linux_pacat_latency_ms();
+        let pacat_process = sync_mode.linux_pacat_process_ms();
+        let block_frames = sync_mode.linux_block_frames();
+
         let mut cmd = Command::new("pacat");
         cmd.args([
             "--playback",
             "--format=float32le",
             &format!("--rate={}", sample_rate.max(8000)),
             "--channels=2",
-            "--latency-msec=30",
-            "--process-time-msec=10",
+            &format!("--latency-msec={}", pacat_latency),
+            &format!("--process-time-msec={}", pacat_process),
             "--client-name=Orchestria",
             "--stream-name=Orchestria DSP Output",
         ]);
@@ -107,9 +112,8 @@ impl LinuxOutputStream {
         let thread = std::thread::Builder::new()
             .name("orchestria-linux-pacat".to_string())
             .spawn(move || {
-                const BLOCK_FRAMES: usize = 512;
-                let mut pcm = [0.0f32; BLOCK_FRAMES * 2];
-                let mut bytes = [0u8; BLOCK_FRAMES * 2 * 4];
+                let mut pcm = vec![0.0f32; block_frames * 2];
+                let mut bytes = vec![0u8; block_frames * 2 * 4];
 
                 while !stop_clone.load(Ordering::Relaxed) {
                     pcm.fill(0.0);
@@ -220,6 +224,7 @@ struct LinuxCaptureHandle {
 impl LinuxCaptureHandle {
     fn start(
         sample_rate: u32,
+        sync_mode: SyncMode,
         writer: Arc<Mutex<ServoWriter>>,
         is_paused: Arc<AtomicBool>,
         captured_frames_total: Arc<AtomicU64>,
@@ -228,6 +233,9 @@ impl LinuxCaptureHandle {
         use std::io::Read;
         use std::process::{Command, Stdio};
 
+        let parec_latency = sync_mode.linux_parec_latency_ms();
+        let parec_process = sync_mode.linux_parec_process_ms();
+
         let mut child = Command::new("parec")
             .args([
                 "-d",
@@ -235,8 +243,8 @@ impl LinuxCaptureHandle {
                 "--format=float32le",
                 &format!("--rate={}", sample_rate),
                 "--channels=2",
-                "--latency-msec=15",
-                "--process-time-msec=5",
+                &format!("--latency-msec={}", parec_latency),
+                &format!("--process-time-msec={}", parec_process),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -420,14 +428,21 @@ where
     }
 
     let mut local_config = config.clone();
+    let sync_mode = streamer.sync_mode;
     let linux_out = if is_linux_pipewire {
         match LinuxOutputStream::start_pacat(
             sample_rate,
+            sync_mode,
             target_sink.as_deref(),
             Arc::clone(&needs_rebuild_out),
             make_pcm_cb(),
         ) {
-            Ok(out) => out,
+            Ok(out) => {
+                streamer
+                    .active_hw_buffer_frames
+                    .store(sync_mode.linux_block_frames(), Ordering::Relaxed);
+                out
+            }
             Err(_) => LinuxOutputStream::open_with_timeout(
                 std::time::Duration::from_millis(1500),
                 move || {
@@ -502,6 +517,7 @@ pub(crate) fn activate_capture(
     servo_ctrl.set_nominal_ratio(1.0);
     match LinuxCaptureHandle::start(
         out_rate,
+        streamer.sync_mode,
         writer_arc,
         Arc::clone(&streamer.is_paused),
         Arc::clone(&streamer.captured_frames_total),

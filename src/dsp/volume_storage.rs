@@ -22,6 +22,8 @@ pub struct VolumeConfig {
     pub dac_flavor: Option<super::enhancer::DacHardwareFlavor>,
     #[serde(default)]
     pub system_capture_enabled: Option<bool>,
+    #[serde(default)]
+    pub sync_mode: Option<super::streamer::SyncMode>,
 }
 
 impl Default for VolumeConfig {
@@ -31,6 +33,7 @@ impl Default for VolumeConfig {
             system_volume_scalar: DEFAULT_SYSTEM_VOLUME_SCALAR,
             dac_flavor: Some(super::enhancer::DacHardwareFlavor::StockOemPlus),
             system_capture_enabled: None,
+            sync_mode: None,
         }
     }
 }
@@ -83,6 +86,7 @@ pub fn save_config(cfg: &VolumeConfig) {
         system_volume_scalar: cfg.system_volume_scalar.clamp(0.0, 1.0),
         dac_flavor: cfg.dac_flavor,
         system_capture_enabled: cfg.system_capture_enabled,
+        sync_mode: cfg.sync_mode,
     };
 
     if let Ok(json) = serde_json::to_string_pretty(&safe_cfg) {
@@ -147,6 +151,20 @@ pub fn save_dac_flavor_setting(flavor: super::enhancer::DacHardwareFlavor) {
 pub fn save_system_capture_setting(enabled: bool) {
     let mut cfg = load_config();
     cfg.system_capture_enabled = Some(enabled);
+    save_config(&cfg);
+}
+
+/// Loads the user's saved audio delay preset. Defaults to `SyncMode::Balanced`.
+pub fn load_sync_mode_setting() -> super::streamer::SyncMode {
+    load_config()
+        .sync_mode
+        .unwrap_or(super::streamer::SyncMode::Balanced)
+}
+
+/// Saves the user's chosen audio delay preset preserving all other settings.
+pub fn save_sync_mode_setting(mode: super::streamer::SyncMode) {
+    let mut cfg = load_config();
+    cfg.sync_mode = Some(mode);
     save_config(&cfg);
 }
 

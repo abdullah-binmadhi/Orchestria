@@ -120,7 +120,7 @@ impl CaptureBackendKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SyncMode {
     Extreme,  // 256f ring + 128f HW quantum (~8.0ms total) + Fast Hermite
     Ultra,    // 512f ring + 256f HW quantum (~16.0ms total) + 16-Pt Sinc
@@ -146,6 +146,69 @@ impl SyncMode {
             SyncMode::Ultra => Some(256),
             SyncMode::Balanced => Some(512),
             SyncMode::Stable => None,
+        }
+    }
+
+    pub fn linux_pacat_latency_ms(&self) -> u32 {
+        match self {
+            SyncMode::Extreme => 8,
+            SyncMode::Ultra => 14,
+            SyncMode::Balanced => 24,
+            SyncMode::Stable => 48,
+        }
+    }
+
+    pub fn linux_pacat_process_ms(&self) -> u32 {
+        match self {
+            SyncMode::Extreme => 3,
+            SyncMode::Ultra => 5,
+            SyncMode::Balanced => 8,
+            SyncMode::Stable => 16,
+        }
+    }
+
+    pub fn linux_parec_latency_ms(&self) -> u32 {
+        match self {
+            SyncMode::Extreme => 6,
+            SyncMode::Ultra => 10,
+            SyncMode::Balanced => 15,
+            SyncMode::Stable => 24,
+        }
+    }
+
+    pub fn linux_parec_process_ms(&self) -> u32 {
+        match self {
+            SyncMode::Extreme => 2,
+            SyncMode::Ultra => 4,
+            SyncMode::Balanced => 5,
+            SyncMode::Stable => 8,
+        }
+    }
+
+    pub fn linux_block_frames(&self) -> usize {
+        match self {
+            SyncMode::Extreme => 128,
+            SyncMode::Ultra => 256,
+            SyncMode::Balanced => 512,
+            SyncMode::Stable => 512,
+        }
+    }
+
+    pub fn next_smoother(&self) -> Option<SyncMode> {
+        match self {
+            SyncMode::Extreme => Some(SyncMode::Ultra),
+            SyncMode::Ultra => Some(SyncMode::Balanced),
+            SyncMode::Balanced => Some(SyncMode::Stable),
+            SyncMode::Stable => None,
+        }
+    }
+
+    pub fn friendly_label(&self) -> &'static str {
+        match self {
+            SyncMode::Extreme => "Instant",
+            SyncMode::Ultra => "Fast",
+            SyncMode::Balanced => "Balanced",
+            SyncMode::Stable => "Extra Smooth",
         }
     }
 

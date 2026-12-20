@@ -206,6 +206,7 @@ fn test_speaker_and_bookshelf_acoustic_adaptations() {
 
     // 3. Contrast with IEM (KATO style)
     let iem_gear = AcousticGearProfile {
+        id: "moondrop_kato".to_string(),
         name: "Moondrop KATO".to_string(),
         form_factor: GearFormFactor::InEar,
         enclosure: GearEnclosure::ClosedBack,
@@ -215,6 +216,7 @@ fn test_speaker_and_bookshelf_acoustic_adaptations() {
         source_amp: GearSourceAmp::DesktopSolidState,
         speaker_placement: SpeakerPlacement::default(),
         speaker_target: SpeakerCalibrationTarget::default(),
+        linked_device: None,
     };
     enh.apply_preset_with_gear(&preset, &iem_gear);
     assert!(enh.spatial_width <= 1.25, "IEM must cap spatial width <= 1.25: got {}", enh.spatial_width);
@@ -262,4 +264,81 @@ fn test_dynamic_speaker_placement_and_target_dsp_adaptations() {
     let baseline_bass = preset.bass_punch_db;
     enh.apply_preset_with_gear(&preset, &overear);
     assert!(enh.bass_punch_db >= baseline_bass, "Velour pads should gently compensate for porous seal");
+}
+
+#[test]
+fn test_every_form_factor_and_tonal_balance_produces_finite_safe_output() {
+    let preset = MasteringPreset::all()[0].clone();
+    let form_factors = [
+        GearFormFactor::OverEar,
+        GearFormFactor::OnEar,
+        GearFormFactor::InEar,
+        GearFormFactor::Earbuds,
+        GearFormFactor::BoneConduction,
+        GearFormFactor::BuiltinLaptopSpeakers,
+        GearFormFactor::DesktopBookshelfSpeakers,
+    ];
+    let balances = [
+        GearTonalBalance::NeutralStudio,
+        GearTonalBalance::AnalyticalBright,
+        GearTonalBalance::DarkWarm,
+        GearTonalBalance::BassHeavy,
+        GearTonalBalance::WeakBassThin,
+        GearTonalBalance::VShaped,
+    ];
+
+    for ff in form_factors {
+        for tb in balances {
+            let mut gear = AcousticGearProfile::default();
+            gear.form_factor = ff;
+            gear.tonal_balance = tb;
+            gear.enclosure = if ff == GearFormFactor::OverEar {
+                GearEnclosure::ClosedBack
+            } else {
+                GearEnclosure::OpenBack
+            };
+
+            let mut enh = AudiophileEnhancer::new(48000.0);
+            enh.apply_preset_with_gear(&preset, &gear);
+            let mut buf: Vec<[f32; 2]> = (0..256)
+                .map(|i| {
+                    let t = i as f32 / 48000.0;
+                    let s = 0.25 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+                    [s, s]
+                })
+                .collect();
+            enh.process(&mut buf);
+            for &[ol, or] in &buf {
+                assert!(ol.is_finite() && or.is_finite(), "Non-finite output for {:?}/{:?}", ff, tb);
+                assert!(ol.abs() <= 1.2 && or.abs() <= 1.2, "Runaway output for {:?}/{:?}: ({}, {})", ff, tb, ol, or);
+            }
+            assert!(!gear.dsp_effect_summary().is_empty());
+        }
+    }
+
+    // Confirm distinct DSP parameters for Earbuds, WeakBassThin, and VShaped vs Neutral
+    let mut neutral = AcousticGearProfile::default();
+    neutral.form_factor = GearFormFactor::OverEar;
+    neutral.tonal_balance = GearTonalBalance::NeutralStudio;
+    let mut enh_n = AudiophileEnhancer::new(48000.0);
+    enh_n.apply_preset_with_gear(&preset, &neutral);
+
+    let mut earbuds = neutral.clone();
+    earbuds.form_factor = GearFormFactor::Earbuds;
+    let mut enh_e = AudiophileEnhancer::new(48000.0);
+    enh_e.apply_preset_with_gear(&preset, &earbuds);
+    assert!(enh_e.bass_punch_db > enh_n.bass_punch_db);
+
+    let mut thin = neutral.clone();
+    thin.tonal_balance = GearTonalBalance::WeakBassThin;
+    let mut enh_t = AudiophileEnhancer::new(48000.0);
+    enh_t.apply_preset_with_gear(&preset, &thin);
+    assert!(enh_t.bass_punch_db > enh_n.bass_punch_db);
+
+    let mut vshaped = neutral;
+    vshaped.tonal_balance = GearTonalBalance::VShaped;
+    let mut enh_v = AudiophileEnhancer::new(48000.0);
+    enh_v.apply_preset_with_gear(&preset, &vshaped);
+    assert!(enh_v.deharsh_enabled);
+    assert!(enh_v.air_clarity_db > enh_n.air_clarity_db);
 }

@@ -538,3 +538,54 @@ fn test_hardware_volume_synchronization_parity() {
     println!("poll_health ran: {}, synced volume: {}", ran, vol);
     assert!(vol >= 0.0 && vol <= 1.0, "Volume must be in valid scalar range [0.0, 1.0]");
 }
+
+#[test]
+fn test_sync_mode_monotonic_buffers_and_persistence() {
+    let modes = [
+        SyncMode::Extreme,
+        SyncMode::Ultra,
+        SyncMode::Balanced,
+        SyncMode::Stable,
+    ];
+    for pair in modes.windows(2) {
+        let fast = pair[0];
+        let slow = pair[1];
+        assert!(fast.target_frames() < slow.target_frames());
+        assert!(fast.linux_pacat_latency_ms() < slow.linux_pacat_latency_ms());
+        assert!(fast.linux_pacat_process_ms() < slow.linux_pacat_process_ms());
+        assert!(fast.linux_parec_latency_ms() < slow.linux_parec_latency_ms());
+        assert!(fast.linux_parec_process_ms() < slow.linux_parec_process_ms());
+        assert!(fast.linux_block_frames() <= slow.linux_block_frames());
+        assert_eq!(fast.next_smoother(), Some(slow));
+    }
+    assert_eq!(SyncMode::Stable.next_smoother(), None);
+
+    // Persistence round-trip (isolated temp dir in #[cfg(test)])
+    for mode in modes {
+        crate::dsp::volume_storage::save_sync_mode_setting(mode);
+        assert_eq!(crate::dsp::volume_storage::load_sync_mode_setting(), mode);
+    }
+}
+
+#[test]
+fn test_underrun_sliding_window_decays_and_resets() {
+    let pipe = AudioPipeline::new(48000.0);
+    let mut streamer = AudioStreamer::new(pipe);
+    assert_eq!(streamer.recent_underruns_10s(), 0);
+
+    // Record 4 underruns at t = 1000ms
+    streamer.record_underrun_window(1_000, 4);
+    assert_eq!(streamer.recent_underruns_10s(), 4);
+
+    // At t = 5000ms still within 10s window
+    streamer.record_underrun_window(5_000, 1);
+    assert_eq!(streamer.recent_underruns_10s(), 5);
+
+    // At t = 13_000ms the first bucket aged out (>10s)
+    streamer.record_underrun_window(13_000, 0);
+    assert_eq!(streamer.recent_underruns_10s(), 1);
+
+    // Explicit reset clears immediately
+    streamer.reset_underrun_window();
+    assert_eq!(streamer.recent_underruns_10s(), 0);
+}

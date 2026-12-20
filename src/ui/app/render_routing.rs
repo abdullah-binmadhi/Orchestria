@@ -87,7 +87,7 @@ impl App {
         let (_, pll_opt) = self.streamer.telemetry();
         let target_frames = self.streamer.sync_mode.target_frames();
         let (avail_frames, target_pll, _drift_ppm) = pll_opt.unwrap_or((0, target_frames, 0.0));
-        let (_, _, total_ms, _, underruns) = self.streamer.effective_latency_breakdown();
+        let (_, _, _total_ms, _, _underruns) = self.streamer.effective_latency_breakdown();
         let system_wide_active = self.streamer.is_input_capture_enabled();
         let is_running = self.streamer.is_running.load(Ordering::SeqCst);
         let is_paused = self.streamer.is_paused();
@@ -370,6 +370,9 @@ impl App {
         let health_inner = health_block.inner(mid_chunks[1]);
         f.render_widget(health_block, mid_chunks[1]);
 
+        let (hw_ms, ring_ms, total_ms, _hw_frames, _underruns_total) =
+            self.streamer.effective_latency_breakdown();
+        let recent_underruns = self.streamer.recent_underruns_10s();
         let speed_presets: [(SyncMode, &str, &str, &str); 4] = [
             (SyncMode::Extreme, "Instant", "5 ms", "Best for fast competitive gaming"),
             (SyncMode::Ultra, "Fast", "11 ms", "Great for gaming & watching videos"),
@@ -381,12 +384,17 @@ impl App {
         let mut px = health_inner.x.saturating_add(2);
         let p_max_x = health_inner.x.saturating_add(health_inner.width);
         let mut preset_spans: Vec<Span> = vec![Span::raw("  ")];
-        let mut active_desc = ("21 ms", "Recommended for everyday music & apps");
+        let mut active_desc = ("21 ms target".to_string(), "Recommended for everyday music & apps");
 
         for (idx, (mode, full_lbl, ms_lbl, desc)) in speed_presets.iter().enumerate() {
             let is_act = self.streamer.sync_mode == *mode;
             if is_act {
-                active_desc = (ms_lbl, desc);
+                let latency_lbl = if is_running && !is_paused && (hw_ms + ring_ms) > 0.0 {
+                    format!("~{:.0} ms live", total_ms)
+                } else {
+                    format!("{} target", ms_lbl)
+                };
+                active_desc = (latency_lbl, desc);
             }
             let short = if compact_pills && *full_lbl == "Extra Smooth" {
                 "Smooth"
@@ -419,12 +427,23 @@ impl App {
             }
         }
 
+        let health_label_buf: String;
         let (health_word, health_col) = if !is_running {
             ("◌ Reconnecting audio...", self.theme.warning)
         } else if is_paused {
             ("○ Paused (Click Resume to play)", self.theme.warning)
-        } else if underruns > 25 && avail_frames > 0 {
-            ("▲ Occasional hiccups — try Extra Smooth", self.theme.warning)
+        } else if recent_underruns >= 3 {
+            if let Some(smoother) = self.streamer.sync_mode.next_smoother() {
+                health_label_buf = format!("▲ Occasional hiccups — try {}", smoother.friendly_label());
+                (health_label_buf.as_str(), self.theme.warning)
+            } else {
+                ("▲ Occasional hiccups — try Re-Sync Audio", self.theme.warning)
+            }
+        } else if matches!(
+            self.streamer.health_state(),
+            crate::dsp::streamer::AudioHealthState::SmoothExtraCushion
+        ) {
+            ("● Smooth (Auto-Cushion Active)", self.theme.success)
         } else {
             ("● Smooth & Stable", self.theme.success)
         };
@@ -813,26 +832,192 @@ impl App {
             .constraints([Constraint::Length(3), Constraint::Min(0)])
             .split(area);
 
-        // Top Banner: Active Gear Acoustic Calibration & Custom Profile Header
-        let gear_badge = self.gear_profile.summary_badge();
-        let gear_p = Paragraph::new(vec![
-            Line::from(vec![
-                Span::styled(" CALIBRATED GEAR: ", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" {} ", gear_badge), Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
-                Span::styled("   [Click or G: Calibrate / Rename Gear]", Style::default().fg(self.theme.warning).add_modifier(Modifier::BOLD)),
-            ]),
-        ])
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" [4] AUDIOPHILE MOOD PRESETS & GEAR-AGNOSTIC ACOUSTIC WORKBENCH ")
-                .border_style(Style::default().fg(self.theme.primary)),
+        // Top Banner: Intuitive Active Gear Dropdown + Calibrate New Button
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(" [4] PRESETS & GEAR ")
+            .border_style(Style::default().fg(self.theme.primary));
+        let inner = block.inner(v_chunks[0]);
+        f.render_widget(block, v_chunks[0]);
+
+        let prefix = " ACTIVE GEAR: ";
+        let arrow = if self.gear_dropdown_open { "▴" } else { "▾" };
+        let new_lbl = "[ + Calibrate New (G) ]";
+        let max_pill_w = inner
+            .width
+            .saturating_sub((prefix.chars().count() + new_lbl.chars().count() + 4) as u16)
+            .max(18) as usize;
+        let short_meta = format!(
+            "{} · {}",
+            self.gear_profile.form_factor_label(),
+            self.gear_profile.tonal_label()
         );
-        self.system_eq_hitboxes.autoeq_gear_btn = v_chunks[0];
-        f.render_widget(gear_p, v_chunks[0]);
+        let full_pill_text = format!(" {} ({}) {} ", self.gear_profile.name, short_meta, arrow);
+        let pill_text = if full_pill_text.chars().count() > max_pill_w {
+            let cut: String = self
+                .gear_profile
+                .name
+                .chars()
+                .take(max_pill_w.saturating_sub(6))
+                .collect();
+            format!(" {}... {} ", cut, arrow)
+        } else {
+            full_pill_text
+        };
+        let pill_display = format!("[{}]", pill_text.trim());
+
+        let px = inner.x + prefix.chars().count() as u16;
+        let pw = pill_display.chars().count() as u16;
+        self.system_eq_hitboxes.autoeq_gear_btn = Rect::new(px, inner.y, pw, 1);
+
+        let nx = (px + pw + 2).min(inner.x + inner.width.saturating_sub(new_lbl.chars().count() as u16));
+        let nw = new_lbl.chars().count() as u16;
+        self.system_eq_hitboxes.autoeq_gear_new_btn = if nx + nw <= inner.x + inner.width {
+            Rect::new(nx, inner.y, nw, 1)
+        } else {
+            Rect::default()
+        };
+
+        let banner_line = Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(self.theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                pill_display,
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                new_lbl,
+                Style::default()
+                    .fg(self.theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(banner_line), inner);
 
         // Unified Presets Browser
         self.render_autoeq_presets_browser(f, v_chunks[1]);
+
+        // Render saved-gear dropdown overlay on top when open
+        if self.gear_dropdown_open {
+            self.render_gear_dropdown(f, area);
+        } else {
+            self.system_eq_hitboxes.gear_dropdown_area = Rect::default();
+            self.system_eq_hitboxes.gear_dropdown_rows.clear();
+            self.system_eq_hitboxes.gear_dropdown_new_row = Rect::default();
+        }
+    }
+
+    fn render_gear_dropdown(&mut self, f: &mut ratatui::Frame, tab_area: Rect) {
+        self.system_eq_hitboxes.gear_dropdown_rows.clear();
+        self.system_eq_hitboxes.gear_dropdown_new_row = Rect::default();
+
+        let anchor = self.system_eq_hitboxes.autoeq_gear_btn;
+        let max_rows = (tab_area.height.saturating_sub(7) as usize).clamp(3, 10);
+        let visible_gears = self.gear_library.gears.len().min(max_rows);
+        let popup_w = tab_area.width.saturating_sub(4).clamp(50, 68);
+        let popup_h = (visible_gears as u16) + 4; // border(2) + sep(1) + "+ Calibrate New"(1)
+        let popup_x = anchor
+            .x
+            .min(tab_area.x + tab_area.width.saturating_sub(popup_w));
+        let popup_y = (anchor.y + 2).min(tab_area.y + tab_area.height.saturating_sub(popup_h));
+        let popup = Rect::new(popup_x, popup_y, popup_w, popup_h);
+        self.system_eq_hitboxes.gear_dropdown_area = popup;
+
+        f.render_widget(ratatui::widgets::Clear, popup);
+        let block = Block::default()
+            .title(" Saved Audio Gear ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(self.theme.accent));
+        let inner = block.inner(popup);
+        f.render_widget(block, popup);
+
+        let mut y = inner.y;
+        let active_id = self.gear_library.active_gear_id.as_deref().unwrap_or("");
+        for (idx, gear) in self.gear_library.gears.iter().take(max_rows).enumerate() {
+            if y >= inner.y + inner.height.saturating_sub(2) {
+                break;
+            }
+            let is_active = gear.id == active_id;
+            let is_sel = idx == self.gear_dropdown_idx;
+            let row_w = inner.width;
+            let del_w = 5u16; // "[Del]"
+            let edit_w = 6u16; // "[Edit]"
+            let actions_start = inner.x + row_w.saturating_sub(edit_w + 1 + del_w + 1);
+            let edit_rect = Rect::new(actions_start, y, edit_w, 1);
+            let del_rect = Rect::new(actions_start + edit_w + 1, y, del_w, 1);
+            let sel_rect = Rect::new(inner.x, y, actions_start.saturating_sub(inner.x), 1);
+            self.system_eq_hitboxes
+                .gear_dropdown_rows
+                .push((gear.id.clone(), sel_rect, edit_rect, del_rect));
+
+            let marker = if is_active { "● " } else { "  " };
+            let ptr = if is_sel { "▸" } else { " " };
+            let name_w = (sel_rect.width as usize).saturating_sub(22).clamp(10, 26);
+            let meta = format!("{} · {}", gear.form_factor_label(), gear.tonal_label());
+            let name_style = if is_sel {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_active {
+                Style::default()
+                    .fg(self.theme.success)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(self.theme.text)
+            };
+            let line = Line::from(vec![
+                Span::styled(ptr, name_style),
+                Span::styled(marker, Style::default().fg(self.theme.success)),
+                Span::styled(
+                    format!("{:<width$}", truncate_text(&gear.name, name_w), width = name_w),
+                    name_style,
+                ),
+                Span::styled(
+                    format!(" {}", truncate_text(&meta, 18)),
+                    Style::default().fg(self.theme.text_dim),
+                ),
+            ]);
+            f.render_widget(Paragraph::new(line), sel_rect);
+            f.render_widget(
+                Paragraph::new(Span::styled("[Edit]", Style::default().fg(self.theme.primary))),
+                edit_rect,
+            );
+            f.render_widget(
+                Paragraph::new(Span::styled("[Del]", Style::default().fg(self.theme.error))),
+                del_rect,
+            );
+            y += 1;
+        }
+
+        // Divider + "+ Calibrate New Gear" footer row
+        if y < inner.y + inner.height {
+            let sep = "─".repeat(inner.width as usize);
+            f.render_widget(
+                Paragraph::new(Span::styled(sep, Style::default().fg(self.theme.border))),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+        if y < inner.y + inner.height {
+            let new_rect = Rect::new(inner.x, y, inner.width, 1);
+            self.system_eq_hitboxes.gear_dropdown_new_row = new_rect;
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    "  + Calibrate New Gear  (Enter select · E edit · D del · Esc close)",
+                    Style::default().fg(self.theme.warning),
+                )),
+                new_rect,
+            );
+        }
     }
 
     fn render_autoeq_presets_browser(&mut self, f: &mut ratatui::Frame, area: Rect) {

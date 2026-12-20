@@ -156,14 +156,20 @@ impl App {
 
         // 1b. If Acoustic Gear Profiling Wizard modal is open, intercept wizard keys
         if self.active_modal() == Some(ActiveModal::GearWizard) {
-            if let Some(profile) = self.gear_modal.handle_key(key.code) {
-                let _ = crate::autoeq::storage::save_gear_for_transducer(&profile);
-                self.gear_profile = profile;
-                self.apply_mastering_preset_index(self.active_mastering_preset_idx);
-                self.set_status(&format!(
-                    "Acoustic Gear Calibrated: \"{}\" ({})",
-                    self.gear_profile.name, self.gear_profile.driver_summary()
-                ));
+            match self.gear_modal.handle_key_action(key.code) {
+                crate::ui::gear_modal::GearModalAction::None => {}
+                crate::ui::gear_modal::GearModalAction::PreviewChanged(preview) => {
+                    self.gear_profile = preview;
+                    self.apply_mastering_preset_index(self.active_mastering_preset_idx);
+                }
+                crate::ui::gear_modal::GearModalAction::Saved(profile) => {
+                    self.save_gear_profile_to_library(profile);
+                }
+                crate::ui::gear_modal::GearModalAction::Cancelled(original) => {
+                    self.gear_profile = original;
+                    self.apply_mastering_preset_index(self.active_mastering_preset_idx);
+                    self.set_status("Gear setup cancelled — restored previous sound.");
+                }
             }
             return KeyOutcome::Continue;
         }
@@ -754,9 +760,46 @@ impl App {
                     _ => {}
                 }
             }
-            3 => match code {
+            3 => {
+                if self.gear_dropdown_open {
+                    match code {
+                        KeyCode::Esc => {
+                            self.gear_dropdown_open = false;
+                        }
+                        KeyCode::Up => {
+                            self.gear_dropdown_idx = self.gear_dropdown_idx.saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            if self.gear_dropdown_idx + 1 < self.gear_library.gears.len() {
+                                self.gear_dropdown_idx += 1;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if let Some(gear) = self.gear_library.gears.get(self.gear_dropdown_idx).cloned() {
+                                self.activate_gear_profile(gear, true);
+                                self.gear_dropdown_open = false;
+                            }
+                        }
+                        KeyCode::Char('e') | KeyCode::Char('E') => {
+                            if let Some(gear) = self.gear_library.gears.get(self.gear_dropdown_idx).cloned() {
+                                self.open_edit_gear_wizard(&gear);
+                            }
+                        }
+                        KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                            if let Some(id) = self.gear_library.gears.get(self.gear_dropdown_idx).map(|g| g.id.clone()) {
+                                self.delete_gear_from_library(&id);
+                            }
+                        }
+                        KeyCode::Char('n') | KeyCode::Char('N') => {
+                            self.open_new_gear_wizard();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                match code {
                 KeyCode::Char('g') | KeyCode::Char('G') => {
-                    self.gear_modal.open(&self.gear_profile);
+                    self.open_new_gear_wizard();
                 }
                 KeyCode::Left | KeyCode::PageUp => {
                     self.selected_mastering_preset_idx = self.selected_mastering_preset_idx.saturating_sub(1);
@@ -797,7 +840,8 @@ impl App {
                     self.set_status(&format!("AutoEQ Visualizer: {}", mode_name));
                 }
                 _ => {}
-            },
+            }
+            }
             2 => match code {
                 KeyCode::Up => {
                     let dev = self.streamer.step_output_device(-1);

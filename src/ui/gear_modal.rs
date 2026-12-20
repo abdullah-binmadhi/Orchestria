@@ -1,11 +1,10 @@
-//! Interactive Dynamic Acoustic Gear Profiling Wizard in pure Rust.
+//! Redesigned 4-Step Plain-English Acoustic Gear Wizard with Live Preview & Mouse Support.
 //!
-//! Provides a dynamic, branch-specific questionnaire evaluating:
-//! - Built-in Laptop Speakers: Chassis layout, desk boundary placement, calibration goals.
-//! - Desktop Bookshelf Speakers: Monitor size, cabinet porting, desk isolation, room interface.
-//! - Over-Ear / On-Ear Headphones: Enclosure topology, driver type, earpad material, tonal balance, amplification.
-//! - In-Ear Monitors (IEMs) & Earbuds: Shell venting, driver topology, eartip coupling, tonal target, cable/DAC.
-//! - Bone Conduction: Temporal bone placement, frequency compensation, wireless/wired link.
+//! Guides the listener through:
+//! 1. Device Type (Over-Ear, On-Ear, In-Ear, Earbuds, Laptop Speakers, Desktop Speakers, Bone Conduction)
+//! 2. Fit & Design (headphone enclosure or speaker placement)
+//! 3. Natural Sound (Neutral, Bright, Warm, Bass-Heavy, Thin/Weak Bass, V-Shaped)
+//! 4. Name, Auto-Link to Current Output Device & Save
 
 use crate::dsp::enhancer::{
     AcousticGearProfile, GearCoupling, GearEnclosure, GearFormFactor, GearSourceAmp,
@@ -16,14 +15,25 @@ use crossterm::event::KeyCode;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+
+pub enum GearModalAction {
+    None,
+    PreviewChanged(AcousticGearProfile),
+    Saved(AcousticGearProfile),
+    Cancelled(AcousticGearProfile),
+}
 
 #[derive(Debug, Clone)]
 pub struct GearWizardModal {
     pub is_open: bool,
+    pub is_editing: bool,
     pub current_step: usize,
     pub selected_option: usize,
+    pub gear_id: String,
     pub custom_name: String,
+    pub current_output_device: String,
+    pub link_to_current_device: bool,
     pub form_factor: GearFormFactor,
     pub enclosure: GearEnclosure,
     pub drivers: [bool; 6],
@@ -32,31 +42,67 @@ pub struct GearWizardModal {
     pub source_amp: GearSourceAmp,
     pub speaker_placement: SpeakerPlacement,
     pub speaker_target: SpeakerCalibrationTarget,
+    pub original_gear: AcousticGearProfile,
+    pub option_hitboxes: Vec<(usize, Rect)>,
+    pub back_btn_rect: Rect,
+    pub next_btn_rect: Rect,
+    pub cancel_btn_rect: Rect,
+    pub link_checkbox_rect: Rect,
+    pub modal_area: Rect,
+}
+
+impl Default for GearWizardModal {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GearWizardModal {
     pub fn new() -> Self {
+        let def = AcousticGearProfile::default();
         Self {
             is_open: false,
+            is_editing: false,
             current_step: 0,
             selected_option: 0,
-            custom_name: "Universal Reference Gear".to_string(),
-            form_factor: GearFormFactor::OverEar,
-            enclosure: GearEnclosure::OpenBack,
-            drivers: [true, false, false, false, false, false],
-            coupling: GearCoupling::OpenAir,
-            tonal_balance: GearTonalBalance::NeutralStudio,
-            source_amp: GearSourceAmp::DesktopSolidState,
-            speaker_placement: SpeakerPlacement::DeskSurface,
-            speaker_target: SpeakerCalibrationTarget::FlatReference,
+            gear_id: String::new(),
+            custom_name: def.name.clone(),
+            current_output_device: String::new(),
+            link_to_current_device: false,
+            form_factor: def.form_factor,
+            enclosure: def.enclosure,
+            drivers: def.drivers,
+            coupling: def.coupling,
+            tonal_balance: def.tonal_balance,
+            source_amp: def.source_amp,
+            speaker_placement: def.speaker_placement,
+            speaker_target: def.speaker_target,
+            original_gear: def,
+            option_hitboxes: Vec::new(),
+            back_btn_rect: Rect::default(),
+            next_btn_rect: Rect::default(),
+            cancel_btn_rect: Rect::default(),
+            link_checkbox_rect: Rect::default(),
+            modal_area: Rect::default(),
         }
     }
 
     pub fn open(&mut self, current: &AcousticGearProfile) {
+        self.open_edit(current, "");
+    }
+
+    pub fn open_edit(&mut self, current: &AcousticGearProfile, output_device: &str) {
         self.is_open = true;
+        self.is_editing = true;
         self.current_step = 0;
-        self.selected_option = 0;
+        self.gear_id = current.id.clone();
         self.custom_name = current.name.clone();
+        self.current_output_device = output_device.trim().to_string();
+        self.link_to_current_device = current
+            .linked_device
+            .as_deref()
+            .map(|d| !d.is_empty() && (output_device.is_empty() || d.eq_ignore_ascii_case(output_device.trim())))
+            .unwrap_or(false);
         self.form_factor = current.form_factor;
         self.enclosure = current.enclosure;
         self.drivers = current.drivers;
@@ -65,175 +111,219 @@ impl GearWizardModal {
         self.source_amp = current.source_amp;
         self.speaker_placement = current.speaker_placement;
         self.speaker_target = current.speaker_target;
+        self.original_gear = current.clone();
+        self.selected_option = self.initial_option_for_step(0);
+    }
+
+    pub fn open_new(&mut self, suggested: &AcousticGearProfile, output_device: &str) {
+        self.open_edit(suggested, output_device);
+        self.is_editing = false;
+        self.gear_id.clear();
+        self.link_to_current_device = !output_device.trim().is_empty();
     }
 
     pub fn close(&mut self) {
         self.is_open = false;
     }
 
-    /// Total steps in the questionnaire depends dynamically on the transducer category.
     pub fn total_steps(&self) -> usize {
-        match self.form_factor {
-            GearFormFactor::BuiltinLaptopSpeakers => 5,
-            GearFormFactor::DesktopBookshelfSpeakers => 6,
-            GearFormFactor::BoneConduction => 5,
-            GearFormFactor::InEar | GearFormFactor::Earbuds => 7,
-            GearFormFactor::OverEar | GearFormFactor::OnEar => 7,
-        }
+        4
     }
 
     pub fn is_naming_step(&self) -> bool {
-        self.current_step >= self.total_steps().saturating_sub(1)
+        self.current_step >= 3
     }
 
-    pub fn is_multi_select_step(&self) -> bool {
-        // Multi-select driver selection for headphones and IEMs at step 2
-        self.current_step == 2
-            && matches!(
-                self.form_factor,
-                GearFormFactor::InEar
-                    | GearFormFactor::Earbuds
-                    | GearFormFactor::OverEar
-                    | GearFormFactor::OnEar
-            )
+    pub fn is_speaker(&self) -> bool {
+        matches!(
+            self.form_factor,
+            GearFormFactor::BuiltinLaptopSpeakers | GearFormFactor::DesktopBookshelfSpeakers
+        )
     }
 
     pub fn current_step_title(&self) -> String {
-        let total = self.total_steps();
-        let step_idx = self.current_step + 1;
-
-        let name = match (self.form_factor, self.current_step) {
-            (_, 0) => "FORM FACTOR & TRANSDUCER TYPE",
-
-            // Laptop speakers branch
-            (GearFormFactor::BuiltinLaptopSpeakers, 1) => "LAPTOP CHASSIS & SPEAKER LAYOUT",
-            (GearFormFactor::BuiltinLaptopSpeakers, 2) => "PLACEMENT & DESK BOUNDARY",
-            (GearFormFactor::BuiltinLaptopSpeakers, 3) => "PRIMARY ACOUSTIC CORRECTION TARGET",
-
-            // Bookshelf speakers branch
-            (GearFormFactor::DesktopBookshelfSpeakers, 1) => "MONITOR SIZE & DRIVER TOPOLOGY",
-            (GearFormFactor::DesktopBookshelfSpeakers, 2) => "CABINET PORTING & ENCLOSURE",
-            (GearFormFactor::DesktopBookshelfSpeakers, 3) => "DESK COUPLING & WALL PROXIMITY",
-            (GearFormFactor::DesktopBookshelfSpeakers, 4) => "AMPLIFICATION & AUDIO INTERFACE",
-
-            // Bone Conduction branch
-            (GearFormFactor::BoneConduction, 1) => "TEMPORAL BONE MECHANICAL COUPLING",
-            (GearFormFactor::BoneConduction, 2) => "TACTILE COMPENSATION PREFERENCE",
-            (GearFormFactor::BoneConduction, 3) => "AUDIO CONNECTION & POWER",
-
-            // IEM / Earbuds branch
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 1) => "IEM SHELL & VENTING ARCHITECTURE",
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 2) => "TRANSDUCER DRIVER TOPOLOGY",
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 3) => "EARTIP COUPLING & MATERIAL",
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 4) => "TARGET SOUND SIGNATURE",
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 5) => "CABLE CONNECTION & DAC/AMP",
-
-            // Over-Ear / On-Ear Headphones branch
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 1) => "ACOUSTIC ENCLOSURE TOPOLOGY",
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 2) => "DRIVER TRANSDUCER ARCHITECTURE",
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 3) => "EARPAD MATERIAL & ACOUSTIC SEAL",
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 4) => "INNATE TONAL BALANCE OF GEAR",
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 5) => "AMPLIFICATION & SOURCE HARDWARE",
-
-            // Naming step for all
-            _ => "NAME & RENAME YOUR GEAR PROFILE",
+        let mode_lbl = if self.is_editing { "EDIT GEAR" } else { "SETUP AUDIO GEAR" };
+        let step_name = match self.current_step {
+            0 => "1/4: What are you listening on?",
+            1 => {
+                if self.is_speaker() {
+                    "2/4: Where are the speakers?"
+                } else {
+                    "2/4: Fit & design"
+                }
+            }
+            2 => "3/4: How does it naturally sound?",
+            _ => "4/4: Name, link & save",
         };
+        format!("{} - {}", mode_lbl, step_name)
+    }
 
-        format!("QUESTION {}/{}: {}", step_idx, total, name)
+    fn initial_option_for_step(&self, step: usize) -> usize {
+        match step {
+            0 => match self.form_factor {
+                GearFormFactor::OverEar => 0,
+                GearFormFactor::OnEar => 1,
+                GearFormFactor::InEar => 2,
+                GearFormFactor::Earbuds => 3,
+                GearFormFactor::BuiltinLaptopSpeakers => 4,
+                GearFormFactor::DesktopBookshelfSpeakers => 5,
+                GearFormFactor::BoneConduction => 6,
+            },
+            1 => {
+                if self.is_speaker() {
+                    match self.speaker_placement {
+                        SpeakerPlacement::DeskSurface => 0,
+                        SpeakerPlacement::ElevatedStand => 1,
+                        SpeakerPlacement::NearWallCorner => 2,
+                        SpeakerPlacement::SoftSurfaceOrLap => 3,
+                        SpeakerPlacement::FreeField => 4,
+                    }
+                } else {
+                    match self.enclosure {
+                        GearEnclosure::OpenBack => 0,
+                        GearEnclosure::ClosedBack => 1,
+                        GearEnclosure::Anc => 2,
+                        _ => 3,
+                    }
+                }
+            }
+            2 => match self.tonal_balance {
+                GearTonalBalance::NeutralStudio => 0,
+                GearTonalBalance::AnalyticalBright => 1,
+                GearTonalBalance::DarkWarm => 2,
+                GearTonalBalance::BassHeavy => 3,
+                GearTonalBalance::WeakBassThin => 4,
+                GearTonalBalance::VShaped => 5,
+            },
+            _ => 0,
+        }
+    }
+
+    pub fn options_for_step(&self, step: usize) -> Vec<(&'static str, &'static str)> {
+        match step {
+            0 => vec![
+                ("Over-Ear Headphones", "Full earcups around your ears"),
+                ("On-Ear Headphones", "Smaller cushions resting on your ears"),
+                ("In-Ear Monitors (IEMs)", "Snug eartips sealed inside the ear canal"),
+                ("Open-Fit Earbuds", "Rest loosely without a deep seal"),
+                ("Built-in Laptop Speakers", "Speakers inside your laptop chassis"),
+                ("Desktop Speakers", "Separate left and right desk speakers"),
+                ("Bone Conduction", "Open-ear vibrating headband"),
+            ],
+            1 => {
+                if self.is_speaker() {
+                    vec![
+                        ("On a Desk", "Sitting flat on wood, glass, or desk surface"),
+                        ("On Stands", "Raised off the desk at ear level"),
+                        ("Near a Wall or Corner", "Close to a wall (extra bass bounce)"),
+                        ("On Lap / Soft Surface", "Bed, sofa, or lap dampening sound"),
+                        ("Open Room", "Space around speakers with minimal echo"),
+                    ]
+                } else {
+                    vec![
+                        ("Open-Back", "Airy, wide sound; lets outside noise in"),
+                        ("Closed-Back", "Sealed cups; blocks noise, stronger bass"),
+                        ("Active Noise Cancelling", "Wireless/ANC headphones with built-in mics"),
+                        ("Semi-Open", "Balanced blend of openness and isolation"),
+                    ]
+                }
+            }
+            2 => vec![
+                ("Balanced / Neutral", "Nothing stands out too much"),
+                ("Too Bright / Sharp", "Treble or 's' sounds feel harsh"),
+                ("Warm / Muffled", "Voices feel dark or slightly veiled"),
+                ("Too Much Bass", "Low end feels boomy or muddy"),
+                ("Thin / Weak Bass", "Missing warmth and deep punch"),
+                ("V-Shaped (Boomy & Sharp)", "Big bass & treble, distant vocals"),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn apply_selected_option_to_profile(&self, profile: &mut AcousticGearProfile) {
+        match self.current_step {
+            0 => {
+                profile.form_factor = match self.selected_option {
+                    0 => GearFormFactor::OverEar,
+                    1 => GearFormFactor::OnEar,
+                    2 => GearFormFactor::InEar,
+                    3 => GearFormFactor::Earbuds,
+                    4 => GearFormFactor::BuiltinLaptopSpeakers,
+                    5 => GearFormFactor::DesktopBookshelfSpeakers,
+                    _ => GearFormFactor::BoneConduction,
+                };
+            }
+            1 => {
+                if matches!(
+                    profile.form_factor,
+                    GearFormFactor::BuiltinLaptopSpeakers | GearFormFactor::DesktopBookshelfSpeakers
+                ) {
+                    profile.speaker_placement = match self.selected_option {
+                        0 => SpeakerPlacement::DeskSurface,
+                        1 => SpeakerPlacement::ElevatedStand,
+                        2 => SpeakerPlacement::NearWallCorner,
+                        3 => SpeakerPlacement::SoftSurfaceOrLap,
+                        _ => SpeakerPlacement::FreeField,
+                    };
+                } else {
+                    profile.enclosure = match self.selected_option {
+                        0 => GearEnclosure::OpenBack,
+                        1 => GearEnclosure::ClosedBack,
+                        2 => GearEnclosure::Anc,
+                        _ => GearEnclosure::SemiOpen,
+                    };
+                }
+            }
+            2 => {
+                profile.tonal_balance = match self.selected_option {
+                    0 => GearTonalBalance::NeutralStudio,
+                    1 => GearTonalBalance::AnalyticalBright,
+                    2 => GearTonalBalance::DarkWarm,
+                    3 => GearTonalBalance::BassHeavy,
+                    4 => GearTonalBalance::WeakBassThin,
+                    _ => GearTonalBalance::VShaped,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    pub fn build_preview_profile(&self) -> AcousticGearProfile {
+        let mut p = self.build_profile();
+        self.apply_selected_option_to_profile(&mut p);
+        p
     }
 
     pub fn default_name_for_config(&self) -> String {
-        match self.form_factor {
-            GearFormFactor::BuiltinLaptopSpeakers => {
-                let chassis = match self.enclosure {
-                    GearEnclosure::SemiOpen => "Multi-Speaker Laptop",
-                    GearEnclosure::ClosedBack => "Workstation Laptop",
-                    _ => "Ultra-Thin Laptop",
-                };
-                let place = match self.speaker_placement {
-                    SpeakerPlacement::ElevatedStand => "Stand",
-                    SpeakerPlacement::SoftSurfaceOrLap => "Lap",
-                    _ => "Desk",
-                };
-                let target = match self.speaker_target {
-                    SpeakerCalibrationTarget::VocalClarity => "Vocal",
-                    SpeakerCalibrationTarget::SpatialExpansion => "Spatial",
-                    SpeakerCalibrationTarget::BassProtection => "Bass Guard",
-                    SpeakerCalibrationTarget::FlatReference => "Reference",
-                };
-                format!("{} ({}, {})", chassis, place, target)
-            }
-            GearFormFactor::DesktopBookshelfSpeakers => {
-                let size = if self.drivers[0] {
-                    "3-4\" Compact"
-                } else if self.drivers[1] {
-                    "5-7\" Studio"
-                } else if self.drivers[2] {
-                    "8\"+ / Sub"
-                } else {
-                    "Point-Source"
-                };
-                let port = match self.enclosure {
-                    GearEnclosure::PortedRear => "Rear-Ported",
-                    GearEnclosure::PortedFront => "Front-Ported",
-                    GearEnclosure::SealedSuspension => "Sealed",
-                    _ => "Passive Radiator",
-                };
-                format!("{} Monitors ({})", size, port)
-            }
-            GearFormFactor::BoneConduction => {
-                let placement = if self.coupling == GearCoupling::CustomMolded {
-                    "Mastoid"
-                } else {
-                    "Zygomatic"
-                };
-                format!("Bone Conduction ({})", placement)
-            }
-            GearFormFactor::InEar => {
-                let mut d_types = Vec::new();
-                if self.drivers[0] { d_types.push("DD"); }
-                if self.drivers[1] { d_types.push("Planar"); }
-                if self.drivers[2] { d_types.push("BA"); }
-                if self.drivers[3] { d_types.push("EST"); }
-                if self.drivers[4] { d_types.push("Piezo"); }
-                if self.drivers[5] { d_types.push("Bone"); }
-                let d_str = if d_types.len() > 1 {
-                    format!("Hybrid ({})", d_types.join("+"))
-                } else if let Some(first) = d_types.first() {
-                    first.to_string()
-                } else {
-                    "Custom".to_string()
-                };
-                let tips = match self.coupling {
-                    GearCoupling::MemoryFoam => "Foam Tips",
-                    GearCoupling::CustomMolded => "Custom Acrylic",
-                    _ => "Silicone Tips",
-                };
-                format!("{} IEM ({})", d_str, tips)
-            }
-            GearFormFactor::Earbuds => "Open-Fit Earbuds".to_string(),
-            GearFormFactor::OverEar | GearFormFactor::OnEar => {
-                let enc = match self.enclosure {
-                    GearEnclosure::OpenBack => "Open-Back",
-                    GearEnclosure::SemiOpen => "Semi-Open",
-                    GearEnclosure::ClosedBack => "Closed-Back",
-                    GearEnclosure::Anc => "ANC",
-                    _ => "Reference",
-                };
-                let driver = if self.drivers[1] {
-                    "Planar"
-                } else if self.drivers[3] {
-                    "Electrostatic"
-                } else {
-                    "Dynamic"
-                };
-                let ff = if self.form_factor == GearFormFactor::OverEar {
-                    "Over-Ear"
-                } else {
-                    "On-Ear"
-                };
-                format!("{} {} {}", driver, enc, ff)
-            }
+        let ff = match self.form_factor {
+            GearFormFactor::OverEar => "Over-Ear",
+            GearFormFactor::OnEar => "On-Ear",
+            GearFormFactor::InEar => "IEM",
+            GearFormFactor::Earbuds => "Earbuds",
+            GearFormFactor::BuiltinLaptopSpeakers => "Laptop Speakers",
+            GearFormFactor::DesktopBookshelfSpeakers => "Desk Speakers",
+            GearFormFactor::BoneConduction => "Bone Conduction",
+        };
+        if self.is_speaker() {
+            format!("{} ({})", ff, self.speaker_placement_short())
+        } else {
+            let enc = match self.enclosure {
+                GearEnclosure::OpenBack => "Open-Back",
+                GearEnclosure::ClosedBack => "Closed-Back",
+                GearEnclosure::Anc => "ANC",
+                _ => "Semi-Open",
+            };
+            format!("{} {}", enc, ff)
+        }
+    }
+
+    fn speaker_placement_short(&self) -> &'static str {
+        match self.speaker_placement {
+            SpeakerPlacement::DeskSurface => "Desk",
+            SpeakerPlacement::ElevatedStand => "Stands",
+            SpeakerPlacement::NearWallCorner => "Near Wall",
+            SpeakerPlacement::SoftSurfaceOrLap => "Soft Surface",
+            SpeakerPlacement::FreeField => "Open Room",
         }
     }
 
@@ -243,7 +333,13 @@ impl GearWizardModal {
         } else {
             self.custom_name.trim().to_string()
         };
-        AcousticGearProfile {
+        let linked = if self.link_to_current_device && !self.current_output_device.is_empty() {
+            Some(self.current_output_device.clone())
+        } else {
+            None
+        };
+        let mut profile = AcousticGearProfile {
+            id: self.gear_id.clone(),
             name: final_name,
             form_factor: self.form_factor,
             enclosure: self.enclosure,
@@ -253,675 +349,520 @@ impl GearWizardModal {
             source_amp: self.source_amp,
             speaker_placement: self.speaker_placement,
             speaker_target: self.speaker_target,
+            linked_device: linked,
+        };
+        if self.is_editing && !self.gear_id.is_empty() {
+            profile.id = self.gear_id.clone();
+        } else {
+            profile.ensure_id();
+        }
+        profile
+    }
+
+    fn commit_current_step(&mut self) {
+        match self.current_step {
+            0 => {
+                self.form_factor = match self.selected_option {
+                    0 => GearFormFactor::OverEar,
+                    1 => GearFormFactor::OnEar,
+                    2 => GearFormFactor::InEar,
+                    3 => GearFormFactor::Earbuds,
+                    4 => GearFormFactor::BuiltinLaptopSpeakers,
+                    5 => GearFormFactor::DesktopBookshelfSpeakers,
+                    _ => GearFormFactor::BoneConduction,
+                };
+                match self.form_factor {
+                    GearFormFactor::BuiltinLaptopSpeakers => {
+                        self.enclosure = GearEnclosure::OpenBack;
+                        self.coupling = GearCoupling::OpenAir;
+                        self.source_amp = GearSourceAmp::DesktopSolidState;
+                    }
+                    GearFormFactor::DesktopBookshelfSpeakers => {
+                        self.enclosure = GearEnclosure::PortedRear;
+                        self.coupling = GearCoupling::OpenAir;
+                        self.source_amp = GearSourceAmp::ActivePoweredMonitors;
+                    }
+                    GearFormFactor::InEar | GearFormFactor::Earbuds => {
+                        self.coupling = if self.form_factor == GearFormFactor::InEar {
+                            GearCoupling::Silicone
+                        } else {
+                            GearCoupling::OpenAir
+                        };
+                    }
+                    GearFormFactor::BoneConduction => {
+                        self.drivers = [false, false, false, false, false, true];
+                        self.coupling = GearCoupling::OpenAir;
+                    }
+                    _ => {}
+                }
+            }
+            1 => {
+                if self.is_speaker() {
+                    self.speaker_placement = match self.selected_option {
+                        0 => SpeakerPlacement::DeskSurface,
+                        1 => SpeakerPlacement::ElevatedStand,
+                        2 => SpeakerPlacement::NearWallCorner,
+                        3 => SpeakerPlacement::SoftSurfaceOrLap,
+                        _ => SpeakerPlacement::FreeField,
+                    };
+                } else {
+                    self.enclosure = match self.selected_option {
+                        0 => GearEnclosure::OpenBack,
+                        1 => GearEnclosure::ClosedBack,
+                        2 => GearEnclosure::Anc,
+                        _ => GearEnclosure::SemiOpen,
+                    };
+                }
+            }
+            2 => {
+                self.tonal_balance = match self.selected_option {
+                    0 => GearTonalBalance::NeutralStudio,
+                    1 => GearTonalBalance::AnalyticalBright,
+                    2 => GearTonalBalance::DarkWarm,
+                    3 => GearTonalBalance::BassHeavy,
+                    4 => GearTonalBalance::WeakBassThin,
+                    _ => GearTonalBalance::VShaped,
+                };
+            }
+            _ => {}
         }
     }
 
-    /// Handle key events. Returns `Some(AcousticGearProfile)` upon completion.
+    /// Back-compatible key handler returning `Some(profile)` only when saved.
     pub fn handle_key(&mut self, code: KeyCode) -> Option<AcousticGearProfile> {
-        let last_step = self.total_steps().saturating_sub(1);
-
-        match code {
-            KeyCode::Esc => {
-                self.close();
-                None
-            }
-            KeyCode::Char(c) if self.current_step == last_step => {
-                if self.custom_name.len() < 36 {
-                    self.custom_name.push(c);
-                }
-                None
-            }
-            KeyCode::Backspace if self.current_step == last_step => {
-                self.custom_name.pop();
-                None
-            }
-            KeyCode::Up => {
-                if self.current_step < last_step {
-                    self.selected_option = self.selected_option.saturating_sub(1);
-                }
-                None
-            }
-            KeyCode::Down => {
-                if self.current_step < last_step {
-                    let max_opts = self.options_for_step(self.current_step).len().saturating_sub(1);
-                    if self.selected_option < max_opts {
-                        self.selected_option += 1;
-                    }
-                }
-                None
-            }
-            KeyCode::Char(' ') if self.is_multi_select_step() => {
-                // Multi-select toggle for driver topology
-                if self.selected_option < 6 {
-                    self.drivers[self.selected_option] = !self.drivers[self.selected_option];
-                }
-                None
-            }
-            KeyCode::Enter => {
-                if self.current_step == last_step {
-                    if self.custom_name.trim().is_empty() {
-                        self.custom_name = self.default_name_for_config();
-                    }
-                    self.is_open = false;
-                    return Some(self.build_profile());
-                }
-
-                // Commit choice based on active branch and step
-                match (self.form_factor, self.current_step) {
-                    (_, 0) => {
-                        self.form_factor = match self.selected_option {
-                            0 => GearFormFactor::OverEar,
-                            1 => GearFormFactor::OnEar,
-                            2 => GearFormFactor::InEar,
-                            3 => GearFormFactor::Earbuds,
-                            4 => GearFormFactor::BoneConduction,
-                            5 => GearFormFactor::BuiltinLaptopSpeakers,
-                            _ => GearFormFactor::DesktopBookshelfSpeakers,
-                        };
-                        // Set sensible defaults for the selected branch
-                        match self.form_factor {
-                            GearFormFactor::BuiltinLaptopSpeakers => {
-                                self.enclosure = GearEnclosure::OpenBack;
-                                self.speaker_placement = SpeakerPlacement::DeskSurface;
-                                self.speaker_target = SpeakerCalibrationTarget::VocalClarity;
-                            }
-                            GearFormFactor::DesktopBookshelfSpeakers => {
-                                self.enclosure = GearEnclosure::PortedRear;
-                                self.drivers = [false, true, false, false, false, false];
-                                self.speaker_placement = SpeakerPlacement::ElevatedStand;
-                                self.source_amp = GearSourceAmp::ActivePoweredMonitors;
-                            }
-                            GearFormFactor::BoneConduction => {
-                                self.drivers = [false, false, false, false, false, true];
-                                self.coupling = GearCoupling::OpenAir;
-                                self.source_amp = GearSourceAmp::BluetoothWireless;
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // --- BUILT-IN LAPTOP SPEAKERS ---
-                    (GearFormFactor::BuiltinLaptopSpeakers, 1) => {
-                        self.enclosure = match self.selected_option {
-                            0 => GearEnclosure::OpenBack,   // Ultra-Thin
-                            1 => GearEnclosure::SemiOpen,   // Performance Multi-Speaker
-                            _ => GearEnclosure::ClosedBack, // Workstation Downward
-                        };
-                    }
-                    (GearFormFactor::BuiltinLaptopSpeakers, 2) => {
-                        self.speaker_placement = match self.selected_option {
-                            0 => SpeakerPlacement::DeskSurface,
-                            1 => SpeakerPlacement::ElevatedStand,
-                            _ => SpeakerPlacement::SoftSurfaceOrLap,
-                        };
-                    }
-                    (GearFormFactor::BuiltinLaptopSpeakers, 3) => {
-                        self.speaker_target = match self.selected_option {
-                            0 => SpeakerCalibrationTarget::VocalClarity,
-                            1 => SpeakerCalibrationTarget::SpatialExpansion,
-                            2 => SpeakerCalibrationTarget::BassProtection,
-                            _ => SpeakerCalibrationTarget::FlatReference,
-                        };
-                    }
-
-                    // --- DESKTOP BOOKSHELF SPEAKERS ---
-                    (GearFormFactor::DesktopBookshelfSpeakers, 1) => {
-                        self.drivers = [false, false, false, false, false, false];
-                        self.drivers[self.selected_option.min(3)] = true;
-                    }
-                    (GearFormFactor::DesktopBookshelfSpeakers, 2) => {
-                        self.enclosure = match self.selected_option {
-                            0 => GearEnclosure::PortedRear,
-                            1 => GearEnclosure::PortedFront,
-                            2 => GearEnclosure::SealedSuspension,
-                            _ => GearEnclosure::PassiveRadiator,
-                        };
-                    }
-                    (GearFormFactor::DesktopBookshelfSpeakers, 3) => {
-                        self.speaker_placement = match self.selected_option {
-                            0 => SpeakerPlacement::ElevatedStand,
-                            1 => SpeakerPlacement::DeskSurface,
-                            2 => SpeakerPlacement::NearWallCorner,
-                            _ => SpeakerPlacement::FreeField,
-                        };
-                    }
-                    (GearFormFactor::DesktopBookshelfSpeakers, 4) => {
-                        self.source_amp = match self.selected_option {
-                            0 => GearSourceAmp::ActivePoweredMonitors,
-                            1 => GearSourceAmp::PassiveWithStereoAmp,
-                            2 => GearSourceAmp::BalancedAudioInterface,
-                            _ => GearSourceAmp::BluetoothWireless,
-                        };
-                    }
-
-                    // --- BONE CONDUCTION ---
-                    (GearFormFactor::BoneConduction, 1) => {
-                        self.coupling = match self.selected_option {
-                            0 => GearCoupling::OpenAir,      // Zygomatic Arch
-                            _ => GearCoupling::CustomMolded, // Mastoid Process
-                        };
-                    }
-                    (GearFormFactor::BoneConduction, 2) => {
-                        self.tonal_balance = match self.selected_option {
-                            0 => GearTonalBalance::NeutralStudio,   // Vocal Clarity
-                            1 => GearTonalBalance::AnalyticalBright, // Air Restoration
-                            _ => GearTonalBalance::BassHeavy,        // Tactile Bass
-                        };
-                    }
-                    (GearFormFactor::BoneConduction, 3) => {
-                        self.source_amp = match self.selected_option {
-                            0 => GearSourceAmp::BluetoothWireless,
-                            _ => GearSourceAmp::DesktopSolidState,
-                        };
-                    }
-
-                    // --- HEADPHONES & IEMS ---
-                    (_, 1) => {
-                        self.enclosure = match self.selected_option {
-                            0 => GearEnclosure::OpenBack,
-                            1 => GearEnclosure::SemiOpen,
-                            2 => GearEnclosure::ClosedBack,
-                            _ => GearEnclosure::Anc,
-                        };
-                    }
-                    (_, 2) => {
-                        if !self.drivers.iter().any(|&d| d) {
-                            self.drivers[0] = true;
-                        }
-                    }
-                    (_, 3) => {
-                        if matches!(self.form_factor, GearFormFactor::InEar | GearFormFactor::Earbuds) {
-                            self.coupling = match self.selected_option {
-                                0 => GearCoupling::Silicone,
-                                1 => GearCoupling::MemoryFoam,
-                                2 => GearCoupling::CustomMolded,
-                                _ => GearCoupling::OpenAir,
-                            };
-                        } else {
-                            self.coupling = match self.selected_option {
-                                0 => GearCoupling::VelourPads,
-                                1 => GearCoupling::LeatherPads,
-                                _ => GearCoupling::HybridPads,
-                            };
-                        }
-                    }
-                    (_, 4) => {
-                        self.tonal_balance = match self.selected_option {
-                            0 => GearTonalBalance::AnalyticalBright,
-                            1 => GearTonalBalance::DarkWarm,
-                            2 => GearTonalBalance::BassHeavy,
-                            3 => GearTonalBalance::VShaped,
-                            _ => GearTonalBalance::NeutralStudio,
-                        };
-                    }
-                    (_, 5) => {
-                        self.source_amp = match self.selected_option {
-                            0 => GearSourceAmp::PortableDongle,
-                            1 => GearSourceAmp::DesktopSolidState,
-                            2 => GearSourceAmp::TubeAmp,
-                            _ => GearSourceAmp::BluetoothWireless,
-                        };
-                    }
-
-                    _ => {}
-                }
-
-                // Advance to next step
-                self.current_step += 1;
-                self.selected_option = 0;
-
-                // When entering final naming step, pre-fill default name if unset
-                if self.current_step == self.total_steps().saturating_sub(1) {
-                    if self.custom_name.is_empty() || self.custom_name == "Universal Reference Gear" {
-                        self.custom_name = self.default_name_for_config();
-                    }
-                }
-                None
-            }
+        match self.handle_key_action(code) {
+            GearModalAction::Saved(p) => Some(p),
             _ => None,
         }
     }
 
-    pub fn options_for_step(&self, step: usize) -> Vec<(&'static str, &'static str)> {
-        if step == 0 {
-            return vec![
-                ("Over-Ear Headphones", "Circumaural earcups enclosing the outer ear."),
-                ("On-Ear Headphones", "Supra-aural cushions resting directly on the ear cartilage."),
-                ("In-Ear Monitors (IEM)", "Sealed acoustic canal coupling bypassing the pinna."),
-                ("Earbuds / Open-Fit", "Rest in concha without deep acoustic ear-canal seal."),
-                ("Bone Conduction", "Tactile transducers vibrating the temporal bone."),
-                ("Built-in Laptop Speakers", "Integrated micro-drivers firing upward or via keyboard vents."),
-                ("Desktop Bookshelf Speakers", "Near-field 2-way / 3-way stereo active or passive monitors."),
-            ];
-        }
-
-        match (self.form_factor, step) {
-            // BUILT-IN LAPTOP SPEAKERS
-            (GearFormFactor::BuiltinLaptopSpeakers, 1) => vec![
-                ("Ultra-Thin / Compact Laptop", "Thin unibody enclosure (MacBook Air, XPS 13); prone to 500-800Hz chassis resonance."),
-                ("Performance Multi-Speaker Laptop", "Force-cancelling dual woofers + tweeters (MacBook Pro 14/16); clean sub-bass down to 48Hz."),
-                ("Workstation / Downward-Firing", "Drivers firing downward into table surface; reflection causes comb filtering."),
-            ],
-            (GearFormFactor::BuiltinLaptopSpeakers, 2) => vec![
-                ("Hard Wooden / Glass Desk Surface", "Firm reflective boundary: boosts 150-300Hz lower-mid warmth and crisp presence."),
-                ("Elevated on Laptop Stand", "Free-air dispersion: eliminates desk boundary loading for uncolored midrange."),
-                ("On Lap / Soft Bed / Sofa", "Absorptive boundary: chassis vibrations and high frequencies are damped."),
-            ],
-            (GearFormFactor::BuiltinLaptopSpeakers, 3) => vec![
-                ("Dialogue & Vocal Clarity", "Attenuates boxy 600Hz chassis resonances; enhances 2kHz-4kHz speech presence."),
-                ("Cinematic Spatial Expansion", "Interaural crosstalk cancellation and gentle phase widening beyond physical chassis."),
-                ("Psychoacoustic Bass Protection", "48Hz subsonic protection high-pass and harmonic overtone synthesis."),
-                ("Flat / Neutral Reference", "Linearizes frequency balance to provide an uncolored reference for monitoring."),
-            ],
-
-            // DESKTOP BOOKSHELF SPEAKERS
-            (GearFormFactor::DesktopBookshelfSpeakers, 1) => vec![
-                ("Compact 3\" - 4\" Nearfield", "Desktop footprint, rapid roll-off below 65Hz; benefits from excursion limiting."),
-                ("Standard 5\" - 7\" Studio Monitors", "2-way bi-amplified active monitors; linear response down to 45Hz."),
-                ("8\"+ Midfield or 2.1 Subwoofer", "Full-range 25Hz-20kHz output; requires sub-bass phase alignment and room control."),
-                ("Coaxial Point-Source / Full-Range", "Single acoustic point source; symmetrical dispersion and uniform phase coherence."),
-            ],
-            (GearFormFactor::DesktopBookshelfSpeakers, 2) => vec![
-                ("Rear Bass-Reflex Port", "Acoustic port on back of cabinet; sensitive to rear wall proximity and boundary boom."),
-                ("Front Bass-Reflex Port", "Port fires forward; allows closer wall placement without excessive boundary boost."),
-                ("Sealed Acoustic Suspension", "Airtight cabinet; tight transient decay and smooth 12dB/octave gentle roll-off."),
-                ("Passive Radiator", "Drone cone replaces open port; deep bass extension without aerodynamic turbulence."),
-            ],
-            (GearFormFactor::DesktopBookshelfSpeakers, 3) => vec![
-                ("Decoupled on Isolation Pads / Stands", "Isolated from desk surface; tightens transient bass decay and clarifies vocal imaging."),
-                ("Direct on Desk Surface (No pads)", "Transfers vibration to desk; causes acoustic reflection comb-filtering at 200-400Hz."),
-                ("Corner / Close Wall (< 15 cm)", "Boundary loading introduces +6dB low-frequency shelf boost; requires boundary compensation."),
-                ("Free-Field Placement (> 50 cm)", "Minimal acoustic boundary loading; produces natural, unexaggerated low-end response."),
-            ],
-            (GearFormFactor::DesktopBookshelfSpeakers, 4) => vec![
-                ("Active Powered Monitors", "Built-in Class D/AB bi-amplification connected via USB DAC or line out."),
-                ("Passive Monitors + Stereo Amp", "External stereo integrated amplifier or receiver."),
-                ("Balanced Studio Audio Interface", "Pro audio interface with balanced TRS/XLR connections."),
-                ("Bluetooth / Wireless Monitors", "Wireless active studio monitors."),
-            ],
-
-            // BONE CONDUCTION
-            (GearFormFactor::BoneConduction, 1) => vec![
-                ("Zygomatic Arch (In front of tragus)", "Crisp high frequencies and tactile speech vibration."),
-                ("Mastoid Process (Behind the ear)", "Deeper tactile low-frequency resonance into skull bone."),
-            ],
-            (GearFormFactor::BoneConduction, 2) => vec![
-                ("Vocal & Speech Intelligibility", "Enhances 1kHz-3.5kHz speech band for clear podcasts and calls."),
-                ("High-Frequency Air Restoration", "Pultec air shelf to overcome skull mechanical damping."),
-                ("Maximum Tactile Bass Impact", "Enhances sub-harmonic punch for outdoor workouts."),
-            ],
-            (GearFormFactor::BoneConduction, 3) => vec![
-                ("Bluetooth Wireless", "Internal wireless receiver with battery-powered motor driver."),
-                ("Wired 3.5mm Connection", "Direct analog cable connection to DAC/Amp."),
-            ],
-
-            // IN-EAR MONITORS & EARBUDS
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 1) => vec![
-                ("Fully Sealed Acoustic Resin Shell", "Maximum passive isolation, deep sub-bass acoustic pressure."),
-                ("Front/Rear Micro-Vented Shell", "Acoustic relief vents: natural dynamic bass decay, reduces ear fatigue."),
-                ("Open-Fit Concha Earbud", "Non-sealing flathead earbud resting in outer ear."),
-            ],
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 2) => vec![
-                ("Dynamic Driver (DD)", "Moving-coil diaphragm with natural acoustic mass & punch."),
-                ("Planar Magnetic", "Orthodynamic membrane with ultra-low distortion & linear bass."),
-                ("Balanced Armature (BA)", "Micro-reed transducer with lightning speed & micro-detail."),
-                ("Electrostatic (EST Tweeter)", "Virtually zero-mass film with holographic upper air."),
-                ("Piezoelectric Tweeter", "Ceramic ultra-high frequency acoustic resonant element."),
-                ("Bone Conduction Motor", "Low-frequency tactile skull driver."),
-            ],
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 3) => vec![
-                ("Silicone Eartips", "Standard wide/narrow-bore tips with linear treble transfer."),
-                ("Memory Foam Tips", "High acoustic isolation, absorbs 8-10 kHz high-frequency glare."),
-                ("Custom Molded Acrylic", "Acoustic lock matching ear-canal anatomy perfectly."),
-                ("Open-Air Foam Covers", "Soft cushion covers for non-sealing earbuds."),
-            ],
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 4) => vec![
-                ("Harman Target 2019", "Sub-bass shelf + 3kHz pinna gain boost for vocal presence."),
-                ("Neutral / Diffuse Field", "Flat studio monitor tuning, polite bass, prominent midrange."),
-                ("Warm & Mid-Centric", "Lush vocals, smooth non-fatiguing treble, rich mid-bass."),
-                ("V-Shaped Response", "Boosted sub-bass & highs, recessed midrange vocals."),
-                ("Analytical / Bright", "Forward treble energy, clinical detail extraction."),
-            ],
-            (GearFormFactor::InEar | GearFormFactor::Earbuds, 5) => vec![
-                ("Standard 3.5mm Single-Ended", "Direct laptop / dongle DAC connection."),
-                ("Balanced 4.4mm / 2.5mm Pentaconn", "High channel separation, lower crosstalk, high signal-to-noise."),
-                ("Bluetooth DAC / TWS Adapter", "Wireless neckband or TWS adapters (LDAC/aptX)."),
-            ],
-
-            // OVER-EAR & ON-EAR HEADPHONES
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 1) => vec![
-                ("Open-Back Enclosure", "Acoustically transparent grilles, zero internal backwave pressure."),
-                ("Semi-Open Enclosure", "Damped acoustic vents with partial pressure isolation."),
-                ("Closed-Back Enclosure", "Sealed acoustic earcups, high passive isolation & bass pressure."),
-                ("Active Noise Cancelling (ANC)", "Internal DSP microphones & sealed acoustic chamber."),
-            ],
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 2) => vec![
-                ("Dynamic Driver (DD)", "Moving-coil diaphragm with natural acoustic mass & punch."),
-                ("Planar Magnetic", "Orthodynamic membrane with ultra-low distortion & linear bass."),
-                ("Electrostatic (EST)", "Virtually zero-mass film with holographic upper air."),
-                ("Beryllium / DLC Dynamic", "Ultra-stiff high-rigidity dome; extended treble without breakup."),
-            ],
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 3) => vec![
-                ("Velour / Alcantara / Suede", "Breathable mesh: absorbs highs, slightly relieves sub-bass seal."),
-                ("Leather / Sheepskin / Pleather", "Airtight seal: maximizes acoustic pressure and sub-bass slam."),
-                ("Hybrid Perforated", "Perforated inner wall: balances soundstage with linear bass extension."),
-            ],
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 4) => vec![
-                ("Analytical / Bright / Sibilant", "Forward treble energy, prone to listening fatigue."),
-                ("Dark / Warm / Relaxed", "Recessed treble and thick, rich lower midrange."),
-                ("Bass-Heavy / Boomy", "Pronounced sub/mid-bass, risk of low-frequency masking."),
-                ("V-Shaped Response", "Boosted sub-bass & highs, recessed midrange vocals."),
-                ("Neutral / Studio Reference", "Flat target curve with linear acoustic balance."),
-            ],
-            (GearFormFactor::OverEar | GearFormFactor::OnEar, 5) => vec![
-                ("Direct 3.5mm Jack", "Laptop or phone audio output jack."),
-                ("Portable Dongle / Phone DAC", "Low-voltage mobile source with clean digital conversion."),
-                ("Desktop Solid-State Amp", "High-power amplifier with near-zero output impedance."),
-                ("Vacuum Tube / OTL Amp", "High output impedance with natural even harmonics."),
-                ("Bluetooth Wireless", "Internal wireless receiver with active hardware DAC."),
-            ],
-
-            _ => vec![],
+    /// Full key handler returning live preview, save, or cancel (with original gear restore).
+    pub fn handle_key_action(&mut self, code: KeyCode) -> GearModalAction {
+        match code {
+            KeyCode::Esc => {
+                self.is_open = false;
+                GearModalAction::Cancelled(self.original_gear.clone())
+            }
+            KeyCode::Left => {
+                if self.current_step > 0 && !self.is_naming_step() {
+                    self.current_step -= 1;
+                    self.selected_option = self.initial_option_for_step(self.current_step);
+                    return GearModalAction::PreviewChanged(self.build_preview_profile());
+                }
+                GearModalAction::None
+            }
+            KeyCode::BackTab => {
+                if self.current_step > 0 {
+                    self.current_step -= 1;
+                    self.selected_option = self.initial_option_for_step(self.current_step);
+                    return GearModalAction::PreviewChanged(self.build_preview_profile());
+                }
+                GearModalAction::None
+            }
+            KeyCode::Char(' ') if self.is_naming_step() && !self.current_output_device.is_empty() && self.custom_name.ends_with(' ') => {
+                // Keep space typing natural in names; toggle link with Tab or click
+                if self.custom_name.len() < 36 {
+                    self.custom_name.push(' ');
+                }
+                GearModalAction::None
+            }
+            KeyCode::Tab if self.is_naming_step() => {
+                if !self.current_output_device.is_empty() {
+                    self.link_to_current_device = !self.link_to_current_device;
+                }
+                GearModalAction::None
+            }
+            KeyCode::Char(c) if self.is_naming_step() => {
+                if self.custom_name.len() < 36 {
+                    self.custom_name.push(c);
+                }
+                GearModalAction::None
+            }
+            KeyCode::Backspace if self.is_naming_step() => {
+                self.custom_name.pop();
+                GearModalAction::None
+            }
+            KeyCode::Up => {
+                if !self.is_naming_step() && self.selected_option > 0 {
+                    self.selected_option -= 1;
+                    return GearModalAction::PreviewChanged(self.build_preview_profile());
+                }
+                GearModalAction::None
+            }
+            KeyCode::Down => {
+                if !self.is_naming_step() {
+                    let max_idx = self.options_for_step(self.current_step).len().saturating_sub(1);
+                    if self.selected_option < max_idx {
+                        self.selected_option += 1;
+                        return GearModalAction::PreviewChanged(self.build_preview_profile());
+                    }
+                }
+                GearModalAction::None
+            }
+            KeyCode::Enter => {
+                if self.is_naming_step() {
+                    if self.custom_name.trim().is_empty() {
+                        self.custom_name = self.default_name_for_config();
+                    }
+                    self.is_open = false;
+                    return GearModalAction::Saved(self.build_profile());
+                }
+                self.commit_current_step();
+                self.current_step += 1;
+                if self.is_naming_step() {
+                    if !self.is_editing
+                        && (self.custom_name.trim().is_empty()
+                            || self.custom_name == "Universal Reference Gear")
+                    {
+                        self.custom_name = self.default_name_for_config();
+                    }
+                    self.selected_option = 0;
+                } else {
+                    self.selected_option = self.initial_option_for_step(self.current_step);
+                }
+                GearModalAction::PreviewChanged(self.build_preview_profile())
+            }
+            _ => GearModalAction::None,
         }
     }
 
-    pub fn render(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
-        if !self.is_open {
-            return;
+    pub fn handle_click(&mut self, col: u16, row: u16) -> GearModalAction {
+        if self.cancel_btn_rect.width > 0
+            && col >= self.cancel_btn_rect.x
+            && col < self.cancel_btn_rect.x + self.cancel_btn_rect.width
+            && row >= self.cancel_btn_rect.y
+            && row < self.cancel_btn_rect.y + self.cancel_btn_rect.height
+        {
+            self.is_open = false;
+            return GearModalAction::Cancelled(self.original_gear.clone());
         }
+        if self.back_btn_rect.width > 0
+            && col >= self.back_btn_rect.x
+            && col < self.back_btn_rect.x + self.back_btn_rect.width
+            && row >= self.back_btn_rect.y
+            && row < self.back_btn_rect.y + self.back_btn_rect.height
+        {
+            if self.current_step > 0 {
+                self.current_step -= 1;
+                self.selected_option = self.initial_option_for_step(self.current_step);
+                return GearModalAction::PreviewChanged(self.build_preview_profile());
+            }
+            return GearModalAction::None;
+        }
+        if self.next_btn_rect.width > 0
+            && col >= self.next_btn_rect.x
+            && col < self.next_btn_rect.x + self.next_btn_rect.width
+            && row >= self.next_btn_rect.y
+            && row < self.next_btn_rect.y + self.next_btn_rect.height
+        {
+            return self.handle_key_action(KeyCode::Enter);
+        }
+        if self.is_naming_step()
+            && self.link_checkbox_rect.width > 0
+            && col >= self.link_checkbox_rect.x
+            && col < self.link_checkbox_rect.x + self.link_checkbox_rect.width
+            && row >= self.link_checkbox_rect.y
+            && row < self.link_checkbox_rect.y + self.link_checkbox_rect.height
+        {
+            if !self.current_output_device.is_empty() {
+                self.link_to_current_device = !self.link_to_current_device;
+            }
+            return GearModalAction::None;
+        }
+        for (idx, rect) in &self.option_hitboxes {
+            if col >= rect.x
+                && col < rect.x + rect.width
+                && row >= rect.y
+                && row < rect.y + rect.height
+            {
+                self.selected_option = *idx;
+                return GearModalAction::PreviewChanged(self.build_preview_profile());
+            }
+        }
+        // Clicking outside closes & restores original gear
+        if self.modal_area.width > 0
+            && (col < self.modal_area.x
+                || col >= self.modal_area.x + self.modal_area.width
+                || row < self.modal_area.y
+                || row >= self.modal_area.y + self.modal_area.height)
+        {
+            self.is_open = false;
+            return GearModalAction::Cancelled(self.original_gear.clone());
+        }
+        GearModalAction::None
+    }
 
-        let modal_w = (area.width * 75 / 100).clamp(65, 95);
-        let modal_h = 22.min(area.height.saturating_sub(4));
-        let x = (area.width.saturating_sub(modal_w)) / 2;
-        let y = (area.height.saturating_sub(modal_h)) / 2;
-        let modal_area = Rect::new(x, y, modal_w, modal_h);
+    pub fn render(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+        let popup_w = area.width.saturating_sub(6).clamp(56, 78);
+        let popup_h = area.height.saturating_sub(4).clamp(15, 20);
+        let popup_x = area.x + area.width.saturating_sub(popup_w) / 2;
+        let popup_y = area.y + area.height.saturating_sub(popup_h) / 2;
+        let popup = Rect::new(popup_x, popup_y, popup_w, popup_h);
+        self.modal_area = popup;
+        self.option_hitboxes.clear();
+        self.back_btn_rect = Rect::default();
+        self.next_btn_rect = Rect::default();
+        self.cancel_btn_rect = Rect::default();
+        self.link_checkbox_rect = Rect::default();
 
-        f.render_widget(Clear, modal_area);
+        f.render_widget(Clear, popup);
 
         let block = Block::default()
-            .title(format!(" ACOUSTIC GEAR PROFILING WIZARD | {} ", self.current_step_title()))
+            .title(format!(" {} ", self.current_step_title()))
+            .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme.primary).add_modifier(Modifier::BOLD));
-        let inner = block.inner(modal_area);
-        f.render_widget(block, modal_area);
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.accent));
+        let inner = block.inner(popup);
+        f.render_widget(block, popup);
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(2), // Prompt instruction
-                Constraint::Min(8),    // Options list or text input
-                Constraint::Length(2), // Helper hotkeys
+                Constraint::Length(2), // progress + live hint
+                Constraint::Min(8),    // options or name/link form
+                Constraint::Length(2), // footer buttons
             ])
             .split(inner);
 
-        let instruction = if self.is_naming_step() {
-            "Custom Gear Profile Naming (Type custom name, [Backspace] to edit, [Enter] to finish):"
-        } else if self.is_multi_select_step() {
-            "Select driver technologies present in your gear (Press [Space] to toggle, [Enter] to confirm):"
-        } else {
-            "Select your listening hardware characteristics (Use [Up/Down] to select, [Enter] to confirm):"
-        };
-        let p_inst = Paragraph::new(instruction)
-            .style(Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD));
-        f.render_widget(p_inst, chunks[0]);
+        // Progress dots
+        let mut prog_spans = vec![Span::raw("  ")];
+        for step in 0..4 {
+            let (sym, col) = if step < self.current_step {
+                ("●", theme.success)
+            } else if step == self.current_step {
+                ("▸", theme.accent)
+            } else {
+                ("○", theme.text_dim)
+            };
+            prog_spans.push(Span::styled(sym, Style::default().fg(col)));
+            if step < 3 {
+                prog_spans.push(Span::styled(" ─── ", Style::default().fg(theme.border)));
+            }
+        }
+        prog_spans.push(Span::styled(
+            "   Live audio preview active",
+            Style::default().fg(theme.text_dim),
+        ));
+        f.render_widget(Paragraph::new(Line::from(prog_spans)), chunks[0]);
 
-        if self.is_naming_step() {
-            let prompt = Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "Name your calibrated gear profile (or press Enter to accept generated default):",
-                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled(" Profile Name: ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!(" [ {}_ ] ", self.custom_name), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                ]),
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled(" Form Factor: ", Style::default().fg(theme.text_dim)),
-                    Span::styled(self.form_factor_display(), Style::default().fg(theme.text)),
-                ]),
-                Line::from(vec![
-                    Span::styled(" Auto Target: ", Style::default().fg(theme.text_dim)),
-                    Span::styled(self.default_name_for_config(), Style::default().fg(theme.warning)),
-                ]),
-            ]);
-            f.render_widget(prompt, chunks[1]);
-        } else {
+        if !self.is_naming_step() {
             let opts = self.options_for_step(self.current_step);
-            let mut lines = Vec::new();
-
-            for (idx, (label, desc)) in opts.iter().enumerate() {
+            let max_desc_w = chunks[1].width.saturating_sub(32).max(18) as usize;
+            let mut y = chunks[1].y;
+            for (idx, (title, desc)) in opts.iter().enumerate() {
+                if y >= chunks[1].y + chunks[1].height {
+                    break;
+                }
                 let is_sel = idx == self.selected_option;
-                let is_checked = if self.is_multi_select_step() && idx < 6 {
-                    self.drivers[idx]
-                } else {
-                    false
-                };
+                let row_rect = Rect::new(chunks[1].x + 1, y, chunks[1].width.saturating_sub(2), 1);
+                self.option_hitboxes.push((idx, row_rect));
 
-                let marker = if self.is_multi_select_step() {
-                    if is_checked { "[X] " } else { "[ ] " }
-                } else if is_sel {
-                    "(*) "
-                } else {
-                    "( ) "
-                };
-
-                let marker_style = if is_sel {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(theme.text_dim)
-                };
-
-                let item_style = if is_sel {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                let marker = if is_sel { " ▸ " } else { "   " };
+                let title_style = if is_sel {
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text)
                 };
-
-                let desc_style = if is_sel {
-                    Style::default().fg(theme.primary)
+                let short_desc = if desc.chars().count() > max_desc_w {
+                    let cut: String = desc.chars().take(max_desc_w.saturating_sub(1)).collect();
+                    format!("{}...", cut)
                 } else {
-                    Style::default().fg(theme.text_dim)
+                    (*desc).to_string()
                 };
+                let line = Line::from(vec![
+                    Span::styled(marker, title_style),
+                    Span::styled(format!("{:<26}", title), title_style),
+                    Span::styled(short_desc, Style::default().fg(theme.text_dim)),
+                ]);
+                f.render_widget(Paragraph::new(line), row_rect);
+                y += 1;
+            }
+        } else {
+            let preview = self.build_profile();
+            let summary = preview.dsp_effect_summary();
+            let mut lines = Vec::new();
+            lines.push(Line::from(vec![
+                Span::styled("  Gear Name : ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    format!("{}|", self.custom_name),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(""));
 
-                if modal_w >= 80 {
-                    lines.push(Line::from(vec![
-                        Span::styled(format!(" {} ", marker), marker_style),
-                        Span::styled(format!("{:<34} ", *label), item_style),
-                        Span::styled(format!("- {}", *desc), desc_style),
-                    ]));
-                    lines.push(Line::from(""));
-                } else {
-                    lines.push(Line::from(vec![
-                        Span::styled(format!(" {} ", marker), marker_style),
-                        Span::styled(*label, item_style),
-                    ]));
-                    lines.push(Line::from(vec![
-                        Span::styled("       └─ ", desc_style),
-                        Span::styled(*desc, desc_style),
-                    ]));
-                }
+            let link_row_y = chunks[1].y + 2;
+            if !self.current_output_device.is_empty() {
+                let check = if self.link_to_current_device { "[x]" } else { "[ ]" };
+                let label = format!(
+                    "  {} Auto-select when \"{}\" is connected",
+                    check, self.current_output_device
+                );
+                self.link_checkbox_rect =
+                    Rect::new(chunks[1].x, link_row_y, chunks[1].width, 1);
+                lines.push(Line::from(Span::styled(
+                    label,
+                    Style::default().fg(if self.link_to_current_device {
+                        theme.success
+                    } else {
+                        theme.text
+                    }),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "  [ ] Connect a device to auto-link this gear",
+                    Style::default().fg(theme.text_dim),
+                )));
             }
 
-            let p_opts = Paragraph::new(lines);
-            f.render_widget(p_opts, chunks[1]);
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::styled("  Sound Tuning : ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    format!("{} · {}", preview.form_factor_label(), preview.tonal_label()),
+                    Style::default().fg(theme.primary),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled("  What It Does : ", Style::default().fg(theme.text_dim)),
+                Span::styled(summary, Style::default().fg(theme.success)),
+            ]));
+
+            f.render_widget(
+                Paragraph::new(lines).wrap(Wrap { trim: false }),
+                chunks[1],
+            );
         }
 
-        let help = if self.is_naming_step() {
-            "[Enter] Save Profile & Calibrate | [Backspace] Delete | [Esc] Cancel"
-        } else if self.is_multi_select_step() {
-            "[Up/Down] Navigate | [Space] Toggle Driver | [Enter] Confirm Drivers | [Esc] Cancel"
+        // Footer action buttons
+        let btn_y = chunks[2].y + chunks[2].height.saturating_sub(1);
+        let back_lbl = if self.current_step > 0 { "[ Back ]" } else { "" };
+        let next_lbl = if self.is_naming_step() {
+            "[ Save Gear ]"
         } else {
-            "[Up/Down] Navigate Options | [Enter] Select & Next Question | [Esc] Cancel"
+            "[ Next ]"
         };
-        let p_help = Paragraph::new(help)
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(theme.text_dim));
-        f.render_widget(p_help, chunks[2]);
-    }
+        let cancel_lbl = "[ Cancel ]";
 
-    fn form_factor_display(&self) -> &'static str {
-        match self.form_factor {
-            GearFormFactor::OverEar => "Over-Ear Headphones",
-            GearFormFactor::OnEar => "On-Ear Headphones",
-            GearFormFactor::InEar => "In-Ear Monitors (IEM)",
-            GearFormFactor::Earbuds => "Earbuds / Open-Fit",
-            GearFormFactor::BuiltinLaptopSpeakers => "Built-in Laptop Speakers",
-            GearFormFactor::DesktopBookshelfSpeakers => "Desktop Bookshelf Speakers",
-            GearFormFactor::BoneConduction => "Bone Conduction",
+        let mut fx = chunks[2].x + 2;
+        if !back_lbl.is_empty() {
+            let bw = back_lbl.chars().count() as u16;
+            self.back_btn_rect = Rect::new(fx, btn_y, bw, 1);
+            f.render_widget(
+                Paragraph::new(Span::styled(back_lbl, Style::default().fg(theme.text_dim))),
+                self.back_btn_rect,
+            );
+            fx += bw + 2;
+        }
+        let nw = next_lbl.chars().count() as u16;
+        self.next_btn_rect = Rect::new(fx, btn_y, nw, 1);
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                next_lbl,
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            self.next_btn_rect,
+        );
+        fx += nw + 2;
+        let cw = cancel_lbl.chars().count() as u16;
+        self.cancel_btn_rect = Rect::new(fx, btn_y, cw, 1);
+        f.render_widget(
+            Paragraph::new(Span::styled(cancel_lbl, Style::default().fg(theme.error))),
+            self.cancel_btn_rect,
+        );
+
+        let hint = if self.is_naming_step() {
+            "Type name · Tab link · Enter save · Esc cancel"
+        } else {
+            "Up/Down or Click · Enter next · Left back · Esc cancel"
+        };
+        let hint_w = hint.chars().count() as u16;
+        if chunks[2].x + chunks[2].width > fx + cw + hint_w + 2 {
+            let hx = chunks[2].x + chunks[2].width - hint_w - 2;
+            f.render_widget(
+                Paragraph::new(Span::styled(hint, Style::default().fg(theme.text_dim))),
+                Rect::new(hx, btn_y, hint_w, 1),
+            );
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_gear_wizard_laptop_speakers_branch_flow() {
+    fn test_four_step_gear_wizard_flow_and_esc_restore() {
         let mut wizard = GearWizardModal::new();
-        wizard.open(&AcousticGearProfile::default());
-
+        let original = AcousticGearProfile::default();
+        wizard.open_new(&original, "Sony WH-1000XM5");
+        assert!(wizard.is_open);
+        assert_eq!(wizard.total_steps(), 4);
         assert_eq!(wizard.current_step, 0);
-        assert_eq!(wizard.total_steps(), 7); // Initial Over-Ear default
 
-        // Step 0: Select Built-in Laptop Speakers (option 5)
-        wizard.selected_option = 5;
-        let res = wizard.handle_key(KeyCode::Enter);
-        assert!(res.is_none());
-        assert_eq!(wizard.form_factor, GearFormFactor::BuiltinLaptopSpeakers);
-        assert_eq!(wizard.current_step, 1);
-        assert_eq!(wizard.total_steps(), 5); // Dynamically updated to 5 steps!
-
-        // Step 1: Laptop Chassis (Performance Multi-Speaker, option 1)
-        assert_eq!(wizard.current_step_title(), "QUESTION 2/5: LAPTOP CHASSIS & SPEAKER LAYOUT");
-        wizard.selected_option = 1;
-        let res = wizard.handle_key(KeyCode::Enter);
-        assert!(res.is_none());
-        assert_eq!(wizard.enclosure, GearEnclosure::SemiOpen);
-        assert_eq!(wizard.current_step, 2);
-
-        // Step 2: Placement & Desk Boundary (Elevated Stand, option 1)
-        assert_eq!(wizard.current_step_title(), "QUESTION 3/5: PLACEMENT & DESK BOUNDARY");
-        wizard.selected_option = 1;
-        let res = wizard.handle_key(KeyCode::Enter);
-        assert!(res.is_none());
-        assert_eq!(wizard.speaker_placement, SpeakerPlacement::ElevatedStand);
-        assert_eq!(wizard.current_step, 3);
-
-        // Step 3: Primary Calibration Goal (Dialogue & Vocal Clarity, option 0)
-        assert_eq!(wizard.current_step_title(), "QUESTION 4/5: PRIMARY ACOUSTIC CORRECTION TARGET");
-        wizard.selected_option = 0;
-        let res = wizard.handle_key(KeyCode::Enter);
-        assert!(res.is_none());
-        assert_eq!(wizard.speaker_target, SpeakerCalibrationTarget::VocalClarity);
-        assert_eq!(wizard.current_step, 4);
-
-        // Step 4: Final Naming Step
-        assert!(wizard.is_naming_step());
-        assert_eq!(wizard.current_step_title(), "QUESTION 5/5: NAME & RENAME YOUR GEAR PROFILE");
-        let profile = wizard.handle_key(KeyCode::Enter).expect("Profile should be built");
-        assert_eq!(profile.form_factor, GearFormFactor::BuiltinLaptopSpeakers);
-        assert_eq!(profile.enclosure, GearEnclosure::SemiOpen);
-        assert_eq!(profile.speaker_placement, SpeakerPlacement::ElevatedStand);
-        assert_eq!(profile.speaker_target, SpeakerCalibrationTarget::VocalClarity);
-        assert!(!profile.name.is_empty());
-    }
-
-    #[test]
-    fn test_gear_wizard_bookshelf_speakers_branch_flow() {
-        let mut wizard = GearWizardModal::new();
-        wizard.open(&AcousticGearProfile::default());
-
-        // Step 0: Select Desktop Bookshelf Speakers (option 6)
-        wizard.selected_option = 6;
-        wizard.handle_key(KeyCode::Enter);
-        assert_eq!(wizard.form_factor, GearFormFactor::DesktopBookshelfSpeakers);
-        assert_eq!(wizard.total_steps(), 6);
-        assert_eq!(wizard.current_step, 1);
-
-        // Step 1: Monitor Size (Standard 5"-7" Studio Monitors, option 1)
-        assert_eq!(wizard.current_step_title(), "QUESTION 2/6: MONITOR SIZE & DRIVER TOPOLOGY");
-        wizard.selected_option = 1;
-        wizard.handle_key(KeyCode::Enter);
-        assert!(wizard.drivers[1]);
-        assert_eq!(wizard.current_step, 2);
-
-        // Step 2: Cabinet Porting (Rear Bass-Reflex Port, option 0)
-        assert_eq!(wizard.current_step_title(), "QUESTION 3/6: CABINET PORTING & ENCLOSURE");
-        wizard.selected_option = 0;
-        wizard.handle_key(KeyCode::Enter);
-        assert_eq!(wizard.enclosure, GearEnclosure::PortedRear);
-        assert_eq!(wizard.current_step, 3);
-
-        // Step 3: Desk Coupling & Wall Proximity (Decoupled on Isolation Pads, option 0)
-        assert_eq!(wizard.current_step_title(), "QUESTION 4/6: DESK COUPLING & WALL PROXIMITY");
-        wizard.selected_option = 0;
-        wizard.handle_key(KeyCode::Enter);
-        assert_eq!(wizard.speaker_placement, SpeakerPlacement::ElevatedStand);
-        assert_eq!(wizard.current_step, 4);
-
-        // Step 4: Amplification & Audio Interface (Balanced Studio Audio Interface, option 2)
-        assert_eq!(wizard.current_step_title(), "QUESTION 5/6: AMPLIFICATION & AUDIO INTERFACE");
+        // Select In-Ear (idx 2)
         wizard.selected_option = 2;
-        wizard.handle_key(KeyCode::Enter);
-        assert_eq!(wizard.source_amp, GearSourceAmp::BalancedAudioInterface);
-        assert_eq!(wizard.current_step, 5);
+        assert!(matches!(
+            wizard.handle_key_action(KeyCode::Enter),
+            GearModalAction::PreviewChanged(_)
+        ));
+        assert_eq!(wizard.current_step, 1);
+        assert_eq!(wizard.form_factor, GearFormFactor::InEar);
 
-        // Step 5: Name and Finish
-        assert!(wizard.is_naming_step());
-        let profile = wizard.handle_key(KeyCode::Enter).expect("Profile should be built");
-        assert_eq!(profile.form_factor, GearFormFactor::DesktopBookshelfSpeakers);
-        assert_eq!(profile.enclosure, GearEnclosure::PortedRear);
-        assert_eq!(profile.speaker_placement, SpeakerPlacement::ElevatedStand);
-        assert_eq!(profile.source_amp, GearSourceAmp::BalancedAudioInterface);
+        // Select Closed-Back (idx 1)
+        wizard.selected_option = 1;
+        let _ = wizard.handle_key_action(KeyCode::Enter);
+        assert_eq!(wizard.current_step, 2);
+        assert_eq!(wizard.enclosure, GearEnclosure::ClosedBack);
+
+        // Select Thin / Weak Bass (idx 4)
+        wizard.selected_option = 4;
+        let _ = wizard.handle_key_action(KeyCode::Enter);
+        assert_eq!(wizard.current_step, 3);
+        assert_eq!(wizard.tonal_balance, GearTonalBalance::WeakBassThin);
+
+        // Rename and save
+        wizard.custom_name = "Daily IEMs".to_string();
+        match wizard.handle_key_action(KeyCode::Enter) {
+            GearModalAction::Saved(saved) => {
+                assert_eq!(saved.name, "Daily IEMs");
+                assert_eq!(saved.linked_device.as_deref(), Some("Sony WH-1000XM5"));
+                assert!(!saved.id.is_empty());
+            }
+            _ => panic!("Expected Saved action"),
+        }
+        assert!(!wizard.is_open);
+
+        // Re-open and cancel via Esc -> restores original
+        wizard.open_edit(&original, "Built-in Speakers");
+        wizard.selected_option = 4;
+        match wizard.handle_key_action(KeyCode::Esc) {
+            GearModalAction::Cancelled(restored) => {
+                assert_eq!(restored.name, original.name);
+            }
+            _ => panic!("Expected Cancelled action"),
+        }
     }
 
     #[test]
-    fn test_gear_wizard_headphones_multi_select_and_pads() {
+    fn test_speaker_branch_uses_placement_step() {
         let mut wizard = GearWizardModal::new();
-        wizard.open(&AcousticGearProfile::default());
-
-        // Step 0: Over-Ear (option 0)
-        wizard.selected_option = 0;
-        wizard.handle_key(KeyCode::Enter);
-        assert_eq!(wizard.total_steps(), 7);
-
-        // Step 1: Open-Back (option 0)
-        wizard.selected_option = 0;
-        wizard.handle_key(KeyCode::Enter);
-        assert_eq!(wizard.enclosure, GearEnclosure::OpenBack);
-
-        // Step 2: Driver (Planar Magnetic toggle with Space)
-        assert!(wizard.is_multi_select_step());
-        wizard.selected_option = 1;
-        wizard.handle_key(KeyCode::Char(' ')); // toggle planar
-        wizard.handle_key(KeyCode::Enter);
-        assert!(wizard.drivers[1]);
-
-        // Step 3: Earpad Material (Velour Pads, option 0)
-        assert_eq!(wizard.current_step_title(), "QUESTION 4/7: EARPAD MATERIAL & ACOUSTIC SEAL");
-        wizard.selected_option = 0;
-        wizard.handle_key(KeyCode::Enter);
-        assert_eq!(wizard.coupling, GearCoupling::VelourPads);
-
-        // Step 4: Tonal Balance (Studio Neutral, option 4)
+        wizard.open_new(&AcousticGearProfile::default(), "MacBook Speakers");
+        // Built-in Laptop Speakers (idx 4)
         wizard.selected_option = 4;
-        wizard.handle_key(KeyCode::Enter);
-        assert_eq!(wizard.tonal_balance, GearTonalBalance::NeutralStudio);
+        let _ = wizard.handle_key_action(KeyCode::Enter);
+        assert_eq!(wizard.current_step, 1);
+        assert!(wizard.current_step_title().contains("Where are the speakers"));
 
-        // Step 5: Amp (Desktop Solid-State, option 1)
-        wizard.selected_option = 1;
-        wizard.handle_key(KeyCode::Enter);
-        assert_eq!(wizard.source_amp, GearSourceAmp::DesktopSolidState);
-
-        // Step 6: Custom Name editing
-        assert!(wizard.is_naming_step());
-        wizard.handle_key(KeyCode::Char('!'));
-        let profile = wizard.handle_key(KeyCode::Enter).expect("Profile completed");
-        assert_eq!(profile.form_factor, GearFormFactor::OverEar);
-        assert_eq!(profile.coupling, GearCoupling::VelourPads);
+        // Near a Wall or Corner (idx 2)
+        wizard.selected_option = 2;
+        let _ = wizard.handle_key_action(KeyCode::Enter);
+        assert_eq!(wizard.speaker_placement, SpeakerPlacement::NearWallCorner);
     }
 }

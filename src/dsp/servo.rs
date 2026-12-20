@@ -183,6 +183,10 @@ impl ServoControl {
         self.0.underrun_count.load(Ordering::Relaxed)
     }
 
+    pub fn reset_underrun_counter(&self) {
+        self.0.underrun_count.store(0, Ordering::Relaxed);
+    }
+
     pub fn set_target_frames(&self, target: usize) {
         let clamped = target.max(64);
         let prev = self.0.target_frames.swap(clamped, Ordering::Relaxed);
@@ -201,6 +205,7 @@ impl ServoControl {
             .auto_cushion_max_frames
             .store(clamped_max, Ordering::Relaxed);
         self.0.auto_cushion_bumped.store(false, Ordering::Relaxed);
+        self.0.underrun_count.store(0, Ordering::Relaxed);
         self.0
             .grace_until_epoch_ms
             .store(now_ms.saturating_add(AUTO_CUSHION_GRACE_MS), Ordering::Relaxed);

@@ -398,14 +398,51 @@ impl AudiophileEnhancer {
                 }
                 self.deesser_enabled = true;
                 self.deesser_amount = (self.deesser_amount + 0.15).min(1.0);
+                if self.crossfeed == CrossfeedMode::Off {
+                    self.crossfeed = CrossfeedMode::Subtle;
+                }
+            }
+            GearFormFactor::Earbuds => {
+                // Open-fit earbuds leak sub-bass: add clean low-end recovery and mild crossfeed
+                self.bass_punch_db = (self.bass_punch_db + 2.2).clamp(0.0, 6.0);
+                self.pultec_enabled = true;
+                self.pultec_low_boost = (self.pultec_low_boost + 1.5).clamp(0.0, 6.0);
+                self.spatial_width = self.spatial_width.clamp(0.95, 1.30);
+                if self.crossfeed == CrossfeedMode::Off {
+                    self.crossfeed = CrossfeedMode::Subtle;
+                }
             }
             GearFormFactor::OverEar => {
-                if gear.enclosure == GearEnclosure::ClosedBack {
-                    self.spatial_width = (self.spatial_width * 1.15).clamp(0.5, 2.0);
-                    self.deharsh_enabled = true;
+                match gear.enclosure {
+                    GearEnclosure::ClosedBack | GearEnclosure::Anc => {
+                        self.spatial_width = (self.spatial_width * 1.15).clamp(0.5, 1.65);
+                        self.deharsh_enabled = true;
+                        self.deharsh_amount = (self.deharsh_amount + 0.08).min(1.0);
+                    }
+                    GearEnclosure::SemiOpen => {
+                        self.spatial_width = (self.spatial_width * 1.05).clamp(0.5, 1.65);
+                        self.bass_punch_db = (self.bass_punch_db + 0.6).clamp(0.0, 6.0);
+                    }
+                    _ => {
+                        // Open-back over-ear: preserve wide natural stage.
+                        // Keep the untouched "Universal Reference Gear" baseline uncolored so presets apply verbatim;
+                        // user-calibrated open-back headphones get gentle sub-bass support.
+                        if gear.id != "universal_reference" {
+                            self.bass_punch_db = (self.bass_punch_db + 1.2).clamp(0.0, 6.0);
+                        }
+                    }
                 }
                 if gear.coupling == GearCoupling::VelourPads {
                     self.bass_punch_db = (self.bass_punch_db + 0.5).min(6.0);
+                }
+            }
+            GearFormFactor::OnEar => {
+                // Supra-aural pads leak low end and accentuate upper-mids
+                self.bass_punch_db = (self.bass_punch_db + 1.5).clamp(0.0, 6.0);
+                self.deharsh_enabled = true;
+                self.deharsh_amount = (self.deharsh_amount + 0.12).min(1.0);
+                if self.crossfeed == CrossfeedMode::Off {
+                    self.crossfeed = CrossfeedMode::Subtle;
                 }
             }
             GearFormFactor::BoneConduction => {
@@ -414,7 +451,6 @@ impl AudiophileEnhancer {
                 self.transient_shaper = true;
                 self.transient_attack_db = (self.transient_attack_db + 1.5).min(5.0);
             }
-            _ => {}
         }
 
         // 2. Driver Transducer Adaptations
@@ -434,27 +470,53 @@ impl AudiophileEnhancer {
         }
 
         // 3. Tonal Balance Adaptations
+        let is_speaker = matches!(
+            gear.form_factor,
+            GearFormFactor::BuiltinLaptopSpeakers | GearFormFactor::DesktopBookshelfSpeakers
+        );
         match gear.tonal_balance {
+            GearTonalBalance::NeutralStudio => {}
             GearTonalBalance::AnalyticalBright => {
-                // For built-in or bookshelf speakers, skip IEM deharshing penalty
-                if gear.form_factor != GearFormFactor::BuiltinLaptopSpeakers && gear.form_factor != GearFormFactor::DesktopBookshelfSpeakers {
+                if !is_speaker {
                     self.deharsh_enabled = true;
-                    self.deharsh_amount = (self.deharsh_amount + 0.20).min(1.0);
-                    self.air_clarity_db = (self.air_clarity_db - 1.0).max(0.0);
+                    self.deharsh_amount = (self.deharsh_amount + 0.22).min(1.0);
+                    self.air_clarity_db = (self.air_clarity_db - 1.2).max(0.0);
+                    self.tube_warmth = (self.tube_warmth + 0.08).min(0.6);
+                } else {
+                    self.deharsh_enabled = true;
+                    self.deharsh_amount = (self.deharsh_amount + 0.12).min(1.0);
                 }
             }
             GearTonalBalance::DarkWarm => {
                 self.pultec_enabled = true;
-                self.pultec_air_boost = (self.pultec_air_boost + 1.5).min(5.0);
+                self.pultec_air_boost = (self.pultec_air_boost + 1.6).min(6.0);
+                self.air_clarity_db = (self.air_clarity_db + 1.4).clamp(0.0, 6.0);
             }
             GearTonalBalance::BassHeavy => {
-                if gear.form_factor != GearFormFactor::BuiltinLaptopSpeakers && gear.form_factor != GearFormFactor::DesktopBookshelfSpeakers {
+                if !is_speaker {
                     self.mono_bass = true;
                     self.mono_bass_freq = 95.0;
-                    self.bass_punch_db = (self.bass_punch_db - 1.0).max(0.0);
+                    self.bass_punch_db = (self.bass_punch_db - 1.8).max(0.0);
+                    self.air_clarity_db = (self.air_clarity_db + 0.8).clamp(0.0, 6.0);
+                } else {
+                    self.bass_punch_db = (self.bass_punch_db - 1.2).max(0.0);
                 }
             }
-            _ => {}
+            GearTonalBalance::WeakBassThin => {
+                self.bass_punch_db = (self.bass_punch_db + 2.4).clamp(0.0, 6.0);
+                self.pultec_enabled = true;
+                self.pultec_low_boost = (self.pultec_low_boost + 1.6).clamp(0.0, 6.0);
+                self.tube_warmth = (self.tube_warmth + 0.06).min(0.6);
+            }
+            GearTonalBalance::VShaped => {
+                // Restore recessed vocals & calm overly aggressive edges
+                self.deharsh_enabled = true;
+                self.deharsh_amount = (self.deharsh_amount + 0.15).min(1.0);
+                self.bass_punch_db = (self.bass_punch_db - 0.8).max(0.0);
+                self.air_clarity_db = (self.air_clarity_db + 0.9).clamp(0.0, 6.0);
+                self.transient_shaper = true;
+                self.transient_attack_db = (self.transient_attack_db + 0.6).min(5.0);
+            }
         }
 
         self.rebuild_filters();
