@@ -23,6 +23,12 @@ impl BrickwallLimiter {
         }
     }
 
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        if sample_rate > 0.0 {
+            self.sample_rate = sample_rate;
+        }
+    }
+
     #[inline]
     pub fn process(&mut self, buffer: &mut [[f32; 2]]) {
         if buffer.is_empty() {

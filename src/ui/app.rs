@@ -349,19 +349,33 @@ impl App {
             }
             update_modal.spawn_update_check(2000);
         }
-        if should_auto_capture {
-            let _ = streamer.set_input_capture(true);
-        }
+        let saved_capture_pref =
+            crate::dsp::volume_storage::load_system_capture_setting().unwrap_or(true);
+        let want_system_capture = should_auto_capture && saved_capture_pref;
 
-        // Start Pure Rust Audio Engine automatically on launch
+        // Start physical speaker output FIRST so capture attaches to a live engine.
         let status = match streamer.start() {
             Ok(()) => {
-                let in_name = streamer.active_input_name();
                 let out_name = streamer.active_output_name();
-                if streamer.is_input_capture_enabled() {
-                    format!("Orchestria Sound Engine ACTIVE ({}): [{}] -> DSP -> [{}]", streamer.active_capture_backend().label(), in_name, out_name)
+                if want_system_capture {
+                    let (cap_ok, _cap_msg) = streamer.set_input_capture(true);
+                    if cap_ok {
+                        format!(
+                            "Sound smooth -> [{}] ({})",
+                            out_name,
+                            streamer.active_capture_backend().label()
+                        )
+                    } else {
+                        format!(
+                            "App-Only EQ active -> [{}]. Press F12 to finish system-wide setup.",
+                            out_name
+                        )
+                    }
                 } else {
-                    format!("Orchestria App-Only EQ ACTIVE: DSP -> [{}] (Press F12 for System-Wide EQ setup)", out_name)
+                    format!(
+                        "App-Only EQ active -> [{}] (Press X for system-wide sound)",
+                        out_name
+                    )
                 }
             }
             Err(e) => format!("Engine notice: {}", e),
@@ -591,11 +605,11 @@ impl App {
                 let sub = parts.get(1).map(|s| *s).unwrap_or("toggle");
                 match sub {
                     "on" | "enable" | "1" => {
-                        let (_, msg) = self.streamer.set_input_capture(true);
+                        let (_, msg) = self.streamer.set_input_capture_user(true);
                         self.set_status(&msg);
                     }
                     "off" | "disable" | "0" => {
-                        let (_, msg) = self.streamer.set_input_capture(false);
+                        let (_, msg) = self.streamer.set_input_capture_user(false);
                         self.set_status(&msg);
                     }
                     "status" => {
@@ -766,6 +780,7 @@ impl App {
                     None
                 };
                 if let Some(bp) = new_st {
+                    self.streamer.publish_pipeline_params();
                     let st = if bp { "ON" } else { "OFF" };
                     self.set_status(&format!("Bypass mode: {}", st));
                 }
@@ -825,6 +840,7 @@ impl App {
         if let Ok(mut pipe) = self.streamer.pipeline.lock() {
             pipe.apply_mastering_preset_with_gear(&preset, &self.gear_profile);
         }
+        self.streamer.publish_pipeline_params();
         self.sync_dsp_telemetry();
         self.set_status(&format!("Audiophile Preset Applied: {} (10-Band EQ & Gear Modulated)", preset.name));
     }
@@ -934,6 +950,7 @@ impl App {
         if let Ok(mut pipe) = self.streamer.pipeline.lock() {
             pipe.crossfader.update_filters(&filters, sr);
         }
+        self.streamer.publish_pipeline_params();
     }
 
     /// Synchronizes DownloaderState EQ rails, HPF, Air Boost, and bypass directly into the live audio pipeline.
@@ -991,6 +1008,7 @@ impl App {
                 }
             }
         }
+        self.streamer.publish_pipeline_params();
     }
 
     /// Master Factory Reset: completely restores EQ, mastering suite, enhancer,
@@ -1010,6 +1028,7 @@ impl App {
             pipe.enhancer = crate::dsp::enhancer::AudiophileEnhancer::new(sr);
             pipe.limiter = crate::dsp::limiter::BrickwallLimiter::new(sr);
         }
+        self.streamer.publish_pipeline_params();
 
         // 3. Reset AutoEQ profiles and selection
         self.selected_profile_idx = 0;
@@ -1063,6 +1082,7 @@ impl App {
             pipe.preamp_db = profile.preamp_db;
             pipe.crossfader.update_filters(&profile.filters, sr);
         }
+        self.streamer.publish_pipeline_params();
 
         // Construct and persist full MasteringPreset into PRESET LIBRARY
         let new_mastering = if let Ok(pipe) = self.streamer.pipeline.lock() {
@@ -1198,6 +1218,7 @@ impl App {
             pipe.preamp_db = profile.preamp_db;
             pipe.crossfader.update_filters(&profile.filters, sr);
         }
+        self.streamer.publish_pipeline_params();
 
         self.set_status(&format!("Imported Squiglink preset: '{}' ({} filters)", name, profile.filters.len()));
     }
@@ -1297,6 +1318,9 @@ impl App {
                     "Audio route updated automatically -> [{}]",
                     active_out
                 ));
+            }
+            if let Some(notice) = self.streamer.take_health_notice() {
+                self.set_status(&notice);
             }
 
             // Sample routing telemetry charts every 250ms (60-point rolling history)
@@ -1400,12 +1424,7 @@ impl App {
             terminal.draw(|f| self.render(f))?;
 
             let audio_idle = (self.streamer.is_paused()
-                || self
-                    .streamer
-                    .pipeline
-                    .try_lock()
-                    .map(|p| p.is_idle_silent())
-                    .unwrap_or(false))
+                || self.streamer.telemetry_snapshot().is_idle_silent)
                 && !self.streamer.player.is_playing()
                 && !self.streaming_hub.is_actively_playing();
             let worker_busy = self.nicotine_modal.is_connecting
@@ -1996,6 +2015,7 @@ impl App {
                                     None
                                 };
                                 if let Some(bp) = new_state {
+                                    self.streamer.publish_pipeline_params();
                                     let state = if bp { "ON" } else { "OFF" };
                                     self.set_status(&format!("Bypass mode: {}", state));
                                 }
@@ -2471,6 +2491,7 @@ impl App {
                 _ => {}
             }
         }
+        self.streamer.publish_pipeline_params();
         if let Some(msg) = status_msg {
             self.set_status(msg);
         }
@@ -2480,33 +2501,33 @@ impl App {
     /// Returns `true` if the control is a continuous slider (and was updated), `false` for toggles/pills.
     fn set_mastering_slider_ratio(&mut self, ctrl_idx: usize, ratio: f32) -> bool {
         let r = ratio.clamp(0.0, 1.0);
-        if let Ok(mut pipe) = self.streamer.pipeline.lock() {
+        let updated = if let Ok(mut pipe) = self.streamer.pipeline.lock() {
             match ctrl_idx {
                 0 => {
                     // Room Width: 50%..200% snapped to 10%
                     let raw = 0.5 + r * 1.5;
                     pipe.enhancer.spatial_width = ((raw * 10.0).round() / 10.0).clamp(0.5, 2.0);
-                    return true;
+                    true
                 }
                 1 => {
                     // Warmth: 0.0..0.6 snapped to 0.05
                     let raw = r * 0.6;
                     pipe.enhancer.tube_warmth = ((raw * 20.0).round() / 20.0).clamp(0.0, 0.6);
-                    return true;
+                    true
                 }
                 2 => {
                     // Crispness: 0.0..6.0 dB snapped to 0.5 dB
                     let raw = r * 6.0;
                     pipe.enhancer.air_clarity_db = ((raw * 2.0).round() / 2.0).clamp(0.0, 6.0);
                     pipe.enhancer.rebuild_filters();
-                    return true;
+                    true
                 }
                 3 => {
                     // Deep Bass: 0.0..6.0 dB snapped to 0.5 dB
                     let raw = r * 6.0;
                     pipe.enhancer.bass_punch_db = ((raw * 2.0).round() / 2.0).clamp(0.0, 6.0);
                     pipe.enhancer.rebuild_filters();
-                    return true;
+                    true
                 }
                 8 => {
                     // Punch & Impact: 0.0..3.5 dB snapped to 0.5 dB
@@ -2514,7 +2535,7 @@ impl App {
                     let val = ((raw * 2.0).round() / 2.0).clamp(0.0, 3.5);
                     pipe.enhancer.transient_shaper = val > 0.05;
                     pipe.enhancer.transient_attack_db = val;
-                    return true;
+                    true
                 }
                 15 => {
                     // Full Bass Body: 0.0..5.0 dB snapped to 0.5 dB
@@ -2525,25 +2546,27 @@ impl App {
                         pipe.enhancer.pultec_enabled = true;
                     }
                     pipe.enhancer.rebuild_filters();
-                    return true;
+                    true
                 }
-                _ => return false,
+                _ => false,
             }
+        } else {
+            false
+        };
+        if updated {
+            self.streamer.publish_pipeline_params();
         }
-        false
+        updated
     }
 
     fn render(&mut self, f: &mut ratatui::Frame) {
-        let (spectrum, peak_l, peak_r, phase) = if let Ok(pipe) = self.streamer.pipeline.lock() {
-            (
-                pipe.telemetry.spectrum_32,
-                pipe.telemetry.peak_left_db,
-                pipe.telemetry.peak_right_db,
-                pipe.telemetry.phase_correlation,
-            )
-        } else {
-            ([-60.0; 32], -60.0, -60.0, 1.0)
-        };
+        let snap = self.streamer.telemetry_snapshot();
+        let (spectrum, peak_l, peak_r, phase) = (
+            snap.spectrum_32,
+            snap.peak_left_db,
+            snap.peak_right_db,
+            snap.phase_correlation,
+        );
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -2644,13 +2667,14 @@ impl App {
         self.header_mode_hitboxes.clear();
         self.header_hitboxes = HeaderHitboxes::default();
 
-        let (clipping, bypass) = if let Ok(pipe) = self.streamer.pipeline.lock() {
-            let clip =
-                pipe.telemetry.peak_left_db >= -0.01 || pipe.telemetry.peak_right_db >= -0.01;
-            (clip, pipe.bypass)
-        } else {
-            (false, false)
-        };
+        let snap = self.streamer.telemetry_snapshot();
+        let clipping = snap.peak_left_db >= -0.01 || snap.peak_right_db >= -0.01;
+        let bypass = self
+            .streamer
+            .pipeline
+            .lock()
+            .map(|pipe| pipe.bypass)
+            .unwrap_or(false);
 
         // Top border: ORCHESTRIA + clickable workspace pills (transparent colored text only)
         let mut title_spans: Vec<Span> = Vec::new();
@@ -2696,19 +2720,47 @@ impl App {
         let max_x = area.x.saturating_add(area.width.saturating_sub(1));
         let mut cx = area.x.saturating_add(2); // left border + leading space
 
-        let sound_text = if self.streamer.is_input_capture_enabled() {
-            "[● Sound: System EQ]".to_string()
+        let health = self.streamer.health_state();
+        let (sound_text, sound_style) = if self.streamer.is_input_capture_enabled() {
+            match health {
+                crate::dsp::AudioHealthState::Smooth => (
+                    "[● Sound: Smooth]".to_string(),
+                    Style::default()
+                        .fg(self.theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                crate::dsp::AudioHealthState::SmoothExtraCushion => (
+                    "[● Sound: Smooth (Extra Cushion)]".to_string(),
+                    Style::default()
+                        .fg(self.theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                crate::dsp::AudioHealthState::Connecting => (
+                    "[◌ Sound: Connecting...]".to_string(),
+                    Style::default()
+                        .fg(self.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                crate::dsp::AudioHealthState::Reconnecting => (
+                    "[◌ Sound: Reconnecting...]".to_string(),
+                    Style::default()
+                        .fg(self.theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                crate::dsp::AudioHealthState::AppOnlyFallback(_) => (
+                    "[○ Sound: App-Only EQ]".to_string(),
+                    Style::default()
+                        .fg(self.theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            }
         } else {
-            "[○ Sound: App Only]".to_string()
-        };
-        let sound_style = if self.streamer.is_input_capture_enabled() {
-            Style::default()
-                .fg(self.theme.success)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-                .fg(self.theme.secondary)
-                .add_modifier(Modifier::BOLD)
+            (
+                "[○ Sound: App-Only EQ]".to_string(),
+                Style::default()
+                    .fg(self.theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            )
         };
         let sound_w = sound_text.chars().count() as u16;
         if cx + sound_w <= max_x {
@@ -3117,6 +3169,12 @@ impl App {
         // =========================================================================
         // 2. SNAPSHOT LIVE DSP & ENHANCER STATE
         // =========================================================================
+        let snap = self.streamer.telemetry_snapshot();
+        let (peak_l, peak_r, phase_corr) = (
+            snap.peak_left_db,
+            snap.peak_right_db,
+            snap.phase_correlation,
+        );
         let (
             w,
             t,
@@ -3139,9 +3197,6 @@ impl App {
             ms_matrix,
             radar_eq,
             spike_shield,
-            peak_l,
-            peak_r,
-            phase_corr,
         ) = if let Ok(pipe) = self.streamer.pipeline.lock() {
             (
                 pipe.enhancer.spatial_width,
@@ -3165,9 +3220,6 @@ impl App {
                 pipe.enhancer.ms_matrix_enabled,
                 pipe.enhancer.radar_eq,
                 pipe.enhancer.spike_shield,
-                pipe.telemetry.peak_left_db,
-                pipe.telemetry.peak_right_db,
-                pipe.telemetry.phase_correlation,
             )
         } else {
             (
@@ -3192,9 +3244,6 @@ impl App {
                 false,
                 false,
                 false,
-                -60.0,
-                -60.0,
-                1.0,
             )
         };
         let game_mode = self.streamer.is_game_mode_enabled();
@@ -3891,14 +3940,11 @@ impl App {
 
     /// Samples instantaneous stereo peak, buffer cushion %, and PLL drift into 60-point rolling history rings.
     pub fn record_routing_telemetry_sample(&mut self) {
-        let peak_db = if let Ok(pipe) = self.streamer.pipeline.lock() {
-            pipe.telemetry
-                .peak_left_db
-                .max(pipe.telemetry.peak_right_db)
-                .clamp(-60.0, 0.0)
-        } else {
-            -60.0
-        };
+        let snap = self.streamer.telemetry_snapshot();
+        let peak_db = snap
+            .peak_left_db
+            .max(snap.peak_right_db)
+            .clamp(-60.0, 0.0);
         let (_, pll_opt) = self.streamer.telemetry();
         let target_frames = self.streamer.sync_mode.target_frames();
         let (avail, target, drift) = pll_opt.unwrap_or((0, target_frames, 0.0));
@@ -3947,15 +3993,12 @@ impl App {
         let dsp_load_pct = self.streamer.dsp_load_percent();
         let chip_prof = self.streamer.hardware_chip_profile();
 
-        let (peak_l, peak_r, phase_corr) = if let Ok(pipe) = self.streamer.pipeline.lock() {
-            (
-                pipe.telemetry.peak_left_db,
-                pipe.telemetry.peak_right_db,
-                pipe.telemetry.phase_correlation,
-            )
-        } else {
-            (-60.0, -60.0, 1.0)
-        };
+        let snap = self.streamer.telemetry_snapshot();
+        let (peak_l, peak_r, phase_corr) = (
+            snap.peak_left_db,
+            snap.peak_right_db,
+            snap.phase_correlation,
+        );
 
         let needs_refresh = self
             .routing_device_cache
@@ -5651,6 +5694,7 @@ impl App {
                         None
                     };
                     if let Some(bypassed) = toggled {
+                        self.streamer.publish_pipeline_params();
                         self.set_status(if bypassed {
                             "DSP Bypass: ON (Clean Pass-Through)"
                         } else {
@@ -5926,11 +5970,11 @@ impl App {
                             2 => {
                                 // Redesigned [3] Audio Output: mode pills, status pill, individual devices, actions, 4 speed presets
                                 if rect_contains(eq_hb.routing_mode_sys, col, row) {
-                                    let (_, msg) = self.streamer.set_input_capture(true);
+                                    let (_, msg) = self.streamer.set_input_capture_user(true);
                                     self.routing_device_cache = None;
                                     self.set_status(&msg);
                                 } else if rect_contains(eq_hb.routing_mode_app, col, row) {
-                                    let (_, msg) = self.streamer.set_input_capture(false);
+                                    let (_, msg) = self.streamer.set_input_capture_user(false);
                                     self.routing_device_cache = None;
                                     self.set_status(&msg);
                                 } else if rect_contains(eq_hb.routing_status_btn, col, row)
@@ -6238,6 +6282,7 @@ impl App {
                                 None
                             };
                             if let Some(bypassed) = toggled {
+                                self.streamer.publish_pipeline_params();
                                 self.sync_dsp_telemetry();
                                 self.set_status(if bypassed {
                                     "Sound Engine: Bypassed (Original Sound)"

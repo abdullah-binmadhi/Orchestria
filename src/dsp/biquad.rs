@@ -243,6 +243,7 @@ pub struct DualEngineCrossfader {
     current_coeffs: Vec<BiquadCoefficients>,
     target_coeffs: Vec<BiquadCoefficients>,
     states: Vec<[[f32; 2]; 2]>,
+    last_filters: Vec<BiquadFilter>,
     ramp_total: usize,
     ramp_remaining: usize,
 }
@@ -253,14 +254,30 @@ impl DualEngineCrossfader {
             current_coeffs: Vec::new(),
             target_coeffs: Vec::new(),
             states: Vec::new(),
+            last_filters: Vec::new(),
             ramp_total: 0,
             ramp_remaining: 0,
         }
     }
 
+    pub fn last_filters(&self) -> &[BiquadFilter] {
+        &self.last_filters
+    }
+
     pub fn update_filters(&mut self, filters: &[BiquadFilter], sample_rate: f32) {
-        let active: Vec<_> = filters.iter().filter(|f| f.enabled).collect();
-        let new_coeffs: Vec<_> = active.iter().map(|f| f.compute_coefficients()).collect();
+        let mut normalized: Vec<BiquadFilter> = filters.to_vec();
+        if sample_rate > 0.0 {
+            for f in &mut normalized {
+                f.sample_rate = sample_rate;
+            }
+        }
+        self.last_filters = normalized;
+        let new_coeffs: Vec<_> = self
+            .last_filters
+            .iter()
+            .filter(|f| f.enabled)
+            .map(|f| f.compute_coefficients())
+            .collect();
         let num_sections = new_coeffs.len();
 
         if self.current_coeffs.len() == num_sections && !self.current_coeffs.is_empty() {

@@ -12,6 +12,36 @@ pub const ISO_32_CENTER_FREQS: [f32; 32] = [
     5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 18000.0, 20000.0,
 ];
 
+/// Lock-free copy of live metering values safe to share with the UI render loop.
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetrySnapshot {
+    pub peak_left_db: f32,
+    pub peak_right_db: f32,
+    pub phase_correlation: f32,
+    pub lufs_momentary: f32,
+    pub lufs_short_term: f32,
+    pub crest_factor_db: f32,
+    pub spectrum_32: [f32; 32],
+    pub mid_side_ratio: (f32, f32),
+    pub is_idle_silent: bool,
+}
+
+impl Default for TelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            peak_left_db: -96.0,
+            peak_right_db: -96.0,
+            phase_correlation: 1.0,
+            lufs_momentary: -96.0,
+            lufs_short_term: -96.0,
+            crest_factor_db: 0.0,
+            spectrum_32: [-60.0; 32],
+            mid_side_ratio: (1.0, 0.0),
+            is_idle_silent: true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TelemetryEngine {
     pub peak_left_db: f32,
@@ -29,7 +59,9 @@ pub struct TelemetryEngine {
     fft_planner: Arc<dyn rustfft::Fft<f32>>,
     fft_buffer: Vec<Complex<f32>>,
     hanning_window: Vec<f32>,
-    lufs_m_history: Vec<f32>,
+    lufs_m_history: [f32; 16],
+    lufs_m_idx: usize,
+    lufs_m_len: usize,
     k_scratch: Vec<[f32; 2]>,
 }
 
@@ -81,9 +113,51 @@ impl TelemetryEngine {
             fft_planner: fft,
             fft_buffer: vec![Complex::new(0.0, 0.0); 2048],
             hanning_window: hanning,
-            lufs_m_history: Vec::with_capacity(64),
+            lufs_m_history: [-96.0; 16],
+            lufs_m_idx: 0,
+            lufs_m_len: 0,
             k_scratch: Vec::with_capacity(2048),
         }
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        if sample_rate > 0.0 && (self.sample_rate - sample_rate).abs() > 1.0 {
+            self.sample_rate = sample_rate;
+            let k_coeffs = vec![
+                BiquadFilter::new(BiquadFilterType::HighShelf, 1500.0, 4.0, 0.707, sample_rate),
+                BiquadFilter::new(BiquadFilterType::HighPass, 100.0, 0.0, 0.707, sample_rate),
+            ];
+            self.k_filter.update_filters(&k_coeffs);
+        }
+    }
+
+    #[inline]
+    pub fn snapshot(&self, is_idle_silent: bool) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            peak_left_db: self.peak_left_db,
+            peak_right_db: self.peak_right_db,
+            phase_correlation: self.phase_correlation,
+            lufs_momentary: self.lufs_momentary,
+            lufs_short_term: self.lufs_short_term,
+            crest_factor_db: self.crest_factor_db,
+            spectrum_32: self.spectrum_32,
+            mid_side_ratio: self.mid_side_ratio,
+            is_idle_silent,
+        }
+    }
+
+    #[inline]
+    fn push_lufs_sample(&mut self, val: f32) -> f32 {
+        self.lufs_m_history[self.lufs_m_idx] = val;
+        self.lufs_m_idx = (self.lufs_m_idx + 1) % self.lufs_m_history.len();
+        if self.lufs_m_len < self.lufs_m_history.len() {
+            self.lufs_m_len += 1;
+        }
+        let mut sum = 0.0f32;
+        for i in 0..self.lufs_m_len {
+            sum += self.lufs_m_history[i];
+        }
+        sum / self.lufs_m_len.max(1) as f32
     }
 
     /// Fast-path update for completely silent buffers: resets meters without running K-weighting or FFT.
@@ -170,12 +244,7 @@ impl TelemetryEngine {
             // Skip K-weighting and 2048-point FFT when the block is completely silent
             if max_l <= 1e-6 && max_r <= 1e-6 {
                 self.lufs_momentary = -96.0;
-                self.lufs_m_history.push(-96.0);
-                if self.lufs_m_history.len() > 16 {
-                    self.lufs_m_history.remove(0);
-                }
-                self.lufs_short_term =
-                    self.lufs_m_history.iter().sum::<f32>() / self.lufs_m_history.len() as f32;
+                self.lufs_short_term = self.push_lufs_sample(-96.0);
                 self.crest_factor_db = 0.0;
                 self.spectrum_32 = [-60.0; 32];
                 return;
@@ -199,11 +268,7 @@ impl TelemetryEngine {
             };
 
             self.lufs_momentary = lufs;
-            self.lufs_m_history.push(lufs);
-            if self.lufs_m_history.len() > 16 {
-                self.lufs_m_history.remove(0);
-            }
-            self.lufs_short_term = self.lufs_m_history.iter().sum::<f32>() / self.lufs_m_history.len() as f32;
+            self.lufs_short_term = self.push_lufs_sample(lufs);
 
             // 4. Crest Factor: Peak dBFS - RMS dBFS
             let rms = ((sum_l_sq + sum_r_sq) / (buffer.len() as f32 * 2.0)).sqrt();

@@ -5,13 +5,90 @@
 //! - Windows: Isolated virtual audio endpoint + WASAPI capture & playback (zero echo).
 //! - Linux: User-space PipeWire/PulseAudio null-sink (`Orchestria_Audio.monitor`, zero echo, zero sudo).
 
-use super::servo::{create_servo_ring_buffer, ServoReader, ServoWriter};
+use super::servo::{create_servo_ring_buffer, ServoControl, ServoReader, ServoWriter};
 use super::shm_capture::ShmCaptureHandle;
-use super::AudioPipeline;
+use super::{AudioPipeline, PipelineParams, TelemetrySnapshot};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Stream, StreamConfig};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Plain-English live sound engine health state shown in the top bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioHealthState {
+    Connecting,
+    Smooth,
+    SmoothExtraCushion,
+    Reconnecting,
+    AppOnlyFallback(String),
+}
+
+impl AudioHealthState {
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting...",
+            Self::Smooth => "Smooth",
+            Self::SmoothExtraCushion => "Smooth (Extra Cushion)",
+            Self::Reconnecting => "Reconnecting...",
+            Self::AppOnlyFallback(_) => "App-Only EQ",
+        }
+    }
+}
+
+#[inline]
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Identifies dedicated external USB DAC/amp devices while avoiding false positives
+/// on built-in speakers and wireless headphones containing "Pro" (e.g. "AirPods Pro",
+/// "MacBook Pro Speakers").
+pub fn is_external_usb_dac_name(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    const EXCLUDED: &[&str] = &[
+        "airpods",
+        "macbook",
+        "built-in",
+        "headphone",
+        "speaker",
+        "studio display",
+        "homepod",
+        "beats",
+    ];
+    if EXCLUDED.iter().any(|k| n.contains(k)) {
+        return false;
+    }
+    const USB_DAC_KEYWORDS: &[&str] = &[
+        "ibasso",
+        "dac",
+        "fiio",
+        "chord",
+        "schiit",
+        "ifi",
+        "topping",
+        "qudelix",
+        "dragonfly",
+        "moondrop",
+        "usb audio",
+        "hidizs",
+        "shanling",
+        "cayin",
+        "questyle",
+        "smsl",
+        "focusrite",
+        "motu",
+        "rme",
+        "universal audio",
+        "audient",
+    ];
+    USB_DAC_KEYWORDS.iter().any(|k| n.contains(k))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioEngineType {
@@ -351,8 +428,15 @@ pub struct AudioStreamer {
     pub chip_profile: Arc<Mutex<super::hardware_detect::HardwareChipProfile>>,
     input_stream: Option<Stream>,
     output_stream: Option<Stream>,
-    reader_handle: Option<Arc<Mutex<ServoReader>>>,
+    servo_control: Option<ServoControl>,
     writer_handle: Option<Arc<Mutex<ServoWriter>>>,
+    param_tx: Mutex<Option<rtrb::Producer<PipelineParams>>>,
+    telemetry_snapshot: Arc<Mutex<TelemetrySnapshot>>,
+    health_state: AudioHealthState,
+    pending_health_notice: Option<String>,
+    started_at_epoch_ms: u64,
+    fast_boot_retries: u8,
+    last_underrun_sample: (u64, u64),
     shm_capture: Option<ShmCaptureHandle>,
     active_capture_backend: CaptureBackendKind,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -731,8 +815,15 @@ impl AudioStreamer {
             chip_profile: Arc::new(Mutex::new(initial_chip)),
             input_stream: None,
             output_stream: None,
-            reader_handle: None,
+            servo_control: None,
             writer_handle: None,
+            param_tx: Mutex::new(None),
+            telemetry_snapshot: Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            health_state: AudioHealthState::Connecting,
+            pending_health_notice: None,
+            started_at_epoch_ms: 0,
+            fast_boot_retries: 0,
+            last_underrun_sample: (0, 0),
             shm_capture: None,
             linux_capture: None,
             #[cfg(target_os = "linux")]
@@ -748,10 +839,41 @@ impl AudioStreamer {
         self.active_capture_backend
     }
 
+    pub fn health_state(&self) -> AudioHealthState {
+        self.health_state.clone()
+    }
+
+    pub fn take_health_notice(&mut self) -> Option<String> {
+        self.pending_health_notice.take()
+    }
+
+    /// Snapshots the UI-side `AudioPipeline` configuration and pushes it over a lock-free
+    /// `rtrb` queue to the audio-thread-owned pipeline without blocking live audio.
+    pub fn publish_pipeline_params(&self) {
+        let params = match self.pipeline.lock() {
+            Ok(pipe) => pipe.snapshot_params(),
+            Err(_) => return,
+        };
+        if let Ok(mut tx_guard) = self.param_tx.lock() {
+            if let Some(tx) = tx_guard.as_mut() {
+                let _ = tx.push(params);
+            }
+        }
+    }
+
+    /// Returns the latest non-blocking meter snapshot published by the audio thread.
+    pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        self.telemetry_snapshot
+            .lock()
+            .map(|s| *s)
+            .unwrap_or_default()
+    }
+
     pub fn set_dac_flavor(&self, flavor: super::enhancer::DacHardwareFlavor) {
         if let Ok(mut pipe) = self.pipeline.lock() {
             pipe.set_dac_flavor(flavor);
         }
+        self.publish_pipeline_params();
         crate::dsp::volume_storage::save_dac_flavor_setting(flavor);
     }
 
@@ -761,6 +883,7 @@ impl AudioStreamer {
         } else {
             super::enhancer::DacHardwareFlavor::StockOemPlus
         };
+        self.publish_pipeline_params();
         crate::dsp::volume_storage::save_dac_flavor_setting(new_flavor);
         new_flavor
     }
@@ -771,6 +894,7 @@ impl AudioStreamer {
         } else {
             super::enhancer::DacHardwareFlavor::StockOemPlus
         };
+        self.publish_pipeline_params();
         crate::dsp::volume_storage::save_dac_flavor_setting(new_flavor);
         new_flavor
     }
@@ -1217,10 +1341,8 @@ impl AudioStreamer {
         let next = !current;
         self.is_paused.store(next, Ordering::SeqCst);
         if next {
-            if let Some(reader) = &self.reader_handle {
-                if let Ok(mut r) = reader.lock() {
-                    r.reset();
-                }
+            if let Some(ctrl) = &self.servo_control {
+                ctrl.request_reset();
             }
         } else {
             // Prevent spurious stall-restart immediately after resuming from a >2.5s pause.
@@ -1246,7 +1368,7 @@ impl AudioStreamer {
             .as_ref()
             .cloned()
             .or_else(|| self.ipc_server.as_ref().map(|s| s.writer()))?;
-        let reader_arc = self.reader_handle.as_ref()?.clone();
+        let servo_ctrl = self.servo_control.as_ref()?.clone();
 
         let in_dev_name = in_d.name().unwrap_or_default();
         let needs_rebuild_in = Arc::clone(&self.needs_rebuild);
@@ -1269,9 +1391,7 @@ impl AudioStreamer {
             });
 
         let in_rate = in_config.sample_rate.0;
-        if let Ok(mut r) = reader_arc.lock() {
-            r.set_nominal_ratio(in_rate as f64 / out_rate as f64);
-        }
+        servo_ctrl.set_nominal_ratio(in_rate as f64 / out_rate as f64);
 
         let is_paused_in = Arc::clone(&self.is_paused);
         let sys_vol_in = Arc::clone(&self.system_volume_bits);
@@ -1330,15 +1450,25 @@ impl AudioStreamer {
     }
 
     fn activate_system_capture_streams(&mut self) -> Result<CaptureBackendKind, String> {
-        if self.shm_capture.is_some() || self.input_stream.is_some() || self.linux_capture.is_some() {
+        let now_ms = now_epoch_ms();
+        if let Some(ref h) = self.shm_capture {
+            if h.is_healthy(now_ms) {
+                return Ok(self.active_capture_backend);
+            }
+            if let Some(mut stale) = self.shm_capture.take() {
+                stale.stop();
+            }
+            self.active_capture_backend = CaptureBackendKind::None;
+        }
+        if self.input_stream.is_some() || self.linux_capture.is_some() {
             return Ok(self.active_capture_backend);
         }
 
         let Some(writer_arc) = self.writer_handle.as_ref().cloned() else {
             return Err("Audio servo writer not initialized".to_string());
         };
-        let Some(reader_arc) = self.reader_handle.as_ref().cloned() else {
-            return Err("Audio servo reader not initialized".to_string());
+        let Some(servo_ctrl) = self.servo_control.as_ref().cloned() else {
+            return Err("Audio servo control not initialized".to_string());
         };
 
         #[cfg(target_os = "macos")]
@@ -1369,7 +1499,7 @@ impl AudioStreamer {
                     let _ = crate::driver::unmute_device(target_id);
                     let shm_handle = ShmCaptureHandle::start(
                         writer_arc,
-                        reader_arc,
+                        servo_ctrl,
                         out_rate,
                         Arc::clone(&self.system_volume_bits),
                         Arc::clone(&self.is_paused),
@@ -1439,9 +1569,7 @@ impl AudioStreamer {
                 crate::driver::linux::ORCHESTRIA_LINUX_SINK,
             );
             let out_rate = self.active_sample_rate() as u32;
-            if let Ok(mut r) = reader_arc.lock() {
-                r.set_nominal_ratio(1.0);
-            }
+            servo_ctrl.set_nominal_ratio(1.0);
             match LinuxCaptureHandle::start(
                 out_rate,
                 writer_arc,
@@ -1520,7 +1648,15 @@ impl AudioStreamer {
         }
         self.active_capture_backend = CaptureBackendKind::None;
 
-        if !self.is_running.load(Ordering::SeqCst) {
+        let should_restore_os_output = self.is_running.load(Ordering::SeqCst)
+            || self.saved_physical_output_id.is_some()
+            || self.saved_linux_sink.is_some()
+            || self.saved_windows_output_name.is_some()
+            || get_macos_default_output_id()
+                .and_then(|id| crate::driver::get_device_name(id))
+                .map(|n| crate::driver::is_virtual_audio_device_name(&n))
+                .unwrap_or(false);
+        if !should_restore_os_output {
             return;
         }
 
@@ -1572,6 +1708,9 @@ impl AudioStreamer {
             self.engine_type = AudioEngineType::DirectHardware;
             self.deactivate_system_capture_streams();
             let out_name = self.active_output_name();
+            self.health_state = AudioHealthState::AppOnlyFallback(
+                "App-Only EQ active; normal speakers untouched.".to_string(),
+            );
             return (
                 false,
                 format!(
@@ -1598,25 +1737,47 @@ impl AudioStreamer {
         self.engine_type = AudioEngineType::PureRustIpc;
         if self.is_running.load(Ordering::SeqCst) {
             match self.activate_system_capture_streams() {
-                Ok(CaptureBackendKind::MacOsShmV2) => (
-                    true,
-                    format!(
-                        "System-Wide EQ: [ON] (Zero-Dot SHM -> 64-Bit DSP -> [{}])",
-                        self.active_output_name()
-                    ),
-                ),
-                Ok(kind) => (
-                    true,
-                    format!(
-                        "System-Wide EQ: [ON] ({} -> [{}])",
-                        kind.label(),
-                        self.active_output_name()
-                    ),
-                ),
+                Ok(kind) => {
+                    self.health_state = if self
+                        .servo_control
+                        .as_ref()
+                        .map(|c| c.is_auto_cushion_bumped())
+                        .unwrap_or(false)
+                    {
+                        AudioHealthState::SmoothExtraCushion
+                    } else if self.last_callback_epoch_ms.load(Ordering::SeqCst) > 0 {
+                        AudioHealthState::Smooth
+                    } else {
+                        AudioHealthState::Connecting
+                    };
+                    if kind == CaptureBackendKind::MacOsShmV2 {
+                        (
+                            true,
+                            format!(
+                                "System-Wide EQ: [ON] (Zero-Dot SHM -> 64-Bit DSP -> [{}])",
+                                self.active_output_name()
+                            ),
+                        )
+                    } else {
+                        (
+                            true,
+                            format!(
+                                "System-Wide EQ: [ON] ({} -> [{}])",
+                                kind.label(),
+                                self.active_output_name()
+                            ),
+                        )
+                    }
+                }
                 Err(reason) => {
                     self.input_capture_enabled.store(false, Ordering::SeqCst);
                     self.engine_type = AudioEngineType::DirectHardware;
                     self.deactivate_system_capture_streams();
+                    self.health_state = AudioHealthState::AppOnlyFallback(reason.clone());
+                    self.pending_health_notice = Some(
+                        "System-wide sound needs setup. Press F12 to finish, or keep listening with App-Only EQ."
+                            .to_string(),
+                    );
                     (
                         false,
                         format!("System-Wide EQ: [OFF] ({})", reason),
@@ -1624,6 +1785,7 @@ impl AudioStreamer {
                 }
             }
         } else {
+            self.health_state = AudioHealthState::Connecting;
             (
                 true,
                 "System-Wide EQ: [ON] (Armed for Zero-Dot Sound Engine)".to_string(),
@@ -1631,9 +1793,17 @@ impl AudioStreamer {
         }
     }
 
+    /// Explicit user toggle that persists the user's `X` preference across launches.
+    /// Automatic fallback/error paths must use `set_input_capture(false)` instead so they
+    /// never overwrite the saved preference.
+    pub fn set_input_capture_user(&mut self, enable: bool) -> (bool, String) {
+        crate::dsp::volume_storage::save_system_capture_setting(enable);
+        self.set_input_capture(enable)
+    }
+
     pub fn toggle_input_capture(&mut self) -> (bool, String) {
         let current = self.is_input_capture_enabled();
-        self.set_input_capture(!current)
+        self.set_input_capture_user(!current)
     }
 
     /// Toggles bidirectionally between `Orchestria System-Wide Sound Engine` (`PureRustIpc`)
@@ -1643,7 +1813,7 @@ impl AudioStreamer {
             let _ = self.start();
         }
         let target_system_wide = !self.is_input_capture_enabled();
-        let (_, msg) = self.set_input_capture(target_system_wide);
+        let (_, msg) = self.set_input_capture_user(target_system_wide);
         (self.engine_type, msg)
     }
 
@@ -1693,25 +1863,33 @@ impl AudioStreamer {
 
     /// Polls audio stream health, retries transient OS audio resets, and watches for USB/Bluetooth hot-plugs.
     pub fn poll_health(&mut self) -> bool {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = now_epoch_ms();
 
         // 1. Self-heal retry if a transient OS device-reset stopped the engine while it should be running.
-        // Uses exponential backoff (2s -> 4s -> 8s -> 15s) so a wedged backend never stalls the UI loop.
+        // Uses fast boot retries (300ms -> 700ms -> 1500ms) then exponential backoff (2s -> 15s).
         if !self.is_running.load(Ordering::SeqCst) {
-            if self.want_running.load(Ordering::SeqCst)
-                && now_ms.saturating_sub(self.last_retry_ms) >= self.retry_backoff_ms
-            {
-                self.last_retry_ms = now_ms;
-                #[cfg(not(target_os = "linux"))]
-                let _ = self.rescan_output_devices(false);
-                if self.start().is_ok() {
-                    self.retry_backoff_ms = 2000;
-                    return true;
-                } else {
-                    self.retry_backoff_ms = (self.retry_backoff_ms * 2).min(15_000);
+            if self.want_running.load(Ordering::SeqCst) {
+                let effective_backoff = match self.fast_boot_retries {
+                    0 => 300,
+                    1 => 700,
+                    2 => 1500,
+                    _ => self.retry_backoff_ms,
+                };
+                if now_ms.saturating_sub(self.last_retry_ms) >= effective_backoff {
+                    self.last_retry_ms = now_ms;
+                    self.health_state = AudioHealthState::Reconnecting;
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = self.rescan_output_devices(false);
+                    if self.start().is_ok() {
+                        self.retry_backoff_ms = 2000;
+                        self.fast_boot_retries = 0;
+                        return true;
+                    } else {
+                        self.fast_boot_retries = self.fast_boot_retries.saturating_add(1);
+                        if self.fast_boot_retries >= 3 {
+                            self.retry_backoff_ms = (self.retry_backoff_ms * 2).min(15_000);
+                        }
+                    }
                 }
             }
             return false;
@@ -1724,16 +1902,28 @@ impl AudioStreamer {
             self.last_hotplug_probe_ms = now_ms;
             let (_, changed) = self.rescan_output_devices(false);
             if changed {
+                self.health_state = AudioHealthState::Reconnecting;
                 return true;
             }
         }
 
-        // 3. Re-attach system-wide capture if OS audio topology reset left CaptureBackendKind::None.
+        // 3. Re-attach system-wide capture if OS audio topology reset left CaptureBackendKind::None
+        //    or if the macOS SHM reader thread stopped pulsing its heartbeat.
+        let shm_unhealthy = self.active_capture_backend == CaptureBackendKind::MacOsShmV2
+            && self
+                .shm_capture
+                .as_ref()
+                .map(|h| !h.is_healthy(now_ms))
+                .unwrap_or(true);
         if self.is_input_capture_enabled()
-            && self.active_capture_backend == CaptureBackendKind::None
+            && (self.active_capture_backend == CaptureBackendKind::None || shm_unhealthy)
             && now_ms.saturating_sub(self.last_retry_ms) >= self.retry_backoff_ms
         {
             self.last_retry_ms = now_ms;
+            self.health_state = AudioHealthState::Reconnecting;
+            if let Some(ctrl) = &self.servo_control {
+                ctrl.request_reset();
+            }
             if self.activate_system_capture_streams().is_ok() {
                 self.retry_backoff_ms = 2000;
                 return true;
@@ -1743,16 +1933,28 @@ impl AudioStreamer {
         }
 
         let last_cb = self.last_callback_epoch_ms.load(Ordering::SeqCst);
-        let is_stalled = !self.is_paused.load(Ordering::SeqCst)
+        let is_paused = self.is_paused.load(Ordering::SeqCst);
+        let is_never_started_stall = self.want_running.load(Ordering::SeqCst)
+            && !is_paused
+            && last_cb == 0
+            && self.started_at_epoch_ms > 0
+            && now_ms.saturating_sub(self.started_at_epoch_ms) >= 1500
+            && now_ms.saturating_sub(self.last_retry_ms) >= 300;
+        let is_stalled = (!is_paused
             && last_cb > 0
             && now_ms.saturating_sub(last_cb) > 2500
-            && now_ms.saturating_sub(self.last_retry_ms) >= self.retry_backoff_ms;
+            && now_ms.saturating_sub(self.last_retry_ms) >= self.retry_backoff_ms)
+            || is_never_started_stall;
 
         if self.needs_rebuild.load(Ordering::SeqCst) || is_stalled {
             self.needs_rebuild.store(false, Ordering::SeqCst);
+            self.health_state = AudioHealthState::Reconnecting;
             if is_stalled {
                 self.last_callback_epoch_ms.store(0, Ordering::SeqCst);
                 self.last_retry_ms = now_ms;
+                if is_never_started_stall {
+                    self.fast_boot_retries = self.fast_boot_retries.saturating_add(1);
+                }
             }
             #[cfg(not(target_os = "linux"))]
             let _ = self.rescan_output_devices(false);
@@ -1766,6 +1968,38 @@ impl AudioStreamer {
                 let _ = self.restart();
             }
             return true;
+        }
+
+        // 4. Update friendly status badge & quietly step cushion up after repeated underruns.
+        if last_cb > 0 && !is_paused {
+            if let Some(ctrl) = &self.servo_control {
+                if !matches!(self.health_state, AudioHealthState::AppOnlyFallback(_)) {
+                    self.health_state = if ctrl.is_auto_cushion_bumped() {
+                        AudioHealthState::SmoothExtraCushion
+                    } else {
+                        AudioHealthState::Smooth
+                    };
+                }
+                let (prev_ms, prev_count) = self.last_underrun_sample;
+                let current_count = ctrl.underrun_count();
+                if prev_ms == 0 {
+                    self.last_underrun_sample = (now_ms, current_count);
+                } else if now_ms.saturating_sub(prev_ms) >= 2000 {
+                    let delta = current_count.saturating_sub(prev_count);
+                    self.last_underrun_sample = (now_ms, current_count);
+                    if delta >= 3 {
+                        if let Some(_next_frames) = ctrl.maybe_step_up_cushion(now_ms, delta) {
+                            self.health_state = AudioHealthState::SmoothExtraCushion;
+                            self.pending_health_notice = Some(
+                                "Added a tiny extra cushion to keep audio crackle-free on this device. (Press R or D to change.)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            } else if !matches!(self.health_state, AudioHealthState::AppOnlyFallback(_)) {
+                self.health_state = AudioHealthState::Smooth;
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -1808,12 +2042,14 @@ impl AudioStreamer {
             mode.recommended_resampler()
         };
 
-        if let Some(reader) = &self.reader_handle {
-            if let Ok(mut r) = reader.lock() {
-                r.set_target_frames(mode.target_frames());
-                r.set_resampling_mode(resampler);
-                r.request_trim();
-            }
+        let max_auto = if self.is_game_mode_enabled() {
+            512
+        } else {
+            2048
+        };
+        if let Some(ctrl) = &self.servo_control {
+            ctrl.set_user_target_frames(mode.target_frames(), max_auto, now_epoch_ms());
+            ctrl.set_resampling_mode(resampler);
         }
 
         // Rebuild OS audio stream cleanly whenever hardware quantum changes so latency
@@ -1853,10 +2089,8 @@ impl AudioStreamer {
     }
 
     pub fn effective_resampling_mode(&self) -> super::servo::ResamplingMode {
-        if let Some(reader) = &self.reader_handle {
-            if let Ok(r) = reader.lock() {
-                return r.resampling_mode();
-            }
+        if let Some(ctrl) = &self.servo_control {
+            return ctrl.resampling_mode();
         }
         if self.is_game_mode_enabled() {
             super::servo::ResamplingMode::FastHermite
@@ -1872,18 +2106,11 @@ impl AudioStreamer {
             .active_hw_buffer_frames
             .load(Ordering::Relaxed)
             .max(64);
-        let ring_frames = self
-            .reader_handle
+        let (ring_frames, underruns) = self
+            .servo_control
             .as_ref()
-            .and_then(|r| r.lock().ok())
-            .map(|r| r.available())
-            .unwrap_or_else(|| self.sync_mode.target_frames());
-        let underruns = self
-            .reader_handle
-            .as_ref()
-            .and_then(|r| r.lock().ok())
-            .map(|r| r.underrun_count())
-            .unwrap_or(0);
+            .map(|c| (c.pll_telemetry().0, c.underrun_count()))
+            .unwrap_or_else(|| (self.sync_mode.target_frames(), 0));
         let hw_ms = (hw_frames as f32 * 1000.0) / sr;
         let ring_ms = (ring_frames as f32 * 1000.0) / sr;
         (hw_ms, ring_ms, hw_ms + ring_ms, hw_frames, underruns)
@@ -1904,15 +2131,15 @@ impl AudioStreamer {
             }
             pipe.enhancer.rebuild_filters();
         }
-        if let Some(reader) = &self.reader_handle {
-            if let Ok(mut r) = reader.lock() {
-                if enabled {
-                    r.set_target_frames(256);
-                    r.set_resampling_mode(crate::dsp::servo::ResamplingMode::FastHermite);
-                } else {
-                    r.set_target_frames(self.sync_mode.target_frames());
-                    r.set_resampling_mode(self.sync_mode.recommended_resampler());
-                }
+        self.publish_pipeline_params();
+        if let Some(ctrl) = &self.servo_control {
+            let now_ms = now_epoch_ms();
+            if enabled {
+                ctrl.set_user_target_frames(256, 512, now_ms);
+                ctrl.set_resampling_mode(crate::dsp::servo::ResamplingMode::FastHermite);
+            } else {
+                ctrl.set_user_target_frames(self.sync_mode.target_frames(), 2048, now_ms);
+                ctrl.set_resampling_mode(self.sync_mode.recommended_resampler());
             }
         }
         let msg = if enabled {
@@ -1941,19 +2168,13 @@ impl AudioStreamer {
 
     pub fn telemetry(&self) -> (super::transport::IpcServerTelemetry, Option<(usize, usize, f32)>) {
         let ipc = self.ipc_server.as_ref().map(|s| s.telemetry()).unwrap_or_default();
-        let pll = self
-            .reader_handle
-            .as_ref()
-            .and_then(|r| r.lock().ok())
-            .map(|r| r.pll_telemetry());
+        let pll = self.servo_control.as_ref().map(|c| c.pll_telemetry());
         (ipc, pll)
     }
 
     pub fn force_resync(&self) {
-        if let Some(reader) = &self.reader_handle {
-            if let Ok(mut r) = reader.lock() {
-                r.reset();
-            }
+        if let Some(ctrl) = &self.servo_control {
+            ctrl.request_reset();
         }
     }
 
@@ -2126,9 +2347,12 @@ impl AudioStreamer {
             buffer_size,
         };
 
-        if let Ok(mut pipe) = self.pipeline.lock() {
+        let audio_pipe = if let Ok(mut pipe) = self.pipeline.lock() {
             pipe.set_sample_rate(sample_rate as f32);
-        }
+            pipe.clone()
+        } else {
+            AudioPipeline::new(sample_rate as f32)
+        };
 
         let (writer, mut reader) = create_servo_ring_buffer(32768, self.sync_mode.target_frames());
         let initial_resampler = if self.is_game_mode_enabled() {
@@ -2136,9 +2360,24 @@ impl AudioStreamer {
         } else {
             self.sync_mode.recommended_resampler()
         };
+        let servo_ctrl = reader.control();
+        let initial_max_auto = if self.is_game_mode_enabled() {
+            512
+        } else {
+            2048
+        };
+        servo_ctrl.set_user_target_frames(
+            self.sync_mode.target_frames(),
+            initial_max_auto,
+            now_epoch_ms(),
+        );
         reader.set_resampling_mode(initial_resampler);
-        let reader_arc = Arc::new(Mutex::new(reader));
-        self.reader_handle = Some(Arc::clone(&reader_arc));
+        self.servo_control = Some(servo_ctrl);
+
+        let (param_tx, param_rx) = rtrb::RingBuffer::<PipelineParams>::new(32);
+        if let Ok(mut tx_guard) = self.param_tx.lock() {
+            *tx_guard = Some(param_tx);
+        }
 
         if let Some(old_ipc) = self.ipc_server.take() {
             old_ipc.stop();
@@ -2149,9 +2388,15 @@ impl AudioStreamer {
         let _ = ipc.start();
         self.ipc_server = Some(ipc);
 
-        // Build and start physical output stream.
-        let pipeline_arc = Arc::clone(&self.pipeline);
-        let reader_for_out = Arc::clone(&reader_arc);
+        // One-time handoff slots let `make_pcm_cb` be invoked more than once when
+        // retrying from `BufferSize::Fixed` to `BufferSize::Default`, while keeping
+        // the steady-state audio callback 100% free of mutexes on reader/pipeline.
+        let reader_handoff: Arc<Mutex<Option<ServoReader>>> = Arc::new(Mutex::new(Some(reader)));
+        let pipe_handoff: Arc<Mutex<Option<AudioPipeline>>> =
+            Arc::new(Mutex::new(Some(audio_pipe)));
+        let param_rx_handoff: Arc<Mutex<Option<rtrb::Consumer<PipelineParams>>>> =
+            Arc::new(Mutex::new(Some(param_rx)));
+        let telemetry_out = Arc::clone(&self.telemetry_snapshot);
         let test_active = Arc::clone(&self.test_tone_active);
         let test_mode_arc = Arc::clone(&self.test_tone_mode);
         let is_paused_out = Arc::clone(&self.is_paused);
@@ -2161,9 +2406,8 @@ impl AudioStreamer {
         let hw_buf_arc = Arc::clone(&self.active_hw_buffer_frames);
         let needs_rebuild_out = Arc::clone(&self.needs_rebuild);
         let sys_vol_arc = Arc::clone(&self.system_volume_bits);
-        let out_name = out_dev.name().unwrap_or_default().to_lowercase();
-        let out_is_external_dac = (out_name.contains("ibasso") || out_name.contains("dac") || out_name.contains("pro"))
-            && !out_name.contains("headphone");
+        let out_name = out_dev.name().unwrap_or_default();
+        let out_is_external_dac = is_external_usb_dac_name(&out_name);
         let callback_sr = sample_rate.max(8000) as f64;
         let smoothed_gain = 1.0f32;
 
@@ -2172,12 +2416,12 @@ impl AudioStreamer {
         let b1 = 0.0f32;
         let b2 = 0.0f32;
         let seed: u64 = 987654321;
-        #[cfg(target_os = "macos")]
-        let qos_set_out = false;
 
         let make_pcm_cb = move || {
-            let pipeline_arc = Arc::clone(&pipeline_arc);
-            let reader_for_out = Arc::clone(&reader_for_out);
+            let reader_handoff = Arc::clone(&reader_handoff);
+            let pipe_handoff = Arc::clone(&pipe_handoff);
+            let param_rx_handoff = Arc::clone(&param_rx_handoff);
+            let telemetry_out = Arc::clone(&telemetry_out);
             let test_active = Arc::clone(&test_active);
             let test_mode_arc = Arc::clone(&test_mode_arc);
             let is_paused_out = Arc::clone(&is_paused_out);
@@ -2186,27 +2430,43 @@ impl AudioStreamer {
             let dsp_load_arc = Arc::clone(&dsp_load_arc);
             let hw_buf_arc = Arc::clone(&hw_buf_arc);
             let sys_vol_arc = Arc::clone(&sys_vol_arc);
+            let mut local_reader: Option<ServoReader> = None;
+            let mut local_pipe: Option<AudioPipeline> = None;
+            let mut local_param_rx: Option<rtrb::Consumer<PipelineParams>> = None;
+            let mut scratch = vec![[0.0f32, 0.0f32]; 2048];
             let mut smoothed_gain = smoothed_gain;
             let mut sample_idx = sample_idx;
             let mut b0 = b0;
             let mut b1 = b1;
             let mut b2 = b2;
             let mut seed = seed;
-            #[cfg(target_os = "macos")]
-            let mut qos_set_out = qos_set_out;
+            let mut rt_promoted = false;
 
             move |data: &mut [f32]| {
-                #[cfg(target_os = "macos")]
-                if !qos_set_out {
-                    unsafe {
-                        pthread_set_qos_class_self_np(0x21, 0);
-                    }
-                    qos_set_out = true;
+                if !rt_promoted {
+                    crate::dsp::rt_priority::promote_audio_thread_realtime(10.0);
+                    rt_promoted = true;
                 }
 
-                let actual_frames = data.len() / 2;
-                if actual_frames > 0 {
-                    hw_buf_arc.store(actual_frames, Ordering::Relaxed);
+                if local_reader.is_none() {
+                    if let Ok(mut slot) = reader_handoff.lock() {
+                        local_reader = slot.take();
+                    }
+                }
+                if local_pipe.is_none() {
+                    if let Ok(mut slot) = pipe_handoff.lock() {
+                        local_pipe = slot.take();
+                    }
+                }
+                if local_param_rx.is_none() {
+                    if let Ok(mut slot) = param_rx_handoff.lock() {
+                        local_param_rx = slot.take();
+                    }
+                }
+
+                let total_frames = data.len() / 2;
+                if total_frames > 0 {
+                    hw_buf_arc.store(total_frames, Ordering::Relaxed);
                 }
 
                 if is_paused_out.load(Ordering::SeqCst) {
@@ -2214,72 +2474,18 @@ impl AudioStreamer {
                     return;
                 }
 
+                // Drain queued UI parameter snapshots non-blockingly and apply only the latest.
+                if let (Some(rx), Some(pipe)) = (local_param_rx.as_mut(), local_pipe.as_mut()) {
+                    let mut latest = None;
+                    while let Ok(p) = rx.pop() {
+                        latest = Some(p);
+                    }
+                    if let Some(p) = latest {
+                        pipe.apply_params(&p);
+                    }
+                }
+
                 let cb_t0 = std::time::Instant::now();
-                let n_frames = actual_frames.min(2048);
-                let mut scratch = [[0.0f32, 0.0f32]; 2048];
-
-                let player_frames = if player_arc.is_playing() {
-                    player_arc.read_frames(&mut scratch[..n_frames])
-                } else {
-                    0
-                };
-
-                if player_frames == 0 {
-                    if let Ok(mut r) = reader_for_out.try_lock() {
-                        r.read(&mut scratch[..n_frames]);
-                    }
-                }
-
-                if test_active.load(Ordering::SeqCst) {
-                    let current_mode = test_mode_arc
-                        .try_lock()
-                        .map(|m| *m)
-                        .unwrap_or(TestToneMode::AcousticHarmonics);
-                    let sr = 48000.0f32;
-
-                    for frame in scratch[..n_frames].iter_mut() {
-                        let t = sample_idx as f32 / sr;
-                        let (sig_l, sig_r) = match current_mode {
-                            TestToneMode::AcousticHarmonics => {
-                                let sub = 0.35 * (2.0 * std::f32::consts::PI * 55.0 * t).sin();
-                                let mid = 0.25 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
-                                let pres = 0.18 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
-                                let air = 0.12 * (2.0 * std::f32::consts::PI * 3520.0 * t).sin();
-                                let sheen = 0.06 * (2.0 * std::f32::consts::PI * 12000.0 * t).sin();
-                                let mono = sub + mid + pres + air + sheen;
-                                (mono * 0.7, (mono + 0.15 * air - 0.15 * pres) * 0.7)
-                            }
-                            TestToneMode::PinkNoise => {
-                                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                                let white = ((seed >> 32) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
-                                b0 = 0.99886 * b0 + white * 0.0555179;
-                                b1 = 0.99332 * b1 + white * 0.0750759;
-                                b2 = 0.96900 * b2 + white * 0.1538520;
-                                let pink = (b0 + b1 + b2 + white * 0.5362) * 0.12;
-                                (pink, pink)
-                            }
-                            TestToneMode::Sine1k => {
-                                let s = 0.4 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
-                                (s, s)
-                            }
-                            TestToneMode::FrequencySweep => {
-                                let sweep_t = (t % 2.0) / 2.0;
-                                let f = 20.0 * (1000.0_f32).powf(sweep_t);
-                                let s = 0.35 * (2.0 * std::f32::consts::PI * f * t).sin();
-                                (s, s)
-                            }
-                        };
-
-                        frame[0] += sig_l;
-                        frame[1] += sig_r;
-                        sample_idx = sample_idx.wrapping_add(1);
-                    }
-                }
-
-                if let Ok(mut pipe) = pipeline_arc.try_lock() {
-                    pipe.process(&mut scratch[..n_frames]);
-                }
-
                 let v = f32::from_bits(sys_vol_arc.load(Ordering::Relaxed)).clamp(0.0, 1.0);
                 let target_gain = if v <= 0.001 {
                     0.0f32
@@ -2289,18 +2495,99 @@ impl AudioStreamer {
                     1.0f32
                 };
 
-                for frame in scratch[..n_frames].iter_mut() {
-                    smoothed_gain += (target_gain - smoothed_gain) * 0.1f32;
-                    frame[0] *= smoothed_gain;
-                    frame[1] *= smoothed_gain;
+                // Process in 2,048-frame chunks so callbacks >2,048 frames never leave silent tails
+                // and internal DSP scratch buffers never reallocate.
+                let mut offset = 0usize;
+                while offset < total_frames {
+                    let chunk = (total_frames - offset).min(2048);
+                    let slice = &mut scratch[..chunk];
+
+                    let player_frames = if player_arc.is_playing() {
+                        player_arc.read_frames(slice)
+                    } else {
+                        0
+                    };
+
+                    if player_frames == 0 {
+                        if let Some(r) = local_reader.as_mut() {
+                            r.read(slice);
+                        } else {
+                            slice.fill([0.0, 0.0]);
+                        }
+                    }
+
+                    if test_active.load(Ordering::SeqCst) {
+                        let current_mode = test_mode_arc
+                            .try_lock()
+                            .map(|m| *m)
+                            .unwrap_or(TestToneMode::AcousticHarmonics);
+                        let sr = callback_sr as f32;
+
+                        for frame in slice.iter_mut() {
+                            let t = sample_idx as f32 / sr;
+                            let (sig_l, sig_r) = match current_mode {
+                                TestToneMode::AcousticHarmonics => {
+                                    let sub = 0.35 * (2.0 * std::f32::consts::PI * 55.0 * t).sin();
+                                    let mid = 0.25 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+                                    let pres = 0.18 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+                                    let air = 0.12 * (2.0 * std::f32::consts::PI * 3520.0 * t).sin();
+                                    let sheen = 0.06 * (2.0 * std::f32::consts::PI * 12000.0 * t).sin();
+                                    let mono = sub + mid + pres + air + sheen;
+                                    (mono * 0.7, (mono + 0.15 * air - 0.15 * pres) * 0.7)
+                                }
+                                TestToneMode::PinkNoise => {
+                                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                    let white = ((seed >> 32) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
+                                    b0 = 0.99886 * b0 + white * 0.0555179;
+                                    b1 = 0.99332 * b1 + white * 0.0750759;
+                                    b2 = 0.96900 * b2 + white * 0.1538520;
+                                    let pink = (b0 + b1 + b2 + white * 0.5362) * 0.12;
+                                    (pink, pink)
+                                }
+                                TestToneMode::Sine1k => {
+                                    let s = 0.4 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+                                    (s, s)
+                                }
+                                TestToneMode::FrequencySweep => {
+                                    let sweep_t = (t % 2.0) / 2.0;
+                                    let f = 20.0 * (1000.0_f32).powf(sweep_t);
+                                    let s = 0.35 * (2.0 * std::f32::consts::PI * f * t).sin();
+                                    (s, s)
+                                }
+                            };
+
+                            frame[0] += sig_l;
+                            frame[1] += sig_r;
+                            sample_idx = sample_idx.wrapping_add(1);
+                        }
+                    }
+
+                    if let Some(pipe) = local_pipe.as_mut() {
+                        pipe.process(slice);
+                    }
+
+                    for frame in slice.iter_mut() {
+                        smoothed_gain += (target_gain - smoothed_gain) * 0.1f32;
+                        frame[0] *= smoothed_gain;
+                        frame[1] *= smoothed_gain;
+                    }
+
+                    let out_base = offset * 2;
+                    for i in 0..chunk {
+                        data[out_base + i * 2] = slice[i][0];
+                        data[out_base + i * 2 + 1] = slice[i][1];
+                    }
+
+                    offset += chunk;
                 }
 
-                for i in 0..n_frames {
-                    data[i * 2] = scratch[i][0];
-                    data[i * 2 + 1] = scratch[i][1];
+                if let Some(pipe) = local_pipe.as_ref() {
+                    if let Ok(mut snap) = telemetry_out.try_lock() {
+                        *snap = pipe.telemetry.snapshot(pipe.is_idle_silent());
+                    }
                 }
 
-                let budget_secs = (n_frames.max(1) as f64) / callback_sr;
+                let budget_secs = (total_frames.max(1) as f64) / callback_sr;
                 if budget_secs > 0.0 {
                     let used_per_mille = ((cb_t0.elapsed().as_secs_f64() / budget_secs) * 1000.0)
                         .clamp(2.0, 1000.0) as u32;
@@ -2309,13 +2596,7 @@ impl AudioStreamer {
                     dsp_load_arc.store(smoothed.max(1), Ordering::Relaxed);
                 }
 
-                last_cb_arc.store(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0),
-                    Ordering::SeqCst,
-                );
+                last_cb_arc.store(now_epoch_ms(), Ordering::SeqCst);
             }
         };
 
@@ -2471,14 +2752,19 @@ impl AudioStreamer {
         }
 
         self.is_running.store(true, Ordering::SeqCst);
+        self.started_at_epoch_ms = now_epoch_ms();
+        self.fast_boot_retries = 0;
+        self.last_underrun_sample = (0, 0);
+        self.health_state = AudioHealthState::Connecting;
 
         // Strictly honor `input_capture_enabled`: ONLY switch OS default output & capture when armed.
         if self.is_input_capture_enabled() {
             self.engine_type = AudioEngineType::PureRustIpc;
-            if self.activate_system_capture_streams().is_err() {
+            if let Err(reason) = self.activate_system_capture_streams() {
                 self.input_capture_enabled.store(false, Ordering::SeqCst);
                 self.engine_type = AudioEngineType::DirectHardware;
                 self.deactivate_system_capture_streams();
+                self.health_state = AudioHealthState::AppOnlyFallback(reason);
             }
         } else {
             self.engine_type = AudioEngineType::DirectHardware;
@@ -2518,8 +2804,12 @@ impl AudioStreamer {
             let _ = s.pause();
         }
         self.active_capture_backend = CaptureBackendKind::None;
-        self.reader_handle = None;
+        self.servo_control = None;
         self.writer_handle = None;
+        if let Ok(mut tx_guard) = self.param_tx.lock() {
+            *tx_guard = None;
+        }
+        self.started_at_epoch_ms = 0;
     }
 
     /// Full termination on application exit: stops audio streams and restores OS default output cleanly.
@@ -2767,6 +3057,143 @@ mod tests {
             .store(now.saturating_sub(5000), Ordering::SeqCst);
         let healed_stall = streamer.poll_health();
         assert!(healed_stall);
+    }
+
+    #[test]
+    fn test_is_external_usb_dac_name_excludes_pro_speakers_and_airpods() {
+        assert!(!is_external_usb_dac_name("AirPods Pro"));
+        assert!(!is_external_usb_dac_name("MacBook Pro Speakers"));
+        assert!(!is_external_usb_dac_name("Built-in Output"));
+        assert!(!is_external_usb_dac_name("Studio Display Speakers"));
+        assert!(!is_external_usb_dac_name(""));
+        assert!(is_external_usb_dac_name("iBasso DC04 Pro"));
+        assert!(is_external_usb_dac_name("Schiit Modi DAC"));
+        assert!(is_external_usb_dac_name("FiiO K7"));
+        assert!(is_external_usb_dac_name("USB Audio Device"));
+    }
+
+    #[test]
+    fn test_poll_health_detects_never_started_stall() {
+        let pipe = AudioPipeline::new(48000.0);
+        let mut streamer = AudioStreamer::new(pipe);
+        streamer.is_running.store(true, Ordering::SeqCst);
+        streamer.want_running.store(true, Ordering::SeqCst);
+        streamer.last_callback_epoch_ms.store(0, Ordering::SeqCst);
+        // Without started_at_epoch_ms set (legacy unit test setup), do not trip immediately.
+        streamer.started_at_epoch_ms = 0;
+        assert!(!streamer.poll_health());
+
+        // When started > 1500ms ago with zero callbacks, recovery must fire.
+        let now = now_epoch_ms();
+        streamer.started_at_epoch_ms = now.saturating_sub(2500);
+        streamer.last_retry_ms = now.saturating_sub(1000);
+        assert!(streamer.poll_health());
+    }
+
+    #[test]
+    fn test_large_buffer_chunk_loop_no_silent_tail() {
+        let mut pipe = AudioPipeline::new(48000.0);
+        let (mut writer, mut reader) = create_servo_ring_buffer(16_384, 512);
+        let input: Vec<[f32; 2]> = (0..6000)
+            .map(|i| {
+                let s = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin();
+                [s, s]
+            })
+            .collect();
+        writer.write(&input);
+
+        let total_frames = 4096usize;
+        let mut data = vec![0.0f32; total_frames * 2];
+        let mut scratch = vec![[0.0f32; 2]; 2048];
+        let mut offset = 0usize;
+        while offset < total_frames {
+            let chunk = (total_frames - offset).min(2048);
+            let slice = &mut scratch[..chunk];
+            reader.read(slice);
+            pipe.process(slice);
+            for i in 0..chunk {
+                data[(offset + i) * 2] = slice[i][0];
+                data[(offset + i) * 2 + 1] = slice[i][1];
+            }
+            offset += chunk;
+        }
+
+        let tail_peak = data[2048 * 2..]
+            .iter()
+            .fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        assert!(
+            tail_peak > 0.1,
+            "Expected non-silent tail past 2048 frames, got peak {}",
+            tail_peak
+        );
+    }
+
+    #[test]
+    fn test_lock_free_param_ring_zero_glitch_stress() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(16_384, 512);
+        let ctrl = reader.control();
+        let (mut tx, mut rx) = rtrb::RingBuffer::<PipelineParams>::new(32);
+        let mut live_pipe = AudioPipeline::new(48000.0);
+
+        let input: Vec<[f32; 2]> = (0..12_000)
+            .map(|i| {
+                let s = 0.35 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48000.0).sin();
+                [s, s]
+            })
+            .collect();
+        writer.write(&input);
+
+        let producer = std::thread::spawn(move || {
+            let mut shadow = AudioPipeline::new(48000.0);
+            let flavors = [
+                crate::dsp::enhancer::DacHardwareFlavor::StockOemPlus,
+                crate::dsp::enhancer::DacHardwareFlavor::IfiZenDac,
+                crate::dsp::enhancer::DacHardwareFlavor::IbassoDcPro,
+                crate::dsp::enhancer::DacHardwareFlavor::ChordMojo2,
+                crate::dsp::enhancer::DacHardwareFlavor::SchiitMultibit,
+            ];
+            for i in 0..200usize {
+                shadow.set_dac_flavor(flavors[i % flavors.len()]);
+                shadow.bypass = i % 17 == 0;
+                shadow.preamp_db = if i % 2 == 0 { -1.0 } else { 0.0 };
+                let eq = vec![crate::dsp::biquad::BiquadFilter::new(
+                    crate::dsp::biquad::BiquadFilterType::Peaking,
+                    1000.0,
+                    ((i % 5) as f32) - 2.0,
+                    1.0,
+                    48000.0,
+                )];
+                shadow.crossfader.update_filters(&eq, 48000.0);
+                let _ = tx.push(shadow.snapshot_params());
+                // Toggle target between 512 and 640 so the concurrent producer exercises atomic
+                // cushion updates without triggering backlog trim below 32 * 256 frames.
+                ctrl.set_target_frames(if i % 3 == 0 { 512 } else { 640 });
+            }
+        });
+
+        let mut block = vec![[0.0f32; 2]; 256];
+        let mut total_read = 0usize;
+        for _ in 0..24 {
+            // Keep producer fed slightly ahead of consumer just like a live capture thread.
+            let extra = [[0.25f32, 0.25f32]; 256];
+            writer.write(&extra);
+            let mut latest = None;
+            while let Ok(p) = rx.pop() {
+                latest = Some(p);
+            }
+            if let Some(p) = latest {
+                live_pipe.apply_params(&p);
+            }
+            let n = reader.read(&mut block);
+            assert_eq!(n, 256);
+            total_read += n;
+            live_pipe.process(&mut block);
+            for frame in &block {
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+            }
+        }
+        assert_eq!(total_read, 24 * 256);
+        let _ = producer.join();
     }
 
     #[test]

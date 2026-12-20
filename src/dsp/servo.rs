@@ -4,7 +4,7 @@
 //! Maintains continuous sub-sample phase across callback boundaries, eliminating sample
 //! drops, boundary clicks, and metallic robotic modulation for studio-master audio quality.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Precomputed 4-term Blackman-Harris window (-92 dB sidelobes) for 16 taps,
@@ -114,11 +114,182 @@ impl ServoWriter {
     }
 }
 
+const CUSHION_LADDER: [usize; 7] = [256, 384, 512, 768, 1024, 1536, 2048];
+const AUTO_CUSHION_GRACE_MS: u64 = 2_000;
+const AUTO_CUSHION_COOLDOWN_MS: u64 = 10_000;
+const AUTO_CUSHION_UNDERRUN_THRESHOLD: u64 = 3;
+
+#[inline]
+fn encode_resampling_mode(mode: ResamplingMode) -> u8 {
+    match mode {
+        ResamplingMode::FastHermite => 0,
+        ResamplingMode::AudiophileSinc => 1,
+    }
+}
+
+#[inline]
+fn decode_resampling_mode(raw: u8) -> ResamplingMode {
+    match raw {
+        0 => ResamplingMode::FastHermite,
+        _ => ResamplingMode::AudiophileSinc,
+    }
+}
+
+struct ServoShared {
+    target_frames: AtomicUsize,
+    base_target_frames: AtomicUsize,
+    underrun_count: AtomicU64,
+    pending_trim: AtomicBool,
+    pending_reset: AtomicBool,
+    nominal_ratio_bits: AtomicU64,
+    resampling_mode: AtomicU8,
+    buffered_slots: AtomicUsize,
+    drift_ppm_bits: AtomicU32,
+    auto_cushion_bumped: AtomicBool,
+    auto_cushion_max_frames: AtomicUsize,
+    grace_until_epoch_ms: AtomicU64,
+    last_bump_epoch_ms: AtomicU64,
+}
+
+/// Lock-free atomic control handle shared between UI, capture reader, watchdog, and `ServoReader`.
+#[derive(Clone)]
+pub struct ServoControl(Arc<ServoShared>);
+
+impl ServoControl {
+    fn new(initial_target: usize) -> Self {
+        let clamped = initial_target.max(64);
+        Self(Arc::new(ServoShared {
+            target_frames: AtomicUsize::new(clamped),
+            base_target_frames: AtomicUsize::new(clamped),
+            underrun_count: AtomicU64::new(0),
+            pending_trim: AtomicBool::new(false),
+            pending_reset: AtomicBool::new(false),
+            nominal_ratio_bits: AtomicU64::new(1.0f64.to_bits()),
+            resampling_mode: AtomicU8::new(encode_resampling_mode(ResamplingMode::AudiophileSinc)),
+            buffered_slots: AtomicUsize::new(0),
+            drift_ppm_bits: AtomicU32::new(0.0f32.to_bits()),
+            auto_cushion_bumped: AtomicBool::new(false),
+            auto_cushion_max_frames: AtomicUsize::new(2048),
+            grace_until_epoch_ms: AtomicU64::new(0),
+            last_bump_epoch_ms: AtomicU64::new(0),
+        }))
+    }
+
+    pub fn target_frames(&self) -> usize {
+        self.0.target_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn underrun_count(&self) -> u64 {
+        self.0.underrun_count.load(Ordering::Relaxed)
+    }
+
+    pub fn set_target_frames(&self, target: usize) {
+        let clamped = target.max(64);
+        let prev = self.0.target_frames.swap(clamped, Ordering::Relaxed);
+        if clamped < prev {
+            self.0.pending_trim.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Sets a user-chosen cushion target, resets the auto-cushion flag, and starts the 2s grace window.
+    pub fn set_user_target_frames(&self, target: usize, max_auto: usize, now_ms: u64) {
+        let clamped = target.max(64);
+        let clamped_max = max_auto.max(clamped);
+        let prev = self.0.target_frames.swap(clamped, Ordering::Relaxed);
+        self.0.base_target_frames.store(clamped, Ordering::Relaxed);
+        self.0
+            .auto_cushion_max_frames
+            .store(clamped_max, Ordering::Relaxed);
+        self.0.auto_cushion_bumped.store(false, Ordering::Relaxed);
+        self.0
+            .grace_until_epoch_ms
+            .store(now_ms.saturating_add(AUTO_CUSHION_GRACE_MS), Ordering::Relaxed);
+        if clamped < prev {
+            self.0.pending_trim.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn request_trim(&self) {
+        self.0.pending_trim.store(true, Ordering::Relaxed);
+    }
+
+    pub fn set_nominal_ratio(&self, ratio: f64) {
+        let clamped = ratio.clamp(0.1, 10.0);
+        self.0
+            .nominal_ratio_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn nominal_ratio(&self) -> f64 {
+        f64::from_bits(self.0.nominal_ratio_bits.load(Ordering::Relaxed)).clamp(0.1, 10.0)
+    }
+
+    pub fn set_resampling_mode(&self, mode: ResamplingMode) {
+        self.0
+            .resampling_mode
+            .store(encode_resampling_mode(mode), Ordering::Relaxed);
+    }
+
+    pub fn resampling_mode(&self) -> ResamplingMode {
+        decode_resampling_mode(self.0.resampling_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn request_reset(&self) {
+        self.0.pending_reset.store(true, Ordering::Release);
+    }
+
+    pub fn pll_telemetry(&self) -> (usize, usize, f32) {
+        (
+            self.0.buffered_slots.load(Ordering::Relaxed),
+            self.0.target_frames.load(Ordering::Relaxed),
+            f32::from_bits(self.0.drift_ppm_bits.load(Ordering::Relaxed)),
+        )
+    }
+
+    pub fn is_auto_cushion_bumped(&self) -> bool {
+        self.0.auto_cushion_bumped.load(Ordering::Relaxed)
+    }
+
+    /// Quietly steps the safety cushion up one notch after repeated underruns,
+    /// respecting the post-start/mode-switch grace window, 10s cooldown, and mode cap.
+    pub fn maybe_step_up_cushion(&self, now_ms: u64, recent_underruns: u64) -> Option<usize> {
+        if recent_underruns < AUTO_CUSHION_UNDERRUN_THRESHOLD {
+            return None;
+        }
+        let grace_until = self.0.grace_until_epoch_ms.load(Ordering::Relaxed);
+        if now_ms < grace_until {
+            return None;
+        }
+        let last_bump = self.0.last_bump_epoch_ms.load(Ordering::Relaxed);
+        if last_bump > 0 && now_ms.saturating_sub(last_bump) < AUTO_CUSHION_COOLDOWN_MS {
+            return None;
+        }
+
+        let current = self.0.target_frames.load(Ordering::Relaxed);
+        let max_auto = self.0.auto_cushion_max_frames.load(Ordering::Relaxed);
+        let next = CUSHION_LADDER
+            .iter()
+            .copied()
+            .find(|&step| step > current && step <= max_auto)?;
+
+        self.0.target_frames.store(next, Ordering::Relaxed);
+        self.0.auto_cushion_bumped.store(true, Ordering::Relaxed);
+        self.0.last_bump_epoch_ms.store(now_ms, Ordering::Relaxed);
+        self.0.pending_trim.store(true, Ordering::Relaxed);
+        Some(next)
+    }
+
+    #[cfg(test)]
+    pub fn set_grace_until_for_test(&self, epoch_ms: u64) {
+        self.0
+            .grace_until_epoch_ms
+            .store(epoch_ms, Ordering::Relaxed);
+    }
+}
+
 pub struct ServoReader {
     consumer: rtrb::Consumer<[f32; 2]>,
-    target_frames: Arc<AtomicUsize>,
-    underrun_count: Arc<AtomicU64>,
-    pending_trim: Arc<AtomicBool>,
+    shared: ServoControl,
     nominal_ratio: f64,
     integral_err: f32,
     prev_err: f32,
@@ -133,24 +304,27 @@ pub struct ServoReader {
 }
 
 impl ServoReader {
+    pub fn control(&self) -> ServoControl {
+        self.shared.clone()
+    }
+
     pub fn set_target_frames(&self, target: usize) {
-        let clamped = target.max(64);
-        let prev = self.target_frames.swap(clamped, Ordering::Relaxed);
-        if clamped < prev {
-            self.pending_trim.store(true, Ordering::Relaxed);
-        }
+        self.shared.set_target_frames(target);
     }
 
     pub fn request_trim(&self) {
-        self.pending_trim.store(true, Ordering::Relaxed);
+        self.shared.request_trim();
     }
 
     pub fn set_nominal_ratio(&mut self, ratio: f64) {
-        self.nominal_ratio = ratio.clamp(0.1, 10.0);
+        let clamped = ratio.clamp(0.1, 10.0);
+        self.nominal_ratio = clamped;
+        self.shared.set_nominal_ratio(clamped);
     }
 
     pub fn set_resampling_mode(&mut self, mode: ResamplingMode) {
         self.resampling_mode = mode;
+        self.shared.set_resampling_mode(mode);
     }
 
     pub fn resampling_mode(&self) -> ResamplingMode {
@@ -162,13 +336,13 @@ impl ServoReader {
     }
 
     pub fn underrun_count(&self) -> u64 {
-        self.underrun_count.load(Ordering::Relaxed)
+        self.shared.underrun_count()
     }
 
     pub fn pll_telemetry(&self) -> (usize, usize, f32) {
         (
             self.consumer.slots(),
-            self.target_frames.load(Ordering::Relaxed),
+            self.shared.target_frames(),
             self.drift_ppm,
         )
     }
@@ -182,7 +356,8 @@ impl ServoReader {
         self.drift_ppm = 0.0;
         self.gain_env = 1.0;
         self.in_underrun_recovery = false;
-        self.pending_trim.store(false, Ordering::Relaxed);
+        self.shared.0.pending_trim.store(false, Ordering::Relaxed);
+        self.shared.0.pending_reset.store(false, Ordering::Relaxed);
     }
 
     /// Reads requested `frames` into `out`, dynamically applying continuous-phase resampling
@@ -196,9 +371,33 @@ impl ServoReader {
             return 0;
         }
 
+        // Sync lock-free control updates from other threads without taking any mutex.
+        self.nominal_ratio = self.shared.nominal_ratio();
+        self.resampling_mode = self.shared.resampling_mode();
+
+        if self.shared.0.pending_reset.swap(false, Ordering::AcqRel) {
+            let target = self.shared.target_frames();
+            let avail_now = self.consumer.slots();
+            if avail_now > target {
+                let to_drop = avail_now.saturating_sub(target);
+                for _ in 0..to_drop {
+                    let _ = self.consumer.pop();
+                }
+            }
+            self.primed = false;
+            self.phase = 0.0;
+            self.history = [[0.0, 0.0]; 16];
+            self.integral_err = 0.0;
+            self.prev_err = 0.0;
+            self.drift_ppm = 0.0;
+            self.gain_env = 0.0;
+            self.in_underrun_recovery = true;
+            self.shared.0.pending_trim.store(false, Ordering::Relaxed);
+        }
+
         // Fast smooth backlog trim when switching down from e.g. STABLE (2048f) -> EXTREME (256f)
-        if self.pending_trim.swap(false, Ordering::Relaxed) {
-            let target = self.target_frames.load(Ordering::Relaxed);
+        if self.shared.0.pending_trim.swap(false, Ordering::Relaxed) {
+            let target = self.shared.target_frames();
             let avail_now = self.consumer.slots();
             let trim_threshold = target.saturating_add(target / 2).max(target + 64);
             if avail_now > trim_threshold {
@@ -216,7 +415,7 @@ impl ServoReader {
         }
 
         let avail = self.consumer.slots();
-        let target = self.target_frames.load(Ordering::Relaxed) as f32;
+        let target = self.shared.target_frames() as f32;
 
         // 1. Watermark pre-buffering: wait until buffer reaches resilient target cushion
         if !self.primed {
@@ -235,6 +434,14 @@ impl ServoReader {
                         *frame = [0.0, 0.0];
                     }
                 }
+                self.shared
+                    .0
+                    .buffered_slots
+                    .store(self.consumer.slots(), Ordering::Relaxed);
+                self.shared
+                    .0
+                    .drift_ppm_bits
+                    .store(self.drift_ppm.to_bits(), Ordering::Relaxed);
                 return 0;
             } else {
                 // Prime the 16-sample history
@@ -281,7 +488,7 @@ impl ServoReader {
                     // Underflow concealment: ramp gain smoothly down instead of hard step to zero
                     if !hit_underrun {
                         hit_underrun = true;
-                        self.underrun_count.fetch_add(1, Ordering::Relaxed);
+                        self.shared.0.underrun_count.fetch_add(1, Ordering::Relaxed);
                         self.in_underrun_recovery = true;
                     }
                     self.history[15] = [
@@ -320,6 +527,14 @@ impl ServoReader {
             self.phase += ratio;
         }
 
+        self.shared
+            .0
+            .buffered_slots
+            .store(self.consumer.slots(), Ordering::Relaxed);
+        self.shared
+            .0
+            .drift_ppm_bits
+            .store(self.drift_ppm.to_bits(), Ordering::Relaxed);
         needed
     }
 }
@@ -330,14 +545,12 @@ pub fn create_servo_ring_buffer(
     initial_target: usize,
 ) -> (ServoWriter, ServoReader) {
     let (producer, consumer) = rtrb::RingBuffer::new(capacity);
-    let target = Arc::new(AtomicUsize::new(initial_target.max(64)));
+    let shared = ServoControl::new(initial_target);
 
     let writer = ServoWriter { producer };
     let reader = ServoReader {
         consumer,
-        target_frames: Arc::clone(&target),
-        underrun_count: Arc::new(AtomicU64::new(0)),
-        pending_trim: Arc::new(AtomicBool::new(false)),
+        shared,
         nominal_ratio: 1.0,
         integral_err: 0.0,
         prev_err: 0.0,
@@ -589,5 +802,63 @@ mod tests {
                 exact
             );
         }
+    }
+
+    #[test]
+    fn test_servo_control_atomic_ratio_trim_and_reset() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(8192, 512);
+        let ctrl = reader.control();
+
+        writer.write(&vec![[0.5f32, 0.5f32]; 1800]);
+        ctrl.set_nominal_ratio(44100.0 / 48000.0);
+        ctrl.set_resampling_mode(ResamplingMode::FastHermite);
+        ctrl.set_target_frames(256);
+
+        let mut out = vec![[0.0f32; 2]; 128];
+        let n = reader.read(&mut out);
+        assert_eq!(n, 128);
+        assert_eq!(reader.resampling_mode(), ResamplingMode::FastHermite);
+        assert!((reader.nominal_ratio - 44100.0 / 48000.0).abs() < 1e-6);
+
+        let (slots, target, _) = ctrl.pll_telemetry();
+        assert_eq!(target, 256);
+        assert!(slots < 512, "Expected backlog trimmed near 256, got {}", slots);
+
+        writer.write(&vec![[0.25f32, 0.25f32]; 1200]);
+        ctrl.request_reset();
+        let n2 = reader.read(&mut out);
+        assert_eq!(n2, 128);
+        let (slots_after, _, _) = ctrl.pll_telemetry();
+        assert!(slots_after <= 256, "Expected reset to drain down to <= 256, got {}", slots_after);
+    }
+
+    #[test]
+    fn test_servo_auto_cushion_grace_cooldown_and_caps() {
+        let (_, reader) = create_servo_ring_buffer(8192, 256);
+        let ctrl = reader.control();
+
+        // Gaming Mode cap: 512, with 2s grace window from t = 10_000.
+        ctrl.set_user_target_frames(256, 512, 10_000);
+        assert!(!ctrl.is_auto_cushion_bumped());
+        // Inside 2s grace window -> blocked
+        assert_eq!(ctrl.maybe_step_up_cushion(11_500, 5), None);
+        // Past grace window but < 3 underruns -> blocked
+        assert_eq!(ctrl.maybe_step_up_cushion(12_500, 2), None);
+        // Past grace window and >= 3 underruns -> steps 256 -> 384
+        assert_eq!(ctrl.maybe_step_up_cushion(12_500, 3), Some(384));
+        assert!(ctrl.is_auto_cushion_bumped());
+        // Inside 10s cooldown -> blocked
+        assert_eq!(ctrl.maybe_step_up_cushion(20_000, 5), None);
+        // After 10s cooldown -> steps 384 -> 512
+        assert_eq!(ctrl.maybe_step_up_cushion(22_600, 4), Some(512));
+        // At Gaming Mode cap -> blocked
+        assert_eq!(ctrl.maybe_step_up_cushion(40_000, 10), None);
+
+        // Switching to normal mode resets auto-cushion flag and unlocks cap up to 2048.
+        ctrl.set_user_target_frames(1024, 2048, 50_000);
+        assert!(!ctrl.is_auto_cushion_bumped());
+        assert_eq!(ctrl.maybe_step_up_cushion(52_100, 3), Some(1536));
+        assert_eq!(ctrl.maybe_step_up_cushion(62_200, 3), Some(2048));
+        assert_eq!(ctrl.maybe_step_up_cushion(80_000, 9), None);
     }
 }

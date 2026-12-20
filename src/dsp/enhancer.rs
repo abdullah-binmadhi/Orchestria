@@ -2008,6 +2008,49 @@ impl MasteringPreset {
     }
 }
 
+/// Lightweight, copyable configuration snapshot for sending enhancer updates
+/// from the UI thread to the audio-thread-owned `AudiophileEnhancer` without locking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnhancerParams {
+    pub enabled: bool,
+    pub spatial_width: f32,
+    pub tube_warmth: f32,
+    pub air_clarity_db: f32,
+    pub bass_punch_db: f32,
+    pub mono_bass: bool,
+    pub mono_bass_freq: f32,
+    pub loudness_contour: bool,
+    pub crossfeed: CrossfeedMode,
+    pub subsonic_filter: bool,
+    pub subsonic_freq: f32,
+    pub ultrasonic_filter: bool,
+    pub deesser_enabled: bool,
+    pub deesser_amount: f32,
+    pub deesser_freq: f32,
+    pub tape_emulation: bool,
+    pub tape_drive: f32,
+    pub transient_shaper: bool,
+    pub transient_attack_db: f32,
+    pub transient_sustain_db: f32,
+    pub ms_matrix_enabled: bool,
+    pub mid_gain_db: f32,
+    pub side_gain_db: f32,
+    pub side_air_db: f32,
+    pub deharsh_enabled: bool,
+    pub deharsh_amount: f32,
+    pub deharsh_freq: f32,
+    pub comp_enabled: bool,
+    pub comp_opto_drive: f32,
+    pub comp_vca_drive: f32,
+    pub pultec_enabled: bool,
+    pub pultec_low_boost: f32,
+    pub pultec_air_boost: f32,
+    pub pultec_air_freq: f32,
+    pub game_mode: bool,
+    pub radar_eq: bool,
+    pub spike_shield: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AudiophileEnhancer {
     pub enabled: bool,
@@ -2143,6 +2186,101 @@ impl AudiophileEnhancer {
         };
         enh.rebuild_filters();
         enh
+    }
+
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        if sample_rate > 0.0 && (self.sample_rate - sample_rate).abs() > 1.0 {
+            self.sample_rate = sample_rate;
+            self.rebuild_filters();
+        }
+    }
+
+    pub fn snapshot_params(&self) -> EnhancerParams {
+        EnhancerParams {
+            enabled: self.enabled,
+            spatial_width: self.spatial_width,
+            tube_warmth: self.tube_warmth,
+            air_clarity_db: self.air_clarity_db,
+            bass_punch_db: self.bass_punch_db,
+            mono_bass: self.mono_bass,
+            mono_bass_freq: self.mono_bass_freq,
+            loudness_contour: self.loudness_contour,
+            crossfeed: self.crossfeed,
+            subsonic_filter: self.subsonic_filter,
+            subsonic_freq: self.subsonic_freq,
+            ultrasonic_filter: self.ultrasonic_filter,
+            deesser_enabled: self.deesser_enabled,
+            deesser_amount: self.deesser_amount,
+            deesser_freq: self.deesser_freq,
+            tape_emulation: self.tape_emulation,
+            tape_drive: self.tape_drive,
+            transient_shaper: self.transient_shaper,
+            transient_attack_db: self.transient_attack_db,
+            transient_sustain_db: self.transient_sustain_db,
+            ms_matrix_enabled: self.ms_matrix_enabled,
+            mid_gain_db: self.mid_gain_db,
+            side_gain_db: self.side_gain_db,
+            side_air_db: self.side_air_db,
+            deharsh_enabled: self.deharsh_enabled,
+            deharsh_amount: self.deharsh_amount,
+            deharsh_freq: self.deharsh_freq,
+            comp_enabled: self.comp_enabled,
+            comp_opto_drive: self.comp_opto_drive,
+            comp_vca_drive: self.comp_vca_drive,
+            pultec_enabled: self.pultec_enabled,
+            pultec_low_boost: self.pultec_low_boost,
+            pultec_air_boost: self.pultec_air_boost,
+            pultec_air_freq: self.pultec_air_freq,
+            game_mode: self.game_mode,
+            radar_eq: self.radar_eq,
+            spike_shield: self.spike_shield,
+        }
+    }
+
+    /// Non-destructively applies updated configuration parameters while preserving
+    /// filter delay states and envelope followers. Only rebuilds filters if params changed.
+    pub fn apply_params(&mut self, p: &EnhancerParams) {
+        if self.snapshot_params() == *p {
+            return;
+        }
+        self.enabled = p.enabled;
+        self.spatial_width = p.spatial_width;
+        self.tube_warmth = p.tube_warmth;
+        self.air_clarity_db = p.air_clarity_db;
+        self.bass_punch_db = p.bass_punch_db;
+        self.mono_bass = p.mono_bass;
+        self.mono_bass_freq = p.mono_bass_freq;
+        self.loudness_contour = p.loudness_contour;
+        self.crossfeed = p.crossfeed;
+        self.subsonic_filter = p.subsonic_filter;
+        self.subsonic_freq = p.subsonic_freq;
+        self.ultrasonic_filter = p.ultrasonic_filter;
+        self.deesser_enabled = p.deesser_enabled;
+        self.deesser_amount = p.deesser_amount;
+        self.deesser_freq = p.deesser_freq;
+        self.tape_emulation = p.tape_emulation;
+        self.tape_drive = p.tape_drive;
+        self.transient_shaper = p.transient_shaper;
+        self.transient_attack_db = p.transient_attack_db;
+        self.transient_sustain_db = p.transient_sustain_db;
+        self.ms_matrix_enabled = p.ms_matrix_enabled;
+        self.mid_gain_db = p.mid_gain_db;
+        self.side_gain_db = p.side_gain_db;
+        self.side_air_db = p.side_air_db;
+        self.deharsh_enabled = p.deharsh_enabled;
+        self.deharsh_amount = p.deharsh_amount;
+        self.deharsh_freq = p.deharsh_freq;
+        self.comp_enabled = p.comp_enabled;
+        self.comp_opto_drive = p.comp_opto_drive;
+        self.comp_vca_drive = p.comp_vca_drive;
+        self.pultec_enabled = p.pultec_enabled;
+        self.pultec_low_boost = p.pultec_low_boost;
+        self.pultec_air_boost = p.pultec_air_boost;
+        self.pultec_air_freq = p.pultec_air_freq;
+        self.game_mode = p.game_mode;
+        self.radar_eq = p.radar_eq;
+        self.spike_shield = p.spike_shield;
+        self.rebuild_filters();
     }
 
     /// Apply a mastering preset recipe to the enhancer.

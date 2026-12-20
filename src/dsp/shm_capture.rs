@@ -5,11 +5,45 @@
 //! `PROT_READ`) and opens ZERO CoreAudio input streams — eliminating the macOS orange
 //! microphone indicator dot and microphone TCC prompt while System-Wide EQ is active.
 
-use super::servo::{ServoReader, ServoWriter};
+use super::servo::{ServoControl, ServoWriter};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[inline]
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Computes the adaptive poll sleep duration for the SHM capture reader thread.
+/// While `io_running` is true, stays responsive (1-2 ms) so resuming audio never drops frames.
+pub fn compute_shm_poll_sleep_ms(io_running: bool, idle_polls: u32) -> u64 {
+    if io_running {
+        if idle_polls < 10 {
+            1
+        } else {
+            2
+        }
+    } else if idle_polls < 20 {
+        2
+    } else if idle_polls < 50 {
+        5
+    } else {
+        12
+    }
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 pub const ORCHESTRIA_SHM_NAME: &str = "/orchestria_audio_shm";
 pub const ORCHESTRIA_SHM_MAGIC: u32 = 0x4F4D_5348; // "OMSH"
@@ -193,6 +227,14 @@ impl ShmRingReader {
         self.ring().io_running.load(Ordering::Acquire) != 0
     }
 
+    pub fn is_header_valid(&self) -> bool {
+        let r = self.ring();
+        r.magic == ORCHESTRIA_SHM_MAGIC
+            && r.version == ORCHESTRIA_SHM_VERSION
+            && r.channels == ORCHESTRIA_SHM_CHANNELS as u32
+            && r.capacity_frames == ORCHESTRIA_SHM_FRAMES as u32
+    }
+
     /// Reads newly written stereo frames into `out`, handling ring wraparound and overruns.
     /// Returns the number of frames copied.
     pub fn read_available(&mut self, out: &mut [[f32; 2]]) -> usize {
@@ -262,6 +304,9 @@ impl Drop for ShmRingReader {
 /// Active background thread bridging `/orchestria_audio_shm` into `ServoWriter` (zero CoreAudio input).
 pub struct ShmCaptureHandle {
     stop_flag: Arc<AtomicBool>,
+    is_alive: Arc<AtomicBool>,
+    shm_mapped: Arc<AtomicBool>,
+    last_heartbeat_epoch_ms: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -272,7 +317,7 @@ impl ShmCaptureHandle {
     /// ever opening a CoreAudio input stream.
     pub fn start(
         writer: Arc<Mutex<ServoWriter>>,
-        reader_handle: Arc<Mutex<ServoReader>>,
+        servo_control: ServoControl,
         out_sample_rate: u32,
         system_volume_bits: Arc<AtomicU32>,
         is_paused: Arc<AtomicBool>,
@@ -286,20 +331,37 @@ impl ShmCaptureHandle {
         };
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
+        let is_alive = Arc::new(AtomicBool::new(true));
+        let alive_clone = Arc::clone(&is_alive);
+        let shm_mapped = Arc::new(AtomicBool::new(initial_shm.is_some()));
+        let mapped_clone = Arc::clone(&shm_mapped);
+        let last_heartbeat_epoch_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
+        let heartbeat_clone = Arc::clone(&last_heartbeat_epoch_ms);
 
         let handle = thread::Builder::new()
             .name("orchestria-shm-reader".to_string())
             .spawn(move || {
+                let _alive_guard = AliveGuard(alive_clone);
+                crate::dsp::rt_priority::promote_audio_thread_realtime(5.0);
+
                 let mut shm_opt = initial_shm;
                 let mut scratch = [[0.0f32; 2]; 1024];
                 let mut last_rate = 0u32;
                 let mut idle_polls = 0u32;
 
                 while !stop_clone.load(Ordering::Relaxed) {
+                    heartbeat_clone.store(now_epoch_ms(), Ordering::Release);
+
                     if shm_opt.is_none() {
                         match ShmRingReader::open_default() {
-                            Ok(r) => shm_opt = Some(r),
+                            Ok(r) => {
+                                shm_opt = Some(r);
+                                mapped_clone.store(true, Ordering::Release);
+                                servo_control.request_reset();
+                                last_rate = 0;
+                            }
                             Err(_) => {
+                                mapped_clone.store(false, Ordering::Release);
                                 thread::sleep(Duration::from_millis(50));
                                 continue;
                             }
@@ -309,12 +371,17 @@ impl ShmCaptureHandle {
                         continue;
                     };
 
+                    if !shm.is_header_valid() {
+                        shm_opt = None;
+                        mapped_clone.store(false, Ordering::Release);
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+
                     let sr = shm.sample_rate();
                     if sr != last_rate && out_sample_rate > 0 {
                         last_rate = sr;
-                        if let Ok(mut r) = reader_handle.lock() {
-                            r.set_nominal_ratio(sr as f64 / out_sample_rate as f64);
-                        }
+                        servo_control.set_nominal_ratio(sr as f64 / out_sample_rate as f64);
                     }
 
                     let vol = shm.volume_scalar();
@@ -336,16 +403,8 @@ impl ShmCaptureHandle {
                             w.write(&scratch[..n]);
                         }
                     } else {
-                        // Adaptive backoff when idle so the CPU can enter deeper sleep states
-                        // while snapping back to 1ms immediately on the next incoming frame.
                         idle_polls = idle_polls.saturating_add(1);
-                        let sleep_ms = if idle_polls < 20 {
-                            1
-                        } else if idle_polls < 50 {
-                            5
-                        } else {
-                            15
-                        };
+                        let sleep_ms = compute_shm_poll_sleep_ms(shm.is_io_running(), idle_polls);
                         thread::sleep(Duration::from_millis(sleep_ms));
                     }
                 }
@@ -354,8 +413,23 @@ impl ShmCaptureHandle {
 
         Ok(Self {
             stop_flag,
+            is_alive,
+            shm_mapped,
+            last_heartbeat_epoch_ms,
             thread: Some(handle),
         })
+    }
+
+    pub fn is_healthy(&self, now_ms: u64) -> bool {
+        if !self.is_alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let last_hb = self.last_heartbeat_epoch_ms.load(Ordering::Acquire);
+        now_ms.saturating_sub(last_hb) < 2_000
+    }
+
+    pub fn is_shm_mapped(&self) -> bool {
+        self.shm_mapped.load(Ordering::Acquire)
     }
 
     pub fn stop(&mut self) {
@@ -433,5 +507,14 @@ mod tests {
         assert_eq!(out[1], [0.0, 0.0]);
         assert!((reader.volume_scalar() - 0.42).abs() < 1e-5);
         assert!(reader.is_muted());
+    }
+
+    #[test]
+    fn shm_poll_sleep_stays_snappy_when_io_running() {
+        assert!(compute_shm_poll_sleep_ms(true, 0) <= 1);
+        assert!(compute_shm_poll_sleep_ms(true, 100) <= 2);
+        assert_eq!(compute_shm_poll_sleep_ms(false, 10), 2);
+        assert_eq!(compute_shm_poll_sleep_ms(false, 30), 5);
+        assert_eq!(compute_shm_poll_sleep_ms(false, 100), 12);
     }
 }

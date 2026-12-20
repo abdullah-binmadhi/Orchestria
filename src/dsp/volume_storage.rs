@@ -17,6 +17,8 @@ pub struct VolumeConfig {
     pub system_volume_scalar: f32,
     #[serde(default)]
     pub dac_flavor: Option<super::enhancer::DacHardwareFlavor>,
+    #[serde(default)]
+    pub system_capture_enabled: Option<bool>,
 }
 
 impl Default for VolumeConfig {
@@ -25,6 +27,7 @@ impl Default for VolumeConfig {
             player_volume_pct: DEFAULT_PLAYER_VOLUME_PCT,
             system_volume_scalar: DEFAULT_SYSTEM_VOLUME_SCALAR,
             dac_flavor: Some(super::enhancer::DacHardwareFlavor::StockOemPlus),
+            system_capture_enabled: None,
         }
     }
 }
@@ -44,86 +47,97 @@ pub fn volume_config_path() -> PathBuf {
     }
 }
 
-/// Loads persistent volume settings from disk. If missing or invalid, falls back to safe 50% defaults.
-pub fn load_volume_settings() -> (usize, f32) {
+/// Loads the full persistent volume/audio configuration from disk, falling back to safe defaults.
+pub fn load_config() -> VolumeConfig {
     let path = volume_config_path();
     if !path.exists() {
-        return (DEFAULT_PLAYER_VOLUME_PCT, DEFAULT_SYSTEM_VOLUME_SCALAR);
+        return VolumeConfig::default();
     }
 
     if let Ok(mut file) = File::open(&path) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
-            if let Ok(cfg) = serde_json::from_str::<VolumeConfig>(&contents) {
-                let safe_pct = cfg.player_volume_pct.clamp(0, 100);
-                let safe_scalar = cfg.system_volume_scalar.clamp(0.0, 1.0);
-                return (safe_pct, safe_scalar);
+            if let Ok(mut cfg) = serde_json::from_str::<VolumeConfig>(&contents) {
+                cfg.player_volume_pct = cfg.player_volume_pct.clamp(0, 100);
+                cfg.system_volume_scalar = cfg.system_volume_scalar.clamp(0.0, 1.0);
+                return cfg;
             }
         }
     }
 
-    (DEFAULT_PLAYER_VOLUME_PCT, DEFAULT_SYSTEM_VOLUME_SCALAR)
+    VolumeConfig::default()
+}
+
+/// Atomically persists the full configuration via a sibling temp file + rename.
+pub fn save_config(cfg: &VolumeConfig) {
+    let path = volume_config_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let safe_cfg = VolumeConfig {
+        player_volume_pct: cfg.player_volume_pct.clamp(0, 100),
+        system_volume_scalar: cfg.system_volume_scalar.clamp(0.0, 1.0),
+        dac_flavor: cfg.dac_flavor,
+        system_capture_enabled: cfg.system_capture_enabled,
+    };
+
+    if let Ok(json) = serde_json::to_string_pretty(&safe_cfg) {
+        let tmp_path = path.with_extension("json.tmp");
+        let write_ok = File::create(&tmp_path)
+            .and_then(|mut file| {
+                file.write_all(json.as_bytes())?;
+                file.sync_all()
+            })
+            .is_ok();
+        if write_ok {
+            if fs::rename(&tmp_path, &path).is_err() {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+/// Loads persistent volume settings from disk. If missing or invalid, falls back to safe 50% defaults.
+pub fn load_volume_settings() -> (usize, f32) {
+    let cfg = load_config();
+    (cfg.player_volume_pct, cfg.system_volume_scalar)
 }
 
 /// Loads persistent DAC Mimicker flavor from disk. Defaults to StockOemPlus.
 pub fn load_dac_flavor_setting() -> super::enhancer::DacHardwareFlavor {
-    let path = volume_config_path();
-    if !path.exists() {
-        return super::enhancer::DacHardwareFlavor::StockOemPlus;
-    }
-
-    if let Ok(mut file) = File::open(&path) {
-        let mut contents = String::new();
-        if file.read_to_string(&mut contents).is_ok() {
-            if let Ok(cfg) = serde_json::from_str::<VolumeConfig>(&contents) {
-                return cfg.dac_flavor.unwrap_or(super::enhancer::DacHardwareFlavor::StockOemPlus);
-            }
-        }
-    }
-
-    super::enhancer::DacHardwareFlavor::StockOemPlus
+    load_config()
+        .dac_flavor
+        .unwrap_or(super::enhancer::DacHardwareFlavor::StockOemPlus)
 }
 
-/// Saves current volume levels to disk preserving the DAC flavor.
+/// Loads the user's saved system-wide sound toggle (`X`). `None` means not explicitly set yet.
+pub fn load_system_capture_setting() -> Option<bool> {
+    load_config().system_capture_enabled
+}
+
+/// Saves current volume levels to disk preserving all other settings.
 pub fn save_volume_settings(player_pct: usize, sys_scalar: f32) {
-    let current_flavor = load_dac_flavor_setting();
-    let path = volume_config_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    let cfg = VolumeConfig {
-        player_volume_pct: player_pct.clamp(0, 100),
-        system_volume_scalar: sys_scalar.clamp(0.0, 1.0),
-        dac_flavor: Some(current_flavor),
-    };
-
-    if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-        if let Ok(mut file) = File::create(&path) {
-            let _ = file.write_all(json.as_bytes());
-        }
-    }
+    let mut cfg = load_config();
+    cfg.player_volume_pct = player_pct.clamp(0, 100);
+    cfg.system_volume_scalar = sys_scalar.clamp(0.0, 1.0);
+    save_config(&cfg);
 }
 
-/// Saves persistent DAC Mimicker flavor to disk.
+/// Saves persistent DAC Mimicker flavor to disk preserving all other settings.
 pub fn save_dac_flavor_setting(flavor: super::enhancer::DacHardwareFlavor) {
-    let (player_pct, sys_scalar) = load_volume_settings();
-    let path = volume_config_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let mut cfg = load_config();
+    cfg.dac_flavor = Some(flavor);
+    save_config(&cfg);
+}
 
-    let cfg = VolumeConfig {
-        player_volume_pct: player_pct.clamp(0, 100),
-        system_volume_scalar: sys_scalar.clamp(0.0, 1.0),
-        dac_flavor: Some(flavor),
-    };
-
-    if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-        if let Ok(mut file) = File::create(&path) {
-            let _ = file.write_all(json.as_bytes());
-        }
-    }
+/// Saves the user's explicit system-wide sound toggle (`X`) preserving all other settings.
+pub fn save_system_capture_setting(enabled: bool) {
+    let mut cfg = load_config();
+    cfg.system_capture_enabled = Some(enabled);
+    save_config(&cfg);
 }
 
 #[cfg(test)]
@@ -135,10 +149,47 @@ mod tests {
         let default_cfg = VolumeConfig::default();
         assert_eq!(default_cfg.player_volume_pct, 50);
         assert!((default_cfg.system_volume_scalar - 0.5).abs() < 1e-4);
+        assert_eq!(default_cfg.system_capture_enabled, None);
 
         let json = serde_json::to_string(&default_cfg).unwrap();
         let deserialized: VolumeConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.player_volume_pct, 50);
         assert_eq!(deserialized.dac_flavor, Some(crate::dsp::enhancer::DacHardwareFlavor::StockOemPlus));
+        assert_eq!(deserialized.system_capture_enabled, None);
+    }
+
+    #[test]
+    fn test_legacy_json_without_system_capture_field() {
+        let legacy = r#"{"player_volume_pct":72,"system_volume_scalar":0.65}"#;
+        let parsed: VolumeConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.player_volume_pct, 72);
+        assert!((parsed.system_volume_scalar - 0.65).abs() < 1e-4);
+        assert_eq!(parsed.dac_flavor, None);
+        assert_eq!(parsed.system_capture_enabled, None);
+    }
+
+    #[test]
+    fn test_save_volume_and_flavor_preserve_system_capture() {
+        let path = volume_config_path();
+        let _ = fs::remove_file(&path);
+
+        save_system_capture_setting(false);
+        assert_eq!(load_system_capture_setting(), Some(false));
+
+        save_volume_settings(80, 0.75);
+        assert_eq!(load_system_capture_setting(), Some(false));
+        assert_eq!(load_volume_settings(), (80, 0.75));
+
+        save_dac_flavor_setting(crate::dsp::enhancer::DacHardwareFlavor::IfiZenDac);
+        assert_eq!(load_system_capture_setting(), Some(false));
+        assert_eq!(
+            load_dac_flavor_setting(),
+            crate::dsp::enhancer::DacHardwareFlavor::IfiZenDac
+        );
+
+        save_system_capture_setting(true);
+        assert_eq!(load_system_capture_setting(), Some(true));
+
+        let _ = fs::remove_file(&path);
     }
 }

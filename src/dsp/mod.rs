@@ -6,6 +6,7 @@ pub mod hardware_detect;
 pub mod limiter;
 pub mod player;
 pub mod restoration;
+pub mod rt_priority;
 pub mod servo;
 pub mod shm_capture;
 pub mod streamer;
@@ -16,17 +17,34 @@ pub mod volume_storage;
 pub use biquad::{BiquadFilter, BiquadFilterType, DualEngineCrossfader, FastSosFilter};
 pub use enhancer::{
     AcousticGearProfile, AudiophileEnhancer, CrossfeedMode, DacHardwareFlavor, DacMimickerEngine,
-    GearCoupling, GearEnclosure, GearFormFactor, GearSourceAmp, GearTonalBalance, MasteringPreset,
+    EnhancerParams, GearCoupling, GearEnclosure, GearFormFactor, GearSourceAmp, GearTonalBalance,
+    MasteringPreset,
 };
 pub use hardware_detect::{
     ChassisAcousticTier, HardwareChipProfile, SoundChipArchitecture, TransducerType,
 };
 pub use limiter::BrickwallLimiter;
 pub use player::{TrackInfo, TrackPlayer};
-pub use servo::{create_servo_ring_buffer, ServoReader, ServoWriter};
-pub use streamer::{AudioStreamer, SyncMode};
-pub use telemetry::TelemetryEngine;
+pub use servo::{create_servo_ring_buffer, ServoControl, ServoReader, ServoWriter};
+pub use streamer::{AudioHealthState, AudioStreamer, SyncMode};
+pub use telemetry::{TelemetryEngine, TelemetrySnapshot};
 pub use transport::{AudioPacketHeader, IpcAudioServer, ORCHESTRIA_SOCKET_PATH};
+
+/// Lightweight snapshot of audio configuration pushed over a lock-free ring
+/// from the UI shadow `AudioPipeline` to the audio-thread-owned `AudioPipeline`.
+#[derive(Debug, Clone)]
+pub struct PipelineParams {
+    pub sample_rate: f32,
+    pub preamp_db: f32,
+    pub volume_boost_db: f32,
+    pub balance: f32,
+    pub bypass: bool,
+    pub dac_flavor: DacHardwareFlavor,
+    pub limiter_enabled: bool,
+    pub limiter_threshold: f32,
+    pub eq_filters: Vec<BiquadFilter>,
+    pub enhancer: EnhancerParams,
+}
 
 /// Complete mastering audio DSP pipeline.
 #[derive(Debug, Clone)]
@@ -135,12 +153,58 @@ impl AudioPipeline {
         self.telemetry.update(buffer);
     }
 
-    /// Update pipeline sample rate and recalculate dependent DSP filters (including DAC mimicker)
+    /// Update pipeline sample rate and recalculate dependent DSP filters across all sub-engines.
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
         if sample_rate > 0.0 && (self.sample_rate - sample_rate).abs() > 1.0 {
             self.sample_rate = sample_rate;
             self.dac_mimicker.set_sample_rate(sample_rate);
+            self.enhancer.set_sample_rate(sample_rate);
+            self.limiter.set_sample_rate(sample_rate);
+            self.telemetry.set_sample_rate(sample_rate);
+            if !self.crossfader.last_filters().is_empty() {
+                let mut filters = self.crossfader.last_filters().to_vec();
+                for f in &mut filters {
+                    f.sample_rate = sample_rate;
+                }
+                self.crossfader.update_filters(&filters, sample_rate);
+            }
         }
+    }
+
+    pub fn snapshot_params(&self) -> PipelineParams {
+        PipelineParams {
+            sample_rate: self.sample_rate,
+            preamp_db: self.preamp_db,
+            volume_boost_db: self.volume_boost_db,
+            balance: self.balance,
+            bypass: self.bypass,
+            dac_flavor: self.dac_mimicker.target_flavor,
+            limiter_enabled: self.limiter.enabled,
+            limiter_threshold: self.limiter.threshold,
+            eq_filters: self.crossfader.last_filters().to_vec(),
+            enhancer: self.enhancer.snapshot_params(),
+        }
+    }
+
+    /// Non-destructively applies configuration updates while preserving live filter states
+    /// and smooth crossfade ramps.
+    pub fn apply_params(&mut self, p: &PipelineParams) {
+        if p.sample_rate > 0.0 && (self.sample_rate - p.sample_rate).abs() > 1.0 {
+            self.set_sample_rate(p.sample_rate);
+        }
+        self.preamp_db = p.preamp_db;
+        self.volume_boost_db = p.volume_boost_db;
+        self.balance = p.balance;
+        self.bypass = p.bypass;
+        self.limiter.enabled = p.limiter_enabled;
+        self.limiter.threshold = p.limiter_threshold;
+        if self.dac_mimicker.target_flavor != p.dac_flavor {
+            self.dac_mimicker.set_flavor(p.dac_flavor);
+        }
+        if self.crossfader.last_filters() != p.eq_filters.as_slice() {
+            self.crossfader.update_filters(&p.eq_filters, self.sample_rate);
+        }
+        self.enhancer.apply_params(&p.enhancer);
     }
 
     /// Set the DAC/Amp mimicker flavor.
@@ -272,5 +336,88 @@ mod tests {
         pipeline.set_sample_rate(44100.0);
         assert_eq!(pipeline.sample_rate, 44100.0);
         assert_eq!(pipeline.dac_mimicker.sample_rate, 44100.0);
+    }
+
+    #[test]
+    fn test_pipeline_set_sample_rate_propagates_all_subengines() {
+        let mut pipeline = AudioPipeline::new(48000.0);
+        let eq = vec![
+            BiquadFilter::new(BiquadFilterType::Peaking, 1000.0, 2.0, 1.0, 48000.0),
+            BiquadFilter::new(BiquadFilterType::HighShelf, 8000.0, 1.5, 0.707, 48000.0),
+        ];
+        pipeline.crossfader.update_filters(&eq, 48000.0);
+        assert_eq!(pipeline.crossfader.last_filters()[0].sample_rate, 48000.0);
+
+        pipeline.set_sample_rate(44100.0);
+        assert_eq!(pipeline.sample_rate, 44100.0);
+        assert_eq!(pipeline.dac_mimicker.sample_rate, 44100.0);
+        assert_eq!(pipeline.crossfader.last_filters()[0].sample_rate, 44100.0);
+
+        let mut buf: Vec<[f32; 2]> = (0..1024)
+            .map(|i| {
+                let s = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44100.0).sin();
+                [s, s]
+            })
+            .collect();
+        pipeline.process(&mut buf);
+        for (i, frame) in buf.iter().enumerate() {
+            assert!(frame[0].is_finite() && frame[1].is_finite(), "Non-finite sample at {}", i);
+        }
+    }
+
+    #[test]
+    fn test_pipeline_apply_params_smooth_continuity() {
+        let mut live = AudioPipeline::new(48000.0);
+        let mut shadow = AudioPipeline::new(48000.0);
+
+        let make_block = |offset: usize, n: usize| -> Vec<[f32; 2]> {
+            (0..n)
+                .map(|i| {
+                    let s = 0.35
+                        * (2.0 * std::f32::consts::PI * 440.0 * (offset + i) as f32 / 48000.0)
+                            .sin();
+                    [s, s]
+                })
+                .collect()
+        };
+
+        let eq_flat = vec![BiquadFilter::new(
+            BiquadFilterType::Peaking,
+            1000.0,
+            0.0,
+            1.0,
+            48000.0,
+        )];
+        shadow.crossfader.update_filters(&eq_flat, 48000.0);
+        live.apply_params(&shadow.snapshot_params());
+
+        let mut b1 = make_block(0, 512);
+        live.process(&mut b1);
+        let prev = b1[511][0];
+
+        let eq_boost = vec![BiquadFilter::new(
+            BiquadFilterType::Peaking,
+            1000.0,
+            4.0,
+            1.0,
+            48000.0,
+        )];
+        shadow.crossfader.update_filters(&eq_boost, 48000.0);
+        shadow.set_dac_flavor(DacHardwareFlavor::IfiZenDac);
+        shadow.enhancer.spatial_width = 1.25;
+        shadow.enhancer.air_clarity_db = 1.5;
+        shadow.enhancer.rebuild_filters();
+
+        live.apply_params(&shadow.snapshot_params());
+
+        let mut b2 = make_block(512, 512);
+        live.process(&mut b2);
+        assert!(b2.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
+        assert!(
+            (b2[0][0] - prev).abs() < 0.25,
+            "Unexpected click across apply_params boundary: prev={} next={}",
+            prev,
+            b2[0][0]
+        );
     }
 }
