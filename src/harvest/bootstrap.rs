@@ -709,10 +709,10 @@ impl ToolBootstrapper {
             return Err(e);
         }
 
-        let staged_bin = staging_dir.join(exe_name);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let staged_bin = staging_dir.join(exe_name);
             if let Ok(metadata) = std::fs::metadata(&staged_bin) {
                 let mut perms = metadata.permissions();
                 perms.set_mode(0o755);

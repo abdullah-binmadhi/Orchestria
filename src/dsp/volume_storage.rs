@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_PLAYER_VOLUME_PCT: usize = 50;
 const DEFAULT_SYSTEM_VOLUME_SCALAR: f32 = 0.5;
@@ -83,7 +86,13 @@ pub fn save_config(cfg: &VolumeConfig) {
     };
 
     if let Ok(json) = serde_json::to_string_pretty(&safe_cfg) {
-        let tmp_path = path.with_extension("json.tmp");
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("volume.json");
+        let tmp_name = format!("{}.{}.{}.tmp", file_name, std::process::id(), seq);
+        let tmp_path = path.with_file_name(tmp_name);
         let write_ok = File::create(&tmp_path)
             .and_then(|mut file| {
                 file.write_all(json.as_bytes())?;
@@ -93,6 +102,7 @@ pub fn save_config(cfg: &VolumeConfig) {
         if write_ok {
             if fs::rename(&tmp_path, &path).is_err() {
                 let _ = fs::remove_file(&tmp_path);
+                let _ = fs::write(&path, json.as_bytes());
             }
         } else {
             let _ = fs::remove_file(&tmp_path);

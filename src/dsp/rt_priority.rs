@@ -105,21 +105,41 @@ fn promote_windows() {
         return;
     }
 
-    #[link(name = "avrt")]
+    #[link(name = "kernel32")]
     extern "system" {
-        fn AvSetMmThreadCharacteristicsW(
-            task_name: *const u16,
-            task_index: *mut u32,
-        ) -> *mut std::ffi::c_void;
+        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut std::ffi::c_void,
+            proc_name: *const u8,
+        ) -> *const std::ffi::c_void;
     }
 
+    type AvSetMmThreadCharacteristicsWFn =
+        unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
+
+    let dll_name: [u16; 9] = [
+        b'a' as u16, b'v' as u16, b'r' as u16, b't' as u16, b'.' as u16,
+        b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    let proc_name: &[u8] = b"AvSetMmThreadCharacteristicsW\0";
     let task_name: [u16; 10] = [
         b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16,
         b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
     ];
+
     let mut task_index: u32 = 0;
     unsafe {
-        let _ = AvSetMmThreadCharacteristicsW(task_name.as_ptr(), &mut task_index);
+        let module = LoadLibraryW(dll_name.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(module, proc_name.as_ptr());
+        if proc.is_null() {
+            return;
+        }
+        let func: AvSetMmThreadCharacteristicsWFn = std::mem::transmute(proc);
+        // Intentionally keep avrt.dll loaded while this thread holds the MMCSS characteristic.
+        let _ = func(task_name.as_ptr(), &mut task_index);
     }
 }
 

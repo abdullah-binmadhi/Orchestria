@@ -378,7 +378,14 @@ impl App {
                     )
                 }
             }
-            Err(e) => format!("Engine notice: {}", e),
+            Err(e) => {
+                if want_system_capture {
+                    // Arm capture without overwriting saved preference so the fast-boot
+                    // retry in poll_health() activates system-wide sound once output starts.
+                    let _ = streamer.set_input_capture(true);
+                }
+                format!("Engine notice: {}", e)
+            }
         };
 
         let mut downloader = DownloaderState::new();

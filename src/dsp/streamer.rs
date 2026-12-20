@@ -256,8 +256,6 @@ extern "C" {
         inDataSize: u32,
         inData: *const std::ffi::c_void,
     ) -> i32;
-
-    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -431,6 +429,7 @@ pub struct AudioStreamer {
     servo_control: Option<ServoControl>,
     writer_handle: Option<Arc<Mutex<ServoWriter>>>,
     param_tx: Mutex<Option<rtrb::Producer<PipelineParams>>>,
+    param_sync_dirty: AtomicBool,
     telemetry_snapshot: Arc<Mutex<TelemetrySnapshot>>,
     health_state: AudioHealthState,
     pending_health_notice: Option<String>,
@@ -818,6 +817,7 @@ impl AudioStreamer {
             servo_control: None,
             writer_handle: None,
             param_tx: Mutex::new(None),
+            param_sync_dirty: AtomicBool::new(false),
             telemetry_snapshot: Arc::new(Mutex::new(TelemetrySnapshot::default())),
             health_state: AudioHealthState::Connecting,
             pending_health_notice: None,
@@ -852,12 +852,21 @@ impl AudioStreamer {
     pub fn publish_pipeline_params(&self) {
         let params = match self.pipeline.lock() {
             Ok(pipe) => pipe.snapshot_params(),
-            Err(_) => return,
+            Err(_) => {
+                self.param_sync_dirty.store(true, Ordering::Release);
+                return;
+            }
         };
         if let Ok(mut tx_guard) = self.param_tx.lock() {
             if let Some(tx) = tx_guard.as_mut() {
-                let _ = tx.push(params);
+                if tx.push(params).is_err() {
+                    self.param_sync_dirty.store(true, Ordering::Release);
+                } else {
+                    self.param_sync_dirty.store(false, Ordering::Release);
+                }
             }
+        } else {
+            self.param_sync_dirty.store(true, Ordering::Release);
         }
     }
 
@@ -1345,8 +1354,9 @@ impl AudioStreamer {
                 ctrl.request_reset();
             }
         } else {
-            // Prevent spurious stall-restart immediately after resuming from a >2.5s pause.
-            self.last_callback_epoch_ms.store(0, Ordering::SeqCst);
+            // Give a fresh 2.5s grace window on resume instead of storing 0 (which could
+            // falsely trigger `is_never_started_stall` when resuming long after boot).
+            self.last_callback_epoch_ms.store(now_epoch_ms(), Ordering::SeqCst);
         }
         next
     }
@@ -1397,26 +1407,20 @@ impl AudioStreamer {
         let sys_vol_in = Arc::clone(&self.system_volume_bits);
         let captured_counter_in = Arc::clone(&self.captured_frames_total);
         let in_is_orchestria = in_dev_name.to_lowercase().contains("orchestria");
-        #[cfg(target_os = "macos")]
-        let mut qos_set_in = false;
+        let mut rt_promoted_in = false;
+        let mut scratch = vec![[0.0f32, 0.0f32]; 2048];
 
         match in_d.build_input_stream(
             &in_config,
             move |data: &[f32], _: &_| {
-                #[cfg(target_os = "macos")]
-                if !qos_set_in {
-                    unsafe {
-                        pthread_set_qos_class_self_np(0x21, 0);
-                    }
-                    qos_set_in = true;
+                if !rt_promoted_in {
+                    crate::dsp::rt_priority::promote_audio_thread_realtime(10.0);
+                    rt_promoted_in = true;
                 }
 
                 if is_paused_in.load(Ordering::SeqCst) {
                     return;
                 }
-
-                let mut scratch = [[0.0f32, 0.0f32]; 2048];
-                let n_frames = (data.len() / 2).min(2048);
 
                 let in_vol = f32::from_bits(sys_vol_in.load(Ordering::Relaxed)).clamp(0.0, 1.0);
                 let norm_factor = if in_is_orchestria && in_vol < 0.999 {
@@ -1429,13 +1433,23 @@ impl AudioStreamer {
                     1.0f32
                 };
 
-                for i in 0..n_frames {
-                    scratch[i] = [data[i * 2] * norm_factor, data[i * 2 + 1] * norm_factor];
-                }
+                let total_frames = data.len() / 2;
+                let mut offset = 0usize;
+                while offset < total_frames {
+                    let chunk = (total_frames - offset).min(2048);
+                    let in_base = offset * 2;
+                    for i in 0..chunk {
+                        scratch[i] = [
+                            data[in_base + i * 2] * norm_factor,
+                            data[in_base + i * 2 + 1] * norm_factor,
+                        ];
+                    }
 
-                captured_counter_in.fetch_add(n_frames as u64, Ordering::Relaxed);
-                if let Ok(mut w) = writer_for_in.try_lock() {
-                    w.write(&scratch[..n_frames]);
+                    captured_counter_in.fetch_add(chunk as u64, Ordering::Relaxed);
+                    if let Ok(mut w) = writer_for_in.try_lock() {
+                        w.write(&scratch[..chunk]);
+                    }
+                    offset += chunk;
                 }
             },
             err_fn,
@@ -1600,7 +1614,7 @@ impl AudioStreamer {
 
         #[cfg(target_os = "windows")]
         {
-            let _ = (writer_arc, reader_arc);
+            let _ = (writer_arc, servo_ctrl);
             if crate::driver::windows::is_headless_windows_ci() {
                 return Err("Headless Windows CI has no audio hardware".to_string());
             }
@@ -1630,7 +1644,7 @@ impl AudioStreamer {
 
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
-            let _ = (writer_arc, reader_arc);
+            let _ = (writer_arc, servo_ctrl);
             Err("System-wide capture not supported on this OS".to_string())
         }
     }
@@ -1865,6 +1879,10 @@ impl AudioStreamer {
     pub fn poll_health(&mut self) -> bool {
         let now_ms = now_epoch_ms();
 
+        if self.param_sync_dirty.swap(false, Ordering::AcqRel) {
+            self.publish_pipeline_params();
+        }
+
         // 1. Self-heal retry if a transient OS device-reset stopped the engine while it should be running.
         // Uses fast boot retries (300ms -> 700ms -> 1500ms) then exponential backoff (2s -> 15s).
         if !self.is_running.load(Ordering::SeqCst) {
@@ -1934,12 +1952,18 @@ impl AudioStreamer {
 
         let last_cb = self.last_callback_epoch_ms.load(Ordering::SeqCst);
         let is_paused = self.is_paused.load(Ordering::SeqCst);
+        let boot_retry_backoff = match self.fast_boot_retries {
+            0 => 300,
+            1 => 700,
+            2 => 1500,
+            _ => self.retry_backoff_ms,
+        };
         let is_never_started_stall = self.want_running.load(Ordering::SeqCst)
             && !is_paused
             && last_cb == 0
             && self.started_at_epoch_ms > 0
             && now_ms.saturating_sub(self.started_at_epoch_ms) >= 1500
-            && now_ms.saturating_sub(self.last_retry_ms) >= 300;
+            && now_ms.saturating_sub(self.last_retry_ms) >= boot_retry_backoff;
         let is_stalled = (!is_paused
             && last_cb > 0
             && now_ms.saturating_sub(last_cb) > 2500
@@ -1954,6 +1978,9 @@ impl AudioStreamer {
                 self.last_retry_ms = now_ms;
                 if is_never_started_stall {
                     self.fast_boot_retries = self.fast_boot_retries.saturating_add(1);
+                    if self.fast_boot_retries >= 3 {
+                        self.retry_backoff_ms = (self.retry_backoff_ms * 2).min(15_000);
+                    }
                 }
             }
             #[cfg(not(target_os = "linux"))]
@@ -1972,6 +1999,8 @@ impl AudioStreamer {
 
         // 4. Update friendly status badge & quietly step cushion up after repeated underruns.
         if last_cb > 0 && !is_paused {
+            self.fast_boot_retries = 0;
+            self.retry_backoff_ms = 2000;
             if let Some(ctrl) = &self.servo_control {
                 if !matches!(self.health_state, AudioHealthState::AppOnlyFallback(_)) {
                     self.health_state = if ctrl.is_auto_cushion_bumped() {
@@ -2469,12 +2498,8 @@ impl AudioStreamer {
                     hw_buf_arc.store(total_frames, Ordering::Relaxed);
                 }
 
-                if is_paused_out.load(Ordering::SeqCst) {
-                    data.fill(0.0);
-                    return;
-                }
-
-                // Drain queued UI parameter snapshots non-blockingly and apply only the latest.
+                // Drain queued UI parameter snapshots even while paused so rapid edits
+                // never fill the ring or stall on resume.
                 if let (Some(rx), Some(pipe)) = (local_param_rx.as_mut(), local_pipe.as_mut()) {
                     let mut latest = None;
                     while let Ok(p) = rx.pop() {
@@ -2483,6 +2508,11 @@ impl AudioStreamer {
                     if let Some(p) = latest {
                         pipe.apply_params(&p);
                     }
+                }
+
+                if is_paused_out.load(Ordering::SeqCst) {
+                    data.fill(0.0);
+                    return;
                 }
 
                 let cb_t0 = std::time::Instant::now();
@@ -2753,7 +2783,6 @@ impl AudioStreamer {
 
         self.is_running.store(true, Ordering::SeqCst);
         self.started_at_epoch_ms = now_epoch_ms();
-        self.fast_boot_retries = 0;
         self.last_underrun_sample = (0, 0);
         self.health_state = AudioHealthState::Connecting;
 
@@ -3088,6 +3117,21 @@ mod tests {
         streamer.started_at_epoch_ms = now.saturating_sub(2500);
         streamer.last_retry_ms = now.saturating_sub(1000);
         assert!(streamer.poll_health());
+    }
+
+    #[test]
+    fn test_unpause_does_not_trigger_false_never_started_stall() {
+        let pipe = AudioPipeline::new(48000.0);
+        let mut streamer = AudioStreamer::new(pipe);
+        let now = now_epoch_ms();
+        streamer.is_running.store(true, Ordering::SeqCst);
+        streamer.want_running.store(true, Ordering::SeqCst);
+        streamer.started_at_epoch_ms = now.saturating_sub(5000);
+        streamer.last_callback_epoch_ms.store(now, Ordering::SeqCst);
+
+        assert!(streamer.toggle_pause());
+        assert!(!streamer.toggle_pause());
+        assert!(!streamer.poll_health());
     }
 
     #[test]
