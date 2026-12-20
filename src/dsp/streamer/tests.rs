@@ -1,9 +1,16 @@
 use super::*;
 use super::types::score_output_device_name;
 
+static LIVE_AUDIO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_audio_hw() -> std::sync::MutexGuard<'static, ()> {
+    LIVE_AUDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 #[cfg(target_os = "macos")]
 fn test_input_capture_toggle_and_mic_control() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
 
@@ -39,6 +46,7 @@ fn test_input_capture_toggle_and_mic_control() {
 
 #[test]
 fn test_device_discovery() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
 
@@ -65,6 +73,7 @@ fn test_device_discovery() {
 
 #[test]
 fn test_output_scoring_prioritizes_dacs_and_allows_airpods_and_display() {
+    let _audio_guard = lock_audio_hw();
     assert!(score_output_device_name("iBasso DC03 Pro") < score_output_device_name("External Headphones"));
     assert!(score_output_device_name("External Headphones") < score_output_device_name("AirPods Pro"));
     assert!(score_output_device_name("AirPods Pro") < score_output_device_name("MacBook Pro Speakers"));
@@ -84,6 +93,7 @@ fn test_output_scoring_prioritizes_dacs_and_allows_airpods_and_display() {
 
 #[test]
 fn test_transducer_priority_and_dynamic_resolution() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let _streamer = AudioStreamer::new(pipe);
 
@@ -107,6 +117,7 @@ fn test_transducer_priority_and_dynamic_resolution() {
 #[test]
 #[cfg(unix)]
 fn test_pure_rust_ipc_stream_and_telemetry() {
+    let _audio_guard = lock_audio_hw();
     use super::super::transport::IpcAudioClient;
 
     let pipe = AudioPipeline::new(48000.0);
@@ -159,6 +170,7 @@ fn test_pure_rust_ipc_stream_and_telemetry() {
 
 #[test]
 fn test_streamer_pause_and_heal_routing() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
 
@@ -179,6 +191,7 @@ fn test_streamer_pause_and_heal_routing() {
 
 #[test]
 fn test_poll_health_rebuild_and_stall_detection() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
 
@@ -203,6 +216,7 @@ fn test_poll_health_rebuild_and_stall_detection() {
         .store(now.saturating_sub(5000), Ordering::SeqCst);
     let healed_stall = streamer.poll_health();
     assert!(healed_stall);
+    streamer.stop();
 }
 
 #[test]
@@ -220,6 +234,7 @@ fn test_is_external_usb_dac_name_excludes_pro_speakers_and_airpods() {
 
 #[test]
 fn test_poll_health_detects_never_started_stall() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
     streamer.is_running.store(true, Ordering::SeqCst);
@@ -234,10 +249,12 @@ fn test_poll_health_detects_never_started_stall() {
     streamer.started_at_epoch_ms = now.saturating_sub(2500);
     streamer.last_retry_ms = now.saturating_sub(1000);
     assert!(streamer.poll_health());
+    streamer.stop();
 }
 
 #[test]
 fn test_unpause_does_not_trigger_false_never_started_stall() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
     let now = now_epoch_ms();
@@ -360,6 +377,7 @@ fn test_lock_free_param_ring_zero_glitch_stress() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_macos_orchestria_loopback_discovery() {
+    let _audio_guard = lock_audio_hw();
     let orchestria_id = get_macos_device_id_by_keyword("orchestria");
     println!("Discovered Orchestria Audio Device ID: {:?}", orchestria_id);
     if orchestria_id.is_none() {
@@ -390,6 +408,7 @@ fn test_macos_orchestria_loopback_discovery() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_streamer_live_device_resolution() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let streamer = AudioStreamer::new(pipe);
 
@@ -406,6 +425,7 @@ fn test_streamer_live_device_resolution() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_streamer_full_start_and_stop() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
     let original_output = get_macos_default_output_id();
@@ -482,6 +502,7 @@ fn test_sync_mode_specs_match_labels_and_resamplers() {
 
 #[test]
 fn test_hotplug_rescan_and_disconnected_device_fallback() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
 
@@ -501,6 +522,7 @@ fn test_hotplug_rescan_and_disconnected_device_fallback() {
 #[test]
 #[cfg(target_os = "macos")]
 fn test_hardware_volume_synchronization_parity() {
+    let _audio_guard = lock_audio_hw();
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
     let phys_id = streamer.physical_output_device_id();

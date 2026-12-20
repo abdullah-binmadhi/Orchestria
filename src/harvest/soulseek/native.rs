@@ -136,19 +136,24 @@ pub fn default_native_downloads_dir() -> PathBuf {
 /// at `LogLevel::Error` so malformed peer frames or peer disconnect warnings can NEVER write
 /// raw `[WARN] [client]` text to stderr over the active Ratatui TUI canvas.
 pub fn init_quiet_soulseek_logger() -> PathBuf {
-    let dir = SlskdClient::app_data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let log_path = std::env::var_os("LOG_FILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let p = dir.join("soulseek.log");
-            std::env::set_var("LOG_FILE", &p);
-            p
-        });
-    soulseek_rs::utils::logger::init();
-    soulseek_rs::utils::logger::set_log_level(soulseek_rs::utils::logger::LogLevel::Error);
-    log_path
+    static QUIET_LOGGER_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    QUIET_LOGGER_PATH
+        .get_or_init(|| {
+            let dir = SlskdClient::app_data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = std::env::var_os("LOG_FILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let p = dir.join("soulseek.log");
+                    std::env::set_var("LOG_FILE", &p);
+                    p
+                });
+            soulseek_rs::utils::logger::init();
+            soulseek_rs::utils::logger::set_log_level(soulseek_rs::utils::logger::LogLevel::Error);
+            log_path
+        })
+        .clone()
 }
 
 impl NativeSoulseekBackend {

@@ -354,18 +354,16 @@ impl NicotineConfig {
         Self::remove_account_in_dir(&config_dir, username, source)
     }
 
-    /// Detects and reads the user's local active Soulseek session from environment variables or standard config locations.
-    pub fn detect_local() -> Option<Self> {
-        // 1. Check environment variables (SOULSEEK_USERNAME / SOULSEEK_LOGIN)
-        let env_user = std::env::var("SOULSEEK_USERNAME")
-            .or_else(|_| std::env::var("SOULSEEK_LOGIN"))
-            .ok();
+    /// Extracts Soulseek credentials from an environment lookup closure without mutating process env.
+    pub fn detect_from_env_lookup<F>(lookup: F) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let env_user = lookup("SOULSEEK_USERNAME").or_else(|| lookup("SOULSEEK_LOGIN"));
         if let Some(user) = env_user {
             let trimmed = user.trim();
             if !trimmed.is_empty() {
-                let pass = std::env::var("SOULSEEK_PASSWORD")
-                    .or_else(|_| std::env::var("SOULSEEK_PASS"))
-                    .ok();
+                let pass = lookup("SOULSEEK_PASSWORD").or_else(|| lookup("SOULSEEK_PASS"));
                 return Some(Self {
                     username: trimmed.to_string(),
                     password: pass.filter(|p| !p.trim().is_empty()),
@@ -375,6 +373,15 @@ impl NicotineConfig {
                     is_logged_in: true,
                 });
             }
+        }
+        None
+    }
+
+    /// Detects and reads the user's local active Soulseek session from environment variables or standard config locations.
+    pub fn detect_local() -> Option<Self> {
+        // 1. Check environment variables (SOULSEEK_USERNAME / SOULSEEK_LOGIN)
+        if let Some(cfg) = Self::detect_from_env_lookup(|k| std::env::var(k).ok()) {
+            return Some(cfg);
         }
 
         // 2. Scan cross-platform config paths (macOS, Linux, Windows)
@@ -963,16 +970,30 @@ downloaddir = /Users/test/Music/NicotineDownloads
 
     #[test]
     fn test_detect_local_via_env_vars() {
-        std::env::set_var("SOULSEEK_USERNAME", "test_env_user");
-        std::env::set_var("SOULSEEK_PASSWORD", "test_env_pass");
-
-        let cfg = NicotineConfig::detect_local().expect("Should detect from env vars");
+        let cfg = NicotineConfig::detect_from_env_lookup(|k| match k {
+            "SOULSEEK_USERNAME" => Some("test_env_user".to_string()),
+            "SOULSEEK_PASSWORD" => Some("test_env_pass".to_string()),
+            _ => None,
+        })
+        .expect("Should detect from env vars");
         assert_eq!(cfg.username, "test_env_user");
         assert_eq!(cfg.password.as_deref(), Some("test_env_pass"));
         assert!(cfg.is_logged_in);
 
-        std::env::remove_var("SOULSEEK_USERNAME");
-        std::env::remove_var("SOULSEEK_PASSWORD");
+        let fallback = NicotineConfig::detect_from_env_lookup(|k| match k {
+            "SOULSEEK_LOGIN" => Some("login_user".to_string()),
+            "SOULSEEK_PASS" => Some("login_pass".to_string()),
+            _ => None,
+        })
+        .expect("Should detect from SOULSEEK_LOGIN/PASS fallback");
+        assert_eq!(fallback.username, "login_user");
+        assert_eq!(fallback.password.as_deref(), Some("login_pass"));
+
+        assert!(NicotineConfig::detect_from_env_lookup(|k| match k {
+            "SOULSEEK_USERNAME" => Some("   ".to_string()),
+            _ => None,
+        })
+        .is_none());
     }
 
     #[test]

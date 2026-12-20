@@ -58,4 +58,4 @@ jobs:
       - name: Cargo test
         env:
           RUST_BACKTRACE: 1
-        run: cargo test --locked --verbose -- --test-threads=1
+        run: cargo test --locked --verbose

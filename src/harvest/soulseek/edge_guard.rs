@@ -1068,3 +1068,327 @@ impl EdgeGuard {
             .unwrap_or_else(|_| format!("SLSK-DIAG | Engine: {}", active_backend))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_journal_path(label: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "orchestria_edge_guard_test_{}_{}_{}.jsonl",
+            label,
+            std::process::id(),
+            id
+        ))
+    }
+
+    fn cleanup_journal(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let rotated = PathBuf::from(format!("{}.1", path.display()));
+        let _ = std::fs::remove_file(rotated);
+    }
+
+    fn sample_transfer(username: &str, filename: &str, state: &str, bytes_transferred: u64) -> SlskdTransferFile {
+        SlskdTransferFile {
+            username: username.to_string(),
+            filename: filename.to_string(),
+            size: 10_000_000,
+            bytes_transferred,
+            state: state.to_string(),
+            average_speed: 0.0,
+            percent_complete: 0.0,
+            remaining_time: None,
+        }
+    }
+
+    fn polite_policy() -> SharePolicy {
+        SharePolicy::Polite {
+            dir: PathBuf::from("/tmp"),
+            max_slots: 1,
+            max_kbps: 256,
+        }
+    }
+
+    #[test]
+    fn test_search_pacer_spacing_and_concurrency_eviction() {
+        let t0 = Instant::now();
+        let mut pacer = SearchPacer::new(Duration::from_millis(500), 2);
+
+        assert_eq!(pacer.check_delay(t0), None);
+        assert_eq!(pacer.reserve_slot(t0), None);
+        assert_eq!(pacer.check_delay(t0 + Duration::from_millis(200)), Some(Duration::from_millis(300)));
+        assert_eq!(pacer.reserve_slot(t0 + Duration::from_millis(100)), Some(Duration::from_millis(400)));
+
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(pacer.record_dispatch("s1".to_string(), t1), None);
+        assert_eq!(pacer.record_dispatch("s2".to_string(), t1 + Duration::from_secs(1)), None);
+        assert_eq!(pacer.active_count(), 2);
+
+        let evicted = pacer.record_dispatch("s3".to_string(), t1 + Duration::from_secs(2));
+        assert_eq!(evicted.as_deref(), Some("s1"));
+        assert_eq!(pacer.active_count(), 2);
+
+        pacer.record_finish("s2");
+        assert_eq!(pacer.active_count(), 1);
+    }
+
+    #[test]
+    fn test_peer_blacklist_case_insensitive_and_ttl_expiry() {
+        let t0 = Instant::now();
+        let mut bl = PeerBlacklist::new(Duration::from_secs(60));
+
+        bl.blacklist("FlacMaster", "Rejected", t0);
+        assert!(bl.is_blacklisted("flacmaster", t0 + Duration::from_secs(10)));
+        assert_eq!(bl.reason("FLACMASTER"), Some("Rejected"));
+        assert_eq!(bl.active_count(t0 + Duration::from_secs(10)), 1);
+
+        assert!(!bl.is_blacklisted("flacmaster", t0 + Duration::from_secs(61)));
+        assert_eq!(bl.active_count(t0 + Duration::from_secs(61)), 0);
+    }
+
+    #[test]
+    fn test_stall_tracker_queued_never_stalls_and_deep_queue_pivots_only_with_q0() {
+        let t0 = Instant::now();
+        let mut tracker = StallTracker::new(Duration::from_secs(35), Duration::from_secs(90));
+        let queued = sample_transfer("peer_q", "album\\track.flac", "Queued, Remotely", 0);
+
+        assert_eq!(tracker.observe(&queued, false, t0), StallObservation::Healthy);
+        assert_eq!(
+            tracker.observe(&queued, false, t0 + Duration::from_secs(120)),
+            StallObservation::Healthy
+        );
+        assert_eq!(
+            tracker.observe(&queued, true, t0 + Duration::from_secs(120)),
+            StallObservation::DeepQueueExceeded
+        );
+
+        let done = sample_transfer("peer_q", "album\\track.flac", "Completed, Succeeded", 10_000_000);
+        assert_eq!(tracker.observe(&done, true, t0 + Duration::from_secs(125)), StallObservation::Healthy);
+    }
+
+    #[test]
+    fn test_stall_tracker_in_progress_resumes_once_then_fails_over() {
+        let t0 = Instant::now();
+        let mut tracker = StallTracker::new(Duration::from_secs(35), Duration::from_secs(90));
+        let tx0 = sample_transfer("peer_a", "a.flac", "InProgress", 100);
+        let tx1 = sample_transfer("peer_a", "a.flac", "InProgress", 500);
+
+        assert_eq!(tracker.observe(&tx0, false, t0), StallObservation::Healthy);
+        // Byte progress resets the stall clock.
+        assert_eq!(tracker.observe(&tx1, false, t0 + Duration::from_secs(30)), StallObservation::Healthy);
+        assert_eq!(tracker.observe(&tx1, false, t0 + Duration::from_secs(60)), StallObservation::Healthy);
+
+        // First stall past 35s asks for a single resume.
+        assert_eq!(tracker.observe(&tx1, false, t0 + Duration::from_secs(66)), StallObservation::NeedsResume);
+        // Second stall past 35s exhausts resume budget and triggers failover.
+        assert_eq!(
+            tracker.observe(&tx1, false, t0 + Duration::from_secs(102)),
+            StallObservation::ExhaustedFailover
+        );
+    }
+
+    #[test]
+    fn test_nat_health_window_thresholds_circuit_breaker_and_daemon_cooldown() {
+        let t0 = Instant::now();
+        let mut nat = NatHealthWindow::new(Duration::from_secs(600));
+
+        assert_eq!(nat.record_search_outcome(0, t0), None);
+        assert_eq!(nat.record_search_outcome(0, t0), Some(SoulseekAnomaly::StrictNatWall));
+        assert_eq!(nat.record_search_outcome(5, t0), None);
+
+        for _ in 0..3 {
+            assert_eq!(nat.record_peer_connect_outcome(true, t0), None);
+        }
+        assert_eq!(nat.record_peer_connect_outcome(true, t0), Some(SoulseekAnomaly::StrictNatWall));
+
+        assert_eq!(nat.record_protocol_fault(t0), None);
+        assert_eq!(nat.record_protocol_fault(t0), None);
+        assert_eq!(nat.record_protocol_fault(t0), Some(SoulseekAnomaly::NativeProtocolFault));
+
+        nat.open_native_circuit(t0);
+        assert!(nat.is_native_circuit_open(t0 + Duration::from_secs(10)));
+        assert_eq!(nat.record_search_outcome(0, t0 + Duration::from_secs(10)), None);
+        assert_eq!(nat.record_search_outcome(0, t0 + Duration::from_secs(10)), None);
+        assert_eq!(nat.record_protocol_fault(t0 + Duration::from_secs(10)), None);
+
+        assert!(nat.allow_daemon_restart(t0));
+        assert!(!nat.allow_daemon_restart(t0 + Duration::from_secs(30)));
+        assert!(nat.allow_daemon_restart(t0 + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn test_anomaly_journal_redacts_secrets_and_rotates_on_max_bytes() {
+        let path = temp_journal_path("journal");
+        cleanup_journal(&path);
+
+        let redacted = AnomalyJournal::redact_secrets(
+            "password=hunter2, \"api_key\": \"supersecret\", X-API-KEY: mykey123, hash=0123456789abcdef0123456789abcdef",
+        );
+        assert!(!redacted.contains("hunter2"), "got: {}", redacted);
+        assert!(!redacted.contains("supersecret"), "got: {}", redacted);
+        assert!(!redacted.contains("mykey123"), "got: {}", redacted);
+        assert!(!redacted.contains("0123456789abcdef0123456789abcdef"), "got: {}", redacted);
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(redacted.contains("[REDACTED_KEY]"));
+
+        let mut journal = AnomalyJournal::new(path.clone(), 1024);
+        let padding = "x".repeat(220);
+        for _ in 0..6 {
+            journal.record(
+                SoulseekBackendKind::Native,
+                SoulseekAnomaly::TransferStalled,
+                "ResumeTransfer",
+                format!("detail password=secret_val {}", padding),
+            );
+        }
+
+        assert_eq!(journal.total_count(), 6);
+        assert_eq!(journal.count_of(SoulseekAnomaly::TransferStalled), 6);
+        let summary = journal.summary_line(SoulseekBackendKind::Native, &SharePolicy::Off);
+        assert!(summary.contains("Anomalies: 6"));
+        assert!(summary.contains("Stalls: 6"));
+
+        let rotated = PathBuf::from(format!("{}.1", path.display()));
+        assert!(rotated.exists(), "Journal should rotate to .1 once max_bytes is reached");
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(!content.contains("secret_val"));
+
+        cleanup_journal(&path);
+    }
+
+    #[test]
+    fn test_classifiers_and_display_filename() {
+        assert_eq!(classify_peer_rejection("Please share files"), SoulseekAnomaly::LeechRejected);
+        assert_eq!(classify_peer_rejection("User banned"), SoulseekAnomaly::PeerRejectedTerminal);
+
+        assert_eq!(
+            classify_error(&SoulseekError::InvalidCredentials("bad".to_string())),
+            Some(SoulseekAnomaly::InvalidCredentials)
+        );
+        assert_eq!(
+            classify_error(&SoulseekError::SessionRelogged("other".to_string())),
+            Some(SoulseekAnomaly::SessionRelogged)
+        );
+        assert_eq!(
+            classify_error(&SoulseekError::DaemonError {
+                status: Some(401),
+                message: "Unauthorized".to_string(),
+            }),
+            Some(SoulseekAnomaly::DaemonAuthOrPortConflict)
+        );
+        assert_eq!(
+            classify_error(&SoulseekError::DaemonError {
+                status: None,
+                message: "address already in use".to_string(),
+            }),
+            Some(SoulseekAnomaly::DaemonAuthOrPortConflict)
+        );
+        assert_eq!(
+            classify_error(&SoulseekError::PeerRejected {
+                username: "u".to_string(),
+                reason: "0 files shared".to_string(),
+            }),
+            Some(SoulseekAnomaly::LeechRejected)
+        );
+
+        assert_eq!(
+            display_filename("Music\\Artist\\01\x07 - Track\n.flac"),
+            "01 - Track.flac"
+        );
+    }
+
+    #[test]
+    fn test_edge_guard_remediation_matrix() {
+        let path = temp_journal_path("matrix");
+        cleanup_journal(&path);
+        let guard = EdgeGuard::new(AnomalyJournal::new(path.clone(), MAX_JOURNAL_BYTES));
+
+        let bad_auth = guard.remediate_login_error(
+            SoulseekBackendKind::Native,
+            &SoulseekError::InvalidCredentials("wrong password".to_string()),
+        );
+        assert!(matches!(bad_auth, RemediationAction::AbortImmediate { .. }));
+
+        let relog = guard.remediate_login_error(
+            SoulseekBackendKind::Native,
+            &SoulseekError::SessionRelogged("phone".to_string()),
+        );
+        assert!(matches!(relog, RemediationAction::HaltReconnect { .. }));
+
+        let restart = guard.remediate_login_error(
+            SoulseekBackendKind::Slskd,
+            &SoulseekError::DaemonError {
+                status: Some(401),
+                message: "401 Unauthorized".to_string(),
+            },
+        );
+        assert!(matches!(restart, RemediationAction::RestartSlskdOnFreePort { .. }));
+
+        let restart_cooldown = guard.remediate_login_error(
+            SoulseekBackendKind::Slskd,
+            &SoulseekError::DaemonError {
+                status: Some(401),
+                message: "401 Unauthorized".to_string(),
+            },
+        );
+        assert!(matches!(restart_cooldown, RemediationAction::AbortImmediate { .. }));
+
+        let promote = guard.remediate_login_error(
+            SoulseekBackendKind::Native,
+            &SoulseekError::ProtocolFault("bad packet".to_string()),
+        );
+        assert!(matches!(promote, RemediationAction::PromoteToSlskdFallback { .. }));
+
+        // Reset circuit so peer-timeout escalation can be verified cleanly.
+        if let Ok(mut nat) = guard.nat_health.lock() {
+            nat.reset_circuit();
+        }
+
+        let leech_off = guard.remediate_peer_rejection(
+            SoulseekBackendKind::Native,
+            "peer_leech",
+            "Not sharing files",
+            &SharePolicy::Off,
+        );
+        match leech_off {
+            RemediationAction::BlacklistAndFailover { hint, .. } => assert!(hint.is_some()),
+            other => panic!("expected BlacklistAndFailover, got {:?}", other),
+        }
+
+        let polite = polite_policy();
+        let leech_polite = guard.remediate_peer_rejection(
+            SoulseekBackendKind::Native,
+            "peer_leech2",
+            "Not sharing files",
+            &polite,
+        );
+        match leech_polite {
+            RemediationAction::BlacklistAndFailover { hint, .. } => assert!(hint.is_none()),
+            other => panic!("expected BlacklistAndFailover, got {:?}", other),
+        }
+
+        let fake = guard.remediate_peer_rejection(
+            SoulseekBackendKind::Native,
+            "peer_fake",
+            "mid-stream fake lossless detected",
+            &polite,
+        );
+        assert!(matches!(fake, RemediationAction::BlacklistAndFailover { .. }));
+        assert!(guard.is_peer_blacklisted("peer_fake"));
+
+        for i in 0..3 {
+            let tx = sample_transfer(&format!("timeout_peer_{}", i), "f.flac", "TimedOut", 0);
+            let act = guard.inspect_transfer(SoulseekBackendKind::Native, &tx, false, &polite);
+            assert!(matches!(act, RemediationAction::BlacklistAndFailover { .. }));
+        }
+        let tx4 = sample_transfer("timeout_peer_3", "f.flac", "TimedOut", 0);
+        let act4 = guard.inspect_transfer(SoulseekBackendKind::Native, &tx4, false, &polite);
+        assert!(matches!(act4, RemediationAction::PromoteToSlskdFallback { .. }));
+
+        cleanup_journal(&path);
+    }
+}

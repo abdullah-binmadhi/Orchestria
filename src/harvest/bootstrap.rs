@@ -178,17 +178,29 @@ impl ToolResolver {
         None
     }
 
-    /// Prepend the user tools directory to the current process `PATH`.
-    pub fn activate_user_tools_path() {
-        let tools_dir = Self::user_tools_dir();
-        if let Some(tools_str) = tools_dir.to_str() {
+    /// Prepends `dir` to a `PATH`-formatted string unless already present.
+    pub fn prepend_dir_to_path_value(current_path: &str, dir: &str) -> String {
+        if current_path.contains(dir) {
+            current_path.to_string()
+        } else {
             let separator = if cfg!(target_os = "windows") { ";" } else { ":" };
-            let current_path = std::env::var("PATH").unwrap_or_default();
-            if !current_path.contains(tools_str) {
-                let new_path = format!("{}{}{}", tools_str, separator, current_path);
-                std::env::set_var("PATH", new_path);
-            }
+            format!("{}{}{}", dir, separator, current_path)
         }
+    }
+
+    /// Prepend the user tools directory to the current process `PATH` (at most once per process).
+    pub fn activate_user_tools_path() {
+        static ACTIVATED: std::sync::Once = std::sync::Once::new();
+        ACTIVATED.call_once(|| {
+            let tools_dir = Self::user_tools_dir();
+            if let Some(tools_str) = tools_dir.to_str() {
+                let current_path = std::env::var("PATH").unwrap_or_default();
+                let new_path = Self::prepend_dir_to_path_value(&current_path, tools_str);
+                if new_path != current_path {
+                    std::env::set_var("PATH", new_path);
+                }
+            }
+        });
     }
 }
 
@@ -758,10 +770,13 @@ mod tests {
 
     #[test]
     fn test_activate_user_tools_path() {
-        ToolResolver::activate_user_tools_path();
-        let path = std::env::var("PATH").unwrap();
-        let tools_dir = ToolResolver::user_tools_dir();
-        assert!(path.contains(tools_dir.to_str().unwrap()));
+        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+        let base = format!("/usr/bin{}/bin", sep);
+        let dir = "/home/test/.local/share/orchestria/tools";
+        let updated = ToolResolver::prepend_dir_to_path_value(&base, dir);
+        assert_eq!(updated, format!("{}{}{}", dir, sep, base));
+        // Idempotent when already present.
+        assert_eq!(ToolResolver::prepend_dir_to_path_value(&updated, dir), updated);
     }
 
     #[test]

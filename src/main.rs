@@ -5,11 +5,7 @@ use crossterm::event::{DisableBracketedPaste, DisableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
 
-pub mod autoeq;
-pub mod driver;
-pub mod dsp;
-pub mod harvest;
-pub mod ui;
+use orchestria::{driver, dsp, harvest, ui};
 
 const USAGE: &str = "\
 Usage:
