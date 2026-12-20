@@ -1,0 +1,353 @@
+//! Health monitoring, backoff recovery, adaptive cushion, sync modes, and telemetry.
+
+use std::sync::atomic::Ordering;
+
+use super::platform;
+use super::types::{now_epoch_ms, AudioHealthState, CaptureBackendKind, SyncMode};
+use super::AudioStreamer;
+
+impl AudioStreamer {
+    /// Hot-activates System-Wide EQ immediately (e.g. right after first-run driver installation).
+    pub fn hot_activate_system_capture(&mut self) -> Result<String, String> {
+        self.input_capture_enabled.store(true, Ordering::SeqCst);
+        self.restart()?;
+        if !self.is_input_capture_enabled() {
+            return Err("System-Wide EQ capture could not activate after driver install.".to_string());
+        }
+        let out_name = self.active_output_name();
+        Ok(format!(
+            "Sound Engine ACTIVE ({}) -> DSP -> [{}]",
+            self.active_capture_backend.label(),
+            out_name
+        ))
+    }
+
+    pub fn heal_routing(&mut self) {
+        self.force_resync();
+        platform::heal_routing_platform(self);
+    }
+
+    /// Polls audio stream health, retries transient OS audio resets, and watches for USB/Bluetooth hot-plugs.
+    pub fn poll_health(&mut self) -> bool {
+        let now_ms = now_epoch_ms();
+
+        if self.param_sync_dirty.swap(false, Ordering::AcqRel) {
+            self.publish_pipeline_params();
+        }
+
+        // 1. Self-heal retry if a transient OS device-reset stopped the engine while it should be running.
+        // Uses fast boot retries (300ms -> 700ms -> 1500ms) then exponential backoff (2s -> 15s).
+        if !self.is_running.load(Ordering::SeqCst) {
+            if self.want_running.load(Ordering::SeqCst) {
+                let effective_backoff = match self.fast_boot_retries {
+                    0 => 300,
+                    1 => 700,
+                    2 => 1500,
+                    _ => self.retry_backoff_ms,
+                };
+                if now_ms.saturating_sub(self.last_retry_ms) >= effective_backoff {
+                    self.last_retry_ms = now_ms;
+                    self.health_state = AudioHealthState::Reconnecting;
+                    if platform::should_probe_hotplug() {
+                        let _ = self.rescan_output_devices(false);
+                    }
+                    if self.start().is_ok() {
+                        self.retry_backoff_ms = 2000;
+                        self.fast_boot_retries = 0;
+                        return true;
+                    } else {
+                        self.fast_boot_retries = self.fast_boot_retries.saturating_add(1);
+                        if self.fast_boot_retries >= 3 {
+                            self.retry_backoff_ms = (self.retry_backoff_ms * 2).min(15_000);
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        // 2. Poll for newly plugged or unplugged DACs / headphones every 2.5s without restarting the app.
+        // Skipped on Linux because cpal ALSA enumeration opens every PCM device and hammers PipeWire/WirePlumber.
+        if platform::should_probe_hotplug() && now_ms.saturating_sub(self.last_hotplug_probe_ms) >= 2500 {
+            self.last_hotplug_probe_ms = now_ms;
+            let (_, changed) = self.rescan_output_devices(false);
+            if changed {
+                self.health_state = AudioHealthState::Reconnecting;
+                return true;
+            }
+        }
+
+        // 3. Re-attach system-wide capture if OS audio topology reset left CaptureBackendKind::None
+        //    or if the macOS SHM reader thread stopped pulsing its heartbeat.
+        let shm_unhealthy = self.active_capture_backend == CaptureBackendKind::MacOsShmV2
+            && self
+                .shm_capture
+                .as_ref()
+                .map(|h| !h.is_healthy(now_ms))
+                .unwrap_or(true);
+        if self.is_input_capture_enabled()
+            && (self.active_capture_backend == CaptureBackendKind::None || shm_unhealthy)
+            && now_ms.saturating_sub(self.last_retry_ms) >= self.retry_backoff_ms
+        {
+            self.last_retry_ms = now_ms;
+            self.health_state = AudioHealthState::Reconnecting;
+            if let Some(ctrl) = &self.servo_control {
+                ctrl.request_reset();
+            }
+            if self.activate_system_capture_streams().is_ok() {
+                self.retry_backoff_ms = 2000;
+                return true;
+            } else {
+                self.retry_backoff_ms = (self.retry_backoff_ms * 2).min(15_000);
+            }
+        }
+
+        let last_cb = self.last_callback_epoch_ms.load(Ordering::SeqCst);
+        let is_paused = self.is_paused.load(Ordering::SeqCst);
+        let boot_retry_backoff = match self.fast_boot_retries {
+            0 => 300,
+            1 => 700,
+            2 => 1500,
+            _ => self.retry_backoff_ms,
+        };
+        let is_never_started_stall = self.want_running.load(Ordering::SeqCst)
+            && !is_paused
+            && last_cb == 0
+            && self.started_at_epoch_ms > 0
+            && now_ms.saturating_sub(self.started_at_epoch_ms) >= 1500
+            && now_ms.saturating_sub(self.last_retry_ms) >= boot_retry_backoff;
+        let is_stalled = (!is_paused
+            && last_cb > 0
+            && now_ms.saturating_sub(last_cb) > 2500
+            && now_ms.saturating_sub(self.last_retry_ms) >= self.retry_backoff_ms)
+            || is_never_started_stall;
+
+        if self.needs_rebuild.load(Ordering::SeqCst) || is_stalled {
+            self.needs_rebuild.store(false, Ordering::SeqCst);
+            self.health_state = AudioHealthState::Reconnecting;
+            if is_stalled {
+                self.last_callback_epoch_ms.store(0, Ordering::SeqCst);
+                self.last_retry_ms = now_ms;
+                if is_never_started_stall {
+                    self.fast_boot_retries = self.fast_boot_retries.saturating_add(1);
+                    if self.fast_boot_retries >= 3 {
+                        self.retry_backoff_ms = (self.retry_backoff_ms * 2).min(15_000);
+                    }
+                }
+            }
+            if platform::should_probe_hotplug() {
+                let _ = self.rescan_output_devices(false);
+            }
+            self.heal_routing();
+            if self.output_stream.is_some()
+                || self.input_stream.is_some()
+                || self.shm_capture.is_some()
+                || platform::has_active_platform_capture(self)
+                || self.want_running.load(Ordering::SeqCst)
+            {
+                let _ = self.restart();
+            }
+            return true;
+        }
+
+        // 4. Update friendly status badge & quietly step cushion up after repeated underruns.
+        if last_cb > 0 && !is_paused {
+            self.fast_boot_retries = 0;
+            self.retry_backoff_ms = 2000;
+            if let Some(ctrl) = &self.servo_control {
+                if !matches!(self.health_state, AudioHealthState::AppOnlyFallback(_)) {
+                    self.health_state = if ctrl.is_auto_cushion_bumped() {
+                        AudioHealthState::SmoothExtraCushion
+                    } else {
+                        AudioHealthState::Smooth
+                    };
+                }
+                let (prev_ms, prev_count) = self.last_underrun_sample;
+                let current_count = ctrl.underrun_count();
+                if prev_ms == 0 {
+                    self.last_underrun_sample = (now_ms, current_count);
+                } else if now_ms.saturating_sub(prev_ms) >= 2000 {
+                    let delta = current_count.saturating_sub(prev_count);
+                    self.last_underrun_sample = (now_ms, current_count);
+                    if delta >= 3 {
+                        if let Some(_next_frames) = ctrl.maybe_step_up_cushion(now_ms, delta) {
+                            self.health_state = AudioHealthState::SmoothExtraCushion;
+                            self.pending_health_notice = Some(
+                                "Added a tiny extra cushion to keep audio crackle-free on this device. (Press R or D to change.)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            } else if !matches!(self.health_state, AudioHealthState::AppOnlyFallback(_)) {
+                self.health_state = AudioHealthState::Smooth;
+            }
+        }
+
+        platform::poll_platform_health(self, now_ms);
+
+        false
+    }
+
+    pub fn set_sync_mode(&mut self, mode: SyncMode) {
+        let prev_hw = self.sync_mode.hardware_buffer_frames();
+        self.sync_mode = mode;
+        let next_hw = mode.hardware_buffer_frames();
+        let resampler = if self.is_game_mode_enabled() {
+            crate::dsp::servo::ResamplingMode::FastHermite
+        } else {
+            mode.recommended_resampler()
+        };
+
+        let max_auto = if self.is_game_mode_enabled() {
+            512
+        } else {
+            2048
+        };
+        if let Some(ctrl) = &self.servo_control {
+            ctrl.set_user_target_frames(mode.target_frames(), max_auto, now_epoch_ms());
+            ctrl.set_resampling_mode(resampler);
+        }
+
+        // Rebuild OS audio stream cleanly whenever hardware quantum changes so latency
+        // changes immediately on CoreAudio / WASAPI / ALSA instead of remaining fixed at 512+.
+        if prev_hw != next_hw && self.is_running.load(Ordering::SeqCst) {
+            let _ = self.restart();
+        }
+    }
+
+    pub fn cycle_sync_mode(&mut self, forward: bool) -> (SyncMode, String) {
+        let target = if forward {
+            self.sync_mode.next()
+        } else {
+            self.sync_mode.prev()
+        };
+        self.set_sync_mode(target);
+        let msg = self.sync_mode_status_line();
+        (target, msg)
+    }
+
+    pub fn sync_mode_status_line(&self) -> String {
+        let (hw_ms, ring_ms, total_ms, hw_frames, _) = self.effective_latency_breakdown();
+        let kernel = match self.effective_resampling_mode() {
+            crate::dsp::servo::ResamplingMode::FastHermite => "Fast Hermite",
+            crate::dsp::servo::ResamplingMode::AudiophileSinc => "16-Pt Sinc",
+        };
+        format!(
+            "Sync Preset: {} ({:.1}ms total = {}f HW {:.1}ms + {}f Ring {:.1}ms • {})",
+            self.sync_mode.label(),
+            total_ms,
+            hw_frames,
+            hw_ms,
+            self.sync_mode.target_frames(),
+            ring_ms,
+            kernel
+        )
+    }
+
+    pub fn effective_resampling_mode(&self) -> crate::dsp::servo::ResamplingMode {
+        if let Some(ctrl) = &self.servo_control {
+            return ctrl.resampling_mode();
+        }
+        if self.is_game_mode_enabled() {
+            crate::dsp::servo::ResamplingMode::FastHermite
+        } else {
+            self.sync_mode.recommended_resampler()
+        }
+    }
+
+    /// Returns `(hw_ms, ring_ms, total_ms, hw_frames, underruns)` for live Routing UI telemetry.
+    pub fn effective_latency_breakdown(&self) -> (f32, f32, f32, usize, u64) {
+        let sr = self.active_sample_rate().max(8000.0);
+        let hw_frames = self
+            .active_hw_buffer_frames
+            .load(Ordering::Relaxed)
+            .max(64);
+        let (ring_frames, underruns) = self
+            .servo_control
+            .as_ref()
+            .map(|c| (c.pll_telemetry().0, c.underrun_count()))
+            .unwrap_or_else(|| (self.sync_mode.target_frames(), 0));
+        let hw_ms = (hw_frames as f32 * 1000.0) / sr;
+        let ring_ms = (ring_frames as f32 * 1000.0) / sr;
+        (hw_ms, ring_ms, hw_ms + ring_ms, hw_frames, underruns)
+    }
+
+    pub fn set_game_mode(&mut self, enabled: bool) -> (bool, String) {
+        if let Ok(mut pipe) = self.pipeline.lock() {
+            pipe.enhancer.game_mode = enabled;
+            if enabled {
+                pipe.enhancer.radar_eq = true;
+                pipe.enhancer.spike_shield = true;
+                pipe.enhancer.tube_warmth = 0.0;
+                pipe.enhancer.tape_emulation = false;
+                pipe.enhancer.spatial_width = 1.20;
+            } else {
+                pipe.enhancer.radar_eq = false;
+                pipe.enhancer.spike_shield = false;
+            }
+            pipe.enhancer.rebuild_filters();
+        }
+        self.publish_pipeline_params();
+        if let Some(ctrl) = &self.servo_control {
+            let now_ms = now_epoch_ms();
+            if enabled {
+                ctrl.set_user_target_frames(256, 512, now_ms);
+                ctrl.set_resampling_mode(crate::dsp::servo::ResamplingMode::FastHermite);
+            } else {
+                ctrl.set_user_target_frames(self.sync_mode.target_frames(), 2048, now_ms);
+                ctrl.set_resampling_mode(self.sync_mode.recommended_resampler());
+            }
+        }
+        let msg = if enabled {
+            "Low-Latency Esports Gaming Mode: [ON] (256f cushion, Fast Hermite resampler active)".to_string()
+        } else {
+            format!(
+                "Low-Latency Esports Gaming Mode: [OFF] (Restored {} preset)",
+                self.sync_mode.label()
+            )
+        };
+        (enabled, msg)
+    }
+
+    pub fn toggle_game_mode(&mut self) -> (bool, String) {
+        let current = self.is_game_mode_enabled();
+        self.set_game_mode(!current)
+    }
+
+    pub fn is_game_mode_enabled(&self) -> bool {
+        if let Ok(pipe) = self.pipeline.lock() {
+            pipe.enhancer.game_mode
+        } else {
+            false
+        }
+    }
+
+    pub fn telemetry(&self) -> (crate::dsp::transport::IpcServerTelemetry, Option<(usize, usize, f32)>) {
+        let ipc = self.ipc_server.as_ref().map(|s| s.telemetry()).unwrap_or_default();
+        let pll = self.servo_control.as_ref().map(|c| c.pll_telemetry());
+        (ipc, pll)
+    }
+
+    pub fn force_resync(&self) {
+        if let Some(ctrl) = &self.servo_control {
+            ctrl.request_reset();
+        }
+    }
+
+    pub fn dsp_load_percent(&self) -> f32 {
+        if !self.is_running.load(Ordering::SeqCst) || self.is_paused.load(Ordering::SeqCst) {
+            return 0.0;
+        }
+        (self.dsp_load_per_mille.load(Ordering::Relaxed) as f32 / 10.0).clamp(0.1, 100.0)
+    }
+
+    pub fn total_streamed_frames(&self) -> u64 {
+        let ipc_frames = self
+            .ipc_server
+            .as_ref()
+            .map(|s| s.telemetry().total_frames)
+            .unwrap_or(0);
+        ipc_frames.saturating_add(self.captured_frames_total.load(Ordering::Relaxed))
+    }
+}

@@ -1,0 +1,566 @@
+//! Linux PipeWire/PulseAudio backend for `AudioStreamer`.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cpal::traits::StreamTrait;
+use cpal::{Device, Stream, StreamConfig};
+
+use super::super::callback::open_cpal_output_stream;
+use super::super::types::CaptureBackendKind;
+use super::super::AudioStreamer;
+use crate::dsp::servo::{ServoControl, ServoWriter};
+
+pub fn get_macos_default_output_id() -> Option<u32> {
+    None
+}
+
+pub fn get_macos_device_id_by_keyword(_keyword: &str) -> Option<u32> {
+    None
+}
+
+pub fn set_macos_system_output_to_device_id(_target_id: u32) -> Result<(), String> {
+    Ok(())
+}
+
+pub fn set_macos_system_output_to_blackhole() -> Result<String, String> {
+    Ok("Non-macOS platform".to_string())
+}
+
+pub fn set_macos_system_output_to_hardware() -> Result<String, String> {
+    Ok("Non-macOS platform".to_string())
+}
+
+pub fn restore_system_output() {
+    crate::driver::linux::teardown_virtual_sink(None, None);
+}
+
+struct LinuxOutputStream {
+    stop_flag: Arc<AtomicBool>,
+    stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LinuxOutputStream {
+    /// Streams real-time DSP output directly to a specific PipeWire/PulseAudio physical sink via `pacat`.
+    /// Bypasses ALSA's `libasound_module_pcm_pipewire.so` (which can deadlock in `snd_pcm_prepare`
+    /// on Asahi Linux / multi-channel convolver graphs) and pins output straight to the hardware sink
+    /// so `Orchestria_Audio` capture never feeds back.
+    fn start_pacat<F>(
+        sample_rate: u32,
+        target_sink: Option<&str>,
+        needs_rebuild: Arc<AtomicBool>,
+        mut render_block: F,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(&mut [f32]) + Send + 'static,
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new("pacat");
+        cmd.args([
+            "--playback",
+            "--format=float32le",
+            &format!("--rate={}", sample_rate.max(8000)),
+            "--channels=2",
+            "--latency-msec=30",
+            "--process-time-msec=10",
+            "--client-name=Orchestria",
+            "--stream-name=Orchestria DSP Output",
+        ]);
+        if let Some(sink) = target_sink {
+            if !sink.is_empty() {
+                cmd.args(["--device", sink]);
+            }
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn pacat playback backend: {}", e))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open pacat stdin pipe".to_string())?;
+
+        // Shrink the kernel pipe buffer to 16 KiB (1 page on 16K Apple Silicon / 4 pages on 4K x86)
+        // so PipeWire's own hardware clock paces stdin.write_all() cleanly without software sleep drift.
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            }
+            const F_SETPIPE_SZ: i32 = 1031;
+            unsafe {
+                let _ = fcntl(stdin.as_raw_fd(), F_SETPIPE_SZ, 16384i32);
+            }
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+
+        let thread = std::thread::Builder::new()
+            .name("orchestria-linux-pacat".to_string())
+            .spawn(move || {
+                const BLOCK_FRAMES: usize = 512;
+                let mut pcm = [0.0f32; BLOCK_FRAMES * 2];
+                let mut bytes = [0u8; BLOCK_FRAMES * 2 * 4];
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    pcm.fill(0.0);
+                    render_block(&mut pcm);
+
+                    for (i, &sample) in pcm.iter().enumerate() {
+                        let clamped = if sample.is_finite() {
+                            sample.clamp(-0.995, 0.995)
+                        } else {
+                            0.0
+                        };
+                        let b = clamped.to_le_bytes();
+                        let off = i * 4;
+                        bytes[off] = b[0];
+                        bytes[off + 1] = b[1];
+                        bytes[off + 2] = b[2];
+                        bytes[off + 3] = b[3];
+                    }
+
+                    if stdin.write_all(&bytes).is_err() {
+                        if !stop_clone.load(Ordering::Relaxed) {
+                            needs_rebuild.store(true, Ordering::SeqCst);
+                        }
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn pacat playback thread: {}", e))?;
+
+        Ok(Self {
+            stop_flag,
+            stop_tx: None,
+            child: child_arc,
+            thread: Some(thread),
+        })
+    }
+
+    fn open_with_timeout<F>(
+        timeout: std::time::Duration,
+        build_and_play: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce() -> Result<Stream, String> + Send + 'static,
+    {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+
+        let thread = std::thread::Builder::new()
+            .name("orchestria-linux-output".to_string())
+            .spawn(move || match build_and_play() {
+                Ok(stream) => {
+                    let _ = ready_tx.send(Ok(()));
+                    let _ = stop_rx.recv();
+                    let _ = stream.pause();
+                    drop(stream);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            })
+            .map_err(|e| format!("Failed to spawn Linux output thread: {}", e))?;
+
+        match ready_rx.recv_timeout(timeout) {
+            Ok(Ok(())) => Ok(Self {
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                stop_tx: Some(stop_tx),
+                child: Arc::new(Mutex::new(None)),
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                drop(stop_tx);
+                Err("Audio output open timed out (PipeWire/ALSA backend did not respond in 1.5s)".to_string())
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_tx.take();
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for LinuxOutputStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct LinuxCaptureHandle {
+    stop_flag: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LinuxCaptureHandle {
+    fn start(
+        sample_rate: u32,
+        writer: Arc<Mutex<ServoWriter>>,
+        is_paused: Arc<AtomicBool>,
+        captured_frames_total: Arc<AtomicU64>,
+        needs_rebuild: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("parec")
+            .args([
+                "-d",
+                &format!("{}.monitor", crate::driver::linux::ORCHESTRIA_LINUX_SINK),
+                "--format=float32le",
+                &format!("--rate={}", sample_rate),
+                "--channels=2",
+                "--latency-msec=15",
+                "--process-time-msec=5",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn parec for Orchestria_Audio.monitor: {}", e))?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to capture parec stdout".to_string())?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+
+        let thread = std::thread::Builder::new()
+            .name("orchestria-linux-capture".to_string())
+            .spawn(move || {
+                let mut byte_buf = [0u8; 4096]; // 512 stereo f32 frames
+                let mut frames = [[0.0f32, 0.0f32]; 512];
+                let mut carry = [0u8; 8];
+                let mut carry_len = 0usize;
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    match stdout.read(&mut byte_buf) {
+                        Ok(0) => {
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                needs_rebuild.store(true, Ordering::SeqCst);
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            if is_paused.load(Ordering::Relaxed) {
+                                carry_len = 0;
+                                continue;
+                            }
+                            let mut offset = 0usize;
+                            let mut total_frames = 0usize;
+
+                            if carry_len > 0 {
+                                let need = 8 - carry_len;
+                                if n < need {
+                                    carry[carry_len..carry_len + n].copy_from_slice(&byte_buf[..n]);
+                                    carry_len += n;
+                                    continue;
+                                }
+                                carry[carry_len..8].copy_from_slice(&byte_buf[..need]);
+                                let l = f32::from_le_bytes([carry[0], carry[1], carry[2], carry[3]]);
+                                let r = f32::from_le_bytes([carry[4], carry[5], carry[6], carry[7]]);
+                                frames[0] = [l, r];
+                                total_frames = 1;
+                                offset = need;
+                                carry_len = 0;
+                            }
+
+                            let rem = n - offset;
+                            let whole = rem / 8;
+                            for i in 0..whole {
+                                if total_frames >= frames.len() {
+                                    break;
+                                }
+                                let b = &byte_buf[offset + i * 8..offset + i * 8 + 8];
+                                let l = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                                let r = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                                frames[total_frames] = [l, r];
+                                total_frames += 1;
+                            }
+                            let tail = rem % 8;
+                            if tail > 0 {
+                                carry[..tail].copy_from_slice(&byte_buf[n - tail..n]);
+                                carry_len = tail;
+                            }
+
+                            if total_frames > 0 {
+                                captured_frames_total.fetch_add(total_frames as u64, Ordering::Relaxed);
+                                if let Ok(mut w) = writer.lock() {
+                                    w.write(&frames[..total_frames]);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if !stop_clone.load(Ordering::Relaxed) {
+                                needs_rebuild.store(true, Ordering::SeqCst);
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn Linux capture thread: {}", e))?;
+
+        Ok(Self {
+            stop_flag,
+            child: child_arc,
+            thread: Some(thread),
+        })
+    }
+
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PlatformState {
+    saved_linux_sink: Option<String>,
+    linux_null_sink_module: Option<u32>,
+    linux_capture: Option<LinuxCaptureHandle>,
+    linux_output: Option<LinuxOutputStream>,
+}
+
+pub(crate) fn is_headless_ci() -> bool {
+    false
+}
+
+pub(crate) fn should_probe_hotplug() -> bool {
+    false
+}
+
+pub(crate) fn augment_available_inputs(_list: &mut Vec<String>) {}
+
+pub(crate) fn physical_output_device_id(_streamer: &AudioStreamer) -> Option<u32> {
+    None
+}
+
+pub(crate) fn live_os_default_output_name() -> Option<String> {
+    let sink = crate::driver::linux::get_default_sink()?;
+    if sink.trim().is_empty() {
+        None
+    } else {
+        Some(sink)
+    }
+}
+
+pub(crate) fn before_start() {
+    crate::driver::linux::ensure_valid_default_sink_before_open();
+}
+
+pub(crate) fn prepare_output_device(_streamer: &AudioStreamer, _out_dev: &Device) {}
+
+pub(crate) fn open_output_stream<F, Cb>(
+    streamer: &mut AudioStreamer,
+    out_dev: Device,
+    config: &mut StreamConfig,
+    sample_rate: u32,
+    is_linux_pipewire: bool,
+    requested_hw_frames: Option<u32>,
+    needs_rebuild_out: Arc<AtomicBool>,
+    make_pcm_cb: F,
+) -> Result<(), String>
+where
+    F: Fn() -> Cb + Send + 'static,
+    Cb: FnMut(&mut [f32]) + Send + 'static,
+{
+    let available_sinks = crate::driver::linux::list_physical_sinks();
+    // Prefer the live OS default sink if it is an available physical sink (respects newly
+    // plugged Bluetooth/USB DACs), falling back to saved_linux_sink or first physical sink.
+    let target_sink = crate::driver::linux::get_default_sink()
+        .filter(|s| available_sinks.iter().any(|a| a == s))
+        .or_else(|| {
+            streamer
+                .platform
+                .saved_linux_sink
+                .clone()
+                .filter(|s| available_sinks.iter().any(|a| a == s))
+        })
+        .or_else(|| available_sinks.into_iter().next());
+
+    if let Some(ref sink) = target_sink {
+        streamer.platform.saved_linux_sink = Some(sink.clone());
+    }
+
+    let mut local_config = config.clone();
+    let linux_out = if is_linux_pipewire {
+        match LinuxOutputStream::start_pacat(
+            sample_rate,
+            target_sink.as_deref(),
+            Arc::clone(&needs_rebuild_out),
+            make_pcm_cb(),
+        ) {
+            Ok(out) => out,
+            Err(_) => LinuxOutputStream::open_with_timeout(
+                std::time::Duration::from_millis(1500),
+                move || {
+                    open_cpal_output_stream(
+                        &out_dev,
+                        &mut local_config,
+                        requested_hw_frames,
+                        needs_rebuild_out,
+                        make_pcm_cb,
+                    )
+                },
+            )?,
+        }
+    } else {
+        LinuxOutputStream::open_with_timeout(
+            std::time::Duration::from_millis(1500),
+            move || {
+                open_cpal_output_stream(
+                    &out_dev,
+                    &mut local_config,
+                    requested_hw_frames,
+                    needs_rebuild_out,
+                    make_pcm_cb,
+                )
+            },
+        )?
+    };
+    streamer.platform.linux_output = Some(linux_out);
+    Ok(())
+}
+
+pub(crate) fn after_start_without_capture() {}
+
+pub(crate) fn has_active_platform_capture(streamer: &AudioStreamer) -> bool {
+    streamer.platform.linux_capture.is_some()
+}
+
+pub(crate) fn activate_capture(
+    streamer: &mut AudioStreamer,
+    writer_arc: Arc<Mutex<ServoWriter>>,
+    servo_ctrl: ServoControl,
+) -> Result<CaptureBackendKind, String> {
+    if let Some(cur) = crate::driver::linux::get_default_sink() {
+        if !crate::driver::linux::is_virtual_linux_sink(&cur)
+            && !crate::driver::linux::is_internal_raw_linux_sink(&cur)
+        {
+            streamer.platform.saved_linux_sink = Some(cur);
+        }
+    }
+    match crate::driver::linux::ensure_virtual_sink() {
+        Ok(mod_id) => {
+            if mod_id.is_some() {
+                streamer.platform.linux_null_sink_module = mod_id;
+            }
+            let _ = crate::driver::linux::set_default_sink(
+                crate::driver::linux::ORCHESTRIA_LINUX_SINK,
+            );
+        }
+        Err(e) => return Err(e),
+    }
+    if let Some(ref saved_sink) = streamer.platform.saved_linux_sink {
+        crate::driver::linux::route_pid_sink_inputs(std::process::id(), saved_sink);
+    }
+    // Route any already-playing desktop media streams (browsers, mpv, etc.) into
+    // `Orchestria_Audio` while leaving Orchestria's own `pacat` stream and PipeWire
+    // internal convolvers untouched.
+    crate::driver::linux::move_user_sink_inputs(
+        std::process::id(),
+        crate::driver::linux::ORCHESTRIA_LINUX_SINK,
+    );
+    let out_rate = streamer.active_sample_rate() as u32;
+    servo_ctrl.set_nominal_ratio(1.0);
+    match LinuxCaptureHandle::start(
+        out_rate,
+        writer_arc,
+        Arc::clone(&streamer.is_paused),
+        Arc::clone(&streamer.captured_frames_total),
+        Arc::clone(&streamer.needs_rebuild),
+    ) {
+        Ok(handle) => {
+            streamer.platform.linux_capture = Some(handle);
+            streamer.active_capture_backend = CaptureBackendKind::LinuxPipeWireMonitor;
+            Ok(CaptureBackendKind::LinuxPipeWireMonitor)
+        }
+        Err(parec_err) => {
+            if let Some(in_stream) = streamer.build_input_stream_internal() {
+                streamer.input_stream = Some(in_stream);
+                streamer.active_capture_backend = CaptureBackendKind::LinuxPipeWireMonitor;
+                Ok(CaptureBackendKind::LinuxPipeWireMonitor)
+            } else {
+                crate::driver::linux::teardown_virtual_sink(
+                    streamer.platform.linux_null_sink_module.take(),
+                    streamer.platform.saved_linux_sink.as_deref(),
+                );
+                Err(parec_err)
+            }
+        }
+    }
+}
+
+pub(crate) fn deactivate_capture(streamer: &mut AudioStreamer) {
+    if let Some(mut lc) = streamer.platform.linux_capture.take() {
+        lc.stop();
+    }
+    let should_restore_os_output = streamer.is_running.load(Ordering::SeqCst)
+        || streamer.saved_physical_output_id.is_some()
+        || streamer.platform.saved_linux_sink.is_some();
+    if !should_restore_os_output {
+        return;
+    }
+    crate::driver::linux::teardown_virtual_sink(
+        streamer.platform.linux_null_sink_module.take(),
+        streamer.platform.saved_linux_sink.as_deref(),
+    );
+}
+
+pub(crate) fn stop_platform_streams(streamer: &mut AudioStreamer) {
+    if let Some(mut lc) = streamer.platform.linux_capture.take() {
+        lc.stop();
+    }
+    if let Some(mut lo) = streamer.platform.linux_output.take() {
+        lo.stop();
+    }
+}
+
+pub(crate) fn terminate_platform(streamer: &mut AudioStreamer) {
+    crate::driver::linux::teardown_virtual_sink(
+        streamer.platform.linux_null_sink_module.take(),
+        streamer.platform.saved_linux_sink.as_deref(),
+    );
+}
+
+pub(crate) fn heal_routing_platform(_streamer: &mut AudioStreamer) {}
+
+pub(crate) fn poll_platform_health(_streamer: &mut AudioStreamer, _now_ms: u64) {}
+
+pub(crate) fn sync_master_volume(_streamer: &AudioStreamer, _safe_vol: f32) {}
