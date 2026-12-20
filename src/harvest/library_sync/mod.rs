@@ -280,6 +280,15 @@ impl Default for LinkedAccountsConfig {
 
 impl LinkedAccountsConfig {
     pub fn config_path() -> PathBuf {
+        #[cfg(test)]
+        {
+            return std::env::temp_dir().join(format!(
+                "orchestria_test_accounts_{}_{:?}.json",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+        }
+        #[cfg(not(test))]
         if let Ok(home) = std::env::var("HOME") {
             PathBuf::from(home).join(".config").join("orchestria").join("accounts.json")
         } else if let Ok(user_profile) = std::env::var("USERPROFILE") {

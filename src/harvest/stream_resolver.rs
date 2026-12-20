@@ -147,6 +147,15 @@ pub struct StreamCacheStore {
 
 impl StreamCacheStore {
     pub fn cache_file_path() -> PathBuf {
+        #[cfg(test)]
+        {
+            return std::env::temp_dir().join(format!(
+                "orchestria_test_stream_cache_{}_{:?}.json",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+        }
+        #[cfg(not(test))]
         if let Ok(home) = std::env::var("HOME") {
             PathBuf::from(home).join(".config").join("orchestria").join("stream_cache.json")
         } else {

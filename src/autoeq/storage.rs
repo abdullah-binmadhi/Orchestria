@@ -142,23 +142,39 @@ pub fn get_presets_dir() -> PathBuf {
         return p;
     }
 
-    let target = if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".config").join("orchestria").join("presets")
-    } else if let Ok(appdata) = std::env::var("APPDATA") {
-        PathBuf::from(appdata).join("orchestria").join("presets")
-    } else if let Ok(userprofile) = std::env::var("USERPROFILE") {
-        PathBuf::from(userprofile).join(".config").join("orchestria").join("presets")
-    } else {
-        PathBuf::from("./presets")
-    };
+    #[cfg(test)]
+    {
+        let p = std::env::temp_dir()
+            .join(format!(
+                "orchestria_test_presets_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ))
+            .join("presets");
+        let _ = fs::create_dir_all(&p);
+        return p;
+    }
 
-    if fs::create_dir_all(&target).is_ok() && fs::write(target.join(".probe"), b"").is_ok() {
-        let _ = fs::remove_file(target.join(".probe"));
-        target
-    } else {
-        let fallback = std::env::temp_dir().join("orchestria").join("presets");
-        let _ = fs::create_dir_all(&fallback);
-        fallback
+    #[cfg(not(test))]
+    {
+        let target = if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(".config").join("orchestria").join("presets")
+        } else if let Ok(appdata) = std::env::var("APPDATA") {
+            PathBuf::from(appdata).join("orchestria").join("presets")
+        } else if let Ok(userprofile) = std::env::var("USERPROFILE") {
+            PathBuf::from(userprofile).join(".config").join("orchestria").join("presets")
+        } else {
+            PathBuf::from("./presets")
+        };
+
+        if fs::create_dir_all(&target).is_ok() && fs::write(target.join(".probe"), b"").is_ok() {
+            let _ = fs::remove_file(target.join(".probe"));
+            target
+        } else {
+            let fallback = std::env::temp_dir().join("orchestria").join("presets");
+            let _ = fs::create_dir_all(&fallback);
+            fallback
+        }
     }
 }
 

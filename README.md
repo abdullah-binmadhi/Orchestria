@@ -12,7 +12,7 @@
 
 ### Download real high-quality music, stream all your playlists, and make everything on your computer sound richer — in one fast, distraction-free app.
 
-![Version](https://img.shields.io/badge/version-v1.2.2-6366f1?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.2.3-6366f1?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square)
 ![Tests](https://img.shields.io/badge/tests-~380%20passing-10b981?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)
@@ -268,7 +268,7 @@ sequenceDiagram
 
 ```text
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────╮
-│  ORCHESTRIA v1.2.2                                   [VOL: 65%]  [PRESET: Balanced]  [OEM+ Pure]  │
+│  ORCHESTRIA v1.2.3                                   [VOL: 65%]  [PRESET: Balanced]  [OEM+ Pure]  │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────┤
 │  Search or paste link: [ https://music.youtube.com/playlist?list=...                       ]      │
 ├────────────────────────────────────────────────────────────────┬──────────────────────────────────┤

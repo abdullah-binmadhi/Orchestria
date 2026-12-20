@@ -65,6 +65,17 @@ pub struct LinkBankStore {
 
 impl LinkBankStore {
     pub fn config_dir() -> PathBuf {
+        #[cfg(test)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "orchestria_test_link_bank_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::create_dir_all(&dir);
+            return dir;
+        }
+        #[cfg(not(test))]
         if let Ok(home) = std::env::var("HOME") {
             PathBuf::from(home).join(".config").join("orchestria")
         } else if let Ok(user_profile) = std::env::var("USERPROFILE") {

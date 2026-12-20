@@ -1,6 +1,8 @@
 /// Curated, jargon-free release highlights for the current Orchestria build.
 /// Also read by `.github/workflows/release.yml` to publish clean GitHub Release notes.
 pub const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[IMPROVED] Faster, Cleaner Engine & Lower Memory Use: Eliminated preset memory leaks, pooled network connections across all providers, and reorganized the audio engine, downloader, and streaming hub into smaller focused modules for smoother reliability on macOS, Linux, and Windows.",
+    "[FIXED] Clean Saved Playlists & Test Isolation: Prevented automated tests from writing sample playlists, accounts, presets, or cache files into your personal Orchestria config folder, keeping your Streaming Hub library clean.",
     "[FIXED] YouTube Music Scraping & Stream Helper Temp Isolation: Isolated all yt-dlp runs to ~/.cache/orchestria/ytdlp_tmp/ with automatic stale _MEI* cleanup so a full /tmp never breaks scraping or triggers [PYI-... crashes, moved cached streams to ~/.cache/orchestria/streams/ (500 MB LRU cap), and added multi-renderer YTM + Innertube browse fallback.",
     "[FIXED] Play Button & Double-Click Playback State: Guarded the audio player against empty-buffer fake playback, made [ ▶ Play ] / Space automatically resolve or retry unloaded and failed tracks instead of sticking at 00:00 / 00:00, and cleaned up failed track status badges.",
     "[NEW] Exit Confirmation Popup on Quit (q / Q): Pressing q now opens a centered ◈ EXIT ORCHESTRIA? dialog with active-playback/download warnings, safe Cancel · Stay default, full mouse & keyboard support, and zero colored backgrounds.",

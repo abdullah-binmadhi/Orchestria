@@ -228,7 +228,6 @@ pub struct App {
 /// On Unix, also redirects OS stderr (fd 2) to `<app_data_dir>/tui-stderr.log` while the alternate
 /// screen is active so third-party libraries (Soulseek peer logs, ALSA/PipeWire/cpal drivers) can
 /// never corrupt the rendered TUI canvas, and cleanly restores the original stderr on drop.
-/// never corrupt the rendered TUI canvas, and cleanly restores the original stderr on drop.
 struct TerminalGuard {
     #[cfg(unix)]
     saved_stderr_fd: Option<i32>,
