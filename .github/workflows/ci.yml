@@ -43,9 +43,17 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check (all targets)
+        run: cargo check --locked --all-targets
+
+      - name: Cargo clippy (correctness & unused checks)
+        run: cargo clippy --locked --all-targets -- -A clippy::all -D clippy::correctness -D unused_variables -D unused_imports
 
       - name: Cargo test
         env:

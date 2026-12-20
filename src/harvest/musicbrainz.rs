@@ -46,13 +46,9 @@ pub async fn lookup_metadata(
     };
 
     let url = "https://musicbrainz.org/ws/2/recording";
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?;
-
-    let resp = client
+    let resp = crate::harvest::http::shared_client()
         .get(url)
+        .timeout(std::time::Duration::from_secs(8))
         .header(
             USER_AGENT,
             concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
@@ -149,13 +145,9 @@ pub fn parse_recording_json(json: &serde_json::Value) -> Result<MusicBrainzMetad
 /// Fetches cover art image bytes from the Cover Art Archive using release MBID.
 pub async fn fetch_cover_art_archive(release_mbid: &str) -> Option<Vec<u8>> {
     let url = format!("https://coverartarchive.org/release/{}/front-500", release_mbid.trim());
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .build()
-        .ok()?;
-
-    let resp = client
+    let resp = crate::harvest::http::shared_client()
         .get(&url)
+        .timeout(std::time::Duration::from_secs(6))
         .header(
             USER_AGENT,
             concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),

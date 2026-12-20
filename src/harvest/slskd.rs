@@ -1,7 +1,6 @@
 //! Asynchronous Soulseek / Slskd API Client for Orchestria.
 //! Interacts with Slskd daemon to search lossless flac/wav files and monitor transfers.
 
-use reqwest::header::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -308,10 +307,34 @@ pub struct SlskdClient {
 }
 
 impl SlskdClient {
+    fn auth_request(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = req.timeout(std::time::Duration::from_secs(10));
+        if let Some(ref key) = self.api_key {
+            req.header("X-API-KEY", key.as_str())
+        } else {
+            req
+        }
+    }
+
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        self.auth_request(self.client.get(url))
+    }
+
+    fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        self.auth_request(self.client.post(url))
+    }
+
+    fn put(&self, url: &str) -> reqwest::RequestBuilder {
+        self.auth_request(self.client.put(url))
+    }
+
+    fn delete(&self, url: &str) -> reqwest::RequestBuilder {
+        self.auth_request(self.client.delete(url))
+    }
+
     pub async fn check_server_health(&self) -> Result<SlskdServerStatus, String> {
         let url = format!("{}/api/v0/server", self.base_url);
         let resp = self
-            .client
             .get(&url)
             .send()
             .await
@@ -329,7 +352,6 @@ impl SlskdClient {
     pub async fn get_application_info(&self) -> Result<SlskdApplicationInfo, String> {
         let url = format!("{}/api/v0/application", self.base_url);
         let resp = self
-            .client
             .get(&url)
             .send()
             .await
@@ -737,20 +759,8 @@ impl SlskdClient {
     }
 
     pub fn new(base_url: &str, api_key: Option<String>) -> Self {
-        let mut headers = HeaderMap::new();
-        if let Some(ref key) = api_key {
-            if let Ok(val) = HeaderValue::from_str(key) {
-                headers.insert("X-API-KEY", val);
-            }
-        }
-        let client = reqwest::Client::builder()
-            .default_headers(headers)
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
-
         Self {
-            client,
+            client: crate::harvest::http::shared_client().clone(),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
         }
@@ -1228,7 +1238,6 @@ impl SlskdClient {
         });
 
         let resp = self
-            .client
             .post(&url)
             .json(&body)
             .send()
@@ -1259,7 +1268,6 @@ impl SlskdClient {
             Self::percent_encode_path_segment(search_id)
         );
         let resp = self
-            .client
             .get(&url)
             .send()
             .await
@@ -1317,7 +1325,7 @@ impl SlskdClient {
             self.base_url,
             Self::percent_encode_path_segment(search_id)
         );
-        let _ = self.client.delete(&url).send().await;
+        let _ = self.delete(&url).send().await;
         Ok(())
     }
 
@@ -1325,7 +1333,6 @@ impl SlskdClient {
     pub async fn get_active_transfers(&self) -> Result<Vec<SlskdTransferFile>, String> {
         let url = format!("{}/api/v0/transfers/downloads", self.base_url);
         let resp = self
-            .client
             .get(&url)
             .send()
             .await
@@ -1379,7 +1386,7 @@ impl SlskdClient {
     /// Returns the active download directory for slskd.
     pub async fn get_downloads_dir(&self) -> std::path::PathBuf {
         let url = format!("{}/api/v0/options", self.base_url);
-        if let Ok(resp) = self.client.get(&url).send().await {
+        if let Ok(resp) = self.get(&url).send().await {
             if let Ok(json) = resp.json::<serde_json::Value>().await {
                 if let Some(p) = json.get("directories").and_then(|d| d.get("downloads")).and_then(|v| v.as_str()) {
                     let path = std::path::PathBuf::from(p);
@@ -1405,7 +1412,6 @@ impl SlskdClient {
     pub async fn trigger_shares_scan(&self) -> Result<(), String> {
         let url = format!("{}/api/v0/shares", self.base_url);
         let resp = self
-            .client
             .put(&url)
             .send()
             .await
@@ -1430,7 +1436,6 @@ impl SlskdClient {
         ]);
 
         let resp = self
-            .client
             .post(&url)
             .json(&body)
             .send()
@@ -1448,7 +1453,7 @@ impl SlskdClient {
     pub async fn cancel_download(&self, username: &str, filename: &str) -> Result<(), String> {
         let enc_user = Self::percent_encode_path_segment(username);
         let list_url = format!("{}/api/v0/transfers/downloads/{}", self.base_url, enc_user);
-        if let Ok(resp) = self.client.get(&list_url).send().await {
+        if let Ok(resp) = self.get(&list_url).send().await {
             if let Ok(json) = resp.json::<serde_json::Value>().await {
                 if let Some(dirs) = json.get("directories").and_then(|d| d.as_array()) {
                     for d in dirs {
@@ -1461,7 +1466,7 @@ impl SlskdClient {
                                             "{}/api/v0/transfers/downloads/{}/{}?remove=true",
                                             self.base_url, enc_user, enc_id
                                         );
-                                        let _ = self.client.delete(&del_url).send().await;
+                                        let _ = self.delete(&del_url).send().await;
                                         return Ok(());
                                     }
                                 }
@@ -1521,7 +1526,6 @@ impl SlskdClient {
     pub async fn get_active_downloads(&self) -> Result<Vec<SlskdDownloadStatus>, String> {
         let url = format!("{}/api/v0/transfers/downloads", self.base_url);
         let resp = self
-            .client
             .get(&url)
             .send()
             .await

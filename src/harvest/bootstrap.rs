@@ -287,13 +287,9 @@ impl ToolBootstrapper {
             let _ = std::fs::create_dir_all(parent);
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-        let res = client
+        let res = crate::harvest::http::shared_client()
             .get(url)
+            .timeout(std::time::Duration::from_secs(120))
             .send()
             .await
             .map_err(|e| format!("HTTP request failed: {}", e))?;
@@ -408,11 +404,9 @@ impl ToolBootstrapper {
             .rsplit_once('/')
             .map(|(dir, _)| format!("{dir}/SHA2-256SUMS"))
             .unwrap_or_default();
-        let sums = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?
+        let sums = crate::harvest::http::shared_client()
             .get(&sums_url)
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
             .and_then(|response| response.error_for_status())
@@ -629,14 +623,10 @@ impl ToolBootstrapper {
         }
 
         let suffix = OfficialToolUrls::slskd_asset_suffix();
-        let client = reqwest::Client::builder()
-            .user_agent("Orchestria-Harvester")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
-
-        let release: serde_json::Value = client
+        let release: serde_json::Value = crate::harvest::http::shared_client()
             .get("https://api.github.com/repos/slskd/slskd/releases/latest")
+            .header(reqwest::header::USER_AGENT, "Orchestria-Harvester")
+            .timeout(std::time::Duration::from_secs(30))
             .send()
             .await
             .map_err(|e| format!("Failed to query slskd GitHub release: {}", e))?

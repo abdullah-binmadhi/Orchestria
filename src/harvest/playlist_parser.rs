@@ -108,14 +108,27 @@ impl Default for PlaylistParser {
     }
 }
 
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
 impl PlaylistParser {
     pub fn new() -> Self {
-        let client = reqwest::Client::builder()
+        Self {
+            client: crate::harvest::http::shared_client().clone(),
+        }
+    }
+
+    fn get(&self, url: &str) -> reqwest::RequestBuilder {
+        self.client
+            .get(url)
             .timeout(std::time::Duration::from_secs(12))
-            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-            .build()
-            .unwrap_or_default();
-        Self { client }
+            .header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT)
+    }
+
+    fn post(&self, url: &str) -> reqwest::RequestBuilder {
+        self.client
+            .post(url)
+            .timeout(std::time::Duration::from_secs(12))
+            .header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT)
     }
 
     /// Extract playlist tracks from any supported public streaming URL or local file path.
@@ -143,7 +156,7 @@ impl PlaylistParser {
         let trimmed = url.trim();
         let lower = trimmed.to_lowercase();
         let resolved_url = if lower.contains("spotify.link/") || lower.contains("spoti.fi/") {
-            match self.client.get(trimmed).send().await {
+            match self.get(trimmed).send().await {
                 Ok(resp) => resp.url().as_str().to_string(),
                 Err(e) => return Err(format!("Could not expand Spotify short link: {}", e)),
             }
@@ -153,7 +166,6 @@ impl PlaylistParser {
 
         let embed_url = to_spotify_embed_url(&resolved_url)?;
         let resp = self
-            .client
             .get(&embed_url)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .header("Accept-Language", "en-US,en;q=0.9")
@@ -217,7 +229,6 @@ impl PlaylistParser {
                 break; // Cap at 2,500 tracks to keep scraping snappy
             }
             let resp = self
-                .client
                 .get(&url)
                 .header("Authorization", format!("Bearer {}", access_token))
                 .header("Accept", "application/json")
@@ -272,7 +283,6 @@ impl PlaylistParser {
             });
 
             let resp = self
-                .client
                 .post(endpoint)
                 .header("Authorization", format!("Bearer {}", access_token))
                 .header("Content-Type", "application/json")
@@ -377,7 +387,7 @@ impl PlaylistParser {
         if !is_playlist_url {
             if let Some(id) = extract_apple_music_id(url) {
                 let lookup_url = format!("https://itunes.apple.com/lookup?id={}&entity=song", id);
-                if let Ok(resp) = self.client.get(&lookup_url).send().await {
+                if let Ok(resp) = self.get(&lookup_url).send().await {
                     if resp.status().is_success() {
                         if let Ok(text) = resp.text().await {
                             if let Ok(parsed) = parse_itunes_lookup_json(&text) {
@@ -393,7 +403,6 @@ impl PlaylistParser {
 
         // Fetch public Apple Music web page (handles playlists pl.u-..., curated playlists, and albums)
         let resp = self
-            .client
             .get(url.trim())
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .header("Accept-Language", "en-US,en;q=0.9")
@@ -423,7 +432,7 @@ impl PlaylistParser {
         // Last-resort iTunes Lookup if URL had a numeric catalog ID
         if let Some(id) = extract_apple_music_id(url) {
             let lookup_url = format!("https://itunes.apple.com/lookup?id={}&entity=song", id);
-            if let Ok(resp) = self.client.get(&lookup_url).send().await {
+            if let Ok(resp) = self.get(&lookup_url).send().await {
                 if resp.status().is_success() {
                     if let Ok(text) = resp.text().await {
                         if let Ok(parsed) = parse_itunes_lookup_json(&text) {
@@ -470,7 +479,6 @@ impl PlaylistParser {
 
         // Stage 2: Pure-HTTP ytInitialData JSON scraper (zero external binary needed!)
         if let Ok(resp) = self
-            .client
             .get(&canonical)
             .header("Accept-Language", "en-US,en;q=0.9")
             .header("Cookie", "CONSENT=YES+cb.20230531-04-p0.en+FX+908")
@@ -507,7 +515,6 @@ impl PlaylistParser {
                 "browseId": browse_id
             });
             if let Ok(resp) = self
-                .client
                 .post("https://www.youtube.com/youtubei/v1/browse")
                 .header("Content-Type", "application/json")
                 .header("Accept-Language", "en-US,en;q=0.9")

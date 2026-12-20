@@ -18,10 +18,7 @@ pub async fn fetch_lyrics_lrclib(
     title: &str,
     album: Option<&str>,
 ) -> Result<LyricsData, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("HTTP client init failed: {}", e))?;
+    let client = crate::harvest::http::shared_client();
 
     // 1. Try exact match query
     let mut query_params = vec![
@@ -37,6 +34,7 @@ pub async fn fetch_lyrics_lrclib(
     let url = "https://lrclib.net/api/get";
     let resp = client
         .get(url)
+        .timeout(std::time::Duration::from_secs(8))
         .header(
             USER_AGENT,
             concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
@@ -67,6 +65,7 @@ pub async fn fetch_lyrics_lrclib(
     let q = format!("{} {}", artist.trim(), title.trim());
     let search_resp = client
         .get(search_url)
+        .timeout(std::time::Duration::from_secs(8))
         .header(
             USER_AGENT,
             concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),

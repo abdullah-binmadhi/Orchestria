@@ -926,19 +926,18 @@ pub fn evaluate_release_update_for_channel(
     }
 }
 
+fn updater_user_agent() -> String {
+    format!("Orchestria-SelfUpdater/{}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Checks the GitHub Releases API for the latest version (SemVer or rolling commit release).
 pub async fn check_latest_release(repo: &str) -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{}/releases/latest", repo);
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent(format!("Orchestria-SelfUpdater/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-
-    let res = client
+    let res = crate::harvest::http::shared_client()
         .get(&url)
+        .header(reqwest::header::USER_AGENT, updater_user_agent())
+        .timeout(std::time::Duration::from_secs(15))
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -1124,9 +1123,11 @@ pub fn checksum_urls(archive_url: &str) -> Option<(String, String)> {
     Some((format!("{dir}/SHA256SUMS"), format!("{dir}/SHA256SUMS.minisig")))
 }
 
-async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let response = client
+async fn fetch_text(url: &str) -> Result<String, String> {
+    let response = crate::harvest::http::shared_client()
         .get(url)
+        .header(reqwest::header::USER_AGENT, updater_user_agent())
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
         .and_then(|response| response.error_for_status())
@@ -1293,12 +1294,8 @@ where
         let _ = std::fs::create_dir_all(parent);
     }
     let part_path = dest_path.with_extension("part");
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(120))
-        .user_agent(format!("Orchestria-SelfUpdater/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+    let client = crate::harvest::http::shared_client();
+    let ua = updater_user_agent();
 
     let mut last_err = String::new();
     for attempt in 1..=3 {
@@ -1308,7 +1305,10 @@ where
         }
 
         let existing_len = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        let mut req = client.get(url);
+        let mut req = client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, &ua)
+            .timeout(std::time::Duration::from_secs(120));
         if existing_len > 0 {
             req = req.header("Range", format!("bytes={}-", existing_len));
         }
@@ -1455,15 +1455,9 @@ where
         .to_string();
     let (sums_url, sig_url) =
         checksum_urls(download_url).ok_or("Update URL is not a release asset URL")?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent(format!("Orchestria-SelfUpdater/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-    let sums = fetch_text(&client, &sums_url).await?;
+    let sums = fetch_text(&sums_url).await?;
     if !UPDATE_PUBLIC_KEY.trim().is_empty() {
-        let signature = fetch_text(&client, &sig_url).await?;
+        let signature = fetch_text(&sig_url).await?;
         integrity::verify_minisign(sums.as_bytes(), &signature, UPDATE_PUBLIC_KEY)?;
     }
     let expected = integrity::expected_sha256_for(&sums, &archive_name)

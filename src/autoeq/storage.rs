@@ -4,6 +4,7 @@
 //! synthesis of 10-band graphic EQ curves to parametric biquad matrices,
 //! and network fetching for remote AutoEQ/EqualizerAPO profiles.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -89,9 +90,9 @@ impl OrchestriaPreset {
     /// Convert an OrchestriaPreset into a full MasteringPreset for the preset library.
     pub fn to_mastering_preset(&self) -> crate::dsp::enhancer::MasteringPreset {
         crate::dsp::enhancer::MasteringPreset {
-            name: Box::leak(self.name.clone().into_boxed_str()),
-            description: Box::leak(format!("User custom preset: {}", self.name).into_boxed_str()),
-            target: Box::leak("User Customized".to_string().into_boxed_str()),
+            name: Cow::Owned(self.name.clone()),
+            description: Cow::Owned(format!("User custom preset: {}", self.name)),
+            target: Cow::Borrowed("User Customized"),
             spatial_width: self.spatial_width,
             tube_warmth: self.tube_warmth,
             air_clarity_db: 0.0,
@@ -348,7 +349,7 @@ pub fn get_mastering_presets_dir() -> PathBuf {
 /// Save a user mastering preset as JSON in ~/.config/orchestria/mastering_presets/.
 pub fn save_mastering_preset_to_disk(preset: &crate::dsp::enhancer::MasteringPreset) -> Result<PathBuf, String> {
     let dir = get_mastering_presets_dir();
-    let file_name = format!("{}.json", sanitize_filename(preset.name));
+    let file_name = format!("{}.json", sanitize_filename(&preset.name));
     let path = dir.join(file_name);
 
     let saved = crate::dsp::enhancer::SavedMasteringPreset::from_preset(preset);
@@ -414,13 +415,9 @@ pub fn load_all_user_mastering_presets() -> Vec<crate::dsp::enhancer::MasteringP
 
 /// Download raw parametric EQ text from a URL with safety bounds (5s timeout, 1MB max).
 pub async fn download_raw_preset(url: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| format!("HTTP client initialization failed: {}", e))?;
-
-    let response = client
+    let response = crate::harvest::http::shared_client()
         .get(url)
+        .timeout(Duration::from_secs(5))
         .send()
         .await
         .map_err(|e| format!("Network request failed: {}", e))?;
@@ -557,8 +554,8 @@ mod tests {
 
         // 4. Test disk save
         let mut custom_preset = presets[0].clone();
-        custom_preset.name = Box::leak("Orchestria Reference Mastering Test".to_string().into_boxed_str());
-        custom_preset.description = Box::leak("Unit test reference mastering preset".to_string().into_boxed_str());
+        custom_preset.name = Cow::Borrowed("Orchestria Reference Mastering Test");
+        custom_preset.description = Cow::Borrowed("Unit test reference mastering preset");
         custom_preset.spatial_width = 1.45;
         custom_preset.tube_warmth = 0.65;
         custom_preset.eq_10_band = [1.0, 1.5, 0.5, 0.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0];

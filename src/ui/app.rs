@@ -2,6 +2,8 @@
 //! Integrates the interactive MP3 Downloader, Startup Mode Selection popup,
 //! Multi-Palette Theme Engine (7 themes), and Real-Time Visual Graph Dashboard.
 
+use std::borrow::Cow;
+
 use crate::autoeq::{get_bundled_profiles, parse_parametric_eq, ParametricProfile};
 use crate::autoeq::storage::{
     download_raw_preset, load_all_user_mastering_presets, load_all_user_presets,
@@ -1096,9 +1098,9 @@ impl App {
             let enh = &pipe.enhancer;
             let ceil_db = 20.0 * pipe.limiter.threshold.log10();
             MasteringPreset {
-                name: Box::leak(name.to_string().into_boxed_str()),
-                description: Box::leak(format!("User custom preset: {}", name).into_boxed_str()),
-                target: Box::leak("User Customized".to_string().into_boxed_str()),
+                name: Cow::Owned(name.to_string()),
+                description: Cow::Owned(format!("User custom preset: {}", name)),
+                target: Cow::Borrowed("User Customized"),
                 spatial_width: enh.spatial_width,
                 tube_warmth: enh.tube_warmth,
                 air_clarity_db: enh.air_clarity_db,
@@ -1139,9 +1141,9 @@ impl App {
             }
         } else {
             let mut p = MasteringPreset::all()[0].clone();
-            p.name = Box::leak(name.to_string().into_boxed_str());
-            p.description = Box::leak(format!("User custom preset: {}", name).into_boxed_str());
-            p.target = Box::leak("User Customized".to_string().into_boxed_str());
+            p.name = Cow::Owned(name.to_string());
+            p.description = Cow::Owned(format!("User custom preset: {}", name));
+            p.target = Cow::Borrowed("User Customized");
             p.eq_10_band = self.band_gains;
             p
         };
@@ -3067,7 +3069,7 @@ impl App {
         let raw_preset_name = self
             .mastering_presets
             .get(self.active_mastering_preset_idx)
-            .map(|p| p.name)
+            .map(|p| p.name.as_ref())
             .unwrap_or("Audiophile Reference");
         let clean_preset_name = raw_preset_name
             .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ');
@@ -4755,7 +4757,7 @@ impl App {
                 Span::styled(" Profile: ", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
                 Span::styled(clean_preset_name, Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
                 Span::styled(" | Target: ", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
-                Span::styled(sel_preset.target, Style::default().fg(self.theme.accent)),
+                Span::styled(sel_preset.target.as_ref(), Style::default().fg(self.theme.accent)),
             ]));
         } else {
             // Stock market running tape ticker
@@ -4885,11 +4887,11 @@ impl App {
         let dsp_lines = vec![
             Line::from(vec![
                 Span::styled(" Profile Intent: ", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
-                Span::styled(sel_preset.description, Style::default().fg(self.theme.text)),
+                Span::styled(sel_preset.description.as_ref(), Style::default().fg(self.theme.text)),
             ]),
             Line::from(vec![
                 Span::styled(" Target Gear:    ", Style::default().fg(self.theme.secondary).add_modifier(Modifier::BOLD)),
-                Span::styled(sel_preset.target, Style::default().fg(self.theme.accent)),
+                Span::styled(sel_preset.target.as_ref(), Style::default().fg(self.theme.accent)),
             ]),
             Line::from(""),
             Line::from(vec![
