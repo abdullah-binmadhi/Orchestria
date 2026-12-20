@@ -959,6 +959,14 @@ impl App {
             self.update_modal.render(f, f.area(), &self.theme);
         }
 
+        // Render Visuals Studio Picker Popup on top if open
+        if self.active_mode == WorkstationMode::SystemEq
+            && self.active_tab == 4
+            && self.visuals.picker.is_open
+        {
+            self.visuals.render_picker(f, f.area(), &self.theme);
+        }
+
         // Render Keybinds Popup above all modals if open
         if self.keybinds_modal.is_open {
             render_keybinds_modal(f, f.area(), &mut self.keybinds_modal, &self.theme);

@@ -316,6 +316,20 @@ impl App {
             return Some(false);
         }
 
+        // 3e. Visuals Studio Picker Popup: full mouse support (tabs, pills, live preview, apply/cancel)
+        if self.active_mode == WorkstationMode::SystemEq
+            && self.active_tab == 4
+            && self.visuals.picker.is_open
+        {
+            let dbl = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && self.is_double_click(col, row);
+            let act = self.visuals.picker.handle_mouse(col, row, mouse.kind, dbl);
+            if let Some(msg) = self.visuals.apply_picker_action(act) {
+                self.set_status(&msg);
+            }
+            return Some(false);
+        }
+
         // 4. Unified Search & Download Modal (Picture 4)
         if self.active_mode == WorkstationMode::Downloader && self.downloader.adv_search.is_open {
             match mouse.kind {
@@ -527,6 +541,20 @@ impl App {
             }
             return Some(false);
         }
+        if self.active_mode == WorkstationMode::StreamingHub
+            && self.streaming_hub.saved_playlists_modal.is_open
+        {
+            let dbl = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && self.is_double_click(col, row);
+            if let Some(action) = self
+                .streaming_hub
+                .saved_playlists_modal
+                .handle_mouse(col, row, mouse.kind, dbl)
+            {
+                self.streaming_hub.apply_saved_playlists_action(action);
+            }
+            return Some(false);
+        }
         if self.active_mode == WorkstationMode::StreamingHub && self.streaming_hub.account_modal.is_open {
             if self.streaming_hub.account_modal.link_bank_modal.is_open {
                 match mouse.kind {
@@ -607,6 +635,10 @@ impl App {
                         if let Some(action) = self.streaming_hub.account_modal.trigger_add_to_queue() {
                             self.streaming_hub.apply_account_modal_action(action);
                         }
+                    } else if rect_contains(ahb.btn_save_playlist, col, row) {
+                        self.streaming_hub.account_modal.save_selected_playlist();
+                        let msg = self.streaming_hub.account_modal.status_message.clone();
+                        self.set_status(&msg);
                     } else if let Some((_, idx)) = ahb.playlist_checkbox_rects.iter().find(|(r, _)| rect_contains(*r, col, row)) {
                         self.streaming_hub.account_modal.toggle_collection_checked(*idx);
                     } else if let Some((_, idx)) = ahb.playlist_rows.iter().find(|(r, _)| rect_contains(*r, col, row)) {
@@ -1093,7 +1125,12 @@ impl App {
                                 }
                             }
                             4 => {
-                                if rect_contains(eq_hb.visuals_area, col, row) {
+                                if let Some(idx) = self.visuals.tile_at(col, row) {
+                                    self.visuals.focus_tile(idx);
+                                    if self.is_double_click(col, row) {
+                                        self.visuals.toggle_zoom();
+                                    }
+                                } else if rect_contains(eq_hb.visuals_area, col, row) {
                                     self.visuals.handle_key(KeyCode::Tab);
                                 }
                             }
@@ -1139,7 +1176,15 @@ impl App {
                                 .select(Some(self.selected_mastering_preset_idx));
                         }
                         4 => {
-                            self.visuals.handle_key(KeyCode::Left);
+                            if let Some(idx) = self.visuals.tile_at(col, row) {
+                                self.visuals.focus_tile(idx);
+                            }
+                            self.visuals.cycle_mode_prev();
+                            self.set_status(&format!(
+                                "Tile {}: {}",
+                                self.visuals.focused_tile + 1,
+                                self.visuals.mode.short_label()
+                            ));
                         }
                         _ => {}
                     },
@@ -1185,16 +1230,37 @@ impl App {
                             }
                         }
                         4 => {
-                            self.visuals.handle_key(KeyCode::Right);
+                            if let Some(idx) = self.visuals.tile_at(col, row) {
+                                self.visuals.focus_tile(idx);
+                            }
+                            self.visuals.cycle_mode();
+                            self.set_status(&format!(
+                                "Tile {}: {}",
+                                self.visuals.focused_tile + 1,
+                                self.visuals.mode.short_label()
+                            ));
                         }
                         _ => {}
                     },
                     MouseEventKind::Down(MouseButton::Right) => {
-                        self.context_menu = Some(ContextMenuState::open(
-                            ContextTarget::SystemEqCanvas,
-                            col,
-                            row,
-                        ));
+                        if self.active_tab == 4 && rect_contains(eq_hb.visuals_area, col, row) {
+                            let idx = self
+                                .visuals
+                                .tile_at(col, row)
+                                .unwrap_or(self.visuals.focused_tile);
+                            self.visuals.focus_tile(idx);
+                            self.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::VisualsTile(idx),
+                                col,
+                                row,
+                            ));
+                        } else {
+                            self.context_menu = Some(ContextMenuState::open(
+                                ContextTarget::SystemEqCanvas,
+                                col,
+                                row,
+                            ));
+                        }
                     }
                     _ => {}
                 }
@@ -1242,10 +1308,18 @@ impl App {
                             ));
                         } else if rect_contains(shb.btn_import_playlist, col, row) {
                             self.streaming_hub.is_editing_search = false;
+                            self.streaming_hub.saved_playlists_modal.close();
                             self.streaming_hub.account_modal.open_for_import();
                         } else if rect_contains(shb.btn_saved_playlists, col, row) {
                             self.streaming_hub.is_editing_search = false;
-                            self.streaming_hub.account_modal.open_saved_playlists();
+                            self.streaming_hub.account_modal.is_open = false;
+                            self.streaming_hub.saved_playlists_modal.youtube_browser =
+                                self.streaming_hub.account_modal.selected_browser();
+                            self.streaming_hub.saved_playlists_modal.deduplicate =
+                                self.streaming_hub.account_modal.deduplicate;
+                            self.streaming_hub.saved_playlists_modal.sort_mode =
+                                self.streaming_hub.account_modal.sort_mode;
+                            self.streaming_hub.saved_playlists_modal.open();
                         } else if rect_contains(shb.btn_queue_sort, col, row) {
                             self.streaming_hub.is_editing_search = false;
                             self.streaming_hub.toggle_sort_modal();

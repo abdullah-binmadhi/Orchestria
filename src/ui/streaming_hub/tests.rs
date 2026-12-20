@@ -53,8 +53,15 @@ fn test_account_sync_modal_toggle_and_paste() {
     assert!(!state.account_modal.is_open);
     assert!(!state.is_capturing_input());
 
-    // Press 'L' to toggle modal open
+    // Press 'L' to open dedicated Saved Playlists modal
     state.handle_key(KeyCode::Char('l'));
+    assert!(state.saved_playlists_modal.is_open);
+    assert!(!state.account_modal.is_open);
+    assert!(state.is_capturing_input());
+
+    // Press 'I' to jump from Saved Playlists into Import Playlist modal
+    state.handle_key(KeyCode::Char('i'));
+    assert!(!state.saved_playlists_modal.is_open);
     assert!(state.account_modal.is_open);
     assert!(state.is_capturing_input());
 

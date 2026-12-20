@@ -211,6 +211,15 @@ impl App {
             return KeyOutcome::Continue;
         }
 
+        // 1e. If Visuals Studio Picker Popup is open, intercept its keys
+        if self.active_modal() == Some(ActiveModal::VisualPicker) {
+            let act = self.visuals.picker.handle_key(key.code);
+            if let Some(msg) = self.visuals.apply_picker_action(act) {
+                self.set_status(&msg);
+            }
+            return KeyOutcome::Continue;
+        }
+
         // Global Ctrl+U hotkey: open pending update popup or check for updates now
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && (key.code == KeyCode::Char('u') || key.code == KeyCode::Char('U'))
@@ -507,7 +516,11 @@ impl App {
                 if !(self.active_mode == WorkstationMode::SystemEq && self.active_tab == 3) =>
             {
                 self.visuals.cycle_mode();
-                self.set_status(&format!("Visual Graph: {}", self.visuals.mode.label()));
+                self.set_status(&format!(
+                    "Tile {}: {}",
+                    self.visuals.focused_tile + 1,
+                    self.visuals.mode.short_label()
+                ));
                 return KeyOutcome::Continue;
             }
             KeyCode::Char('s') if self.active_mode == WorkstationMode::SystemEq && self.active_tab != 3 && !key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -515,7 +528,9 @@ impl App {
                 self.set_status(&msg);
                 return KeyOutcome::Continue;
             }
-            KeyCode::Char('b') | KeyCode::Char('B') if self.active_mode == WorkstationMode::SystemEq => {
+            KeyCode::Char('b') | KeyCode::Char('B')
+                if self.active_mode == WorkstationMode::SystemEq && self.active_tab != 4 =>
+            {
                 let new_state = if let Ok(mut pipe) = self.streamer.pipeline.lock() {
                     pipe.bypass = !pipe.bypass;
                     Some(pipe.bypass)
@@ -789,6 +804,22 @@ impl App {
             },
             4 => {
                 self.visuals.handle_key(code);
+                match code {
+                    KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Enter => {
+                        self.set_status(&format!(
+                            "Tile {}: {}",
+                            self.visuals.focused_tile + 1,
+                            self.visuals.mode.short_label()
+                        ));
+                    }
+                    KeyCode::Char('l') | KeyCode::Char('L') => {
+                        self.set_status(&format!("Layout: {}", self.visuals.layout.label()));
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        self.set_status("Reset Visuals Studio to Neon Stage showcase.");
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }

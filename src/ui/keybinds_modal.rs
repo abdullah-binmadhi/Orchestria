@@ -198,6 +198,17 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
         r.push(HelpRow::Binding("Shift+S", "Save current EQ settings as a preset"));
         r.push(HelpRow::Binding("Shift+R", "Reset EQ bands to flat"));
         r.push(HelpRow::Binding("Right-Click", "Open quick Sound & EQ actions menu"));
+        r.push(HelpRow::Blank);
+        r.push(HelpRow::Section("Visuals Studio"));
+        r.push(HelpRow::Binding("Right-Click Tile", "Open tile menu (Pick Visual, Layout, Showcase, Zoom)"));
+        r.push(HelpRow::Binding("Left / Double-Click", "Focus tile / Maximize or restore tile"));
+        r.push(HelpRow::Binding("Scroll Over Tile", "Cycle visual mode on hovered tile"));
+        r.push(HelpRow::Binding("Tab / ← / →", "Move focus between tiles"));
+        r.push(HelpRow::Binding("P", "Open Visual & Layout Picker popup"));
+        r.push(HelpRow::Binding("V / B", "Next or previous visual on focused tile"));
+        r.push(HelpRow::Binding("L", "Switch layout & curated showcase"));
+        r.push(HelpRow::Binding("Z", "Maximize or restore focused tile"));
+        r.push(HelpRow::Binding("R", "Reset to default Neon Stage showcase"));
     };
 
     let push_streaming = |r: &mut Vec<HelpRow>| {

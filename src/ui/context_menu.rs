@@ -24,6 +24,7 @@ pub enum ContextTarget {
     DownloadJob(usize),
     DownloaderCanvas,
     SystemEqCanvas,
+    VisualsTile(usize),
     StreamingTrack(usize),
     StreamingCanvas,
     GlobalCanvas,
@@ -74,6 +75,15 @@ pub enum ContextAction {
     ToggleTestSound,
     SavePreset,
     ResetEq,
+
+    // Visuals Studio
+    VisualsOpenPicker(usize),
+    VisualsNextMode(usize),
+    VisualsPrevMode(usize),
+    VisualsOpenLayoutPicker,
+    VisualsCycleLayout,
+    VisualsToggleZoom(usize),
+    VisualsResetDefaults,
 
     // Streaming Hub
     StreamingPlayTrack(usize),
@@ -404,6 +414,61 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
                 ),
                 entry(
                     "Keybinds",
+                    "?",
+                    ContextAction::OpenKeybinds,
+                    EntryTone::Normal,
+                ),
+            ],
+        ),
+        ContextTarget::VisualsTile(idx) => (
+            format!(" Tile {} ", idx + 1),
+            vec![
+                entry(
+                    &format!("Pick Visual for Tile {}...", idx + 1),
+                    "P",
+                    ContextAction::VisualsOpenPicker(*idx),
+                    EntryTone::Primary,
+                ),
+                entry(
+                    "Next Visual",
+                    "V",
+                    ContextAction::VisualsNextMode(*idx),
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Previous Visual",
+                    "B",
+                    ContextAction::VisualsPrevMode(*idx),
+                    EntryTone::Normal,
+                ),
+                ContextMenuItem::Divider,
+                entry(
+                    "Switch Layout & Showcase...",
+                    "L",
+                    ContextAction::VisualsOpenLayoutPicker,
+                    EntryTone::Accent,
+                ),
+                entry(
+                    "Next Layout",
+                    "",
+                    ContextAction::VisualsCycleLayout,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Maximize / Restore Tile",
+                    "Z",
+                    ContextAction::VisualsToggleZoom(*idx),
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Reset to Default Showcase",
+                    "R",
+                    ContextAction::VisualsResetDefaults,
+                    EntryTone::Normal,
+                ),
+                ContextMenuItem::Divider,
+                entry(
+                    "View Keyboard Shortcuts",
                     "?",
                     ContextAction::OpenKeybinds,
                     EntryTone::Normal,

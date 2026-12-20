@@ -8,6 +8,12 @@ use crossterm::event::KeyCode;
 
 impl StreamingHubState {
     pub fn handle_key(&mut self, code: KeyCode) {
+        if self.saved_playlists_modal.is_open {
+            if let Some(action) = self.saved_playlists_modal.handle_key(code) {
+                self.apply_saved_playlists_action(action);
+            }
+            return;
+        }
         if self.account_modal.is_open {
             if let Some(action) = self.account_modal.handle_key(code) {
                 self.apply_account_modal_action(action);
@@ -381,7 +387,11 @@ impl StreamingHubState {
                 self.status_message = "Cleared streaming queue.".to_string();
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
-                self.account_modal.toggle();
+                self.account_modal.is_open = false;
+                self.saved_playlists_modal.youtube_browser = self.account_modal.selected_browser();
+                self.saved_playlists_modal.deduplicate = self.account_modal.deduplicate;
+                self.saved_playlists_modal.sort_mode = self.account_modal.sort_mode;
+                self.saved_playlists_modal.open();
             }
             _ => {}
         }
@@ -438,6 +448,43 @@ impl StreamingHubState {
                 self.merge_items_into_queue(organized, deduplicate, sort_mode, true);
             }
             AccountModalAction::Close => {
+                self.status_message = "Closed Import Playlist.".to_string();
+            }
+        }
+    }
+
+    pub fn apply_saved_playlists_action(
+        &mut self,
+        action: crate::ui::saved_playlists_modal::SavedPlaylistsAction,
+    ) {
+        use crate::ui::saved_playlists_modal::SavedPlaylistsAction;
+        match action {
+            SavedPlaylistsAction::PlayTracksNow(tracks, deduplicate, sort_mode) => {
+                let all_items = Self::discovered_tracks_to_queue_items(tracks);
+                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(
+                    all_items,
+                    deduplicate,
+                    sort_mode,
+                );
+                self.merge_items_into_queue(organized, deduplicate, sort_mode, true);
+            }
+            SavedPlaylistsAction::AddTracksToQueue(tracks, deduplicate, sort_mode) => {
+                let all_items = Self::discovered_tracks_to_queue_items(tracks);
+                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(
+                    all_items,
+                    deduplicate,
+                    sort_mode,
+                );
+                self.merge_items_into_queue(organized, deduplicate, sort_mode, false);
+            }
+            SavedPlaylistsAction::OpenImportPlaylist => {
+                self.saved_playlists_modal.close();
+                self.account_modal.open_for_import();
+            }
+            SavedPlaylistsAction::SavedListChanged => {
+                self.account_modal.reload_link_bank();
+            }
+            SavedPlaylistsAction::Close => {
                 self.status_message = "Closed Saved Playlists.".to_string();
             }
         }

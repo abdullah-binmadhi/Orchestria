@@ -129,9 +129,7 @@ impl StreamingHubState {
                     );
                 }
                 crate::harvest::library_sync::PlaylistPasteMode::AutoPlay => {
-                    // Option A on demand: save to Saved Playlists & scrape asynchronously straight into Play Queue!
-                    self.account_modal.link_bank_modal.store.add_link(&trimmed, None, None);
-                    let _ = self.account_modal.link_bank_modal.store.save();
+                    // Option A on demand: scrape asynchronously straight into Play Queue without auto-saving.
                     self.status_message = format!(
                         "Scraping {} playlist in background (Auto-Play)...",
                         service.label()
@@ -397,6 +395,9 @@ impl StreamingHubState {
     pub fn poll_stream_worker(&mut self) {
         if let Some(action) = self.account_modal.poll_background_sync_action() {
             self.apply_account_modal_action(action);
+        }
+        if let Some(action) = self.saved_playlists_modal.poll_background_sync_action() {
+            self.apply_saved_playlists_action(action);
         }
 
         // Drain non-blocking Auto-Play playlist scrape results

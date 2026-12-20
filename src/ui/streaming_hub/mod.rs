@@ -242,6 +242,7 @@ pub struct StreamingHubState {
     pub playlist_scrape_rx: Receiver<Result<(String, StreamingService, crate::harvest::playlist_parser::ParsedPlaylist), String>>,
     pub currently_playing_idx: Option<usize>,
     pub account_modal: AccountSyncModal,
+    pub saved_playlists_modal: crate::ui::saved_playlists_modal::SavedPlaylistsModal,
     pub dsp_telemetry: DspTelemetryInfo,
     pub stream_request_id: u64,
     pub jump_input: String,
@@ -295,6 +296,7 @@ impl StreamingHubState {
             playlist_scrape_rx,
             currently_playing_idx: None,
             account_modal,
+            saved_playlists_modal: crate::ui::saved_playlists_modal::SavedPlaylistsModal::new(),
             dsp_telemetry: DspTelemetryInfo::default(),
             stream_request_id: 0,
             jump_input: String::new(),
@@ -395,7 +397,10 @@ impl StreamingHubState {
     }
 
     pub fn is_capturing_input(&self) -> bool {
-        self.is_editing_search || self.account_modal.is_open || self.sort_modal_open
+        self.is_editing_search
+            || self.account_modal.is_open
+            || self.saved_playlists_modal.is_open
+            || self.sort_modal_open
     }
 
     pub fn paste(&mut self, text: &str) {

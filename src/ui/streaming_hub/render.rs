@@ -36,8 +36,11 @@ impl StreamingHubState {
         self.render_queue_panel(f, mid_chunks[0], theme);
         self.render_now_playing_panel(f, mid_chunks[1], theme);
 
-        // 3. Account Linking & Library Sync Modal (Overlay)
+        // 3. Account Linking / Import Playlist Modal (Overlay)
         self.account_modal.render(f, area, theme);
+
+        // 3b. Dedicated Saved Playlists Library Modal (Overlay)
+        self.saved_playlists_modal.render(f, area, theme);
 
         // 4. Interactive Queue Sort Modal (Overlay)
         if self.sort_modal_open {

@@ -16,6 +16,7 @@ pub enum ActiveModal {
     GearWizard,
     SetupWizard,
     Update,
+    VisualPicker,
     DownloaderOverlay,
     StreamingOverlay,
     Nicotine,
@@ -42,6 +43,11 @@ impl App {
             Some(ActiveModal::SetupWizard)
         } else if self.update_modal.is_visible() {
             Some(ActiveModal::Update)
+        } else if self.active_mode == WorkstationMode::SystemEq
+            && self.active_tab == 4
+            && self.visuals.picker.is_open
+        {
+            Some(ActiveModal::VisualPicker)
         } else if self.active_mode == WorkstationMode::Downloader
             && self.downloader.is_capturing_input()
         {

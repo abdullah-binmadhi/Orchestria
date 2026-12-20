@@ -11,6 +11,7 @@ pub mod link_bank_modal;
 pub mod mode_modal;
 pub mod nicotine_modal;
 pub mod preset_modal;
+pub mod saved_playlists_modal;
 pub mod setup_modal;
 pub mod streaming_hub;
 pub mod theme;

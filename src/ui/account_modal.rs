@@ -39,6 +39,7 @@ pub struct AccountModalHitboxes {
     pub btn_sort: Rect,
     pub btn_play_selected: Rect,
     pub btn_add_queue: Rect,
+    pub btn_save_playlist: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,9 +168,57 @@ impl AccountSyncModal {
     }
 
     pub fn saved_playlists_count(&self) -> usize {
-        self.discovered_collections
-            .len()
-            .max(self.link_bank_modal.store.active_entries().len())
+        self.link_bank_modal.store.active_entries().len()
+    }
+
+    pub fn reload_link_bank(&mut self) {
+        self.link_bank_modal.store = crate::harvest::link_bank::LinkBankStore::load();
+    }
+
+    pub fn is_selected_playlist_saved(&self) -> bool {
+        let Some(col) = self.discovered_collections.get(self.selected_collection_idx) else {
+            return false;
+        };
+        let url = col.url.trim();
+        if url.is_empty() {
+            return false;
+        }
+        self.link_bank_modal
+            .store
+            .active_entries()
+            .iter()
+            .any(|e| e.url.trim().eq_ignore_ascii_case(url))
+    }
+
+    pub fn save_selected_playlist(&mut self) -> bool {
+        let Some(col) = self.discovered_collections.get(self.selected_collection_idx).cloned() else {
+            self.status_message = "Paste and fetch a playlist link first before saving.".to_string();
+            return false;
+        };
+        let clean = col.url.trim();
+        if clean.is_empty() {
+            self.status_message = "Selected playlist does not have a valid URL to save.".to_string();
+            return false;
+        }
+        if self.is_selected_playlist_saved() {
+            self.status_message = format!("'{}' is already in Saved Playlists.", col.title);
+            return false;
+        }
+        let count = self
+            .tracks_cache
+            .get(&col.id)
+            .map(|t| t.len())
+            .filter(|&n| n > 0)
+            .unwrap_or(col.track_count);
+        self.link_bank_modal
+            .store
+            .add_link(clean, None, None);
+        self.link_bank_modal
+            .store
+            .update_metadata(clean, &col.title, count);
+        let _ = self.link_bank_modal.store.save();
+        self.status_message = format!("Saved '{}' to Saved Playlists.", col.title);
+        true
     }
 
     pub fn toggle(&mut self) {
@@ -223,7 +272,7 @@ impl AccountSyncModal {
         self.add_and_scrape_url(url);
     }
 
-    /// Saves a playlist URL into LinkBankStore, adds/focuses it in Saved Playlists, and kicks off background scraping.
+    /// Opens a playlist URL for live preview and starts scraping in the background WITHOUT auto-saving.
     pub fn add_and_scrape_url(&mut self, raw_url: &str) {
         let clean = raw_url.trim();
         if clean.is_empty() {
@@ -237,15 +286,6 @@ impl AccountSyncModal {
             return;
         }
 
-        let entry = self.link_bank_modal.store.add_link(clean, None, None);
-        let _ = self.link_bank_modal.store.save();
-
-        // Populate existing saved collections if not loaded yet
-        if self.discovered_collections.is_empty() {
-            let saved = LibrarySyncEngine::load_saved_playlists();
-            self.discovered_collections = saved;
-        }
-
         let col_idx = if let Some(pos) = self
             .discovered_collections
             .iter()
@@ -254,17 +294,20 @@ impl AccountSyncModal {
             pos
         } else {
             let prefix = match service {
-                StreamingService::Spotify => "linkbank_sp",
-                StreamingService::AppleMusic => "linkbank_apple",
-                StreamingService::YouTubeMusic => "linkbank_yt",
-                StreamingService::LocalM3u => "linkbank_m3u",
-                StreamingService::Unknown => "linkbank_other",
+                StreamingService::Spotify => "preview_sp",
+                StreamingService::AppleMusic => "preview_apple",
+                StreamingService::YouTubeMusic => "preview_yt",
+                StreamingService::LocalM3u => "preview_m3u",
+                StreamingService::Unknown => "preview_other",
             };
+            let hash = clean.bytes().fold(0xcbf29ce484222325u64, |acc, b| {
+                (acc ^ b as u64).wrapping_mul(0x100000001b3)
+            });
             let col = DiscoveredCollection {
-                id: format!("{}_{}", prefix, entry.id),
-                title: entry.title.clone(),
+                id: format!("{}_{:x}", prefix, hash),
+                title: format!("{} Playlist Preview", service.label()),
                 service,
-                track_count: entry.track_count,
+                track_count: 0,
                 url: clean.to_string(),
                 is_selected: true,
             };
@@ -278,7 +321,10 @@ impl AccountSyncModal {
         self.selected_collection_idx = col_idx;
         self.collection_list_state.select(Some(col_idx));
         self.focused_field = 6;
-        self.status_message = format!("Scraping {} playlist in background...", service.label());
+        self.status_message = format!(
+            "Scraping {} playlist... Click [ Save ] anytime to keep it in Saved Playlists.",
+            service.label()
+        );
         self.load_tracks_for_selected_collection();
     }
 
@@ -1187,7 +1233,7 @@ impl AccountSyncModal {
                 }
             }
             KeyCode::Char('s') | KeyCode::Char('S') if self.focused_field >= 3 => {
-                self.scan_accounts();
+                self.save_selected_playlist();
             }
             KeyCode::Char('r') | KeyCode::Char('R') if self.focused_field >= 3 => {
                 if !self.discovered_collections.is_empty() {
@@ -1829,6 +1875,13 @@ impl AccountSyncModal {
         } else {
             ("[ ▶ Play Preview ]".to_string(), "[ + Add Preview ]".to_string())
         };
+        let is_saved = self.is_selected_playlist_saved();
+        let save_lbl = if is_saved { "[ Saved ]" } else { "[ Save ]" };
+        let save_style = if is_saved {
+            Style::default().fg(theme.text_dim)
+        } else {
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+        };
         let max_fx = sections[3].x.saturating_add(sections[3].width);
         let mut fx = sections[3].x + 1;
         let pw = play_lbl.chars().count() as u16;
@@ -1840,6 +1893,11 @@ impl AccountSyncModal {
         if fx < max_fx {
             self.hitboxes.btn_add_queue = Rect::new(fx, sections[3].y, qw.min(max_fx.saturating_sub(fx)), 1);
         }
+        fx = fx.saturating_add(qw + 2);
+        let svw = save_lbl.chars().count() as u16;
+        if fx < max_fx {
+            self.hitboxes.btn_save_playlist = Rect::new(fx, sections[3].y, svw.min(max_fx.saturating_sub(fx)), 1);
+        }
 
         let max_status_len = (inner.width as usize).saturating_sub(12).max(20);
         let status_disp = truncate_str(&self.status_message, max_status_len);
@@ -1849,8 +1907,10 @@ impl AccountSyncModal {
                 Span::styled(play_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
                 Span::raw("  "),
                 Span::styled(queue_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::raw("  "),
+                Span::styled(save_lbl, save_style),
                 Span::styled(
-                    "   Click [✓] to mix playlists · Click name to preview",
+                    "   [S] Save · Click [✓] to mix playlists",
                     Style::default().fg(theme.text_dim),
                 ),
             ]),

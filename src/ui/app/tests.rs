@@ -1433,6 +1433,162 @@ fn test_zero_colored_backgrounds_across_all_screens_and_popups() {
         terminal.draw(|f| app.render(f)).unwrap();
         assert_transparent(&terminal, &format!("StreamingHub ({:?})", viz));
     }
+
+    // Visuals Studio showcases + VisualPickerModal
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 4;
+    for sc in crate::ui::visuals::ALL_SHOWCASES {
+        app.visuals.apply_showcase(sc);
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_transparent(&terminal, &format!("Visuals Showcase {:?}", sc));
+    }
+    app.visuals.open_picker_visuals(0);
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "VisualPickerModal (Visuals)");
+    app.visuals.open_picker_layouts();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "VisualPickerModal (Layouts)");
+    app.visuals.picker.is_open = false;
+
+    // SavedPlaylistsModal (empty + populated)
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.saved_playlists_modal.is_open = true;
+    app.streaming_hub.saved_playlists_modal.collections.clear();
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "SavedPlaylistsModal (Empty)");
+    app.streaming_hub.saved_playlists_modal.collections.push(
+        crate::harvest::library_sync::DiscoveredCollection {
+            id: "sp_test".to_string(),
+            title: "Midnight Mix".to_string(),
+            service: crate::harvest::StreamingService::Spotify,
+            track_count: 1,
+            url: "https://open.spotify.com/playlist/midnight".to_string(),
+            is_selected: true,
+        },
+    );
+    terminal.draw(|f| app.render(f)).unwrap();
+    assert_transparent(&terminal, "SavedPlaylistsModal (Populated)");
+    app.streaming_hub.saved_playlists_modal.is_open = false;
+}
+
+#[test]
+fn test_import_save_and_saved_playlists_popup_are_separate() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use crate::harvest::library_sync::DiscoveredCollection;
+    use crate::harvest::StreamingService;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+    let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // Initially nothing saved
+    assert_eq!(app.streaming_hub.account_modal.saved_playlists_count(), 0);
+
+    // Open Import modal and preview a playlist WITHOUT auto-saving
+    let shb = app.streaming_hub.hitboxes.clone();
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb.btn_import_playlist.x + 1,
+        row: shb.btn_import_playlist.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.streaming_hub.account_modal.is_open);
+    assert!(!app.streaming_hub.saved_playlists_modal.is_open);
+
+    app.streaming_hub.account_modal.discovered_collections.push(DiscoveredCollection {
+        id: "preview_sp_1".to_string(),
+        title: "Transient Mix".to_string(),
+        service: StreamingService::Spotify,
+        track_count: 5,
+        url: "https://open.spotify.com/playlist/transient1".to_string(),
+        is_selected: true,
+    });
+    app.streaming_hub.account_modal.selected_collection_idx = 0;
+    assert_eq!(
+        app.streaming_hub.account_modal.saved_playlists_count(),
+        0,
+        "Previewing an imported playlist must NOT auto-save"
+    );
+
+    // Render Import modal and click [ Save ]
+    terminal.draw(|f| app.render(f)).unwrap();
+    let save_rect = app.streaming_hub.account_modal.hitboxes.btn_save_playlist;
+    assert!(save_rect.width > 0, "[ Save ] button hitbox must be recorded");
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: save_rect.x + 1,
+        row: save_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.streaming_hub.account_modal.saved_playlists_count(), 1);
+
+    // Close Import modal and click [ Saved (1) ] -> opens dedicated SavedPlaylistsModal
+    app.streaming_hub.account_modal.is_open = false;
+    terminal.draw(|f| app.render(f)).unwrap();
+    let shb2 = app.streaming_hub.hitboxes.clone();
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: shb2.btn_saved_playlists.x + 1,
+        row: shb2.btn_saved_playlists.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.streaming_hub.saved_playlists_modal.is_open);
+    assert!(!app.streaming_hub.account_modal.is_open);
+    assert_eq!(app.streaming_hub.saved_playlists_modal.collections.len(), 1);
+    assert_eq!(app.streaming_hub.saved_playlists_modal.collections[0].title, "Transient Mix");
+}
+
+#[test]
+fn test_visuals_right_click_tile_menu_and_keybinds_section() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 4;
+
+    let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+
+    // Right-click tile 2 -> opens ContextTarget::VisualsTile(1)
+    let tile2 = app.visuals.last_tile_rects[1].0;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: tile2.x + 2,
+        row: tile2.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    let menu = app.context_menu.as_ref().expect("Visuals right-click menu should open");
+    assert_eq!(menu.target, ContextTarget::VisualsTile(1));
+    app.context_menu = None;
+
+    // Left-click tile 3 -> focuses tile 3
+    let tile3 = app.visuals.last_tile_rects[2].0;
+    app.handle_mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: tile3.x + 2,
+        row: tile3.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.visuals.focused_tile, 2);
+
+    // Keybinds SoundEq category includes Visuals Studio section
+    app.keybinds_modal.open(KeybindsCategory::SoundEq);
+    terminal.draw(|f| app.render(f)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut text = String::new();
+    for y in 0..36 {
+        for x in 0..140 {
+            text.push_str(buf[(x, y)].symbol());
+        }
+    }
+    assert!(text.contains("Visuals Studio"));
 }
 
 #[test]

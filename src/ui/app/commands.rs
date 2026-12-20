@@ -384,6 +384,44 @@ impl App {
                 self.reset_all_settings();
             }
 
+            // Visuals Studio
+            ContextAction::VisualsOpenPicker(idx) => {
+                self.visuals.open_picker_visuals(idx);
+            }
+            ContextAction::VisualsNextMode(idx) => {
+                self.visuals.focus_tile(idx);
+                self.visuals.cycle_mode();
+                self.set_status(&format!(
+                    "Tile {}: {}",
+                    idx + 1,
+                    self.visuals.tiles[idx].visual.short_label()
+                ));
+            }
+            ContextAction::VisualsPrevMode(idx) => {
+                self.visuals.focus_tile(idx);
+                self.visuals.cycle_mode_prev();
+                self.set_status(&format!(
+                    "Tile {}: {}",
+                    idx + 1,
+                    self.visuals.tiles[idx].visual.short_label()
+                ));
+            }
+            ContextAction::VisualsOpenLayoutPicker => {
+                self.visuals.open_picker_layouts();
+            }
+            ContextAction::VisualsCycleLayout => {
+                self.visuals.cycle_layout();
+                self.set_status(&format!("Layout: {}", self.visuals.layout.label()));
+            }
+            ContextAction::VisualsToggleZoom(idx) => {
+                self.visuals.focus_tile(idx);
+                self.visuals.toggle_zoom();
+            }
+            ContextAction::VisualsResetDefaults => {
+                self.visuals.reset_defaults();
+                self.set_status("Reset Visuals Studio to Neon Stage showcase.");
+            }
+
             // Streaming Hub
             ContextAction::StreamingPlayTrack(idx) => {
                 if idx < self.streaming_hub.queue.len() {
