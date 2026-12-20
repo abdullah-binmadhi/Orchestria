@@ -155,11 +155,11 @@ impl App {
         let mut filters = Vec::with_capacity(12);
 
         // Keep App's band_gains aligned with DownloaderState's band_gains
-        self.band_gains = self.downloader.band_gains;
+        self.band_gains = self.downloader.eq.band_gains;
 
-        if !self.downloader.eq_bypass {
+        if !self.downloader.eq.bypass {
             // High-Pass Filter (30Hz Sub-cut)
-            if self.downloader.hpf_30hz {
+            if self.downloader.eq.hpf_30hz {
                 filters.push(BiquadFilter::new(
                     BiquadFilterType::HighPass,
                     30.0,
@@ -171,7 +171,7 @@ impl App {
 
             // 10-Band Graphic EQ Bands
             for (i, &freq) in FREQS_10_BAND.iter().enumerate() {
-                let gain = self.downloader.band_gains[i];
+                let gain = self.downloader.eq.band_gains[i];
                 filters.push(BiquadFilter::new(
                     BiquadFilterType::Peaking,
                     freq,
@@ -182,7 +182,7 @@ impl App {
             }
 
             // Air Boost (+3.0dB @ 16kHz High-Shelf)
-            if self.downloader.air_boost {
+            if self.downloader.eq.air_boost {
                 filters.push(BiquadFilter::new(
                     BiquadFilterType::HighShelf,
                     16000.0,
@@ -195,9 +195,9 @@ impl App {
 
         if let Ok(mut pipe) = self.streamer.pipeline.lock() {
             pipe.crossfader.update_filters(&filters, sr);
-            if !self.downloader.eq_bypass {
-                let max_boost = self.downloader.band_gains.iter().copied().fold(0.0f32, f32::max);
-                let air_boost = if self.downloader.air_boost { 3.0 } else { 0.0 };
+            if !self.downloader.eq.bypass {
+                let max_boost = self.downloader.eq.band_gains.iter().copied().fold(0.0f32, f32::max);
+                let air_boost = if self.downloader.eq.air_boost { 3.0 } else { 0.0 };
                 let total_boost = max_boost.max(air_boost);
                 if total_boost > 0.1 {
                     pipe.preamp_db = -total_boost;

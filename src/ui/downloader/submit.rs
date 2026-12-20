@@ -25,12 +25,12 @@ impl DownloaderState {
 
         let cleaned = clean_title(text);
         if let Some(art) = cleaned.artist {
-            self.target_search_artist = art;
+            self.picker.target_artist = art;
         }
-        self.target_search_title = cleaned.title;
+        self.picker.target_title = cleaned.title;
 
-        let id = self.next_job_id;
-        self.next_job_id += 1;
+        let id = self.queue.next_job_id;
+        self.queue.next_job_id += 1;
 
         let display_name = safe_truncate(text, 40);
 
@@ -48,8 +48,8 @@ impl DownloaderState {
             spectral_verdict: None,
         };
 
-        self.jobs.push(job);
-        self.job_list_state.select(Some(self.jobs.len().saturating_sub(1)));
+        self.queue.jobs.push(job);
+        self.queue.list_state.select(Some(self.queue.jobs.len().saturating_sub(1)));
         let url = text.to_string();
         let format = self.selected_quality.to_audio_format();
         let policy = self.selected_policy;
@@ -60,7 +60,7 @@ impl DownloaderState {
         self.status_message = format!("Queued job #{}: {}", id, url);
 
         if is_playlist_or_album(&url) {
-            if let Some(j) = self.jobs.last_mut() {
+            if let Some(j) = self.queue.jobs.last_mut() {
                 j.display_name = format!("[ALBUM] {}", display_name);
             }
             tokio::spawn(async move {
@@ -155,8 +155,8 @@ impl DownloaderState {
         }
 
         let display_for_tag = display_name.clone();
-        let target_seeds = self.target_seeds;
-        let search_duration_secs = self.search_duration_secs;
+        let target_seeds = self.seed_expansion.target_seeds;
+        let search_duration_secs = self.seed_expansion.search_duration_secs;
 
         // Spawn background tokio download worker for single track
         tokio::spawn(async move {
@@ -631,17 +631,17 @@ impl DownloaderState {
     }
 
     pub fn trigger_enhancement(&mut self) {
-        if self.jobs.is_empty() {
+        if self.queue.jobs.is_empty() {
             self.status_message = "No jobs in queue to enhance. Download an audio track first.".to_string();
             return;
         }
 
-        let job_idx = self.selected_job_idx.min(self.jobs.len().saturating_sub(1));
-        let job = &mut self.jobs[job_idx];
+        let job_idx = self.queue.selected_idx.min(self.queue.jobs.len().saturating_sub(1));
+        let job = &mut self.queue.jobs[job_idx];
         let job_id = job.id;
-        let gains = self.band_gains;
-        let hpf = self.hpf_30hz;
-        let air = self.air_boost;
+        let gains = self.eq.band_gains;
+        let hpf = self.eq.hpf_30hz;
+        let air = self.eq.air_boost;
         let tx = self.tx.clone();
 
         self.status_message = format!("Enhancing track #{}: Reconstructing air band & applying EQ...", job_id);
@@ -741,16 +741,16 @@ impl DownloaderState {
 
     pub fn submit_unified_search_modal(&mut self) {
         let link_query = self.input_text.trim().to_string();
-        let artist = self.adv_search_artist.trim().to_string();
-        let track = self.adv_search_track.trim().to_string();
-        let album = self.adv_search_album.trim().to_string();
+        let artist = self.adv_search.artist.trim().to_string();
+        let track = self.adv_search.track.trim().to_string();
+        let album = self.adv_search.album.trim().to_string();
 
         let has_structured = !artist.is_empty() || !track.is_empty() || !album.is_empty();
-        let use_link = !link_query.is_empty() && (!has_structured || self.adv_search_focused_field == 0);
+        let use_link = !link_query.is_empty() && (!has_structured || self.adv_search.focused_field == 0);
 
         if use_link {
-            self.selected_policy = self.adv_search_target_engine;
-            self.show_advanced_search_modal = false;
+            self.selected_policy = self.adv_search.target_engine;
+            self.adv_search.is_open = false;
             self.status_message = format!(
                 "Starting download for '{}' ({} · {})",
                 safe_truncate(&link_query, 36),
@@ -786,8 +786,8 @@ impl DownloaderState {
         };
 
         if !query.is_empty() {
-            self.selected_policy = self.adv_search_target_engine;
-            self.show_advanced_search_modal = false;
+            self.selected_policy = self.adv_search.target_engine;
+            self.adv_search.is_open = false;
             self.status_message = format!(
                 "Searching for '{}' ({} · {})",
                 safe_truncate(&query, 36),
@@ -798,13 +798,13 @@ impl DownloaderState {
             self.submit_current();
 
             if is_album_search {
-                self.download_entire_album = true;
+                self.picker.download_entire_album = true;
             }
             if !target_artist.is_empty() {
-                self.target_search_artist = target_artist;
+                self.picker.target_artist = target_artist;
             }
             if !target_title.is_empty() {
-                self.target_search_title = target_title;
+                self.picker.target_title = target_title;
             }
         } else {
             self.status_message = "Enter a link or song/artist name before searching.".to_string();

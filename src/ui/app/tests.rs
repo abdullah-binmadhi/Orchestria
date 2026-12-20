@@ -93,7 +93,7 @@ fn test_paste_in_downloader_does_not_open_mode_modal() {
 
     // Paste a YouTube link containing 'm' — opens unified Search & Download modal
     app.downloader.paste("https://music.youtube.com/watch?v=dQw4w9WgXcQ");
-    assert!(app.downloader.show_advanced_search_modal);
+    assert!(app.downloader.adv_search.is_open);
     assert!(app.downloader.is_capturing_input());
     assert!(!app.mode_modal.is_open);
 
@@ -110,9 +110,9 @@ fn test_lossless_selector_modal_does_not_open_mode_modal_on_m() {
     let mut app = App::new_test();
     app.active_mode = WorkstationMode::Downloader;
     app.mode_modal.is_open = false;
-    app.downloader.show_lossless_selector = true;
-    app.downloader.lossless_filter_text.clear();
-    app.downloader.is_filtering_lossless = true;
+    app.downloader.picker.is_open = true;
+    app.downloader.picker.filter_text.clear();
+    app.downloader.picker.is_filtering = true;
 
     // When in filter mode inside lossless selector, typing 'm' must append 'm' to filter, NOT open mode modal
     let key_m = crossterm::event::KeyEvent::new(KeyCode::Char('m'), crossterm::event::KeyModifiers::NONE);
@@ -126,16 +126,16 @@ fn test_lossless_selector_modal_does_not_open_mode_modal_on_m() {
     }
 
     assert!(!app.mode_modal.is_open);
-    assert_eq!(app.downloader.lossless_filter_text, "m");
+    assert_eq!(app.downloader.picker.filter_text, "m");
 }
 
 #[test]
 fn test_advanced_search_modal_isolates_keys_and_prevents_popups() {
     let mut app = App::new_test();
     app.active_mode = WorkstationMode::Downloader;
-    app.downloader.show_advanced_search_modal = true;
-    app.downloader.adv_search_focused_field = 1; // Artist field
-    app.downloader.adv_search_artist.clear();
+    app.downloader.adv_search.is_open = true;
+    app.downloader.adv_search.focused_field = 1; // Artist field
+    app.downloader.adv_search.artist.clear();
     app.nicotine_modal.is_open = false;
     app.mode_modal.is_open = false;
     app.preset_modal = PresetModalState::Hidden;
@@ -164,30 +164,30 @@ fn test_advanced_search_modal_isolates_keys_and_prevents_popups() {
     // 1. Typing 'a' must append 'a' to artist and NOT open account discovery
     let key_a = crossterm::event::KeyEvent::new(KeyCode::Char('a'), crossterm::event::KeyModifiers::NONE);
     dispatch_key(key_a, &mut app);
-    assert_eq!(app.downloader.adv_search_artist, "a");
+    assert_eq!(app.downloader.adv_search.artist, "a");
     assert!(!app.nicotine_modal.is_open, "Account discovery must NOT open on 'a'");
 
     // 2. Typing 'm' must append 'm' to artist and NOT open mode modal
     let key_m = crossterm::event::KeyEvent::new(KeyCode::Char('m'), crossterm::event::KeyModifiers::NONE);
     dispatch_key(key_m, &mut app);
-    assert_eq!(app.downloader.adv_search_artist, "am");
+    assert_eq!(app.downloader.adv_search.artist, "am");
     assert!(!app.mode_modal.is_open, "Mode modal must NOT open on 'm'");
 
     // 3. Typing Shift+S must append 'S' to artist and NOT open preset modal
     let key_s = crossterm::event::KeyEvent::new(KeyCode::Char('S'), crossterm::event::KeyModifiers::SHIFT);
     dispatch_key(key_s, &mut app);
-    assert_eq!(app.downloader.adv_search_artist, "amS");
+    assert_eq!(app.downloader.adv_search.artist, "amS");
     assert!(!app.preset_modal.is_active(), "Preset modal must NOT open on Shift+S");
 
     // 4. Typing 'q' must append 'q' to artist
     let key_q = crossterm::event::KeyEvent::new(KeyCode::Char('q'), crossterm::event::KeyModifiers::NONE);
     dispatch_key(key_q, &mut app);
-    assert_eq!(app.downloader.adv_search_artist, "amSq");
+    assert_eq!(app.downloader.adv_search.artist, "amSq");
 
     // 5. Esc closes the modal and restores navigation mode
     let key_esc = crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
     dispatch_key(key_esc, &mut app);
-    assert!(!app.downloader.show_advanced_search_modal);
+    assert!(!app.downloader.adv_search.is_open);
     assert!(!app.downloader.is_capturing_input());
 
     // Now outside modal in navigation mode, typing 'a' opens accounts
@@ -883,7 +883,7 @@ fn test_ui_redesign_mouse_click_keybinds_and_search_modal_controls() {
         row: search_btn.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(app.downloader.show_advanced_search_modal);
+    assert!(app.downloader.adv_search.is_open);
 
     // Render unified modal and click Format Next, Source Mode Lossless, Lyrics Toggle
     terminal.draw(|f| app.render(f)).unwrap();
@@ -908,7 +908,7 @@ fn test_ui_redesign_mouse_click_keybinds_and_search_modal_controls() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(
-        app.downloader.adv_search_target_engine,
+        app.downloader.adv_search.target_engine,
         crate::ui::AcquisitionPolicy::LosslessOnly
     );
 
@@ -958,11 +958,11 @@ fn test_ui_redesign_right_click_context_menus_on_downloader_and_release_picker()
         modifiers: KeyModifiers::NONE,
     });
     assert!(app.context_menu.is_none());
-    assert!(app.downloader.show_advanced_search_modal);
+    assert!(app.downloader.adv_search.is_open);
 
     // 2. Open Release Picker with 2 peers, right-click row 0, click "Block This Peer"
-    app.downloader.show_advanced_search_modal = false;
-    app.downloader.lossless_candidates = vec![
+    app.downloader.adv_search.is_open = false;
+    app.downloader.picker.candidates = vec![
         crate::harvest::nicotine::NicotineCandidate {
             username: "bad_fake_peer".to_string(),
             filename: "Music/Album/01 Track.flac".to_string(),
@@ -988,8 +988,8 @@ fn test_ui_redesign_right_click_context_menus_on_downloader_and_release_picker()
             probed_verdict: None,
         },
     ];
-    app.downloader.show_lossless_selector = true;
-    app.downloader.selected_lossless_idx = 0;
+    app.downloader.picker.is_open = true;
+    app.downloader.picker.selected_idx = 0;
 
     terminal.draw(|f| app.render(f)).unwrap();
     assert!(app.downloader.hitboxes.picker_keybinds_btn.width > 0);
@@ -1021,8 +1021,8 @@ fn test_ui_redesign_right_click_context_menus_on_downloader_and_release_picker()
         modifiers: KeyModifiers::NONE,
     });
     assert!(app.context_menu.is_none());
-    assert_eq!(app.downloader.lossless_candidates.len(), 1);
-    assert_eq!(app.downloader.lossless_candidates[0].username, "good_peer");
+    assert_eq!(app.downloader.picker.candidates.len(), 1);
+    assert_eq!(app.downloader.picker.candidates[0].username, "good_peer");
 }
 
 fn read_buffer_rect(buf: &ratatui::buffer::Buffer, rect: Rect) -> String {
@@ -1311,7 +1311,7 @@ fn test_full_mouse_support_on_all_four_workspaces_and_delete_job_cleanup() {
 
     // 4. Downloader: deleting job after closing Release Picker cleans stale candidates cleanly
     app.active_mode = WorkstationMode::Downloader;
-    app.downloader.jobs.push(crate::ui::downloader::DownloadJob {
+    app.downloader.queue.jobs.push(crate::ui::downloader::DownloadJob {
         id: 42,
         source: "soulseek://test".to_string(),
         display_name: "Test Track".to_string(),
@@ -1324,9 +1324,9 @@ fn test_full_mouse_support_on_all_four_workspaces_and_delete_job_cleanup() {
         output_path: None,
         spectral_verdict: None,
     });
-    app.downloader.selected_job_idx = 0;
-    app.downloader.pending_job_id = Some(42);
-    app.downloader.lossless_candidates.push(crate::harvest::nicotine::NicotineCandidate {
+    app.downloader.queue.selected_idx = 0;
+    app.downloader.picker.pending_job_id = Some(42);
+    app.downloader.picker.candidates.push(crate::harvest::nicotine::NicotineCandidate {
         username: "peer1".to_string(),
         filename: "01.flac".to_string(),
         size_bytes: 30_000_000,
@@ -1339,9 +1339,9 @@ fn test_full_mouse_support_on_all_four_workspaces_and_delete_job_cleanup() {
         probed_verdict: None,
     });
     app.downloader.delete_selected_job();
-    assert!(app.downloader.jobs.is_empty());
-    assert!(app.downloader.pending_job_id.is_none());
-    assert!(app.downloader.lossless_candidates.is_empty());
+    assert!(app.downloader.queue.jobs.is_empty());
+    assert!(app.downloader.picker.pending_job_id.is_none());
+    assert!(app.downloader.picker.candidates.is_empty());
 }
 
 #[test]
@@ -1395,7 +1395,7 @@ fn test_zero_colored_backgrounds_across_all_screens_and_popups() {
     app.downloader.open_search_modal();
     terminal.draw(|f| app.render(f)).unwrap();
     assert_transparent(&terminal, "Search & Download Modal");
-    app.downloader.show_advanced_search_modal = false;
+    app.downloader.adv_search.is_open = false;
 
     app.keybinds_modal.open(KeybindsCategory::Downloads);
     terminal.draw(|f| app.render(f)).unwrap();
@@ -1634,10 +1634,10 @@ fn test_v1_1_release_pickers_song_first_instant_queue_donor_and_zero_jargon() {
     let mut app = App::new_test();
     app.mode_modal.is_open = false;
     app.active_mode = WorkstationMode::Downloader;
-    app.downloader.show_lossless_selector = true;
-    app.downloader.download_entire_album = false;
+    app.downloader.picker.is_open = true;
+    app.downloader.picker.download_entire_album = false;
 
-    app.downloader.lossless_candidates = vec![
+    app.downloader.picker.candidates = vec![
         NicotineCandidate {
             username: "ccrackkk".to_string(),
             filename: r"music\Jane Remover\(2023) Census Designated\01. Jane Remover - Backseat Girl.flac".to_string(),
@@ -1676,7 +1676,7 @@ fn test_v1_1_release_pickers_song_first_instant_queue_donor_and_zero_jargon() {
         },
     ];
 
-    app.downloader.all_peer_files = vec![
+    app.downloader.picker.all_peer_files = vec![
         SlskdFileResult {
             username: "ccrackkk".to_string(),
             filename: r"music\Jane Remover\(2023) Census Designated\01. Jane Remover - Backseat Girl.flac".to_string(),
@@ -1762,7 +1762,7 @@ fn test_v1_1_release_pickers_song_first_instant_queue_donor_and_zero_jargon() {
         row: view_alb.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(app.downloader.download_entire_album, "Clicking [ View Full Album ▸ ] must switch to Full Album scope");
+    assert!(app.downloader.picker.download_entire_album, "Clicking [ View Full Album ▸ ] must switch to Full Album scope");
 
     // Render Full Album picker and verify Instant/Donor badges, cleaned track names, zero legacy jargon
     for (w, h) in [(140, 36), (100, 28)] {
@@ -1944,9 +1944,9 @@ fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
     let mut app = App::new_test();
     app.mode_modal.is_open = false;
     app.active_mode = WorkstationMode::Downloader;
-    app.downloader.show_lossless_selector = true;
-    app.downloader.target_search_artist = "Jane Remover".to_string();
-    app.downloader.target_search_title = "Cage Girl".to_string();
+    app.downloader.picker.is_open = true;
+    app.downloader.picker.target_artist = "Jane Remover".to_string();
+    app.downloader.picker.target_title = "Cage Girl".to_string();
     let c1 = NicotineCandidate {
         username: "peer_a".to_string(),
         filename: "/Music/Census Designated/01 Cage Girl.flac".to_string(),
@@ -1959,8 +1959,8 @@ fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
         score: 100.0,
         probed_verdict: None,
     };
-    app.downloader.lossless_candidates = vec![c1.clone()];
-    app.downloader.all_peer_files = vec![SlskdFileResult {
+    app.downloader.picker.candidates = vec![c1.clone()];
+    app.downloader.picker.all_peer_files = vec![SlskdFileResult {
         username: "peer_a".to_string(),
         filename: c1.filename.clone(),
         size: c1.size_bytes,
@@ -1971,16 +1971,16 @@ fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
         queue_length: 0,
         probed_verdict: None,
     }];
-    app.downloader.pending_job_id = Some(42);
-    app.downloader.jobs.push(crate::ui::downloader::DownloadJob {
+    app.downloader.picker.pending_job_id = Some(42);
+    app.downloader.queue.jobs.push(crate::ui::downloader::DownloadJob {
         id: 42,
         display_name: "Jane Remover - Cage Girl".to_string(),
         source: "Jane Remover - Cage Girl".to_string(),
         quality: crate::ui::downloader::Mp3Quality::FlacLossless,
         policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
         phase: JobPhase::AwaitingSelection(
-            app.downloader.lossless_candidates.clone(),
-            app.downloader.all_peer_files.clone(),
+            app.downloader.picker.candidates.clone(),
+            app.downloader.picker.all_peer_files.clone(),
         ),
         progress: 25.0,
         speed: "Select".to_string(),
@@ -1996,7 +1996,7 @@ fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
     let hb = app.downloader.hitboxes.clone();
     assert!(hb.picker_swarm_dropdown_btn.width > 0);
     assert!(hb.picker_search_more_btn.width > 0);
-    assert_eq!(app.downloader.deep_search_swarm_count, 3);
+    assert_eq!(app.downloader.picker.deep_search_swarm_count, 3);
 
     // Click [ Swarms: 3 ▾ ] -> opens Swarm Depth dropdown
     app.handle_mouse_event(MouseEvent {
@@ -2005,7 +2005,7 @@ fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
         row: hb.picker_swarm_dropdown_btn.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(app.downloader.show_swarm_dropdown);
+    assert!(app.downloader.picker.show_swarm_dropdown);
     terminal.draw(|f| app.render(f)).unwrap();
 
     let buf = terminal.backend().buffer();
@@ -2030,8 +2030,8 @@ fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
         row: hb2.picker_swarm_option_rects[3].y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(!app.downloader.show_swarm_dropdown);
-    assert_eq!(app.downloader.deep_search_swarm_count, 5);
+    assert!(!app.downloader.picker.show_swarm_dropdown);
+    assert_eq!(app.downloader.picker.deep_search_swarm_count, 5);
 
     // 3. Merge new candidates with 1 duplicate + 1 new Hi-Res file -> deduplicates cleanly
     let c_dup = c1.clone();
@@ -2062,13 +2062,13 @@ fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
         }],
     );
     assert_eq!(added, 1);
-    assert_eq!(app.downloader.lossless_candidates.len(), 2);
-    assert_eq!(app.downloader.all_peer_files.len(), 2);
-    assert!(app.downloader.show_lossless_selector);
+    assert_eq!(app.downloader.picker.candidates.len(), 2);
+    assert_eq!(app.downloader.picker.all_peer_files.len(), 2);
+    assert!(app.downloader.picker.is_open);
 
     // 4. Test active Deep Search banner & clickable [ Stop ] button
-    app.downloader.deep_search_running = true;
-    app.downloader.deep_search_progress = "Swarm 2 of 5 · +12 new".to_string();
+    app.downloader.picker.deep_search_running = true;
+    app.downloader.picker.deep_search_progress = "Swarm 2 of 5 · +12 new".to_string();
     terminal.draw(|f| app.render(f)).unwrap();
     let hb3 = app.downloader.hitboxes.clone();
     assert!(hb3.picker_stop_search_btn.width > 0);
@@ -2078,7 +2078,7 @@ fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
         row: hb3.picker_stop_search_btn.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(!app.downloader.deep_search_running);
+    assert!(!app.downloader.picker.deep_search_running);
 }
 
 #[test]
@@ -2440,7 +2440,7 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
         score: 100.0,
         probed_verdict: None,
     };
-    app.downloader.jobs.push(DownloadJob {
+    app.downloader.queue.jobs.push(DownloadJob {
         id: 1,
         display_name: "Radiohead - Creep".to_string(),
         source: "Radiohead - Creep".to_string(),
@@ -2453,7 +2453,7 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
         output_path: None,
         spectral_verdict: None,
     });
-    app.downloader.jobs.push(DownloadJob {
+    app.downloader.queue.jobs.push(DownloadJob {
         id: 2,
         display_name: "Pink Floyd - Time".to_string(),
         source: "Pink Floyd - Time".to_string(),
@@ -2469,19 +2469,19 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
 
     // 1. Opening job 1 then switching to job 2 refreshes target_search_artist/title!
     assert!(app.downloader.open_picker_for_job(0));
-    assert_eq!(app.downloader.target_search_artist, "Radiohead");
-    assert_eq!(app.downloader.target_search_title, "Creep");
+    assert_eq!(app.downloader.picker.target_artist, "Radiohead");
+    assert_eq!(app.downloader.picker.target_title, "Creep");
 
     assert!(app.downloader.open_picker_for_job(1));
-    assert_eq!(app.downloader.target_search_artist, "Pink Floyd");
-    assert_eq!(app.downloader.target_search_title, "Time");
-    assert_eq!(app.downloader.pending_job_id, Some(2));
+    assert_eq!(app.downloader.picker.target_artist, "Pink Floyd");
+    assert_eq!(app.downloader.picker.target_title, "Time");
+    assert_eq!(app.downloader.picker.pending_job_id, Some(2));
 
     // 2. Stale gen / wrong job_id batches are strictly rejected; dropped sender resets deep_search_running!
     let (tx, rx) = std::sync::mpsc::channel();
-    app.downloader.deep_search_running = true;
-    app.downloader.deep_search_rx = Some(rx);
-    let cur_gen = app.downloader.deep_search_gen;
+    app.downloader.picker.deep_search_running = true;
+    app.downloader.picker.deep_search_rx = Some(rx);
+    let cur_gen = app.downloader.picker.deep_search_gen;
     let _ = tx.send(DeepSearchUpdate::MergedBatch {
         gen: cur_gen.wrapping_sub(1),
         job_id: Some(2),
@@ -2496,14 +2496,14 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
     });
     drop(tx);
     app.downloader.poll_updates();
-    assert_eq!(app.downloader.lossless_candidates.len(), 1, "Stale updates must not merge into Job 2");
-    assert!(!app.downloader.deep_search_running, "Disconnected sender must reset deep_search_running");
+    assert_eq!(app.downloader.picker.candidates.len(), 1, "Stale updates must not merge into Job 2");
+    assert!(!app.downloader.picker.deep_search_running, "Disconnected sender must reset deep_search_running");
 
     // 3. Duplicate-only Done reports 0 new (never inflated by raw swarm hits)
     let (tx2, rx2) = std::sync::mpsc::channel();
-    app.downloader.deep_search_running = true;
-    app.downloader.deep_search_added_total = 0;
-    app.downloader.deep_search_rx = Some(rx2);
+    app.downloader.picker.deep_search_running = true;
+    app.downloader.picker.deep_search_added_total = 0;
+    app.downloader.picker.deep_search_rx = Some(rx2);
     let _ = tx2.send(DeepSearchUpdate::MergedBatch {
         gen: cur_gen,
         job_id: Some(2),
@@ -2519,8 +2519,8 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
     assert!(app.downloader.status_message.contains("No additional unique lossless files"));
 
     // 4. Wide CJK query in Deep Search banner keeps `[ Stop ]` hitbox aligned 1:1 with rendered cells!
-    app.downloader.deep_search_running = true;
-    app.downloader.deep_search_progress = "Swarm 2 of 3 (\"澤野弘之 アルバム名テスト\") · 12 hits · +3 new".to_string();
+    app.downloader.picker.deep_search_running = true;
+    app.downloader.picker.deep_search_progress = "Swarm 2 of 3 (\"澤野弘之 アルバム名テスト\") · 12 hits · +3 new".to_string();
     let backend = ratatui::backend::TestBackend::new(120, 36);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal.draw(|f| app.render(f)).unwrap();
@@ -2535,8 +2535,8 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
 
     // 5. Full Album mode cursor preservation during live deep-search merge
     app.downloader.selected_policy = crate::ui::downloader::AcquisitionPolicy::LosslessOnly;
-    app.downloader.download_entire_album = true;
-    app.downloader.all_peer_files = vec![
+    app.downloader.picker.download_entire_album = true;
+    app.downloader.picker.all_peer_files = vec![
         SlskdFileResult {
             username: "peer_slow".to_string(),
             filename: "/Music/TargetAlbum/01 Song.flac".to_string(),
@@ -2560,7 +2560,7 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
             probed_verdict: None,
         },
     ];
-    app.downloader.selected_lossless_idx = 0;
+    app.downloader.picker.selected_idx = 0;
     app.downloader.merge_deep_search_results(
         vec![],
         vec![
@@ -2591,7 +2591,7 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
     let clusters = app.downloader.album_release_clusters();
     assert_eq!(clusters.len(), 2);
     assert_eq!(
-        clusters[app.downloader.selected_lossless_idx].directory,
+        clusters[app.downloader.picker.selected_idx].directory,
         "TargetAlbum",
         "Full Album mode cursor must stay on the album user was viewing after live merge"
     );
@@ -2747,7 +2747,7 @@ fn test_active_modal_precedence_order() {
     assert_eq!(app.active_modal(), Some(ActiveModal::Nicotine));
 
     app.active_mode = WorkstationMode::Downloader;
-    app.downloader.show_lossless_selector = true;
+    app.downloader.picker.is_open = true;
     assert_eq!(app.active_modal(), Some(ActiveModal::DownloaderOverlay));
 
     app.update_modal.open_or_check_now();

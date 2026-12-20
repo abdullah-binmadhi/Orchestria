@@ -118,11 +118,11 @@ impl DownloaderState {
         }
 
         // 3. Modals & Overlays
-        if self.show_advanced_search_modal {
+        if self.adv_search.is_open {
             self.render_advanced_search_modal(f, area, theme);
-        } else if self.show_lossless_selector {
+        } else if self.picker.is_open {
             self.render_lossless_selector_modal(f, area, theme);
-        } else if self.show_seed_expansion_modal {
+        } else if self.seed_expansion.is_open {
             self.render_seed_expansion_modal(f, area, theme);
         } else if self.show_query_override_modal {
             self.render_query_override_modal(f, area, theme);
@@ -139,10 +139,10 @@ impl DownloaderState {
             .split(area);
 
         // 1. Downloads Queue
-        let queue_title = if self.jobs.is_empty() {
+        let queue_title = if self.queue.jobs.is_empty() {
             " Downloads Queue ".to_string()
         } else {
-            format!(" Downloads Queue ({}) ", self.jobs.len())
+            format!(" Downloads Queue ({}) ", self.queue.jobs.len())
         };
         let table_block = Block::default()
             .title(Span::styled(
@@ -159,7 +159,7 @@ impl DownloaderState {
         self.hitboxes.queue_list_area = table_inner;
         self.hitboxes.queue_row_rects.clear();
 
-        if self.jobs.is_empty() {
+        if self.queue.jobs.is_empty() {
             let empty_text = vec![
                 Line::from(""),
                 Line::from(vec![
@@ -178,9 +178,9 @@ impl DownloaderState {
             ];
             f.render_widget(Paragraph::new(empty_text), table_inner);
         } else {
-            let mut item_heights: Vec<u16> = Vec::with_capacity(self.jobs.len());
-            let items: Vec<ListItem> = self.jobs.iter().enumerate().map(|(i, j)| {
-                let is_sel = i == self.selected_job_idx;
+            let mut item_heights: Vec<u16> = Vec::with_capacity(self.queue.jobs.len());
+            let items: Vec<ListItem> = self.queue.jobs.iter().enumerate().map(|(i, j)| {
+                let is_sel = i == self.queue.selected_idx;
                 let phase_color = match j.phase {
                     JobPhase::Completed => theme.success,
                     JobPhase::Failed(_) => theme.error,
@@ -260,10 +260,10 @@ impl DownloaderState {
 
             let list = List::new(items)
                 .highlight_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
-            f.render_stateful_widget(list, table_inner, &mut self.job_list_state);
+            f.render_stateful_widget(list, table_inner, &mut self.queue.list_state);
 
             // Record exact visible row rectangles for left-click & right-click hit-testing
-            let offset = self.job_list_state.offset();
+            let offset = self.queue.list_state.offset();
             let mut cur_y = table_inner.y;
             let max_y = table_inner.y + table_inner.height;
             for (idx, h) in item_heights.iter().enumerate().skip(offset) {
@@ -279,7 +279,7 @@ impl DownloaderState {
         }
 
         // 2. Plain-English Audio Quality Check Pane
-        let is_failed = self.jobs.get(self.selected_job_idx).map(|j| matches!(j.phase, JobPhase::Failed(_))).unwrap_or(false);
+        let is_failed = self.queue.jobs.get(self.queue.selected_idx).map(|j| matches!(j.phase, JobPhase::Failed(_))).unwrap_or(false);
         let (audit_title, audit_border_color) = if is_failed {
             (" Download Issue ", theme.error)
         } else {
@@ -294,7 +294,7 @@ impl DownloaderState {
         let audit_inner = audit_block.inner(chunks[1]);
         f.render_widget(audit_block, chunks[1]);
 
-        let audit_lines = if let Some(job) = self.jobs.get(self.selected_job_idx) {
+        let audit_lines = if let Some(job) = self.queue.jobs.get(self.queue.selected_idx) {
             match &job.phase {
                 JobPhase::Failed(err) => {
                     let mut lines = vec![
@@ -348,10 +348,10 @@ impl DownloaderState {
             .split(area);
 
         // 1. Status Bar
-        let bypass_str = if self.eq_bypass { "[BYPASSED (FLAT)]" } else { "[ACTIVE]" };
-        let bypass_color = if self.eq_bypass { theme.warning } else { theme.success };
-        let hpf_str = if self.hpf_30hz { "ON (Sub-bass Cut)" } else { "OFF" };
-        let air_str = if self.air_boost { "ON (+3dB @ 16kHz)" } else { "OFF" };
+        let bypass_str = if self.eq.bypass { "[BYPASSED (FLAT)]" } else { "[ACTIVE]" };
+        let bypass_color = if self.eq.bypass { theme.warning } else { theme.success };
+        let hpf_str = if self.eq.hpf_30hz { "ON (Sub-bass Cut)" } else { "OFF" };
+        let air_str = if self.eq.air_boost { "ON (+3dB @ 16kHz)" } else { "OFF" };
 
         let dac_flavor = crate::dsp::volume_storage::load_dac_flavor_setting();
 
@@ -363,12 +363,12 @@ impl DownloaderState {
             Span::styled(format!("[{}]", dac_flavor.short_label()), Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
             Span::raw("   |   "),
             Span::styled("30Hz HPF: ", Style::default().fg(theme.text_dim)),
-            Span::styled(hpf_str, Style::default().fg(if self.hpf_30hz { theme.accent } else { theme.text_dim })),
+            Span::styled(hpf_str, Style::default().fg(if self.eq.hpf_30hz { theme.accent } else { theme.text_dim })),
             Span::raw("   |   "),
             Span::styled("Air Boost: ", Style::default().fg(theme.text_dim)),
-            Span::styled(air_str, Style::default().fg(if self.air_boost { theme.accent } else { theme.text_dim })),
+            Span::styled(air_str, Style::default().fg(if self.eq.air_boost { theme.accent } else { theme.text_dim })),
             Span::raw("   |   "),
-            Span::styled(format!("Focus Band: {}", FREQ_LABELS[self.selected_band]), Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("Focus Band: {}", FREQ_LABELS[self.eq.selected_band]), Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
         ];
 
         let p_status = Paragraph::new(Line::from(status_spans))
@@ -406,8 +406,8 @@ impl DownloaderState {
 
         for i in 0..10 {
             self.hitboxes.eq_band_cols[i] = cols[i];
-            let is_sel = i == self.selected_band;
-            let gain = self.band_gains[i];
+            let is_sel = i == self.eq.selected_band;
+            let gain = self.eq.band_gains[i];
             let label = FREQ_LABELS[i];
 
             let border_color = if is_sel {
@@ -424,7 +424,7 @@ impl DownloaderState {
                 "  0.0dB".to_string()
             };
 
-            let gain_color = if self.eq_bypass {
+            let gain_color = if self.eq.bypass {
                 theme.text_dim
             } else if gain > 0.0 {
                 theme.accent
@@ -512,7 +512,7 @@ impl DownloaderState {
             .split(inner);
 
         // 1. Track Info & Seek Bar
-        let selected_job = self.jobs.get(self.selected_job_idx);
+        let selected_job = self.queue.jobs.get(self.queue.selected_idx);
         let track_title = selected_job
             .map(|j| j.display_name.as_str())
             .unwrap_or("No track loaded");
@@ -674,9 +674,9 @@ impl DownloaderState {
         // 3. Composite EQ Frequency Curve
         let mut curve_spans = Vec::new();
         curve_spans.push(Span::styled("Curve: ", Style::default().fg(theme.text_dim)));
-        for (i, &gain) in self.band_gains.iter().enumerate() {
+        for (i, &gain) in self.eq.band_gains.iter().enumerate() {
             let label = FREQ_LABELS[i];
-            let dot = if self.eq_bypass {
+            let dot = if self.eq.bypass {
                 "---"
             } else if gain > 3.0 {
                 "^^^"
@@ -689,7 +689,7 @@ impl DownloaderState {
             } else {
                 "---"
             };
-            let color = if self.eq_bypass {
+            let color = if self.eq.bypass {
                 theme.text_dim
             } else if gain > 0.0 {
                 theme.accent
@@ -703,11 +703,11 @@ impl DownloaderState {
 
         let filter_status = Line::from(vec![
             Span::styled("  HPF 30Hz: ", Style::default().fg(theme.text_dim)),
-            Span::styled(if self.hpf_30hz { "[18dB/oct Sub Cut ACTIVE]" } else { "[Bypassed]" }, Style::default().fg(if self.hpf_30hz { theme.primary } else { theme.text_dim })),
+            Span::styled(if self.eq.hpf_30hz { "[18dB/oct Sub Cut ACTIVE]" } else { "[Bypassed]" }, Style::default().fg(if self.eq.hpf_30hz { theme.primary } else { theme.text_dim })),
             Span::styled("  |  Air Boost: ", Style::default().fg(theme.text_dim)),
-            Span::styled(if self.air_boost { "[+3.0dB @ 16kHz ACTIVE]" } else { "[Bypassed]" }, Style::default().fg(if self.air_boost { theme.accent } else { theme.text_dim })),
+            Span::styled(if self.eq.air_boost { "[+3.0dB @ 16kHz ACTIVE]" } else { "[Bypassed]" }, Style::default().fg(if self.eq.air_boost { theme.accent } else { theme.text_dim })),
             Span::styled("  |  EQ Status: ", Style::default().fg(theme.text_dim)),
-            Span::styled(if self.eq_bypass { "[BYPASSED (Flat)]" } else { "[ACTIVE AUDITION]" }, Style::default().fg(if self.eq_bypass { theme.warning } else { theme.success })),
+            Span::styled(if self.eq.bypass { "[BYPASSED (Flat)]" } else { "[ACTIVE AUDITION]" }, Style::default().fg(if self.eq.bypass { theme.warning } else { theme.success })),
         ]);
 
         let p_curve = Paragraph::new(vec![Line::from(curve_spans), filter_status])

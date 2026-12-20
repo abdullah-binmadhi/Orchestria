@@ -60,7 +60,7 @@ impl App {
     }
 
     pub fn active_keybinds_category(&self) -> KeybindsCategory {
-        if self.active_mode == WorkstationMode::Downloader && self.downloader.show_lossless_selector {
+        if self.active_mode == WorkstationMode::Downloader && self.downloader.picker.is_open {
             return KeybindsCategory::ReleasePicker;
         }
         match self.active_mode {
@@ -76,8 +76,8 @@ impl App {
 
     pub(super) fn clear_workspace_text_edit_flags(&mut self) {
         self.downloader.is_editing_url = false;
-        self.downloader.is_filtering_lossless = false;
-        self.downloader.seed_expansion_editing_time = false;
+        self.downloader.picker.is_filtering = false;
+        self.downloader.seed_expansion.editing_time = false;
         self.streaming_hub.is_editing_search = false;
     }
 }

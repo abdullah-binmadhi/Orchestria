@@ -15,29 +15,15 @@ use super::types::{
     DownloadJob, DownloaderHitboxes, DownloaderTab, JobPhase, Mp3Quality, SearchTargetEngine,
 };
 
-pub struct DownloaderState {
-    pub active_tab: DownloaderTab,
-    pub input_text: String,
-    pub selected_quality: Mp3Quality,
-    pub selected_policy: AcquisitionPolicy,
-    pub jobs: Vec<DownloadJob>,
-    pub selected_job_idx: usize,
-    pub job_list_state: ListState,
-    pub next_job_id: usize,
-    pub focused_field: usize, // 0: Input, 1: Quality, 2: Policy, 3: Lyrics, 4: Convert
-    pub is_editing_url: bool,
-    pub download_lyrics: bool,
-    pub active_soulseek_user: Option<String>,
-    pub status_message: String,
-    // Interactive Lossless Swarm Candidate & Scope Selector State
-    pub show_lossless_selector: bool,
-    pub lossless_candidates: Vec<NicotineCandidate>,
+/// Interactive lossless swarm candidate & full-album picker overlay state.
+pub struct LosslessPickerState {
+    pub is_open: bool,
+    pub candidates: Vec<NicotineCandidate>,
     pub all_peer_files: Vec<crate::harvest::slskd::SlskdFileResult>,
-    pub selected_lossless_idx: usize,
-    pub lossless_list_state: ListState,
-    pub lossless_filter_text: String,
-    pub is_filtering_lossless: bool,
-    // Structured Tri-Field Manual Entry State
+    pub selected_idx: usize,
+    pub list_state: ListState,
+    pub filter_text: String,
+    pub is_filtering: bool,
     pub show_manual_entry_modal: bool,
     pub manual_entry_artist: String,
     pub manual_entry_album: String,
@@ -46,10 +32,9 @@ pub struct DownloaderState {
     pub download_entire_album: bool,
     pub album_sort_mode: AlbumSortMode,
     pub bypass_fake_warning: bool,
-    pub target_search_artist: String,
-    pub target_search_title: String,
+    pub target_artist: String,
+    pub target_title: String,
     pub pending_job_id: Option<usize>,
-    // In-Picker Multi-Swarm Deep Search State (`[ Swarms: N ▾ ]` + `[ + Search More ]`)
     pub deep_search_swarm_count: usize,
     pub show_swarm_dropdown: bool,
     pub deep_search_running: bool,
@@ -58,76 +43,20 @@ pub struct DownloaderState {
     pub deep_search_gen: u64,
     pub deep_search_cancel: Option<Arc<AtomicBool>>,
     pub deep_search_rx: Option<std::sync::mpsc::Receiver<DeepSearchUpdate>>,
-    // Interactive Soulseek Query Override Modal State
-    pub show_query_override_modal: bool,
-    pub query_override_input: String,
-    pub query_override_job_id: Option<usize>,
-    // Dedicated 10-Band EQ State
-    pub selected_band: usize,
-    pub band_gains: [f32; 10],
-    pub hpf_30hz: bool,
-    pub air_boost: bool,
-    pub eq_bypass: bool,
-    // Dynamic Seed Availability & Expansion State
-    pub target_seeds: usize,
-    pub search_duration_secs: u64,
-    pub seed_expansion_duration_secs: u64,
-    pub seed_expansion_editing_time: bool,
-    pub seed_expansion_time_input: String,
-    pub show_seed_expansion_modal: bool,
-    pub seed_expansion_found_count: usize,
-    pub seed_expansion_search_id: Option<String>,
-    pub seed_expansion_query: String,
-    pub seed_expansion_candidates: Vec<NicotineCandidate>,
-    pub seed_expansion_all_files: Vec<crate::harvest::slskd::SlskdFileResult>,
-    pub seed_expansion_job_id: Option<usize>,
-    // Advanced Structured Search Modal State
-    pub show_advanced_search_modal: bool,
-    pub adv_search_artist: String,
-    pub adv_search_track: String,
-    pub adv_search_album: String,
-    pub adv_search_target_engine: SearchTargetEngine,
-    pub adv_search_focused_field: usize,
-    pub deleted_job_ids: std::collections::HashSet<usize>,
-    pub player: std::sync::Arc<crate::dsp::TrackPlayer>,
-    pub live_spectrum: [f32; 32],
-    pub hitboxes: DownloaderHitboxes,
-    pub(super) tx: Sender<(usize, JobPhase, f32, String, String, Option<String>)>,
-    pub(super) rx: Receiver<(usize, JobPhase, f32, String, String, Option<String>)>,
 }
 
-
-impl DownloaderState {
-    pub fn new() -> Self {
-        let (tx, rx) = channel(64);
+impl Default for LosslessPickerState {
+    fn default() -> Self {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
-        let mut lossless_list_state = ListState::default();
-        lossless_list_state.select(Some(0));
-        let active_soulseek_user = crate::harvest::slskd::SlskdClient::detect_configured_username()
-            .or_else(|| crate::harvest::nicotine::NicotineConfig::detect_local().map(|c| c.username));
-
         Self {
-            active_tab: DownloaderTab::Queue,
-            input_text: String::new(),
-            selected_quality: Mp3Quality::Mp3_320k, // Default to MP3 320k per user request
-            selected_policy: AcquisitionPolicy::StandardMp3,
-            jobs: Vec::new(),
-            selected_job_idx: 0,
-            job_list_state: list_state,
-            next_job_id: 1,
-            focused_field: 0,
-            is_editing_url: false,
-            download_lyrics: true,
-            active_soulseek_user,
-            status_message: "Ready · Click [ + Search & Download ] or press S to add music.".to_string(),
-            show_lossless_selector: false,
-            lossless_candidates: Vec::new(),
+            is_open: false,
+            candidates: Vec::new(),
             all_peer_files: Vec::new(),
-            selected_lossless_idx: 0,
-            lossless_list_state,
-            lossless_filter_text: String::new(),
-            is_filtering_lossless: false,
+            selected_idx: 0,
+            list_state,
+            filter_text: String::new(),
+            is_filtering: false,
             show_manual_entry_modal: false,
             manual_entry_artist: String::new(),
             manual_entry_album: String::new(),
@@ -136,8 +65,8 @@ impl DownloaderState {
             download_entire_album: false,
             album_sort_mode: AlbumSortMode::default(),
             bypass_fake_warning: false,
-            target_search_artist: String::new(),
-            target_search_title: String::new(),
+            target_artist: String::new(),
+            target_title: String::new(),
             pending_job_id: None,
             deep_search_swarm_count: 3,
             show_swarm_dropdown: false,
@@ -147,33 +76,221 @@ impl DownloaderState {
             deep_search_gen: 0,
             deep_search_cancel: None,
             deep_search_rx: None,
-            show_query_override_modal: false,
-            query_override_input: String::new(),
-            query_override_job_id: None,
+        }
+    }
+}
+
+impl LosslessPickerState {
+    /// Cancels any active deep swarm search and drops its channel/token.
+    /// Returns `true` if a running deep search was stopped.
+    pub fn stop_deep_search(&mut self) -> bool {
+        self.deep_search_gen = self.deep_search_gen.wrapping_add(1);
+        if let Some(ref flag) = self.deep_search_cancel {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let was_running = self.deep_search_running;
+        if was_running {
+            self.deep_search_running = false;
+            self.deep_search_progress.clear();
+        }
+        self.deep_search_cancel = None;
+        self.deep_search_rx = None;
+        was_running
+    }
+
+    /// Closes the picker and clears all transient modal/filter/dropdown flags.
+    pub fn close(&mut self) {
+        self.stop_deep_search();
+        self.is_open = false;
+        self.is_filtering = false;
+        self.show_manual_entry_modal = false;
+        self.show_swarm_dropdown = false;
+        self.bypass_fake_warning = false;
+    }
+
+    /// Closes the picker and wipes all candidate lists, filters, and pending job IDs.
+    pub fn clear_stale_data(&mut self) {
+        self.close();
+        self.candidates.clear();
+        self.all_peer_files.clear();
+        self.filter_text.clear();
+        self.pending_job_id = None;
+        self.selected_idx = 0;
+        self.list_state.select(Some(0));
+    }
+}
+
+/// Unified Search & Download modal fields.
+pub struct AdvancedSearchState {
+    pub is_open: bool,
+    pub artist: String,
+    pub track: String,
+    pub album: String,
+    pub target_engine: SearchTargetEngine,
+    pub focused_field: usize,
+}
+
+impl Default for AdvancedSearchState {
+    fn default() -> Self {
+        Self {
+            is_open: false,
+            artist: String::new(),
+            track: String::new(),
+            album: String::new(),
+            target_engine: AcquisitionPolicy::LosslessOnly,
+            focused_field: 0,
+        }
+    }
+}
+
+impl AdvancedSearchState {
+    pub fn close(&mut self) {
+        self.is_open = false;
+        self.focused_field = 0;
+    }
+}
+
+/// Dynamic seed-availability expansion modal state.
+pub struct SeedExpansionState {
+    pub target_seeds: usize,
+    pub search_duration_secs: u64,
+    pub duration_secs: u64,
+    pub editing_time: bool,
+    pub time_input: String,
+    pub is_open: bool,
+    pub found_count: usize,
+    pub search_id: Option<String>,
+    pub query: String,
+    pub candidates: Vec<NicotineCandidate>,
+    pub all_files: Vec<crate::harvest::slskd::SlskdFileResult>,
+    pub job_id: Option<usize>,
+}
+
+impl Default for SeedExpansionState {
+    fn default() -> Self {
+        Self {
+            target_seeds: 20,
+            search_duration_secs: 30,
+            duration_secs: 30,
+            editing_time: false,
+            time_input: "30".to_string(),
+            is_open: false,
+            found_count: 0,
+            search_id: None,
+            query: String::new(),
+            candidates: Vec::new(),
+            all_files: Vec::new(),
+            job_id: None,
+        }
+    }
+}
+
+impl SeedExpansionState {
+    pub fn close_and_clear(&mut self) {
+        self.is_open = false;
+        self.editing_time = false;
+        self.search_id = None;
+        self.candidates.clear();
+        self.all_files.clear();
+        self.job_id = None;
+        self.found_count = 0;
+    }
+}
+
+/// Dedicated 10-band EQ audition state inside the Downloader workspace.
+pub struct DownloadEqState {
+    pub selected_band: usize,
+    pub band_gains: [f32; 10],
+    pub hpf_30hz: bool,
+    pub air_boost: bool,
+    pub bypass: bool,
+}
+
+impl Default for DownloadEqState {
+    fn default() -> Self {
+        Self {
             selected_band: 5,
             band_gains: [0.0; 10],
             hpf_30hz: false,
             air_boost: false,
-            eq_bypass: false,
-            target_seeds: 20,
-            search_duration_secs: 30,
-            seed_expansion_duration_secs: 30,
-            seed_expansion_editing_time: false,
-            seed_expansion_time_input: "30".to_string(),
-            show_seed_expansion_modal: false,
-            seed_expansion_found_count: 0,
-            seed_expansion_search_id: None,
-            seed_expansion_query: String::new(),
-            seed_expansion_candidates: Vec::new(),
-            seed_expansion_all_files: Vec::new(),
-            seed_expansion_job_id: None,
-            show_advanced_search_modal: false,
-            adv_search_artist: String::new(),
-            adv_search_track: String::new(),
-            adv_search_album: String::new(),
-            adv_search_target_engine: AcquisitionPolicy::LosslessOnly,
-            adv_search_focused_field: 0,
+            bypass: false,
+        }
+    }
+}
+
+/// Download queue rows, selection state, monotonic ID counter, and tombstones.
+pub struct BatchQueueState {
+    pub jobs: Vec<DownloadJob>,
+    pub selected_idx: usize,
+    pub list_state: ListState,
+    pub next_job_id: usize,
+    pub deleted_job_ids: std::collections::HashSet<usize>,
+}
+
+impl Default for BatchQueueState {
+    fn default() -> Self {
+        let mut list_state = ListState::default();
+        list_state.select(Some(0));
+        Self {
+            jobs: Vec::new(),
+            selected_idx: 0,
+            list_state,
+            next_job_id: 1,
             deleted_job_ids: std::collections::HashSet::new(),
+        }
+    }
+}
+
+pub struct DownloaderState {
+    pub active_tab: DownloaderTab,
+    pub input_text: String,
+    pub selected_quality: Mp3Quality,
+    pub selected_policy: AcquisitionPolicy,
+    pub queue: BatchQueueState,
+    pub focused_field: usize, // 0: Input, 1: Quality, 2: Policy, 3: Lyrics, 4: Convert
+    pub is_editing_url: bool,
+    pub download_lyrics: bool,
+    pub active_soulseek_user: Option<String>,
+    pub status_message: String,
+    pub picker: LosslessPickerState,
+    // Interactive Soulseek Query Override Modal State
+    pub show_query_override_modal: bool,
+    pub query_override_input: String,
+    pub query_override_job_id: Option<usize>,
+    pub eq: DownloadEqState,
+    pub seed_expansion: SeedExpansionState,
+    pub adv_search: AdvancedSearchState,
+    pub player: std::sync::Arc<crate::dsp::TrackPlayer>,
+    pub live_spectrum: [f32; 32],
+    pub hitboxes: DownloaderHitboxes,
+    pub(super) tx: Sender<(usize, JobPhase, f32, String, String, Option<String>)>,
+    pub(super) rx: Receiver<(usize, JobPhase, f32, String, String, Option<String>)>,
+}
+
+impl DownloaderState {
+    pub fn new() -> Self {
+        let (tx, rx) = channel(64);
+        let active_soulseek_user = crate::harvest::slskd::SlskdClient::detect_configured_username()
+            .or_else(|| crate::harvest::nicotine::NicotineConfig::detect_local().map(|c| c.username));
+
+        Self {
+            active_tab: DownloaderTab::Queue,
+            input_text: String::new(),
+            selected_quality: Mp3Quality::Mp3_320k, // Default to MP3 320k per user request
+            selected_policy: AcquisitionPolicy::StandardMp3,
+            queue: BatchQueueState::default(),
+            focused_field: 0,
+            is_editing_url: false,
+            download_lyrics: true,
+            active_soulseek_user,
+            status_message: "Ready · Click [ + Search & Download ] or press S to add music.".to_string(),
+            picker: LosslessPickerState::default(),
+            show_query_override_modal: false,
+            query_override_input: String::new(),
+            query_override_job_id: None,
+            eq: DownloadEqState::default(),
+            seed_expansion: SeedExpansionState::default(),
+            adv_search: AdvancedSearchState::default(),
             player: std::sync::Arc::new(crate::dsp::TrackPlayer::default()),
             live_spectrum: [0.0; 32],
             hitboxes: DownloaderHitboxes::default(),
@@ -186,42 +303,31 @@ impl DownloaderState {
     /// an interactive modal overlay open that must take exclusive precedence over global hotkeys.
     pub fn is_capturing_input(&self) -> bool {
         self.is_editing_url
-            || self.show_lossless_selector
-            || self.show_manual_entry_modal
+            || self.picker.is_open
+            || self.picker.show_manual_entry_modal
             || self.show_query_override_modal
-            || self.show_seed_expansion_modal
-            || self.show_advanced_search_modal
+            || self.seed_expansion.is_open
+            || self.adv_search.is_open
     }
 
     /// Deletes the currently selected search or download job from the queue.
     pub fn delete_selected_job(&mut self) {
-        if self.jobs.is_empty() {
+        if self.queue.jobs.is_empty() {
             self.status_message = "No search or download jobs in queue to delete.".to_string();
             return;
         }
 
-        let idx = self.selected_job_idx.min(self.jobs.len() - 1);
-        let removed = self.jobs.remove(idx);
-        self.deleted_job_ids.insert(removed.id);
+        let idx = self.queue.selected_idx.min(self.queue.jobs.len() - 1);
+        let removed = self.queue.jobs.remove(idx);
+        self.queue.deleted_job_ids.insert(removed.id);
 
         // If the deleted job was currently awaiting selection or seed expansion, dismiss the modal
-        if self.pending_job_id == Some(removed.id) {
-            self.stop_deep_swarm_search();
-            self.show_swarm_dropdown = false;
-            self.show_lossless_selector = false;
-            self.show_manual_entry_modal = false;
-            self.pending_job_id = None;
-            self.lossless_candidates.clear();
-            self.all_peer_files.clear();
-            self.lossless_filter_text.clear();
-            self.is_filtering_lossless = false;
-            self.bypass_fake_warning = false;
-            self.selected_lossless_idx = 0;
-            self.lossless_list_state.select(None);
+        if self.picker.pending_job_id == Some(removed.id) {
+            self.picker.clear_stale_data();
+            self.picker.list_state.select(None);
         }
-        if self.seed_expansion_job_id == Some(removed.id) {
-            self.show_seed_expansion_modal = false;
-            self.seed_expansion_job_id = None;
+        if self.seed_expansion.job_id == Some(removed.id) {
+            self.seed_expansion.close_and_clear();
         }
         if self.query_override_job_id == Some(removed.id) {
             self.show_query_override_modal = false;
@@ -229,12 +335,12 @@ impl DownloaderState {
         }
 
         // Adjust selected index
-        if self.jobs.is_empty() {
-            self.selected_job_idx = 0;
-            self.job_list_state.select(None);
+        if self.queue.jobs.is_empty() {
+            self.queue.selected_idx = 0;
+            self.queue.list_state.select(None);
         } else {
-            self.selected_job_idx = self.selected_job_idx.min(self.jobs.len() - 1);
-            self.job_list_state.select(Some(self.selected_job_idx));
+            self.queue.selected_idx = self.queue.selected_idx.min(self.queue.jobs.len() - 1);
+            self.queue.list_state.select(Some(self.queue.selected_idx));
         }
 
         self.status_message = format!("Deleted job #{}: {}", removed.id, removed.display_name);
@@ -356,27 +462,27 @@ impl DownloaderState {
 
     /// Loads the currently selected track from the Queue into the Audio Player in paused state (Option A).
     pub fn load_selected_track_into_player(&mut self) {
-        if self.jobs.is_empty() {
+        if self.queue.jobs.is_empty() {
             self.status_message = "No jobs in queue to audition in Audio Player.".to_string();
             return;
         }
 
-        let idx = self.selected_job_idx.min(self.jobs.len().saturating_sub(1));
-        let job = &self.jobs[idx];
+        let idx = self.queue.selected_idx.min(self.queue.jobs.len().saturating_sub(1));
+        let job = &self.queue.jobs[idx];
 
         if let Some(path) = self.find_audio_for_job(job) {
-            self.jobs[idx].output_path = Some(path.clone());
-            if self.jobs[idx].display_name.starts_with("http://") || self.jobs[idx].display_name.starts_with("https://") {
+            self.queue.jobs[idx].output_path = Some(path.clone());
+            if self.queue.jobs[idx].display_name.starts_with("http://") || self.queue.jobs[idx].display_name.starts_with("https://") {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     let cleaned = clean_title(stem);
-                    self.jobs[idx].display_name = if let Some(ref art) = cleaned.artist {
+                    self.queue.jobs[idx].display_name = if let Some(ref art) = cleaned.artist {
                         format!("{} - {}", art, cleaned.title)
                     } else {
                         cleaned.title
                     };
                 }
             }
-            let display_name = self.jobs[idx].display_name.clone();
+            let display_name = self.queue.jobs[idx].display_name.clone();
             match self.player.load_file(&path) {
                 Ok(_) => {
                     self.player.pause();
@@ -394,7 +500,7 @@ impl DownloaderState {
                 }
             }
         } else {
-            let display_name = self.jobs[idx].display_name.clone();
+            let display_name = self.queue.jobs[idx].display_name.clone();
             self.status_message = format!(
                 "Cannot audition '{}': File not yet downloaded or not found on disk.",
                 display_name
@@ -407,7 +513,7 @@ impl DownloaderState {
         use std::collections::BTreeMap;
         let mut groups: BTreeMap<(String, String), (Vec<crate::harvest::slskd::SlskdFileResult>, Vec<crate::harvest::slskd::SlskdFileResult>)> = BTreeMap::new();
 
-        for file in &self.all_peer_files {
+        for file in &self.picker.all_peer_files {
             let clean = file.filename.replace('\\', "/");
             let parent_dir = if let Some((dir, _)) = clean.rsplit_once('/') {
                 let leaf = dir.rsplit_once('/').map(|(_, d)| d).unwrap_or(dir);
@@ -442,7 +548,7 @@ impl DownloaderState {
             }
         }
 
-        let target_lower = self.target_search_title.trim().to_lowercase();
+        let target_lower = self.picker.target_title.trim().to_lowercase();
 
         let mut clusters: Vec<AlbumReleaseCluster> = groups
             .into_iter()
@@ -453,7 +559,7 @@ impl DownloaderState {
                 let total_size_bytes: u64 = tracks.iter().map(|t| t.size).sum::<u64>()
                     + companion_images.iter().map(|img| img.size).sum::<u64>();
 
-                let peer_match = self.lossless_candidates.iter().find(|c| c.username == username);
+                let peer_match = self.picker.candidates.iter().find(|c| c.username == username);
                 let speed_kbps = peer_match
                     .and_then(|c| c.speed_kbps)
                     .or_else(|| tracks.iter().find_map(|t| t.upload_speed.map(|s| (s as f32) / 1024.0)));
@@ -487,15 +593,15 @@ impl DownloaderState {
         clusters.retain(|c| {
             c.tracks.len() >= 2
                 || c.target_track_idx.is_some()
-                || c.relevance_score(&self.target_search_artist, &self.target_search_title) >= 50_000
+                || c.relevance_score(&self.picker.target_artist, &self.picker.target_title) >= 50_000
         });
 
         // Sort dynamically based on active AlbumSortMode
-        match self.album_sort_mode {
+        match self.picker.album_sort_mode {
             AlbumSortMode::FastestPeer => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = b.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     let sp_a = a.speed_kbps.unwrap_or(0.0);
                     let sp_b = b.speed_kbps.unwrap_or(0.0);
                     rel_b.cmp(&rel_a)
@@ -509,8 +615,8 @@ impl DownloaderState {
             }
             AlbumSortMode::TargetAndTrackCount => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = b.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     rel_b.cmp(&rel_a)
                         .then_with(|| b.target_track_idx.is_some().cmp(&a.target_track_idx.is_some()))
                         .then_with(|| b.tracks.len().cmp(&a.tracks.len()))
@@ -526,8 +632,8 @@ impl DownloaderState {
             }
             AlbumSortMode::ShortestQueue => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = b.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     rel_b.cmp(&rel_a)
                         .then_with(|| a.in_queue.cmp(&b.in_queue))
                         .then_with(|| {
@@ -543,8 +649,8 @@ impl DownloaderState {
             }
             AlbumSortMode::HighestQuality => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = b.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     rel_b.cmp(&rel_a)
                         .then_with(|| b.max_bit_depth().unwrap_or(0).cmp(&a.max_bit_depth().unwrap_or(0)))
                         .then_with(|| b.max_sample_rate().unwrap_or(0).cmp(&a.max_sample_rate().unwrap_or(0)))
@@ -561,8 +667,8 @@ impl DownloaderState {
             }
             AlbumSortMode::ReleaseTitle => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = b.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     rel_b.cmp(&rel_a)
                         .then_with(|| a.directory.to_lowercase().cmp(&b.directory.to_lowercase()))
                         .then_with(|| a.username.cmp(&b.username))
@@ -571,7 +677,7 @@ impl DownloaderState {
         }
 
         // Filter if active (Full-context search across album directory, username, and all track paths)
-        let filter = self.lossless_filter_text.trim().to_lowercase();
+        let filter = self.picker.filter_text.trim().to_lowercase();
         if !filter.is_empty() {
             let tokens: Vec<&str> = filter.split_whitespace().collect();
             clusters.retain(|c| {
@@ -646,16 +752,16 @@ impl DownloaderState {
 
     /// Returns the indices of candidates/clusters that match the active filter query, sorted by active sort mode.
     pub fn filtered_lossless_indices(&self) -> Vec<usize> {
-        if self.download_entire_album {
+        if self.picker.download_entire_album {
             return (0..self.album_release_clusters().len()).collect();
         }
 
-        let filter = self.lossless_filter_text.trim().to_lowercase();
+        let filter = self.picker.filter_text.trim().to_lowercase();
         let mut indices: Vec<usize> = if filter.is_empty() {
-            (0..self.lossless_candidates.len()).collect()
+            (0..self.picker.candidates.len()).collect()
         } else {
             let tokens: Vec<&str> = filter.split_whitespace().collect();
-            self.lossless_candidates
+            self.picker.candidates
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| {
@@ -673,13 +779,13 @@ impl DownloaderState {
                 .collect()
         };
 
-        match self.album_sort_mode {
+        match self.picker.album_sort_mode {
             AlbumSortMode::FastestPeer => {
                 indices.sort_by(|&a, &b| {
-                    let ca = &self.lossless_candidates[a];
-                    let cb = &self.lossless_candidates[b];
-                    let rel_a = ca.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = cb.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let ca = &self.picker.candidates[a];
+                    let cb = &self.picker.candidates[b];
+                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     let speed_a = ca.speed_kbps.unwrap_or(0.0);
                     let speed_b = cb.speed_kbps.unwrap_or(0.0);
                     rel_b.cmp(&rel_a)
@@ -689,20 +795,20 @@ impl DownloaderState {
             }
             AlbumSortMode::HighestQuality => {
                 indices.sort_by(|&a, &b| {
-                    let ca = &self.lossless_candidates[a];
-                    let cb = &self.lossless_candidates[b];
-                    let rel_a = ca.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = cb.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let ca = &self.picker.candidates[a];
+                    let cb = &self.picker.candidates[b];
+                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     rel_b.cmp(&rel_a)
                         .then_with(|| Self::audio_candidate_quality_score(cb).cmp(&Self::audio_candidate_quality_score(ca)))
                 });
             }
             AlbumSortMode::ShortestQueue => {
                 indices.sort_by(|&a, &b| {
-                    let ca = &self.lossless_candidates[a];
-                    let cb = &self.lossless_candidates[b];
-                    let rel_a = ca.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = cb.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let ca = &self.picker.candidates[a];
+                    let cb = &self.picker.candidates[b];
+                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     rel_b.cmp(&rel_a)
                         .then_with(|| ca.in_queue.cmp(&cb.in_queue))
                         .then_with(|| {
@@ -714,10 +820,10 @@ impl DownloaderState {
             }
             AlbumSortMode::TargetAndTrackCount => {
                 indices.sort_by(|&a, &b| {
-                    let ca = &self.lossless_candidates[a];
-                    let cb = &self.lossless_candidates[b];
-                    let rel_a = ca.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = cb.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let ca = &self.picker.candidates[a];
+                    let cb = &self.picker.candidates[b];
+                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     rel_b.cmp(&rel_a)
                         .then_with(|| cb.score.partial_cmp(&ca.score).unwrap_or(std::cmp::Ordering::Equal))
                         .then_with(|| ca.filename.len().cmp(&cb.filename.len()))
@@ -725,10 +831,10 @@ impl DownloaderState {
             }
             AlbumSortMode::ReleaseTitle => {
                 indices.sort_by(|&a, &b| {
-                    let ca = &self.lossless_candidates[a];
-                    let cb = &self.lossless_candidates[b];
-                    let rel_a = ca.relevance_score(&self.target_search_artist, &self.target_search_title);
-                    let rel_b = cb.relevance_score(&self.target_search_artist, &self.target_search_title);
+                    let ca = &self.picker.candidates[a];
+                    let cb = &self.picker.candidates[b];
+                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     rel_b.cmp(&rel_a)
                         .then_with(|| ca.filename.to_lowercase().cmp(&cb.filename.to_lowercase()))
                 });
@@ -740,21 +846,21 @@ impl DownloaderState {
 
     pub fn open_search_modal(&mut self) {
         self.active_tab = DownloaderTab::Queue;
-        self.show_advanced_search_modal = true;
-        self.adv_search_focused_field = 0;
-        self.adv_search_target_engine = self.selected_policy;
+        self.adv_search.is_open = true;
+        self.adv_search.focused_field = 0;
+        self.adv_search.target_engine = self.selected_policy;
         self.status_message = "Search & Download: paste a link or enter song details, then press Enter.".to_string();
     }
 
     pub fn open_search_modal_with_text(&mut self, text: &str) {
         self.active_tab = DownloaderTab::Queue;
-        self.show_advanced_search_modal = true;
-        self.adv_search_focused_field = 0;
-        self.adv_search_artist.clear();
-        self.adv_search_track.clear();
-        self.adv_search_album.clear();
+        self.adv_search.is_open = true;
+        self.adv_search.focused_field = 0;
+        self.adv_search.artist.clear();
+        self.adv_search.track.clear();
+        self.adv_search.album.clear();
         self.input_text = text.trim().to_string();
-        self.adv_search_target_engine = self.selected_policy;
+        self.adv_search.target_engine = self.selected_policy;
         self.status_message = format!("Ready to download: {} · Press Enter to start.", self.input_text);
     }
 
@@ -767,9 +873,9 @@ impl DownloaderState {
 
     /// Returns `(filename, peer_username)` for the currently selected Release Picker entry.
     pub fn selected_lossless_info(&self) -> Option<(String, String)> {
-        if self.download_entire_album {
+        if self.picker.download_entire_album {
             let clusters = self.album_release_clusters();
-            clusters.get(self.selected_lossless_idx).map(|c| {
+            clusters.get(self.picker.selected_idx).map(|c| {
                 let fname = c
                     .tracks
                     .first()
@@ -780,8 +886,8 @@ impl DownloaderState {
         } else {
             let filtered = self.filtered_lossless_indices();
             filtered
-                .get(self.selected_lossless_idx)
-                .and_then(|&idx| self.lossless_candidates.get(idx))
+                .get(self.picker.selected_idx)
+                .and_then(|&idx| self.picker.candidates.get(idx))
                 .map(|c| (c.filename.clone(), c.username.clone()))
         }
     }
@@ -791,49 +897,49 @@ impl DownloaderState {
         SoulseekOrchestrator::global()
             .guard()
             .blacklist_peer(&peer, "Blocked by user from Release Picker");
-        self.lossless_candidates.retain(|c| c.username != peer);
-        self.all_peer_files.retain(|f| f.username != peer);
-        let remaining = if self.download_entire_album {
+        self.picker.candidates.retain(|c| c.username != peer);
+        self.picker.all_peer_files.retain(|f| f.username != peer);
+        let remaining = if self.picker.download_entire_album {
             self.album_release_clusters().len()
         } else {
             self.filtered_lossless_indices().len()
         };
         if remaining == 0 {
-            self.selected_lossless_idx = 0;
-            self.lossless_list_state.select(None);
+            self.picker.selected_idx = 0;
+            self.picker.list_state.select(None);
         } else {
-            self.selected_lossless_idx = self.selected_lossless_idx.min(remaining - 1);
-            self.lossless_list_state.select(Some(self.selected_lossless_idx));
+            self.picker.selected_idx = self.picker.selected_idx.min(remaining - 1);
+            self.picker.list_state.select(Some(self.picker.selected_idx));
         }
         self.status_message = format!("Blocked peer @{} and hid their files.", peer);
         Some(peer)
     }
 
     pub fn delete_job_at(&mut self, idx: usize) {
-        if idx < self.jobs.len() {
-            self.selected_job_idx = idx;
-            self.job_list_state.select(Some(idx));
+        if idx < self.queue.jobs.len() {
+            self.queue.selected_idx = idx;
+            self.queue.list_state.select(Some(idx));
             self.delete_selected_job();
         }
     }
 
     pub fn open_picker_for_job(&mut self, idx: usize) -> bool {
-        if let Some(job) = self.jobs.get(idx).cloned() {
+        if let Some(job) = self.queue.jobs.get(idx).cloned() {
             if let JobPhase::AwaitingSelection(ref cands, ref all_files) = job.phase {
                 self.stop_deep_swarm_search();
-                self.show_swarm_dropdown = false;
-                self.selected_job_idx = idx;
-                self.job_list_state.select(Some(idx));
-                self.lossless_candidates = cands.clone();
-                self.all_peer_files = all_files.clone();
-                self.selected_lossless_idx = 0;
-                self.lossless_list_state.select(Some(0));
-                self.pending_job_id = Some(job.id);
+                self.picker.show_swarm_dropdown = false;
+                self.queue.selected_idx = idx;
+                self.queue.list_state.select(Some(idx));
+                self.picker.candidates = cands.clone();
+                self.picker.all_peer_files = all_files.clone();
+                self.picker.selected_idx = 0;
+                self.picker.list_state.select(Some(0));
+                self.picker.pending_job_id = Some(job.id);
                 let cleaned = clean_title(&job.display_name);
-                self.target_search_artist = cleaned.artist.unwrap_or_default();
-                self.target_search_title = cleaned.title;
-                self.show_lossless_selector = true;
-                self.status_message = format!("Opened Pick a Download ({} files found).", self.lossless_candidates.len());
+                self.picker.target_artist = cleaned.artist.unwrap_or_default();
+                self.picker.target_title = cleaned.title;
+                self.picker.is_open = true;
+                self.status_message = format!("Opened Pick a Download ({} files found).", self.picker.candidates.len());
                 return true;
             }
         }
@@ -847,8 +953,8 @@ impl DownloaderState {
         }
         let item_h = self.hitboxes.picker_list_item_height.max(1) as usize;
         let rel_y = row.saturating_sub(area.y) as usize;
-        let idx = self.lossless_list_state.offset() + (rel_y / item_h);
-        let count = if self.download_entire_album {
+        let idx = self.picker.list_state.offset() + (rel_y / item_h);
+        let count = if self.picker.download_entire_album {
             self.album_release_clusters().len()
         } else {
             self.filtered_lossless_indices().len()
@@ -873,8 +979,8 @@ impl DownloaderState {
     pub fn jump_to_matching_album_for_selected_track(&mut self) -> bool {
         let matching = self.filtered_lossless_indices();
         let selected = matching
-            .get(self.selected_lossless_idx)
-            .and_then(|&idx| self.lossless_candidates.get(idx))
+            .get(self.picker.selected_idx)
+            .and_then(|&idx| self.picker.candidates.get(idx))
             .cloned();
         let clusters = self.album_release_clusters();
         if clusters.is_empty() {
@@ -895,10 +1001,10 @@ impl DownloaderState {
         } else {
             0
         };
-        self.download_entire_album = true;
-        self.selected_lossless_idx = target_idx;
-        self.lossless_list_state.select(Some(target_idx));
-        self.bypass_fake_warning = false;
+        self.picker.download_entire_album = true;
+        self.picker.selected_idx = target_idx;
+        self.picker.list_state.select(Some(target_idx));
+        self.picker.bypass_fake_warning = false;
         self.status_message = format!(
             "Viewing full album: {}",
             clusters[target_idx].directory
@@ -909,7 +1015,7 @@ impl DownloaderState {
     /// Downloads a single track directly when double-clicked inside the Full Album tracklist.
     pub fn download_single_track_from_selected_album(&mut self, track_idx: usize) -> bool {
         let clusters = self.album_release_clusters();
-        let Some(cluster) = clusters.get(self.selected_lossless_idx) else {
+        let Some(cluster) = clusters.get(self.picker.selected_idx) else {
             return false;
         };
         let Some(track) = cluster.tracks.get(track_idx) else {
@@ -917,7 +1023,8 @@ impl DownloaderState {
         };
 
         let existing_pos = self
-            .lossless_candidates
+            .picker
+            .candidates
             .iter()
             .position(|c| c.username == cluster.username && c.filename == track.filename);
         let cand_idx = if let Some(pos) = existing_pos {
@@ -935,20 +1042,20 @@ impl DownloaderState {
                 score: 100.0,
                 probed_verdict: track.probed_verdict.clone(),
             };
-            self.lossless_candidates.push(new_cand);
-            self.lossless_candidates.len() - 1
+            self.picker.candidates.push(new_cand);
+            self.picker.candidates.len() - 1
         };
 
-        self.download_entire_album = false;
-        self.lossless_filter_text.clear();
-        self.is_filtering_lossless = false;
+        self.picker.download_entire_album = false;
+        self.picker.filter_text.clear();
+        self.picker.is_filtering = false;
         let filtered = self.filtered_lossless_indices();
         let disp_idx = filtered
             .iter()
             .position(|&i| i == cand_idx)
             .unwrap_or(0);
-        self.selected_lossless_idx = disp_idx;
-        self.lossless_list_state.select(Some(disp_idx));
+        self.picker.selected_idx = disp_idx;
+        self.picker.list_state.select(Some(disp_idx));
         self.confirm_lossless_selection();
         true
     }
@@ -963,7 +1070,7 @@ impl DownloaderState {
     }
 
     pub fn scroll_lossless_picker(&mut self, delta: i32) {
-        let count = if self.download_entire_album {
+        let count = if self.picker.download_entire_album {
             self.album_release_clusters().len()
         } else {
             self.filtered_lossless_indices().len()
@@ -971,19 +1078,19 @@ impl DownloaderState {
         if count == 0 {
             return;
         }
-        self.bypass_fake_warning = false;
-        let next = (self.selected_lossless_idx as i32 + delta).clamp(0, (count - 1) as i32) as usize;
-        self.selected_lossless_idx = next;
-        self.lossless_list_state.select(Some(next));
+        self.picker.bypass_fake_warning = false;
+        let next = (self.picker.selected_idx as i32 + delta).clamp(0, (count - 1) as i32) as usize;
+        self.picker.selected_idx = next;
+        self.picker.list_state.select(Some(next));
     }
 
     pub fn scroll_queue(&mut self, delta: i32) {
-        if self.jobs.is_empty() {
+        if self.queue.jobs.is_empty() {
             return;
         }
-        let next = (self.selected_job_idx as i32 + delta).clamp(0, (self.jobs.len() - 1) as i32) as usize;
-        self.selected_job_idx = next;
-        self.job_list_state.select(Some(next));
+        let next = (self.queue.selected_idx as i32 + delta).clamp(0, (self.queue.jobs.len() - 1) as i32) as usize;
+        self.queue.selected_idx = next;
+        self.queue.list_state.select(Some(next));
     }
 
 }

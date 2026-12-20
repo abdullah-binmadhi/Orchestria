@@ -11,5 +11,8 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-pub use state::DownloaderState;
+pub use state::{
+    AdvancedSearchState, BatchQueueState, DownloadEqState, DownloaderState,
+    LosslessPickerState, SeedExpansionState,
+};
 pub use types::*;

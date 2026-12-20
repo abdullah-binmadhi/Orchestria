@@ -23,7 +23,7 @@ impl DownloaderState {
         // 0. Drain live multi-swarm `[ + Search More ]` updates without closing the picker
         let mut pending_deep_updates = Vec::new();
         let mut deep_disconnected = false;
-        if let Some(ref rx) = self.deep_search_rx {
+        if let Some(ref rx) = self.picker.deep_search_rx {
             loop {
                 match rx.try_recv() {
                     Ok(upd) => pending_deep_updates.push(upd),
@@ -36,8 +36,8 @@ impl DownloaderState {
             }
         }
         let mut clear_deep_rx = false;
-        let expected_gen = self.deep_search_gen;
-        let expected_job = self.pending_job_id;
+        let expected_gen = self.picker.deep_search_gen;
+        let expected_job = self.picker.pending_job_id;
         for upd in pending_deep_updates {
             let (upd_gen, upd_job) = match &upd {
                 DeepSearchUpdate::Progress { gen, job_id, .. }
@@ -46,7 +46,7 @@ impl DownloaderState {
                 | DeepSearchUpdate::Error { gen, job_id, .. } => (*gen, *job_id),
             };
             // Strictly ignore stale updates from cancelled/previous deep searches or different jobs
-            if !self.show_lossless_selector || upd_gen != expected_gen || upd_job != expected_job {
+            if !self.picker.is_open || upd_gen != expected_gen || upd_job != expected_job {
                 continue;
             }
             match upd {
@@ -57,13 +57,13 @@ impl DownloaderState {
                     swarm_hits,
                     ..
                 } => {
-                    self.deep_search_progress = format!(
+                    self.picker.deep_search_progress = format!(
                         "Swarm {} of {} (\"{}\") · {} hits · +{} new",
                         swarm_idx,
                         total_swarms,
                         safe_truncate(&query, 22),
                         swarm_hits,
-                        self.deep_search_added_total,
+                        self.picker.deep_search_added_total,
                     );
                 }
                 DeepSearchUpdate::MergedBatch {
@@ -72,55 +72,55 @@ impl DownloaderState {
                     ..
                 } => {
                     let added = self.merge_deep_search_results(candidates, peer_files);
-                    self.deep_search_added_total = self.deep_search_added_total.saturating_add(added);
+                    self.picker.deep_search_added_total = self.picker.deep_search_added_total.saturating_add(added);
                     self.status_message = format!(
                         "Deep Search merged +{} new lossless file(s) ({} total found).",
                         added,
-                        self.lossless_candidates.len()
+                        self.picker.candidates.len()
                     );
                 }
                 DeepSearchUpdate::Done { cancelled, .. } => {
-                    self.deep_search_running = false;
-                    self.deep_search_cancel = None;
+                    self.picker.deep_search_running = false;
+                    self.picker.deep_search_cancel = None;
                     clear_deep_rx = true;
-                    let final_added = self.deep_search_added_total;
-                    self.deep_search_progress.clear();
+                    let final_added = self.picker.deep_search_added_total;
+                    self.picker.deep_search_progress.clear();
                     self.status_message = if cancelled {
                         format!(
                             "Deep Search stopped · +{} new file(s) merged ({} total).",
                             final_added,
-                            self.lossless_candidates.len()
+                            self.picker.candidates.len()
                         )
                     } else if final_added > 0 {
                         format!(
                             "Deep Search complete · +{} new file(s) found ({} total)!",
                             final_added,
-                            self.lossless_candidates.len()
+                            self.picker.candidates.len()
                         )
                     } else {
                         format!(
                             "Deep Search complete · No additional unique lossless files found ({} total).",
-                            self.lossless_candidates.len()
+                            self.picker.candidates.len()
                         )
                     };
                 }
                 DeepSearchUpdate::Error { message, .. } => {
-                    self.deep_search_running = false;
-                    self.deep_search_cancel = None;
+                    self.picker.deep_search_running = false;
+                    self.picker.deep_search_cancel = None;
                     clear_deep_rx = true;
-                    self.deep_search_progress.clear();
+                    self.picker.deep_search_progress.clear();
                     self.status_message = format!("Deep Search notice: {}", message);
                 }
             }
         }
         if deep_disconnected && !clear_deep_rx {
-            self.deep_search_running = false;
-            self.deep_search_cancel = None;
-            self.deep_search_progress.clear();
+            self.picker.deep_search_running = false;
+            self.picker.deep_search_cancel = None;
+            self.picker.deep_search_progress.clear();
             clear_deep_rx = true;
         }
         if clear_deep_rx {
-            self.deep_search_rx = None;
+            self.picker.deep_search_rx = None;
         }
 
         while let Ok((id, phase, prog, speed, eta, verdict)) = self.rx.try_recv() {
@@ -139,57 +139,57 @@ impl DownloaderState {
             }
 
             // Ignore asynchronous background events for jobs that were explicitly deleted from the queue
-            if self.deleted_job_ids.contains(&id) {
+            if self.queue.deleted_job_ids.contains(&id) {
                 continue;
             }
             if let JobPhase::AwaitingSelection(ref candidates, ref all_files) = phase {
                 self.stop_deep_swarm_search();
-                self.show_swarm_dropdown = false;
-                if candidates.len() >= self.target_seeds {
-                    let switching_job = self.pending_job_id != Some(id);
-                    self.lossless_candidates = candidates.clone();
-                    self.all_peer_files = all_files.clone();
-                    self.selected_lossless_idx = 0;
-                    self.lossless_list_state.select(Some(0));
-                    self.lossless_filter_text.clear();
-                    self.is_filtering_lossless = false;
-                    self.show_manual_entry_modal = false;
-                    self.manual_entry_artist.clear();
-                    self.manual_entry_album.clear();
-                    self.manual_entry_track.clear();
-                    self.manual_entry_focused_field = 0;
-                    let is_album_job = self.jobs.iter().find(|j| j.id == id).map(|j| j.display_name.starts_with("[ALBUM]")).unwrap_or(false);
+                self.picker.show_swarm_dropdown = false;
+                if candidates.len() >= self.seed_expansion.target_seeds {
+                    let switching_job = self.picker.pending_job_id != Some(id);
+                    self.picker.candidates = candidates.clone();
+                    self.picker.all_peer_files = all_files.clone();
+                    self.picker.selected_idx = 0;
+                    self.picker.list_state.select(Some(0));
+                    self.picker.filter_text.clear();
+                    self.picker.is_filtering = false;
+                    self.picker.show_manual_entry_modal = false;
+                    self.picker.manual_entry_artist.clear();
+                    self.picker.manual_entry_album.clear();
+                    self.picker.manual_entry_track.clear();
+                    self.picker.manual_entry_focused_field = 0;
+                    let is_album_job = self.queue.jobs.iter().find(|j| j.id == id).map(|j| j.display_name.starts_with("[ALBUM]")).unwrap_or(false);
                     if is_album_job {
-                        self.download_entire_album = true;
+                        self.picker.download_entire_album = true;
                     }
-                    if switching_job || self.target_search_title.is_empty() {
-                        if let Some(j) = self.jobs.iter().find(|j| j.id == id) {
+                    if switching_job || self.picker.target_title.is_empty() {
+                        if let Some(j) = self.queue.jobs.iter().find(|j| j.id == id) {
                             let cleaned = clean_title(&j.display_name);
-                            self.target_search_artist = cleaned.artist.unwrap_or_default();
-                            self.target_search_title = cleaned.title;
+                            self.picker.target_artist = cleaned.artist.unwrap_or_default();
+                            self.picker.target_title = cleaned.title;
                         }
                     }
-                    self.pending_job_id = Some(id);
-                    self.show_lossless_selector = true;
-                    self.show_seed_expansion_modal = false;
+                    self.picker.pending_job_id = Some(id);
+                    self.picker.is_open = true;
+                    self.seed_expansion.is_open = false;
                     self.status_message = format!(
                         "Found {} lossless version(s) in Soulseek swarm. Choose quality and scope in modal.",
-                        self.lossless_candidates.len()
+                        self.picker.candidates.len()
                     );
                 } else {
-                    self.show_seed_expansion_modal = true;
-                    self.show_lossless_selector = false;
-                    self.seed_expansion_found_count = candidates.len();
-                    self.seed_expansion_candidates = candidates.clone();
-                    self.seed_expansion_all_files = all_files.clone();
-                    self.seed_expansion_job_id = Some(id);
-                    if let Some(j) = self.jobs.iter().find(|j| j.id == id) {
-                        self.seed_expansion_query = clean_title(&j.display_name).title;
+                    self.seed_expansion.is_open = true;
+                    self.picker.is_open = false;
+                    self.seed_expansion.found_count = candidates.len();
+                    self.seed_expansion.candidates = candidates.clone();
+                    self.seed_expansion.all_files = all_files.clone();
+                    self.seed_expansion.job_id = Some(id);
+                    if let Some(j) = self.queue.jobs.iter().find(|j| j.id == id) {
+                        self.seed_expansion.query = clean_title(&j.display_name).title;
                     }
                     self.status_message = format!(
                         "Found {} lossless seed(s) (Target: {}). Choose Proceed, Use Current, or Abort in modal.",
                         candidates.len(),
-                        self.target_seeds
+                        self.seed_expansion.target_seeds
                     );
                 }
             } else if let JobPhase::AwaitingQueryOverride(ref failed_query) = phase {
@@ -201,7 +201,7 @@ impl DownloaderState {
                     failed_query
                 );
             }
-            if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
                 job.phase = phase;
                 job.progress = prog;
                 job.speed = speed;
@@ -236,7 +236,7 @@ impl DownloaderState {
         }
 
         // Auto-heal any completed jobs with raw URL display_name or missing output_path
-        let to_heal: Vec<(usize, std::path::PathBuf, String)> = self.jobs.iter()
+        let to_heal: Vec<(usize, std::path::PathBuf, String)> = self.queue.jobs.iter()
             .filter(|j| matches!(j.phase, JobPhase::Completed) && (j.output_path.is_none() || j.display_name.starts_with("http://") || j.display_name.starts_with("https://")))
             .filter_map(|j| {
                 self.find_audio_for_job(j).map(|path| {
@@ -250,7 +250,7 @@ impl DownloaderState {
             .collect();
 
         for (id, path, new_name) in to_heal {
-            if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
                 job.output_path = Some(path);
                 if job.display_name.starts_with("http://") || job.display_name.starts_with("https://") {
                     job.display_name = new_name;
@@ -261,22 +261,22 @@ impl DownloaderState {
 
     pub fn confirm_lossless_selection(&mut self) {
         self.stop_deep_swarm_search();
-        self.show_swarm_dropdown = false;
-        let entire_album = self.download_entire_album;
-        let job_id = self.pending_job_id;
+        self.picker.show_swarm_dropdown = false;
+        let entire_album = self.picker.download_entire_album;
+        let job_id = self.picker.pending_job_id;
         let tx = self.tx.clone();
 
         if entire_album {
             let clusters = self.album_release_clusters();
             if clusters.is_empty() {
-                self.show_lossless_selector = false;
+                self.picker.is_open = false;
                 return;
             }
-            let chosen_cluster = clusters.get(self.selected_lossless_idx).cloned().unwrap_or_else(|| clusters[0].clone());
-            self.show_lossless_selector = false;
+            let chosen_cluster = clusters.get(self.picker.selected_idx).cloned().unwrap_or_else(|| clusters[0].clone());
+            self.picker.is_open = false;
             let album_name = chosen_cluster.directory.clone();
             if let Some(id) = job_id {
-                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
                     j.display_name = format!("[ALBUM] {}", album_name);
                     j.quality = Mp3Quality::FlacLossless;
                     j.policy = AcquisitionPolicy::LosslessOnly;
@@ -288,7 +288,7 @@ impl DownloaderState {
                 chosen_cluster.username
             );
 
-            let all_peer_files_clone = self.all_peer_files.clone();
+            let all_peer_files_clone = self.picker.all_peer_files.clone();
             tokio::spawn(async move {
                 let slsk = SoulseekOrchestrator::global();
                 let default_peer = chosen_cluster.username.clone();
@@ -517,27 +517,27 @@ impl DownloaderState {
 
         let matching = self.filtered_lossless_indices();
         if matching.is_empty() {
-            self.show_lossless_selector = false;
+            self.picker.is_open = false;
             return;
         }
 
-        let chosen_actual_idx = matching.get(self.selected_lossless_idx).copied().unwrap_or(matching[0]);
-        let chosen = self.lossless_candidates[chosen_actual_idx].clone();
+        let chosen_actual_idx = matching.get(self.picker.selected_idx).copied().unwrap_or(matching[0]);
+        let chosen = self.picker.candidates[chosen_actual_idx].clone();
 
         let auth = chosen.evaluate_authenticity();
-        if auth.is_suspect_or_fake() && !self.bypass_fake_warning {
-            self.bypass_fake_warning = true;
+        if auth.is_suspect_or_fake() && !self.picker.bypass_fake_warning {
+            self.picker.bypass_fake_warning = true;
             self.status_message = format!(
                 "WARNING: {}! Press [Enter] again to force queue, or [Esc] to select another.",
                 auth.explanation()
             );
             return;
         }
-        self.bypass_fake_warning = false;
+        self.picker.bypass_fake_warning = false;
 
-        let candidates = self.lossless_candidates.clone();
+        let candidates = self.picker.candidates.clone();
 
-        self.show_lossless_selector = false;
+        self.picker.is_open = false;
 
         // Clean chosen filename to update display name and queue immediately
         let clean_fname = chosen.filename.replace('\\', "/");
@@ -551,7 +551,7 @@ impl DownloaderState {
         };
 
         if let Some(id) = job_id {
-            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+            if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
                 j.display_name = display_title;
                 j.quality = Mp3Quality::FlacLossless;
                 j.policy = AcquisitionPolicy::LosslessOnly;
@@ -975,9 +975,9 @@ impl DownloaderState {
 
     /// Probes and verifies the authenticity of the currently selected candidate or album release.
     pub fn probe_selected_candidate_authenticity(&mut self) {
-        if self.download_entire_album {
+        if self.picker.download_entire_album {
             let clusters = self.album_release_clusters();
-            if let Some(cluster) = clusters.get(self.selected_lossless_idx) {
+            if let Some(cluster) = clusters.get(self.picker.selected_idx) {
                 let target_user = cluster.username.clone();
                 let target_dir = cluster.directory.clone();
 
@@ -985,7 +985,7 @@ impl DownloaderState {
                 let mut verified = 0;
                 let mut fakes = 0;
 
-                for file in &mut self.all_peer_files {
+                for file in &mut self.picker.all_peer_files {
                     if file.username == target_user {
                         let clean = file.filename.replace('\\', "/");
                         let parent_dir = if let Some((dir, _)) = clean.rsplit_once('/') {
@@ -1006,7 +1006,7 @@ impl DownloaderState {
                     }
                 }
 
-                for c in &mut self.lossless_candidates {
+                for c in &mut self.picker.candidates {
                     if c.username == target_user && c.directory_name() == target_dir {
                         Self::probe_candidate(c);
                     }
@@ -1026,8 +1026,8 @@ impl DownloaderState {
             }
         } else {
             let indices = self.filtered_lossless_indices();
-            if let Some(&real_idx) = indices.get(self.selected_lossless_idx) {
-                if let Some(c) = self.lossless_candidates.get_mut(real_idx) {
+            if let Some(&real_idx) = indices.get(self.picker.selected_idx) {
+                if let Some(c) = self.picker.candidates.get_mut(real_idx) {
                     Self::probe_candidate(c);
                     self.status_message = format!("Probed authenticity: {}", c.evaluate_authenticity().explanation());
                 }
@@ -1163,16 +1163,16 @@ impl DownloaderState {
     /// bypassing peer queue wait times.
     pub fn trigger_direct_cdn_ingest(&mut self) {
         self.stop_deep_swarm_search();
-        self.show_swarm_dropdown = false;
-        self.show_lossless_selector = false;
-        self.bypass_fake_warning = false;
-        self.is_filtering_lossless = false;
+        self.picker.show_swarm_dropdown = false;
+        self.picker.is_open = false;
+        self.picker.bypass_fake_warning = false;
+        self.picker.is_filtering = false;
 
-        let job_id = self.pending_job_id;
+        let job_id = self.picker.pending_job_id;
         let tx = self.tx.clone();
 
         if let Some(id) = job_id {
-            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+            if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
                 j.policy = AcquisitionPolicy::Fallback;
                 j.phase = JobPhase::Downloading;
                 j.speed = "Direct CDN".to_string();
@@ -1281,24 +1281,25 @@ impl DownloaderState {
         new_candidates: Vec<NicotineCandidate>,
         new_files: Vec<crate::harvest::slskd::SlskdFileResult>,
     ) -> usize {
-        let selected_album_key = if self.download_entire_album {
+        let selected_album_key = if self.picker.download_entire_album {
             self.album_release_clusters()
-                .get(self.selected_lossless_idx)
+                .get(self.picker.selected_idx)
                 .map(|c| (c.username.to_lowercase(), c.directory.to_lowercase()))
         } else {
             None
         };
-        let selected_key = if !self.download_entire_album {
+        let selected_key = if !self.picker.download_entire_album {
             self.filtered_lossless_indices()
-                .get(self.selected_lossless_idx)
-                .and_then(|&real_idx| self.lossless_candidates.get(real_idx))
+                .get(self.picker.selected_idx)
+                .and_then(|&real_idx| self.picker.candidates.get(real_idx))
                 .map(|c| (c.username.to_lowercase(), c.filename.to_lowercase()))
         } else {
             None
         };
 
         let mut seen_cand: std::collections::HashSet<(String, String)> = self
-            .lossless_candidates
+            .picker
+            .candidates
             .iter()
             .map(|c| (c.username.to_lowercase(), c.filename.to_lowercase()))
             .collect();
@@ -1312,13 +1313,13 @@ impl DownloaderState {
             let key = (c.username.to_lowercase(), lower_fn);
             if seen_cand.insert(key) {
                 c.score = score_candidate(&c);
-                self.lossless_candidates.push(c);
+                self.picker.candidates.push(c);
                 added_candidates += 1;
             }
         }
 
         if added_candidates > 0 {
-            self.lossless_candidates.sort_by(|a, b| {
+            self.picker.candidates.sort_by(|a, b| {
                 b.score
                     .partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
@@ -1326,6 +1327,7 @@ impl DownloaderState {
         }
 
         let mut seen_files: std::collections::HashSet<(String, String)> = self
+            .picker
             .all_peer_files
             .iter()
             .map(|f| (f.username.to_lowercase(), f.filename.to_lowercase()))
@@ -1333,41 +1335,41 @@ impl DownloaderState {
         for f in new_files {
             let key = (f.username.to_lowercase(), f.filename.to_lowercase());
             if seen_files.insert(key) {
-                self.all_peer_files.push(f);
+                self.picker.all_peer_files.push(f);
             }
         }
 
         // Sync updated candidate pool back into the active AwaitingSelection job
-        if let Some(pid) = self.pending_job_id {
-            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == pid) {
+        if let Some(pid) = self.picker.pending_job_id {
+            if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == pid) {
                 if matches!(j.phase, JobPhase::AwaitingSelection(_, _)) {
                     j.phase = JobPhase::AwaitingSelection(
-                        self.lossless_candidates.clone(),
-                        self.all_peer_files.clone(),
+                        self.picker.candidates.clone(),
+                        self.picker.all_peer_files.clone(),
                     );
                 }
             }
         }
 
         // Restore cursor onto the song or album the user was already inspecting
-        if self.download_entire_album {
+        if self.picker.download_entire_album {
             if let Some(album_key) = selected_album_key {
                 let clusters = self.album_release_clusters();
                 if let Some(new_idx) = clusters.iter().position(|c| {
                     (c.username.to_lowercase(), c.directory.to_lowercase()) == album_key
                 }) {
-                    self.selected_lossless_idx = new_idx;
-                    self.lossless_list_state.select(Some(new_idx));
+                    self.picker.selected_idx = new_idx;
+                    self.picker.list_state.select(Some(new_idx));
                 }
             }
         } else if let Some(sel_key) = selected_key {
             let filtered = self.filtered_lossless_indices();
             if let Some(new_disp_idx) = filtered.iter().position(|&real_idx| {
-                let c = &self.lossless_candidates[real_idx];
+                let c = &self.picker.candidates[real_idx];
                 (c.username.to_lowercase(), c.filename.to_lowercase()) == sel_key
             }) {
-                self.selected_lossless_idx = new_disp_idx;
-                self.lossless_list_state.select(Some(new_disp_idx));
+                self.picker.selected_idx = new_disp_idx;
+                self.picker.list_state.select(Some(new_disp_idx));
             }
         }
 
@@ -1376,39 +1378,31 @@ impl DownloaderState {
 
     /// Cancels any active in-picker multi-swarm deep search immediately.
     pub fn stop_deep_swarm_search(&mut self) {
-        self.deep_search_gen = self.deep_search_gen.wrapping_add(1);
-        if let Some(ref flag) = self.deep_search_cancel {
-            flag.store(true, Ordering::Relaxed);
-        }
-        if self.deep_search_running {
-            self.deep_search_running = false;
-            self.deep_search_progress.clear();
+        if self.picker.stop_deep_search() {
             self.status_message = format!(
                 "Stopped Deep Search ({} lossless files ready).",
-                self.lossless_candidates.len()
+                self.picker.candidates.len()
             );
         }
-        self.deep_search_cancel = None;
-        self.deep_search_rx = None;
     }
 
     /// Launches a non-blocking multi-swarm Soulseek deep search (`1 | 2 | 3 | 5 | 8` swarms)
     /// that merges and deduplicates new results live into the currently open Download Picker.
     pub fn start_deep_swarm_search(&mut self) {
-        self.show_swarm_dropdown = false;
+        self.picker.show_swarm_dropdown = false;
         self.stop_deep_swarm_search();
 
-        let mut artist = self.target_search_artist.trim().to_string();
-        let mut title = self.target_search_title.trim().to_string();
-        let mut album = if !self.manual_entry_album.trim().is_empty() {
-            self.manual_entry_album.trim().to_string()
+        let mut artist = self.picker.target_artist.trim().to_string();
+        let mut title = self.picker.target_title.trim().to_string();
+        let mut album = if !self.picker.manual_entry_album.trim().is_empty() {
+            self.picker.manual_entry_album.trim().to_string()
         } else {
-            self.adv_search_album.trim().to_string()
+            self.adv_search.album.trim().to_string()
         };
 
         if artist.is_empty() && title.is_empty() {
-            if let Some(pid) = self.pending_job_id {
-                if let Some(j) = self.jobs.iter().find(|j| j.id == pid) {
+            if let Some(pid) = self.picker.pending_job_id {
+                if let Some(j) = self.queue.jobs.iter().find(|j| j.id == pid) {
                     let cleaned = clean_title(&j.display_name);
                     if let Some(a) = cleaned.artist {
                         artist = a;
@@ -1418,7 +1412,7 @@ impl DownloaderState {
             }
         }
         if artist.is_empty() && title.is_empty() {
-            if let Some(first) = self.lossless_candidates.first() {
+            if let Some(first) = self.picker.candidates.first() {
                 let dir = first.directory_name();
                 title = clean_album_track_title(&first.filename, &dir);
                 if album.is_empty() {
@@ -1427,7 +1421,7 @@ impl DownloaderState {
             }
         }
 
-        let swarm_count = self.deep_search_swarm_count.clamp(1, 8);
+        let swarm_count = self.picker.deep_search_swarm_count.clamp(1, 8);
         let queries = build_deep_swarm_queries(&artist, &title, &album, swarm_count);
         if queries.is_empty() {
             self.status_message = "No active song or artist query to search deeper.".to_string();
@@ -1443,14 +1437,14 @@ impl DownloaderState {
         let total_swarms = queries.len();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel::<DeepSearchUpdate>();
-        let gen = self.deep_search_gen;
-        let bound_job_id = self.pending_job_id;
+        let gen = self.picker.deep_search_gen;
+        let bound_job_id = self.picker.pending_job_id;
 
-        self.deep_search_running = true;
-        self.deep_search_added_total = 0;
-        self.deep_search_cancel = Some(cancel_flag.clone());
-        self.deep_search_rx = Some(rx);
-        self.deep_search_progress = format!(
+        self.picker.deep_search_running = true;
+        self.picker.deep_search_added_total = 0;
+        self.picker.deep_search_cancel = Some(cancel_flag.clone());
+        self.picker.deep_search_rx = Some(rx);
+        self.picker.deep_search_progress = format!(
             "Swarm 1 of {} (\"{}\") · searching...",
             total_swarms,
             safe_truncate(&queries[0], 22)
@@ -1609,9 +1603,9 @@ impl DownloaderState {
     pub fn rehunt_soulseek(&mut self, job_id: usize, custom_query: String) {
         let tx = self.tx.clone();
         let query = custom_query.clone();
-        let target_seeds = self.target_seeds;
-        let search_duration_secs = self.search_duration_secs;
-        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job_id) {
+        let target_seeds = self.seed_expansion.target_seeds;
+        let search_duration_secs = self.seed_expansion.search_duration_secs;
+        if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == job_id) {
             j.phase = JobPhase::Downloading;
             j.progress = 12.0;
             j.speed = "Re-hunting".into();

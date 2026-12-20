@@ -65,42 +65,42 @@ impl DownloaderState {
         f.render_widget(Clear, popup_area);
 
         let filtered_indices = self.filtered_lossless_indices();
-        let clusters = if self.download_entire_album {
+        let clusters = if self.picker.download_entire_album {
             self.album_release_clusters()
         } else {
             Vec::new()
         };
-        let total_count = if self.download_entire_album {
+        let total_count = if self.picker.download_entire_album {
             clusters.len()
         } else {
-            self.lossless_candidates.len()
+            self.picker.candidates.len()
         };
-        let matching_count = if self.download_entire_album {
+        let matching_count = if self.picker.download_entire_album {
             clusters.len()
         } else {
             filtered_indices.len()
         };
 
         if matching_count > 0 {
-            self.selected_lossless_idx = self.selected_lossless_idx.min(matching_count - 1);
-            self.lossless_list_state.select(Some(self.selected_lossless_idx));
+            self.picker.selected_idx = self.picker.selected_idx.min(matching_count - 1);
+            self.picker.list_state.select(Some(self.picker.selected_idx));
         } else {
-            self.lossless_list_state.select(None);
+            self.picker.list_state.select(None);
         }
 
-        let title_text = if self.download_entire_album {
-            if !self.lossless_filter_text.is_empty() {
+        let title_text = if self.picker.download_entire_album {
+            if !self.picker.filter_text.is_empty() {
                 format!(
                     " Pick an Album ({} of {} · Filter: '{}') ",
-                    matching_count, total_count, self.lossless_filter_text
+                    matching_count, total_count, self.picker.filter_text
                 )
             } else {
                 format!(" Pick an Album ({} found) ", total_count)
             }
-        } else if !self.lossless_filter_text.is_empty() {
+        } else if !self.picker.filter_text.is_empty() {
             format!(
                 " Pick a Download ({} of {} · Filter: '{}') ",
-                matching_count, total_count, self.lossless_filter_text
+                matching_count, total_count, self.picker.filter_text
             )
         } else {
             format!(" Pick a Download ({} found) ", total_count)
@@ -141,12 +141,12 @@ impl DownloaderState {
         let inner_area = modal_block.inner(popup_area);
         f.render_widget(modal_block, popup_area);
 
-        let single_lbl = if !self.download_entire_album { "(●) Single Track" } else { "( ) Single Track" };
-        let album_lbl = if self.download_entire_album { "(●) Full Album" } else { "( ) Full Album" };
-        let sort_lbl = format!("[ Sort: {} ▾ ]", friendly_sort_label(self.album_sort_mode));
+        let single_lbl = if !self.picker.download_entire_album { "(●) Single Track" } else { "( ) Single Track" };
+        let album_lbl = if self.picker.download_entire_album { "(●) Full Album" } else { "( ) Full Album" };
+        let sort_lbl = format!("[ Sort: {} ▾ ]", friendly_sort_label(self.picker.album_sort_mode));
         let filter_lbl = "[ Filter ]";
-        let swarm_lbl = format!("[ Swarms: {} ▾ ]", self.deep_search_swarm_count);
-        let search_more_lbl = if self.deep_search_running {
+        let swarm_lbl = format!("[ Swarms: {} ▾ ]", self.picker.deep_search_swarm_count);
+        let search_more_lbl = if self.picker.deep_search_running {
             "[ ◌ Searching... ]"
         } else {
             "[ + Search More ]"
@@ -172,10 +172,10 @@ impl DownloaderState {
             + more_w
             + 1;
 
-        let has_filter_bar = self.is_filtering_lossless || !self.lossless_filter_text.is_empty();
+        let has_filter_bar = self.picker.is_filtering || !self.picker.filter_text.is_empty();
         let needs_two_row_toolbar = inner_area.width < needed_single_w;
         let toolbar_h: u16 = if needs_two_row_toolbar { 2 } else { 1 };
-        let deep_banner_h: u16 = if self.deep_search_running { 1 } else { 0 };
+        let deep_banner_h: u16 = if self.picker.deep_search_running { 1 } else { 0 };
         let (scope_chunk, deep_banner_chunk, filter_chunk, list_chunk, footer_chunk) = if has_filter_bar {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
@@ -214,12 +214,12 @@ impl DownloaderState {
         };
 
         // 1. Clean Scope, Sort, Filter & Multi-Swarm Search More Controls (all clickable!)
-        let single_style = if !self.download_entire_album {
+        let single_style = if !self.picker.download_entire_album {
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text_dim)
         };
-        let album_style = if self.download_entire_album {
+        let album_style = if self.picker.download_entire_album {
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text_dim)
@@ -262,12 +262,12 @@ impl DownloaderState {
         }
         sx = sx.saturating_add(filter_w + 2);
 
-        let swarm_style = if self.show_swarm_dropdown {
+        let swarm_style = if self.picker.show_swarm_dropdown {
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
         };
-        let more_style = if self.deep_search_running {
+        let more_style = if self.picker.deep_search_running {
             Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
@@ -345,7 +345,7 @@ impl DownloaderState {
                 ])
                 .split(banner_area);
             let prog_budget = (banner_cols[0].width as usize).saturating_sub(17).max(4);
-            let prog_txt = crate::ui::streaming_hub::truncate_display_str(&self.deep_search_progress, prog_budget);
+            let prog_txt = crate::ui::streaming_hub::truncate_display_str(&self.picker.deep_search_progress, prog_budget);
             let left_banner = Line::from(vec![
                 Span::styled(" ◌ Deep Search: ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
                 Span::styled(prog_txt, Style::default().fg(theme.text)),
@@ -364,16 +364,16 @@ impl DownloaderState {
 
         // 2. In-Modal Filter Bar (when active)
         if let Some(f_chunk) = filter_chunk {
-            let cursor_str = if self.is_filtering_lossless { "_" } else { "" };
+            let cursor_str = if self.picker.is_filtering { "_" } else { "" };
             let filter_line = Line::from(vec![
                 Span::styled(" Filter: ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
                 Span::styled(
-                    format!("{}{}", self.lossless_filter_text, cursor_str),
+                    format!("{}{}", self.picker.filter_text, cursor_str),
                     Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
                 Span::styled(
-                    if self.is_filtering_lossless {
+                    if self.picker.is_filtering {
                         "(Press [Esc] to exit filter mode, [Enter] to queue)"
                     } else {
                         "(Press [/] to refine filter, [Esc] to clear)"
@@ -383,13 +383,13 @@ impl DownloaderState {
             ]);
             let filter_block = Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(if self.is_filtering_lossless { Color::Yellow } else { theme.primary }));
+                .border_style(Style::default().fg(if self.picker.is_filtering { Color::Yellow } else { theme.primary }));
             let filter_p = Paragraph::new(filter_line).block(filter_block);
             f.render_widget(filter_p, f_chunk);
         }
 
         // 3. Candidates / Album Releases List (Redesigned Song-First 2-Pane Layout)
-        if self.download_entire_album {
+        if self.picker.download_entire_album {
             let album_panes = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
@@ -402,7 +402,7 @@ impl DownloaderState {
 
             // Left Pane: Clean 2-Line Album Cards (zero jargon, zero clipping, prominent Instant/Queue/Donor)
             let items: Vec<ListItem> = clusters.iter().enumerate().map(|(disp_idx, c)| {
-                let is_selected = disp_idx == self.selected_lossless_idx;
+                let is_selected = disp_idx == self.picker.selected_idx;
                 let cursor = if is_selected { "▸ " } else { "  " };
 
                 let cluster_eta = format!(
@@ -495,7 +495,7 @@ impl DownloaderState {
             }).collect();
 
             let left_title = if matching_count > 0 {
-                format!(" Albums ({} of {}) ", self.selected_lossless_idx + 1, matching_count)
+                format!(" Albums ({} of {}) ", self.picker.selected_idx + 1, matching_count)
             } else {
                 " No Matching Albums Found ".to_string()
             };
@@ -510,13 +510,13 @@ impl DownloaderState {
             self.hitboxes.picker_list_item_height = 2;
 
             let album_list = List::new(items).block(left_block);
-            f.render_stateful_widget(album_list, album_panes[0], &mut self.lossless_list_state);
+            f.render_stateful_widget(album_list, album_panes[0], &mut self.picker.list_state);
 
             let scrollbar = Scrollbar::default()
                 .orientation(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(Some("^"))
                 .end_symbol(Some("v"));
-            let mut scrollbar_state = ScrollbarState::new(matching_count).position(self.selected_lossless_idx);
+            let mut scrollbar_state = ScrollbarState::new(matching_count).position(self.picker.selected_idx);
             f.render_stateful_widget(scrollbar, album_panes[0], &mut scrollbar_state);
 
             // Right Pane: Clean Album Tracks + Album Info & What's Included
@@ -528,7 +528,7 @@ impl DownloaderState {
                 ])
                 .split(album_panes[1]);
 
-            if let Some(c) = clusters.get(self.selected_lossless_idx) {
+            if let Some(c) = clusters.get(self.picker.selected_idx) {
                 let tracks_inner_w = right_chunks[0].width.saturating_sub(2) as usize;
                 let right_cols_w = 17usize; // " HD 24b  41.4 MB"
                 let title_budget = tracks_inner_w.saturating_sub(5 + right_cols_w).max(12);
@@ -664,7 +664,7 @@ impl DownloaderState {
                 .split(list_chunk);
 
             let list_title = if matching_count > 0 {
-                format!(" Songs ({} of {}) ", self.selected_lossless_idx + 1, matching_count)
+                format!(" Songs ({} of {}) ", self.picker.selected_idx + 1, matching_count)
             } else {
                 " No Matching Songs Found ".to_string()
             };
@@ -718,8 +718,8 @@ impl DownloaderState {
             f.render_widget(Paragraph::new(header_line), table_chunks[0]);
 
             let items: Vec<ListItem> = filtered_indices.iter().enumerate().map(|(disp_idx, &real_idx)| {
-                let c = &self.lossless_candidates[real_idx];
-                let is_selected = disp_idx == self.selected_lossless_idx;
+                let c = &self.picker.candidates[real_idx];
+                let is_selected = disp_idx == self.picker.selected_idx;
                 let cursor = if is_selected { "▸ " } else { "  " };
 
                 let dir_str = c.directory_name();
@@ -770,13 +770,13 @@ impl DownloaderState {
             self.hitboxes.picker_list_item_height = 1;
 
             let candidate_list = List::new(items);
-            f.render_stateful_widget(candidate_list, table_chunks[1], &mut self.lossless_list_state);
+            f.render_stateful_widget(candidate_list, table_chunks[1], &mut self.picker.list_state);
 
             let scrollbar = Scrollbar::default()
                 .orientation(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(Some("^"))
                 .end_symbol(Some("v"));
-            let mut scrollbar_state = ScrollbarState::new(matching_count).position(self.selected_lossless_idx);
+            let mut scrollbar_state = ScrollbarState::new(matching_count).position(self.picker.selected_idx);
             f.render_stateful_widget(scrollbar, single_panes[0], &mut scrollbar_state);
 
             // Right Pane: Clean Track Details Card with full info + clickable Check Quality & View Full Album
@@ -792,8 +792,8 @@ impl DownloaderState {
             f.render_widget(detail_block, single_panes[1]);
 
             let inspected_cand = filtered_indices
-                .get(self.selected_lossless_idx)
-                .and_then(|&idx| self.lossless_candidates.get(idx));
+                .get(self.picker.selected_idx)
+                .and_then(|&idx| self.picker.candidates.get(idx));
 
             if let Some(c) = inspected_cand {
                 let detail_chunks = Layout::default()
@@ -893,14 +893,14 @@ impl DownloaderState {
         }
 
         // 4. Clean 1-Line Action Bar (all buttons clickable)
-        let dl_lbl = if self.download_entire_album {
+        let dl_lbl = if self.picker.download_entire_album {
             "[ Download Full Album ]"
         } else {
             "[ Download Track ]"
         };
         let web_lbl = "[ Fast Web Download ]";
         let check_footer_lbl = "[ Check Quality ]";
-        let hint_lbl = if self.download_entire_album {
+        let hint_lbl = if self.picker.download_entire_album {
             "   Double-click any track to grab 1 song"
         } else {
             "   Right-click any song for more actions"
@@ -932,7 +932,7 @@ impl DownloaderState {
             ),
         ];
 
-        if self.download_entire_album {
+        if self.picker.download_entire_album {
             let cw = check_footer_lbl.chars().count() as u16;
             self.hitboxes.picker_check_quality_btn = Rect::new(fx, footer_chunk.y, cw, 1);
             footer_spans.push(Span::raw("   "));
@@ -948,7 +948,7 @@ impl DownloaderState {
         f.render_widget(Paragraph::new(Line::from(footer_spans)), footer_chunk);
 
         // 4B. Anchored Swarm Depth Dropdown Overlay (floats cleanly below [ Swarms: N ▾ ])
-        if self.show_swarm_dropdown {
+        if self.picker.show_swarm_dropdown {
             let dd_w = 34u16.min(inner_area.width.saturating_sub(2));
             let dd_h = 7u16.min(inner_area.height.saturating_sub(2));
             let anchor = self.hitboxes.picker_swarm_dropdown_btn;
@@ -986,7 +986,7 @@ impl DownloaderState {
                 if row_y < dd_inner.y.saturating_add(dd_inner.height) {
                     self.hitboxes.picker_swarm_option_rects[i] = Rect::new(dd_inner.x, row_y, dd_inner.width, 1);
                 }
-                let is_active = preset.count() == self.deep_search_swarm_count;
+                let is_active = preset.count() == self.picker.deep_search_swarm_count;
                 let cursor = if is_active { "▸ ● " } else { "    " };
                 let lbl_style = if is_active {
                     Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
@@ -1008,7 +1008,7 @@ impl DownloaderState {
         }
 
         // 5. Tri-Field Manual Entry & Re-Hunt Overlay Modal
-        if self.show_manual_entry_modal {
+        if self.picker.show_manual_entry_modal {
             let manual_area = centered_rect(65, 45, area);
             self.hitboxes.manual_modal_rect = manual_area;
             f.render_widget(Clear, manual_area);
@@ -1040,11 +1040,11 @@ impl DownloaderState {
             ]));
             f.render_widget(m_info, m_chunks[0]);
 
-            let f0_active = self.manual_entry_focused_field == 0;
-            let f1_active = self.manual_entry_focused_field == 1;
-            let f2_active = self.manual_entry_focused_field == 2;
+            let f0_active = self.picker.manual_entry_focused_field == 0;
+            let f1_active = self.picker.manual_entry_focused_field == 1;
+            let f2_active = self.picker.manual_entry_focused_field == 2;
 
-            let artist_input = Paragraph::new(format!("> {}{}", self.manual_entry_artist, if f0_active { "_" } else { "" }))
+            let artist_input = Paragraph::new(format!("> {}{}", self.picker.manual_entry_artist, if f0_active { "_" } else { "" }))
                 .style(if f0_active { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
                 .block(
                     Block::default()
@@ -1054,7 +1054,7 @@ impl DownloaderState {
                 );
             f.render_widget(artist_input, m_chunks[1]);
 
-            let album_input = Paragraph::new(format!("> {}{}", self.manual_entry_album, if f1_active { "_" } else { "" }))
+            let album_input = Paragraph::new(format!("> {}{}", self.picker.manual_entry_album, if f1_active { "_" } else { "" }))
                 .style(if f1_active { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
                 .block(
                     Block::default()
@@ -1064,7 +1064,7 @@ impl DownloaderState {
                 );
             f.render_widget(album_input, m_chunks[2]);
 
-            let track_input = Paragraph::new(format!("> {}{}", self.manual_entry_track, if f2_active { "_" } else { "" }))
+            let track_input = Paragraph::new(format!("> {}{}", self.picker.manual_entry_track, if f2_active { "_" } else { "" }))
                 .style(if f2_active { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
                 .block(
                     Block::default()
@@ -1089,7 +1089,7 @@ impl DownloaderState {
     }
 
     pub(super) fn render_seed_expansion_modal(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
-        if !self.show_seed_expansion_modal {
+        if !self.seed_expansion.is_open {
             return;
         }
 
@@ -1119,10 +1119,10 @@ impl DownloaderState {
             ])
             .split(inner_area);
 
-        let found = self.seed_expansion_found_count;
-        let target = self.target_seeds;
+        let found = self.seed_expansion.found_count;
+        let target = self.seed_expansion.target_seeds;
         let next_target = target + 10;
-        let duration = self.seed_expansion_duration_secs;
+        let duration = self.seed_expansion.duration_secs;
 
         let status_line = Line::from(vec![
             Span::styled("SWARM STATUS: ", Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
@@ -1151,10 +1151,10 @@ impl DownloaderState {
             .wrap(ratatui::widgets::Wrap { trim: true });
         f.render_widget(desc_p, chunks[1]);
 
-        let duration_line = if self.seed_expansion_editing_time {
+        let duration_line = if self.seed_expansion.editing_time {
             Line::from(vec![
                 Span::styled("SEARCH DURATION: [ ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{}_", self.seed_expansion_time_input), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{}_", self.seed_expansion.time_input), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
                 Span::styled(" ] seconds", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
                 Span::raw("    "),
                 Span::styled("[Type digits | Enter/T: Commit | Esc: Cancel]", Style::default().fg(theme.text_dim)),
@@ -1210,7 +1210,7 @@ impl DownloaderState {
     }
 
     pub(super) fn render_advanced_search_modal(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
-        if !self.show_advanced_search_modal {
+        if !self.adv_search.is_open {
             return;
         }
 
@@ -1269,12 +1269,12 @@ impl DownloaderState {
             ])
             .split(inner_area);
 
-        let f0 = self.adv_search_focused_field == 0;
-        let f1 = self.adv_search_focused_field == 1;
-        let f2 = self.adv_search_focused_field == 2;
-        let f3 = self.adv_search_focused_field == 3;
-        let f4 = self.adv_search_focused_field == 4;
-        let f5 = self.adv_search_focused_field == 5;
+        let f0 = self.adv_search.focused_field == 0;
+        let f1 = self.adv_search.focused_field == 1;
+        let f2 = self.adv_search.focused_field == 2;
+        let f3 = self.adv_search.focused_field == 3;
+        let f4 = self.adv_search.focused_field == 4;
+        let f5 = self.adv_search.focused_field == 5;
 
         // 0. Link or Quick Search
         self.hitboxes.search_field_link = chunks[0];
@@ -1322,7 +1322,7 @@ impl DownloaderState {
         self.hitboxes.search_field_track = detail_cols[1];
         self.hitboxes.search_field_album = detail_cols[2];
 
-        let artist_p = Paragraph::new(format!("> {}{}", self.adv_search_artist, if f1 { "_" } else { "" }))
+        let artist_p = Paragraph::new(format!("> {}{}", self.adv_search.artist, if f1 { "_" } else { "" }))
             .style(if f1 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
             .block(
                 Block::default()
@@ -1333,7 +1333,7 @@ impl DownloaderState {
             );
         f.render_widget(artist_p, detail_cols[0]);
 
-        let track_p = Paragraph::new(format!("> {}{}", self.adv_search_track, if f2 { "_" } else { "" }))
+        let track_p = Paragraph::new(format!("> {}{}", self.adv_search.track, if f2 { "_" } else { "" }))
             .style(if f2 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
             .block(
                 Block::default()
@@ -1344,7 +1344,7 @@ impl DownloaderState {
             );
         f.render_widget(track_p, detail_cols[1]);
 
-        let album_p = Paragraph::new(format!("> {}{}", self.adv_search_album, if f3 { "_" } else { "" }))
+        let album_p = Paragraph::new(format!("> {}{}", self.adv_search.album, if f3 { "_" } else { "" }))
             .style(if f3 { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text) })
             .block(
                 Block::default()
@@ -1364,7 +1364,7 @@ impl DownloaderState {
         let engine_inner = engine_block.inner(chunks[3]);
         f.render_widget(engine_block, chunks[3]);
 
-        let engine = self.adv_search_target_engine;
+        let engine = self.adv_search.target_engine;
         let lbl_lossless = if engine == AcquisitionPolicy::LosslessOnly { "(●) Lossless Only" } else { "( ) Lossless Only" };
         let lbl_fallback = if engine == AcquisitionPolicy::Fallback { "(●) Best Available (Auto)" } else { "( ) Best Available (Auto)" };
         let lbl_mp3 = if engine == AcquisitionPolicy::StandardMp3 { "(●) Web Audio / MP3" } else { "( ) Web Audio / MP3" };

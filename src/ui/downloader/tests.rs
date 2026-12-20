@@ -29,35 +29,35 @@ fn test_downloader_tab_switching() {
 fn test_eq_band_navigation_and_gain_clamping() {
     let mut state = DownloaderState::new();
     state.active_tab = DownloaderTab::Eq;
-    state.selected_band = 5; // 1kHz
+    state.eq.selected_band = 5; // 1kHz
 
     // Navigate left
     state.handle_key(KeyCode::Left);
-    assert_eq!(state.selected_band, 4);
+    assert_eq!(state.eq.selected_band, 4);
 
     // Boost gain
     state.handle_key(KeyCode::Up);
-    assert!((state.band_gains[4] - 0.5).abs() < 1e-4);
+    assert!((state.eq.band_gains[4] - 0.5).abs() < 1e-4);
 
     // Boost to max limit (+12.0 dB)
     for _ in 0..30 {
         state.handle_key(KeyCode::Up);
     }
-    assert!((state.band_gains[4] - 12.0).abs() < 1e-4);
+    assert!((state.eq.band_gains[4] - 12.0).abs() < 1e-4);
 
     // Zero band
     state.handle_key(KeyCode::Char('0'));
-    assert!((state.band_gains[4] - 0.0).abs() < 1e-4);
+    assert!((state.eq.band_gains[4] - 0.0).abs() < 1e-4);
 
     // Cut to min limit (-12.0 dB)
     for _ in 0..30 {
         state.handle_key(KeyCode::Down);
     }
-    assert!((state.band_gains[4] - (-12.0)).abs() < 1e-4);
+    assert!((state.eq.band_gains[4] - (-12.0)).abs() < 1e-4);
 
     // Reset all flat
     state.handle_key(KeyCode::Char('r'));
-    for gain in state.band_gains {
+    for gain in state.eq.band_gains {
         assert!((gain - 0.0).abs() < 1e-4);
     }
 }
@@ -67,17 +67,17 @@ fn test_eq_toggles() {
     let mut state = DownloaderState::new();
     state.active_tab = DownloaderTab::Eq;
 
-    assert!(!state.hpf_30hz);
+    assert!(!state.eq.hpf_30hz);
     state.handle_key(KeyCode::Char('h'));
-    assert!(state.hpf_30hz);
+    assert!(state.eq.hpf_30hz);
 
-    assert!(!state.air_boost);
+    assert!(!state.eq.air_boost);
     state.handle_key(KeyCode::Char('a'));
-    assert!(state.air_boost);
+    assert!(state.eq.air_boost);
 
-    assert!(!state.eq_bypass);
+    assert!(!state.eq.bypass);
     state.handle_key(KeyCode::Char('b'));
-    assert!(state.eq_bypass);
+    assert!(state.eq.bypass);
 }
 
 #[tokio::test]
@@ -88,7 +88,7 @@ async fn test_trigger_enhancement_empty_and_keyed() {
     assert!(state.status_message.contains("No jobs in queue"));
 
     // With job in queue
-    state.jobs.push(DownloadJob {
+    state.queue.jobs.push(DownloadJob {
         id: 1,
         source: "https://example.com/audio".to_string(),
         display_name: "Test Track".to_string(),
@@ -129,12 +129,12 @@ fn test_number_keys_switch_tabs_directly() {
 #[test]
 fn test_url_edit_mode_and_escape() {
     let mut state = DownloaderState::new();
-    assert!(!state.show_advanced_search_modal);
+    assert!(!state.adv_search.is_open);
 
     // Press Enter on empty queue opens the unified Search & Download modal on field 0
     state.handle_key(KeyCode::Enter);
-    assert!(state.show_advanced_search_modal);
-    assert_eq!(state.adv_search_focused_field, 0);
+    assert!(state.adv_search.is_open);
+    assert_eq!(state.adv_search.focused_field, 0);
 
     // While inside modal, numbers type into Link / Quick Search instead of switching tabs
     state.handle_key(KeyCode::Char('2'));
@@ -143,7 +143,7 @@ fn test_url_edit_mode_and_escape() {
 
     // Press Esc to close Search & Download modal
     state.handle_key(KeyCode::Esc);
-    assert!(!state.show_advanced_search_modal);
+    assert!(!state.adv_search.is_open);
 
     // Now pressing '2' switches to EQ tab
     state.handle_key(KeyCode::Char('2'));
@@ -154,9 +154,9 @@ fn test_url_edit_mode_and_escape() {
 fn test_paste_url_with_m_and_other_characters() {
     let mut state = DownloaderState::new();
     state.paste("https://music.youtube.com/watch?v=dQw4w9WgXcQ");
-    assert!(state.show_advanced_search_modal);
+    assert!(state.adv_search.is_open);
     assert!(state.is_capturing_input());
-    assert_eq!(state.adv_search_focused_field, 0);
+    assert_eq!(state.adv_search.focused_field, 0);
     assert_eq!(state.input_text, "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
     assert_eq!(state.active_tab, DownloaderTab::Queue);
 }
@@ -165,13 +165,13 @@ fn test_paste_url_with_m_and_other_characters() {
 async fn test_tab_navigation_out_of_url_editing() {
     let mut state = DownloaderState::new();
     state.paste("https://youtube.com/watch?v=example");
-    assert!(state.show_advanced_search_modal);
-    assert_eq!(state.adv_search_focused_field, 0);
+    assert!(state.adv_search.is_open);
+    assert_eq!(state.adv_search.focused_field, 0);
 
     // Tab through Artist (1) -> Song (2) -> Album (3) -> Source Mode (4) -> Format & Lyrics (5)
     for expected in 1..=5 {
         state.handle_key(KeyCode::Tab);
-        assert_eq!(state.adv_search_focused_field, expected);
+        assert_eq!(state.adv_search.focused_field, expected);
     }
 
     // Right arrow changes Quality forward, Left arrow backward
@@ -184,22 +184,22 @@ async fn test_tab_navigation_out_of_url_editing() {
 
     // BackTab returns to Source Mode (Field 4)
     state.handle_key(KeyCode::BackTab);
-    assert_eq!(state.adv_search_focused_field, 4);
-    assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::StandardMp3);
+    assert_eq!(state.adv_search.focused_field, 4);
+    assert_eq!(state.adv_search.target_engine, AcquisitionPolicy::StandardMp3);
 
     // Right arrow cycles Policy: StandardMp3 -> LosslessOnly -> Fallback -> StandardMp3
     state.handle_key(KeyCode::Right);
-    assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::LosslessOnly);
+    assert_eq!(state.adv_search.target_engine, AcquisitionPolicy::LosslessOnly);
     state.handle_key(KeyCode::Right);
-    assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::Fallback);
+    assert_eq!(state.adv_search.target_engine, AcquisitionPolicy::Fallback);
     state.handle_key(KeyCode::Right);
-    assert_eq!(state.adv_search_target_engine, AcquisitionPolicy::StandardMp3);
+    assert_eq!(state.adv_search.target_engine, AcquisitionPolicy::StandardMp3);
 
     // Pressing Enter submits the job with the chosen Format & Source Mode!
     state.handle_key(KeyCode::Enter);
-    assert!(!state.show_advanced_search_modal);
-    assert_eq!(state.jobs.len(), 1);
-    let queued = &state.jobs[0];
+    assert!(!state.adv_search.is_open);
+    assert_eq!(state.queue.jobs.len(), 1);
+    let queued = &state.queue.jobs[0];
     assert_eq!(queued.quality, Mp3Quality::Opus160k);
     assert_eq!(queued.policy, AcquisitionPolicy::StandardMp3);
 }
@@ -208,12 +208,12 @@ async fn test_tab_navigation_out_of_url_editing() {
 fn test_backtab_navigation_from_editing() {
     let mut state = DownloaderState::new();
     state.paste("https://soundcloud.com/test/track");
-    assert!(state.show_advanced_search_modal);
-    assert_eq!(state.adv_search_focused_field, 0);
+    assert!(state.adv_search.is_open);
+    assert_eq!(state.adv_search.focused_field, 0);
 
     // BackTab wraps around to Format & Lyrics (Field 5)
     state.handle_key(KeyCode::BackTab);
-    assert_eq!(state.adv_search_focused_field, 5);
+    assert_eq!(state.adv_search.focused_field, 5);
 }
 
 #[test]
@@ -223,7 +223,7 @@ fn test_lyrics_toggle_and_navigation() {
 
     // Inside Search & Download modal on Field 5, Space toggles lyrics
     state.open_search_modal();
-    state.adv_search_focused_field = 5;
+    state.adv_search.focused_field = 5;
     state.handle_key(KeyCode::Char(' '));
     assert!(!state.download_lyrics);
 
@@ -261,7 +261,7 @@ fn test_nicotine_policy_renamed_label() {
 #[test]
 fn test_lossless_selector_modal_navigation_and_toggle() {
     let mut state = DownloaderState::new();
-    state.lossless_candidates = vec![
+    state.picker.candidates = vec![
         NicotineCandidate {
             username: "audiophile_peer1".to_string(),
             filename: "Music/Artist/Album 1995/01. Track.flac".to_string(),
@@ -287,33 +287,33 @@ fn test_lossless_selector_modal_navigation_and_toggle() {
             probed_verdict: None,
         },
     ];
-    state.show_lossless_selector = true;
-    state.selected_lossless_idx = 0;
-    state.download_entire_album = false;
+    state.picker.is_open = true;
+    state.picker.selected_idx = 0;
+    state.picker.download_entire_album = false;
 
     // Down arrow advances to hi-res version
     state.handle_key(KeyCode::Down);
-    assert_eq!(state.selected_lossless_idx, 1);
+    assert_eq!(state.picker.selected_idx, 1);
 
     // Clamps at last item
     state.handle_key(KeyCode::Down);
-    assert_eq!(state.selected_lossless_idx, 1);
+    assert_eq!(state.picker.selected_idx, 1);
 
     // Up arrow moves back
     state.handle_key(KeyCode::Up);
-    assert_eq!(state.selected_lossless_idx, 0);
+    assert_eq!(state.picker.selected_idx, 0);
 
     // Tab toggles download scope to Entire Album
     state.handle_key(KeyCode::Tab);
-    assert!(state.download_entire_album);
+    assert!(state.picker.download_entire_album);
 
     // Space toggles download scope back to Single Track
     state.handle_key(KeyCode::Char(' '));
-    assert!(!state.download_entire_album);
+    assert!(!state.picker.download_entire_album);
 
     // Esc cancels and closes modal
     state.handle_key(KeyCode::Esc);
-    assert!(!state.show_lossless_selector);
+    assert!(!state.picker.is_open);
 }
 
 #[test]
@@ -398,54 +398,54 @@ fn make_test_candidate(peer: &str, dir: &str, file: &str) -> NicotineCandidate {
 #[test]
 fn test_lossless_selector_modal_scrolling() {
     let mut state = DownloaderState::new();
-    state.show_lossless_selector = true;
+    state.picker.is_open = true;
     for i in 0..40 {
-        state.lossless_candidates.push(make_test_candidate(
+        state.picker.candidates.push(make_test_candidate(
             &format!("peer_{}", i),
             "Album",
             &format!("Track_{}.flac", i),
         ));
     }
 
-    assert_eq!(state.selected_lossless_idx, 0);
+    assert_eq!(state.picker.selected_idx, 0);
 
     // Down arrow advances by 1
     state.handle_key(KeyCode::Down);
-    assert_eq!(state.selected_lossless_idx, 1);
-    assert_eq!(state.lossless_list_state.selected(), Some(1));
+    assert_eq!(state.picker.selected_idx, 1);
+    assert_eq!(state.picker.list_state.selected(), Some(1));
 
     // PageDown jumps by 15
     state.handle_key(KeyCode::PageDown);
-    assert_eq!(state.selected_lossless_idx, 16);
-    assert_eq!(state.lossless_list_state.selected(), Some(16));
+    assert_eq!(state.picker.selected_idx, 16);
+    assert_eq!(state.picker.list_state.selected(), Some(16));
 
     // PageDown again jumps to 31
     state.handle_key(KeyCode::PageDown);
-    assert_eq!(state.selected_lossless_idx, 31);
+    assert_eq!(state.picker.selected_idx, 31);
 
     // PageDown again clamps to 39 (last item)
     state.handle_key(KeyCode::PageDown);
-    assert_eq!(state.selected_lossless_idx, 39);
+    assert_eq!(state.picker.selected_idx, 39);
 
     // PageUp jumps up by 15
     state.handle_key(KeyCode::PageUp);
-    assert_eq!(state.selected_lossless_idx, 24);
+    assert_eq!(state.picker.selected_idx, 24);
 
     // Home jumps to top
     state.handle_key(KeyCode::Home);
-    assert_eq!(state.selected_lossless_idx, 0);
+    assert_eq!(state.picker.selected_idx, 0);
 
     // End jumps to bottom
     state.handle_key(KeyCode::End);
-    assert_eq!(state.selected_lossless_idx, 39);
-    assert_eq!(state.lossless_list_state.selected(), Some(39));
+    assert_eq!(state.picker.selected_idx, 39);
+    assert_eq!(state.picker.list_state.selected(), Some(39));
 }
 
 #[test]
 fn test_lossless_selector_modal_filtering() {
     let mut state = DownloaderState::new();
-    state.show_lossless_selector = true;
-    state.lossless_candidates = vec![
+    state.picker.is_open = true;
+    state.picker.candidates = vec![
         make_test_candidate("megafan", "Megadeth - Rust in Peace (1990)", "02 - Hangar 18.flac"),
         make_test_candidate("soundtrack", "Ryuichi Sakamoto - 1996", "08 - Hangar.flac"),
         make_test_candidate("indie", "SYML - Clean Eyes", "01 - Clean Eyes.flac"),
@@ -457,13 +457,13 @@ fn test_lossless_selector_modal_filtering() {
 
     // Activate filter mode with '/'
     state.handle_key(KeyCode::Char('/'));
-    assert!(state.is_filtering_lossless);
+    assert!(state.picker.is_filtering);
 
     // Type "megadeth"
     for c in "megadeth".chars() {
         state.handle_key(KeyCode::Char(c));
     }
-    assert_eq!(state.lossless_filter_text, "megadeth");
+    assert_eq!(state.picker.filter_text, "megadeth");
     let matches = state.filtered_lossless_indices();
     assert_eq!(matches.len(), 2);
     assert_eq!(matches, vec![0, 3]);
@@ -484,54 +484,54 @@ fn test_lossless_selector_modal_filtering() {
 
     // Esc clears filter text
     state.handle_key(KeyCode::Esc);
-    assert!(state.lossless_filter_text.is_empty());
+    assert!(state.picker.filter_text.is_empty());
     assert_eq!(state.filtered_lossless_indices().len(), 4);
 
     // Second Esc exits filter mode
     state.handle_key(KeyCode::Esc);
-    assert!(!state.is_filtering_lossless);
+    assert!(!state.picker.is_filtering);
 }
 
 #[test]
 fn test_lossless_selector_manual_entry_navigation() {
     let mut state = DownloaderState::new();
-    state.show_lossless_selector = true;
-    state.lossless_candidates = vec![
+    state.picker.is_open = true;
+    state.picker.candidates = vec![
         make_test_candidate("peer1", "Megadeth - Rust in Peace", "02 - Hangar 18.flac"),
         make_test_candidate("peer2", "SYML - Clean Eyes", "01 - Clean Eyes.flac"),
     ];
 
     // Press 'e' to open manual entry modal
     state.handle_key(KeyCode::Char('e'));
-    assert!(state.show_manual_entry_modal);
-    assert_eq!(state.manual_entry_focused_field, 0);
+    assert!(state.picker.show_manual_entry_modal);
+    assert_eq!(state.picker.manual_entry_focused_field, 0);
 
     // Type "Megadeth" into field 0 (Artist)
     for c in "Megadeth".chars() {
         state.handle_key(KeyCode::Char(c));
     }
-    assert_eq!(state.manual_entry_artist, "Megadeth");
+    assert_eq!(state.picker.manual_entry_artist, "Megadeth");
 
     // Tab moves to field 1 (Album)
     state.handle_key(KeyCode::Tab);
-    assert_eq!(state.manual_entry_focused_field, 1);
+    assert_eq!(state.picker.manual_entry_focused_field, 1);
     for c in "Rust in Peace".chars() {
         state.handle_key(KeyCode::Char(c));
     }
-    assert_eq!(state.manual_entry_album, "Rust in Peace");
+    assert_eq!(state.picker.manual_entry_album, "Rust in Peace");
 
     // Tab moves to field 2 (Track)
     state.handle_key(KeyCode::Tab);
-    assert_eq!(state.manual_entry_focused_field, 2);
+    assert_eq!(state.picker.manual_entry_focused_field, 2);
     for c in "Hangar 18".chars() {
         state.handle_key(KeyCode::Char(c));
     }
-    assert_eq!(state.manual_entry_track, "Hangar 18");
+    assert_eq!(state.picker.manual_entry_track, "Hangar 18");
 
     // F1 applies the entered fields as an in-memory filter
     state.handle_key(KeyCode::F(1));
-    assert!(!state.show_manual_entry_modal);
-    assert_eq!(state.lossless_filter_text, "Megadeth Rust in Peace Hangar 18");
+    assert!(!state.picker.show_manual_entry_modal);
+    assert_eq!(state.picker.filter_text, "Megadeth Rust in Peace Hangar 18");
     assert_eq!(state.filtered_lossless_indices().len(), 1);
     assert_eq!(state.filtered_lossless_indices()[0], 0);
 }
@@ -539,14 +539,14 @@ fn test_lossless_selector_manual_entry_navigation() {
 #[test]
 fn test_album_release_clustering_and_target_identification() {
     let mut state = DownloaderState::new();
-    state.target_search_title = "Hangar 18".to_string();
+    state.picker.target_title = "Hangar 18".to_string();
 
-    state.lossless_candidates = vec![
+    state.picker.candidates = vec![
         make_test_candidate("metal_head", "Megadeth - Rust in Peace", "02 - Hangar 18.flac"),
         make_test_candidate("single_peer", "Singles", "Hangar 18 (Single).flac"),
     ];
 
-    state.all_peer_files = vec![
+    state.picker.all_peer_files = vec![
         crate::harvest::slskd::SlskdFileResult {
             username: "metal_head".to_string(),
             filename: "Music/Megadeth - Rust in Peace/01 - Holy Wars.flac".to_string(),
@@ -619,15 +619,15 @@ fn test_album_release_clustering_and_target_identification() {
 #[test]
 fn test_album_mode_toggle_and_navigation() {
     let mut state = DownloaderState::new();
-    state.show_lossless_selector = true;
-    state.target_search_title = "Hangar 18".to_string();
+    state.picker.is_open = true;
+    state.picker.target_title = "Hangar 18".to_string();
 
-    state.lossless_candidates = vec![
+    state.picker.candidates = vec![
         make_test_candidate("metal_head", "Megadeth - Rust in Peace", "02 - Hangar 18.flac"),
         make_test_candidate("single_peer", "Singles", "Hangar 18.flac"),
     ];
 
-    state.all_peer_files = vec![
+    state.picker.all_peer_files = vec![
         crate::harvest::slskd::SlskdFileResult {
             username: "metal_head".to_string(),
             filename: "Music/Megadeth - Rust in Peace/01 - Holy Wars.flac".to_string(),
@@ -664,27 +664,27 @@ fn test_album_mode_toggle_and_navigation() {
     ];
 
     // Initially in Single Track mode
-    assert!(!state.download_entire_album);
+    assert!(!state.picker.download_entire_album);
     assert_eq!(state.filtered_lossless_indices().len(), 2);
 
     // Tab toggles to Entire Album mode
     state.handle_key(KeyCode::Tab);
-    assert!(state.download_entire_album);
-    assert_eq!(state.selected_lossless_idx, 0);
+    assert!(state.picker.download_entire_album);
+    assert_eq!(state.picker.selected_idx, 0);
     assert_eq!(state.filtered_lossless_indices().len(), 2);
 
     // Down navigates to next cluster
     state.handle_key(KeyCode::Down);
-    assert_eq!(state.selected_lossless_idx, 1);
+    assert_eq!(state.picker.selected_idx, 1);
 
     // Up navigates back
     state.handle_key(KeyCode::Up);
-    assert_eq!(state.selected_lossless_idx, 0);
+    assert_eq!(state.picker.selected_idx, 0);
 
     // Tab toggles back to Single Track mode
     state.handle_key(KeyCode::Tab);
-    assert!(!state.download_entire_album);
-    assert_eq!(state.selected_lossless_idx, 0);
+    assert!(!state.picker.download_entire_album);
+    assert_eq!(state.picker.selected_idx, 0);
 }
 
 #[test]
@@ -771,11 +771,11 @@ fn test_controls_labels_fit_horizontal_constraints() {
 #[test]
 fn test_album_release_clusters_deterministic_zero_shuffling() {
     let mut state = DownloaderState::new();
-    state.target_search_title = "None".to_string();
+    state.picker.target_title = "None".to_string();
 
     // 10 peers with identical track count (2 tracks), equal queue (0), and no target track
     for i in 0..10 {
-        state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+        state.picker.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
             username: format!("peer_{:02}", i),
             filename: format!("Album_{:02}/01.flac", i),
             size: 20 * 1024 * 1024,
@@ -786,7 +786,7 @@ fn test_album_release_clusters_deterministic_zero_shuffling() {
             queue_length: 0,
             probed_verdict: None,
         });
-        state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+        state.picker.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
             username: format!("peer_{:02}", i),
             filename: format!("Album_{:02}/02.flac", i),
             size: 20 * 1024 * 1024,
@@ -819,11 +819,11 @@ fn test_album_release_clusters_deterministic_zero_shuffling() {
 #[test]
 fn test_album_release_clusters_filters_single_track_junk() {
     let mut state = DownloaderState::new();
-    state.target_search_title = "Target Song".to_string();
+    state.picker.target_title = "Target Song".to_string();
 
     // 1. Real album with 3 tracks
     for t in 1..=3 {
-        state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+        state.picker.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
             username: "album_master".to_string(),
             filename: format!("Great Album/0{}.flac", t),
             size: 30 * 1024 * 1024,
@@ -837,7 +837,7 @@ fn test_album_release_clusters_filters_single_track_junk() {
     }
 
     // 2. Single-track that matches target song
-    state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+    state.picker.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
         username: "single_ripper".to_string(),
         filename: "Loose/Target Song (Single).flac".to_string(),
         size: 25 * 1024 * 1024,
@@ -851,7 +851,7 @@ fn test_album_release_clusters_filters_single_track_junk() {
 
     // 3. Five random 1-track junk files from unrelated peers
     for i in 1..=5 {
-        state.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
+        state.picker.all_peer_files.push(crate::harvest::slskd::SlskdFileResult {
             username: format!("random_peer_{}", i),
             filename: format!("UnrelatedFolder_{}/random_track_{}.flac", i, i),
             size: 15 * 1024 * 1024,
@@ -875,7 +875,7 @@ fn test_album_release_clusters_filters_single_track_junk() {
 #[test]
 fn test_seed_expansion_underflow_triggers_modal() {
     let mut state = DownloaderState::new();
-    assert_eq!(state.target_seeds, 20);
+    assert_eq!(state.seed_expansion.target_seeds, 20);
 
     // Create 5 fake lossless candidates (fewer than target 20)
     let mut candidates = Vec::new();
@@ -907,16 +907,16 @@ fn test_seed_expansion_underflow_triggers_modal() {
     state.poll_updates();
 
     // Underflow: modal should activate, lossless selector should remain false
-    assert!(state.show_seed_expansion_modal);
-    assert!(!state.show_lossless_selector);
-    assert_eq!(state.seed_expansion_found_count, 5);
-    assert_eq!(state.seed_expansion_candidates.len(), 5);
+    assert!(state.seed_expansion.is_open);
+    assert!(!state.picker.is_open);
+    assert_eq!(state.seed_expansion.found_count, 5);
+    assert_eq!(state.seed_expansion.candidates.len(), 5);
 }
 
 #[test]
 fn test_seed_expansion_surplus_opens_selector_directly() {
     let mut state = DownloaderState::new();
-    assert_eq!(state.target_seeds, 20);
+    assert_eq!(state.seed_expansion.target_seeds, 20);
 
     // Create 20 fake lossless candidates (reaches target 20)
     let mut candidates = Vec::new();
@@ -947,18 +947,18 @@ fn test_seed_expansion_surplus_opens_selector_directly() {
     state.poll_updates();
 
     // Target reached: selector opens directly without expansion prompt
-    assert!(!state.show_seed_expansion_modal);
-    assert!(state.show_lossless_selector);
-    assert_eq!(state.lossless_candidates.len(), 20);
+    assert!(!state.seed_expansion.is_open);
+    assert!(state.picker.is_open);
+    assert_eq!(state.picker.candidates.len(), 20);
 }
 
 #[test]
 fn test_seed_expansion_key_actions() {
     let mut state = DownloaderState::new();
-    state.target_seeds = 20;
-    state.show_seed_expansion_modal = true;
-    state.seed_expansion_found_count = 8;
-    state.seed_expansion_candidates = vec![NicotineCandidate {
+    state.seed_expansion.target_seeds = 20;
+    state.seed_expansion.is_open = true;
+    state.seed_expansion.found_count = 8;
+    state.seed_expansion.candidates = vec![NicotineCandidate {
         username: "peer1".to_string(),
         filename: "song.flac".to_string(),
         size_bytes: 1000,
@@ -973,12 +973,12 @@ fn test_seed_expansion_key_actions() {
 
     // Test 'p' key: increments target by 10 and closes modal
     state.handle_key(KeyCode::Char('p'));
-    assert_eq!(state.target_seeds, 30);
-    assert!(!state.show_seed_expansion_modal);
+    assert_eq!(state.seed_expansion.target_seeds, 30);
+    assert!(!state.seed_expansion.is_open);
 
     // Re-activate modal with candidates and test 'u' key: uses current candidates
-    state.show_seed_expansion_modal = true;
-    state.seed_expansion_candidates = vec![NicotineCandidate {
+    state.seed_expansion.is_open = true;
+    state.seed_expansion.candidates = vec![NicotineCandidate {
         username: "peer1".to_string(),
         filename: "song.flac".to_string(),
         size_bytes: 1000,
@@ -991,44 +991,44 @@ fn test_seed_expansion_key_actions() {
         probed_verdict: None,
     }];
     state.handle_key(KeyCode::Char('u'));
-    assert!(!state.show_seed_expansion_modal);
-    assert!(state.show_lossless_selector);
-    assert_eq!(state.lossless_candidates.len(), 1);
+    assert!(!state.seed_expansion.is_open);
+    assert!(state.picker.is_open);
+    assert_eq!(state.picker.candidates.len(), 1);
 
     // Test 'a' / Esc key: aborts search
-    state.show_seed_expansion_modal = true;
-    state.show_lossless_selector = false;
+    state.seed_expansion.is_open = true;
+    state.picker.is_open = false;
     state.handle_key(KeyCode::Esc);
-    assert!(!state.show_seed_expansion_modal);
-    assert!(!state.show_lossless_selector);
+    assert!(!state.seed_expansion.is_open);
+    assert!(!state.picker.is_open);
 }
 
 #[test]
 fn test_seed_expansion_duration_adjustments() {
     let mut state = DownloaderState::new();
-    assert_eq!(state.search_duration_secs, 30);
-    assert_eq!(state.seed_expansion_duration_secs, 30);
+    assert_eq!(state.seed_expansion.search_duration_secs, 30);
+    assert_eq!(state.seed_expansion.duration_secs, 30);
 
-    state.show_seed_expansion_modal = true;
+    state.seed_expansion.is_open = true;
 
     // 1. Right arrow bumps +5s -> 35s
     state.handle_key(KeyCode::Right);
-    assert_eq!(state.seed_expansion_duration_secs, 35);
+    assert_eq!(state.seed_expansion.duration_secs, 35);
 
     // 2. Left arrow drops -5s -> 30s, and again -> 25s
     state.handle_key(KeyCode::Left);
     state.handle_key(KeyCode::Left);
-    assert_eq!(state.seed_expansion_duration_secs, 25);
+    assert_eq!(state.seed_expansion.duration_secs, 25);
 
     // 3. Drop past minimum -> clamps to 10s
     for _ in 0..10 {
         state.handle_key(KeyCode::Left);
     }
-    assert_eq!(state.seed_expansion_duration_secs, 10);
+    assert_eq!(state.seed_expansion.duration_secs, 10);
 
     // 4. Test direct numeric typing mode: press 't', type '4', '5', Enter
     state.handle_key(KeyCode::Char('t'));
-    assert!(state.seed_expansion_editing_time);
+    assert!(state.seed_expansion.editing_time);
 
     // Clear existing buffer with backspaces
     state.handle_key(KeyCode::Backspace);
@@ -1037,83 +1037,83 @@ fn test_seed_expansion_duration_adjustments() {
     state.handle_key(KeyCode::Char('5'));
     state.handle_key(KeyCode::Enter);
 
-    assert!(!state.seed_expansion_editing_time);
-    assert_eq!(state.seed_expansion_duration_secs, 45);
+    assert!(!state.seed_expansion.editing_time);
+    assert_eq!(state.seed_expansion.duration_secs, 45);
 
-    // 5. Proceed with 'p': updates state.search_duration_secs to 45 and target_seeds to 30
+    // 5. Proceed with 'p': updates state.seed_expansion.search_duration_secs to 45 and target_seeds to 30
     state.handle_key(KeyCode::Char('p'));
-    assert_eq!(state.search_duration_secs, 45);
-    assert_eq!(state.target_seeds, 30);
-    assert!(!state.show_seed_expansion_modal);
+    assert_eq!(state.seed_expansion.search_duration_secs, 45);
+    assert_eq!(state.seed_expansion.target_seeds, 30);
+    assert!(!state.seed_expansion.is_open);
 }
 
 #[test]
 fn test_advanced_search_modal_key_navigation_and_engine_cycling() {
     let mut state = DownloaderState::new();
     state.selected_policy = AcquisitionPolicy::LosslessOnly;
-    assert!(!state.show_advanced_search_modal);
+    assert!(!state.adv_search.is_open);
 
     // Press 's' to open unified Search & Download modal on field 0 (Link / Quick Search)
     state.handle_key(KeyCode::Char('s'));
-    assert!(state.show_advanced_search_modal);
-    assert_eq!(state.adv_search_focused_field, 0);
+    assert!(state.adv_search.is_open);
+    assert_eq!(state.adv_search.focused_field, 0);
 
     // Tab to Artist (field 1)
     state.handle_key(KeyCode::Tab);
-    assert_eq!(state.adv_search_focused_field, 1);
+    assert_eq!(state.adv_search.focused_field, 1);
     for c in "Radiohead".chars() {
         state.handle_key(KeyCode::Char(c));
     }
-    assert_eq!(state.adv_search_artist, "Radiohead");
+    assert_eq!(state.adv_search.artist, "Radiohead");
 
     // Tab to Song (field 2)
     state.handle_key(KeyCode::Tab);
-    assert_eq!(state.adv_search_focused_field, 2);
+    assert_eq!(state.adv_search.focused_field, 2);
     for c in "Weird Fishes".chars() {
         state.handle_key(KeyCode::Char(c));
     }
-    assert_eq!(state.adv_search_track, "Weird Fishes");
+    assert_eq!(state.adv_search.track, "Weird Fishes");
 
     // Tab to Album (field 3)
     state.handle_key(KeyCode::Tab);
-    assert_eq!(state.adv_search_focused_field, 3);
+    assert_eq!(state.adv_search.focused_field, 3);
     for c in "In Rainbows".chars() {
         state.handle_key(KeyCode::Char(c));
     }
-    assert_eq!(state.adv_search_album, "In Rainbows");
+    assert_eq!(state.adv_search.album, "In Rainbows");
 
     // Tab to Source Mode (field 4)
     state.handle_key(KeyCode::Tab);
-    assert_eq!(state.adv_search_focused_field, 4);
-    assert_eq!(state.adv_search_target_engine, SearchTargetEngine::LosslessOnly);
+    assert_eq!(state.adv_search.focused_field, 4);
+    assert_eq!(state.adv_search.target_engine, SearchTargetEngine::LosslessOnly);
 
     // Right arrow cycles: LosslessOnly -> Fallback -> StandardMp3 -> LosslessOnly
     state.handle_key(KeyCode::Right);
-    assert_eq!(state.adv_search_target_engine, SearchTargetEngine::Fallback);
+    assert_eq!(state.adv_search.target_engine, SearchTargetEngine::Fallback);
     state.handle_key(KeyCode::Right);
-    assert_eq!(state.adv_search_target_engine, SearchTargetEngine::StandardMp3);
+    assert_eq!(state.adv_search.target_engine, SearchTargetEngine::StandardMp3);
     state.handle_key(KeyCode::Right);
-    assert_eq!(state.adv_search_target_engine, SearchTargetEngine::LosslessOnly);
+    assert_eq!(state.adv_search.target_engine, SearchTargetEngine::LosslessOnly);
 
     // Esc closes modal
     state.handle_key(KeyCode::Esc);
-    assert!(!state.show_advanced_search_modal);
+    assert!(!state.adv_search.is_open);
 }
 
 #[tokio::test]
 async fn test_advanced_search_modal_submit_and_policy_selection() {
     let mut state = DownloaderState::new();
-    state.show_advanced_search_modal = true;
-    state.adv_search_artist = "Kendrick Lamar".to_string();
-    state.adv_search_track = "Not Like Us".to_string();
-    state.adv_search_target_engine = SearchTargetEngine::LosslessOnly;
+    state.adv_search.is_open = true;
+    state.adv_search.artist = "Kendrick Lamar".to_string();
+    state.adv_search.track = "Not Like Us".to_string();
+    state.adv_search.target_engine = SearchTargetEngine::LosslessOnly;
 
     // Press Enter to submit search
     state.handle_key(KeyCode::Enter);
-    assert!(!state.show_advanced_search_modal);
+    assert!(!state.adv_search.is_open);
     assert_eq!(state.selected_policy, AcquisitionPolicy::LosslessOnly);
-    assert_eq!(state.jobs.len(), 1);
-    assert_eq!(state.jobs[0].display_name, "Kendrick Lamar Not Like Us");
+    assert_eq!(state.queue.jobs.len(), 1);
+    assert_eq!(state.queue.jobs[0].display_name, "Kendrick Lamar Not Like Us");
 }
 
 #[tokio::test]
@@ -1122,8 +1122,8 @@ async fn test_smart_omnibox_plain_text_query() {
     state.input_text = "Deftones - Change".to_string();
     state.submit_current();
 
-    assert_eq!(state.jobs.len(), 1);
-    assert_eq!(state.jobs[0].display_name, "Deftones - Change");
+    assert_eq!(state.queue.jobs.len(), 1);
+    assert_eq!(state.queue.jobs[0].display_name, "Deftones - Change");
     assert!(state.input_text.is_empty());
 }
 
@@ -1136,25 +1136,25 @@ fn test_is_capturing_input_all_states() {
     assert!(state.is_capturing_input());
     state.is_editing_url = false;
 
-    state.show_lossless_selector = true;
+    state.picker.is_open = true;
     assert!(state.is_capturing_input());
-    state.show_lossless_selector = false;
+    state.picker.is_open = false;
 
-    state.show_manual_entry_modal = true;
+    state.picker.show_manual_entry_modal = true;
     assert!(state.is_capturing_input());
-    state.show_manual_entry_modal = false;
+    state.picker.show_manual_entry_modal = false;
 
     state.show_query_override_modal = true;
     assert!(state.is_capturing_input());
     state.show_query_override_modal = false;
 
-    state.show_seed_expansion_modal = true;
+    state.seed_expansion.is_open = true;
     assert!(state.is_capturing_input());
-    state.show_seed_expansion_modal = false;
+    state.seed_expansion.is_open = false;
 
-    state.show_advanced_search_modal = true;
+    state.adv_search.is_open = true;
     assert!(state.is_capturing_input());
-    state.show_advanced_search_modal = false;
+    state.adv_search.is_open = false;
 
     assert!(!state.is_capturing_input());
 }
@@ -1162,22 +1162,22 @@ fn test_is_capturing_input_all_states() {
 #[test]
 fn test_paste_into_advanced_search_modal() {
     let mut state = DownloaderState::new();
-    state.show_advanced_search_modal = true;
+    state.adv_search.is_open = true;
 
-    state.adv_search_focused_field = 1;
+    state.adv_search.focused_field = 1;
     state.paste("Radiohead");
-    assert_eq!(state.adv_search_artist, "Radiohead");
+    assert_eq!(state.adv_search.artist, "Radiohead");
 
-    state.adv_search_focused_field = 2;
+    state.adv_search.focused_field = 2;
     state.paste("Creep");
-    assert_eq!(state.adv_search_track, "Creep");
+    assert_eq!(state.adv_search.track, "Creep");
 
-    state.adv_search_focused_field = 3;
+    state.adv_search.focused_field = 3;
     state.paste("Pablo Honey");
-    assert_eq!(state.adv_search_album, "Pablo Honey");
+    assert_eq!(state.adv_search.album, "Pablo Honey");
 
     // Field 0 pastes into link / quick search
-    state.adv_search_focused_field = 0;
+    state.adv_search.focused_field = 0;
     state.paste("https://youtu.be/abc");
     assert_eq!(state.input_text, "https://youtu.be/abc");
 }
@@ -1186,7 +1186,7 @@ fn test_paste_into_advanced_search_modal() {
 fn test_delete_selected_job_middle_and_index_adjustment() {
     let mut state = DownloaderState::new();
     for id in 1..=3 {
-        state.jobs.push(DownloadJob {
+        state.queue.jobs.push(DownloadJob {
             id,
             source: format!("track-{}", id),
             display_name: format!("Track #{}", id),
@@ -1200,16 +1200,16 @@ fn test_delete_selected_job_middle_and_index_adjustment() {
             spectral_verdict: None,
         });
     }
-    state.selected_job_idx = 1; // pointing to Track #2
-    state.job_list_state.select(Some(1));
+    state.queue.selected_idx = 1; // pointing to Track #2
+    state.queue.list_state.select(Some(1));
 
     state.delete_selected_job();
 
-    assert_eq!(state.jobs.len(), 2);
-    assert_eq!(state.jobs[0].id, 1);
-    assert_eq!(state.jobs[1].id, 3);
-    assert_eq!(state.selected_job_idx, 1);
-    assert_eq!(state.job_list_state.selected(), Some(1));
+    assert_eq!(state.queue.jobs.len(), 2);
+    assert_eq!(state.queue.jobs[0].id, 1);
+    assert_eq!(state.queue.jobs[1].id, 3);
+    assert_eq!(state.queue.selected_idx, 1);
+    assert_eq!(state.queue.list_state.selected(), Some(1));
     assert!(state.status_message.contains("Deleted job #2"));
 }
 
@@ -1217,7 +1217,7 @@ fn test_delete_selected_job_middle_and_index_adjustment() {
 fn test_delete_selected_job_last() {
     let mut state = DownloaderState::new();
     for id in 1..=3 {
-        state.jobs.push(DownloadJob {
+        state.queue.jobs.push(DownloadJob {
             id,
             source: format!("track-{}", id),
             display_name: format!("Track #{}", id),
@@ -1231,21 +1231,21 @@ fn test_delete_selected_job_last() {
             spectral_verdict: None,
         });
     }
-    state.selected_job_idx = 2; // pointing to Track #3 (last)
-    state.job_list_state.select(Some(2));
+    state.queue.selected_idx = 2; // pointing to Track #3 (last)
+    state.queue.list_state.select(Some(2));
 
     state.delete_selected_job();
 
-    assert_eq!(state.jobs.len(), 2);
-    assert_eq!(state.selected_job_idx, 1); // clamps to last remaining item
-    assert_eq!(state.job_list_state.selected(), Some(1));
+    assert_eq!(state.queue.jobs.len(), 2);
+    assert_eq!(state.queue.selected_idx, 1); // clamps to last remaining item
+    assert_eq!(state.queue.list_state.selected(), Some(1));
     assert!(state.status_message.contains("Deleted job #3"));
 }
 
 #[test]
 fn test_delete_selected_job_only_one_clears_selection() {
     let mut state = DownloaderState::new();
-    state.jobs.push(DownloadJob {
+    state.queue.jobs.push(DownloadJob {
         id: 1,
         source: "single".to_string(),
         display_name: "Single Track".to_string(),
@@ -1258,14 +1258,14 @@ fn test_delete_selected_job_only_one_clears_selection() {
         eta: "--:--".to_string(),
         spectral_verdict: None,
     });
-    state.selected_job_idx = 0;
-    state.job_list_state.select(Some(0));
+    state.queue.selected_idx = 0;
+    state.queue.list_state.select(Some(0));
 
     state.delete_selected_job();
 
-    assert!(state.jobs.is_empty());
-    assert_eq!(state.selected_job_idx, 0);
-    assert_eq!(state.job_list_state.selected(), None);
+    assert!(state.queue.jobs.is_empty());
+    assert_eq!(state.queue.selected_idx, 0);
+    assert_eq!(state.queue.list_state.selected(), None);
     assert!(state.status_message.contains("Deleted job #1"));
 
     // Deleting when empty reports no jobs
@@ -1276,7 +1276,7 @@ fn test_delete_selected_job_only_one_clears_selection() {
 #[test]
 fn test_delete_selected_job_clears_pending_modal() {
     let mut state = DownloaderState::new();
-    state.jobs.push(DownloadJob {
+    state.queue.jobs.push(DownloadJob {
         id: 42,
         source: "track-42".to_string(),
         display_name: "Track 42".to_string(),
@@ -1289,23 +1289,23 @@ fn test_delete_selected_job_clears_pending_modal() {
         eta: "--:--".to_string(),
         spectral_verdict: None,
     });
-    state.pending_job_id = Some(42);
-    state.show_lossless_selector = true;
-    state.seed_expansion_job_id = Some(42);
-    state.show_seed_expansion_modal = true;
+    state.picker.pending_job_id = Some(42);
+    state.picker.is_open = true;
+    state.seed_expansion.job_id = Some(42);
+    state.seed_expansion.is_open = true;
 
     state.delete_selected_job();
 
-    assert!(!state.show_lossless_selector);
-    assert_eq!(state.pending_job_id, None);
-    assert!(!state.show_seed_expansion_modal);
-    assert_eq!(state.seed_expansion_job_id, None);
+    assert!(!state.picker.is_open);
+    assert_eq!(state.picker.pending_job_id, None);
+    assert!(!state.seed_expansion.is_open);
+    assert_eq!(state.seed_expansion.job_id, None);
 }
 
 #[test]
 fn test_delete_keys_in_queue_tab() {
     let mut state = DownloaderState::new();
-    state.jobs.push(DownloadJob {
+    state.queue.jobs.push(DownloadJob {
         id: 10,
         source: "track-10".to_string(),
         display_name: "Track 10".to_string(),
@@ -1318,7 +1318,7 @@ fn test_delete_keys_in_queue_tab() {
         eta: "--:--".to_string(),
         spectral_verdict: None,
     });
-    state.jobs.push(DownloadJob {
+    state.queue.jobs.push(DownloadJob {
         id: 20,
         source: "track-20".to_string(),
         display_name: "Track 20".to_string(),
@@ -1334,12 +1334,12 @@ fn test_delete_keys_in_queue_tab() {
 
     // 'd' key deletes selected job (index 0)
     state.handle_key(KeyCode::Char('d'));
-    assert_eq!(state.jobs.len(), 1);
-    assert_eq!(state.jobs[0].id, 20);
+    assert_eq!(state.queue.jobs.len(), 1);
+    assert_eq!(state.queue.jobs[0].id, 20);
 
     // 'Delete' key deletes remaining job
     state.handle_key(KeyCode::Delete);
-    assert!(state.jobs.is_empty());
+    assert!(state.queue.jobs.is_empty());
 }
 
 #[tokio::test]
@@ -1348,7 +1348,7 @@ async fn test_audio_player_workflow_and_eq_persistence() {
     state.focused_field = 1; // Unfocus text box so hotkeys work
 
     // Add a mock completed job
-    state.jobs.push(DownloadJob {
+    state.queue.jobs.push(DownloadJob {
         id: 1,
         source: "mock_track.flac".to_string(),
         display_name: "Mock Track".to_string(),
@@ -1401,7 +1401,7 @@ async fn test_audio_player_workflow_and_eq_persistence() {
 #[tokio::test]
 async fn test_dynamic_title_replacement_and_saved_path_binding() {
     let mut state = DownloaderState::new();
-    state.jobs.push(DownloadJob {
+    state.queue.jobs.push(DownloadJob {
         id: 99,
         source: "https://www.youtube.com/watch?v=3_soA123456".to_string(),
         display_name: "https://www.youtube.com/watch?v=3_soA...".to_string(),
@@ -1426,7 +1426,7 @@ async fn test_dynamic_title_replacement_and_saved_path_binding() {
     )).await;
 
     state.poll_updates();
-    assert_eq!(state.jobs[0].display_name, "Daft Punk - One More Time");
+    assert_eq!(state.queue.jobs[0].display_name, "Daft Punk - One More Time");
 
     // 2. Create a temporary dummy audio file to simulate successful download
     let temp_dir = std::env::temp_dir();
@@ -1444,8 +1444,8 @@ async fn test_dynamic_title_replacement_and_saved_path_binding() {
     )).await;
 
     state.poll_updates();
-    assert_eq!(state.jobs[0].output_path, Some(dummy_audio.clone()));
-    assert_eq!(state.jobs[0].phase, JobPhase::Completed);
+    assert_eq!(state.queue.jobs[0].output_path, Some(dummy_audio.clone()));
+    assert_eq!(state.queue.jobs[0].phase, JobPhase::Completed);
 
     // Cleanup
     let _ = std::fs::remove_file(dummy_audio);
@@ -1454,7 +1454,7 @@ async fn test_dynamic_title_replacement_and_saved_path_binding() {
 #[tokio::test]
 async fn test_lossless_selector_immediate_name_and_quality_update() {
     let mut state = DownloaderState::new();
-    state.jobs.push(DownloadJob {
+    state.queue.jobs.push(DownloadJob {
         id: 7,
         source: "https://www.youtube.com/watch?v=sample123".to_string(),
         display_name: "https://www.youtube.com/watch?v=sample...".to_string(),
@@ -1467,8 +1467,8 @@ async fn test_lossless_selector_immediate_name_and_quality_update() {
         eta: "--:--".to_string(),
         spectral_verdict: None,
     });
-    state.pending_job_id = Some(7);
-    state.lossless_candidates = vec![
+    state.picker.pending_job_id = Some(7);
+    state.picker.candidates = vec![
         NicotineCandidate {
             username: "audiophile_peer".to_string(),
             filename: "Shared/Music/Daft Punk/Discovery/01 - Daft Punk - One More Time (Lossless).flac".to_string(),
@@ -1482,18 +1482,18 @@ async fn test_lossless_selector_immediate_name_and_quality_update() {
             probed_verdict: None,
         }
     ];
-    state.show_lossless_selector = true;
-    state.selected_lossless_idx = 0;
+    state.picker.is_open = true;
+    state.picker.selected_idx = 0;
 
     // User hits Enter to select candidate 0
     state.handle_key(KeyCode::Enter);
 
     // Selector closes and job immediately updates
-    assert!(!state.show_lossless_selector);
-    assert_eq!(state.jobs[0].quality, Mp3Quality::FlacLossless);
-    assert_eq!(state.jobs[0].policy, AcquisitionPolicy::LosslessOnly);
-    assert!(state.jobs[0].display_name.contains("One More Time"));
-    assert!(!state.jobs[0].display_name.contains("http"));
+    assert!(!state.picker.is_open);
+    assert_eq!(state.queue.jobs[0].quality, Mp3Quality::FlacLossless);
+    assert_eq!(state.queue.jobs[0].policy, AcquisitionPolicy::LosslessOnly);
+    assert!(state.queue.jobs[0].display_name.contains("One More Time"));
+    assert!(!state.queue.jobs[0].display_name.contains("http"));
 }
 
 #[test]
@@ -1653,33 +1653,33 @@ fn test_active_downloads_queue_stock_tape_ticker_and_width_bounds() {
 #[test]
 fn test_album_sort_mode_cycling_and_hotkey() {
     let mut state = DownloaderState::new();
-    assert_eq!(state.album_sort_mode, AlbumSortMode::FastestPeer);
-    assert_eq!(state.album_sort_mode.label(), "Fastest Peer (Speed ↓)");
+    assert_eq!(state.picker.album_sort_mode, AlbumSortMode::FastestPeer);
+    assert_eq!(state.picker.album_sort_mode.label(), "Fastest Peer (Speed ↓)");
 
-    state.show_lossless_selector = true;
-    state.download_entire_album = true;
-
-    state.handle_key(KeyCode::Char('s'));
-    assert_eq!(state.album_sort_mode, AlbumSortMode::TargetAndTrackCount);
+    state.picker.is_open = true;
+    state.picker.download_entire_album = true;
 
     state.handle_key(KeyCode::Char('s'));
-    assert_eq!(state.album_sort_mode, AlbumSortMode::ShortestQueue);
+    assert_eq!(state.picker.album_sort_mode, AlbumSortMode::TargetAndTrackCount);
 
     state.handle_key(KeyCode::Char('s'));
-    assert_eq!(state.album_sort_mode, AlbumSortMode::HighestQuality);
+    assert_eq!(state.picker.album_sort_mode, AlbumSortMode::ShortestQueue);
 
     state.handle_key(KeyCode::Char('s'));
-    assert_eq!(state.album_sort_mode, AlbumSortMode::ReleaseTitle);
+    assert_eq!(state.picker.album_sort_mode, AlbumSortMode::HighestQuality);
 
     state.handle_key(KeyCode::Char('s'));
-    assert_eq!(state.album_sort_mode, AlbumSortMode::FastestPeer);
+    assert_eq!(state.picker.album_sort_mode, AlbumSortMode::ReleaseTitle);
+
+    state.handle_key(KeyCode::Char('s'));
+    assert_eq!(state.picker.album_sort_mode, AlbumSortMode::FastestPeer);
 }
 
 #[test]
 fn test_album_release_clusters_sorting_fastest_peer() {
     let mut state = DownloaderState::new();
-    state.download_entire_album = true;
-    state.all_peer_files = vec![
+    state.picker.download_entire_album = true;
+    state.picker.all_peer_files = vec![
         crate::harvest::slskd::SlskdFileResult {
             username: "peerA".to_string(),
             filename: "Album/01.flac".to_string(),
@@ -1726,7 +1726,7 @@ fn test_album_release_clusters_sorting_fastest_peer() {
         },
     ];
 
-    state.album_sort_mode = AlbumSortMode::FastestPeer;
+    state.picker.album_sort_mode = AlbumSortMode::FastestPeer;
     let clusters = state.album_release_clusters();
     assert_eq!(clusters.len(), 2);
     assert_eq!(clusters[0].username, "peerB");
@@ -1734,7 +1734,7 @@ fn test_album_release_clusters_sorting_fastest_peer() {
     assert_eq!(clusters[0].formatted_resolution(), "24-bit/48kHz");
     assert_eq!(clusters[1].formatted_resolution(), "16-bit/44.1kHz");
 
-    state.album_sort_mode = AlbumSortMode::ReleaseTitle;
+    state.picker.album_sort_mode = AlbumSortMode::ReleaseTitle;
     let clusters_title = state.album_release_clusters();
     assert_eq!(clusters_title[0].username, "peerA");
 }
@@ -1742,7 +1742,7 @@ fn test_album_release_clusters_sorting_fastest_peer() {
 #[test]
 fn test_single_file_sorting_modes() {
     let mut state = DownloaderState::new();
-    state.download_entire_album = false;
+    state.picker.download_entire_album = false;
 
     let cand_slow_hires = NicotineCandidate {
         username: "peer_slow".to_string(),
@@ -1783,36 +1783,36 @@ fn test_single_file_sorting_modes() {
         probed_verdict: None,
     };
 
-    state.lossless_candidates = vec![cand_slow_hires, cand_fast_cd, cand_short_queue_mid];
+    state.picker.candidates = vec![cand_slow_hires, cand_fast_cd, cand_short_queue_mid];
 
     // 1. FastestPeer sorting: peer_fast (2500 KB/s) must be first
-    state.album_sort_mode = AlbumSortMode::FastestPeer;
+    state.picker.album_sort_mode = AlbumSortMode::FastestPeer;
     let indices_fast = state.filtered_lossless_indices();
     assert_eq!(indices_fast[0], 1); // peer_fast
 
     // 2. HighestQuality sorting: 24/192 FLAC must be first
-    state.album_sort_mode = AlbumSortMode::HighestQuality;
+    state.picker.album_sort_mode = AlbumSortMode::HighestQuality;
     let indices_quality = state.filtered_lossless_indices();
     assert_eq!(indices_quality[0], 0); // peer_slow (24/192)
 
     // 3. ShortestQueue sorting: queue 0 items first
-    state.album_sort_mode = AlbumSortMode::ShortestQueue;
+    state.picker.album_sort_mode = AlbumSortMode::ShortestQueue;
     let indices_queue = state.filtered_lossless_indices();
-    assert_eq!(state.lossless_candidates[indices_queue[0]].in_queue, 0);
+    assert_eq!(state.picker.candidates[indices_queue[0]].in_queue, 0);
     assert_eq!(indices_queue[2], 0); // peer_slow has queue 5, so last
 
     // 4. ReleaseTitle sorting: alphabetical by filename
-    state.album_sort_mode = AlbumSortMode::ReleaseTitle;
+    state.picker.album_sort_mode = AlbumSortMode::ReleaseTitle;
     let indices_title = state.filtered_lossless_indices();
-    let name0 = &state.lossless_candidates[indices_title[0]].filename;
-    let name1 = &state.lossless_candidates[indices_title[1]].filename;
+    let name0 = &state.picker.candidates[indices_title[0]].filename;
+    let name1 = &state.picker.candidates[indices_title[1]].filename;
     assert!(name0 <= name1);
 }
 
 #[tokio::test]
 async fn test_authenticity_heuristics_and_safeguard() {
     let mut state = DownloaderState::new();
-    state.download_entire_album = false;
+    state.picker.download_entire_album = false;
 
     let genuine_hires = NicotineCandidate {
         username: "audiophile".to_string(),
@@ -1843,26 +1843,26 @@ async fn test_authenticity_heuristics_and_safeguard() {
     };
     assert!(fake_transcode.evaluate_authenticity().is_suspect_or_fake());
 
-    state.lossless_candidates = vec![fake_transcode];
-    state.show_lossless_selector = true;
-    state.selected_lossless_idx = 0;
+    state.picker.candidates = vec![fake_transcode];
+    state.picker.is_open = true;
+    state.picker.selected_idx = 0;
 
     // First Enter key hits the fake lossless warning safeguard
     state.handle_key(KeyCode::Enter);
-    assert!(state.show_lossless_selector); // Did not close selector
-    assert!(state.bypass_fake_warning); // Warning triggered
+    assert!(state.picker.is_open); // Did not close selector
+    assert!(state.picker.bypass_fake_warning); // Warning triggered
     assert!(state.status_message.contains("WARNING:"));
 
     // Second Enter key confirms user override
     state.handle_key(KeyCode::Enter);
-    assert!(!state.show_lossless_selector); // Now closed/queued
-    assert!(!state.bypass_fake_warning);
+    assert!(!state.picker.is_open); // Now closed/queued
+    assert!(!state.picker.bypass_fake_warning);
 }
 
 #[test]
 fn test_probe_authenticity_key_v() {
     let mut state = DownloaderState::new();
-    state.download_entire_album = false;
+    state.picker.download_entire_album = false;
 
     let hires_cand = NicotineCandidate {
         username: "peer1".to_string(),
@@ -1877,16 +1877,16 @@ fn test_probe_authenticity_key_v() {
         probed_verdict: None,
     };
 
-    state.lossless_candidates = vec![hires_cand];
-    state.show_lossless_selector = true;
-    state.selected_lossless_idx = 0;
+    state.picker.candidates = vec![hires_cand];
+    state.picker.is_open = true;
+    state.picker.selected_idx = 0;
 
     // Press 'V' to probe authenticity
     state.handle_key(KeyCode::Char('v'));
-    let probed = state.lossless_candidates[0].probed_verdict.as_ref().expect("Candidate should be probed");
+    let probed = state.picker.candidates[0].probed_verdict.as_ref().expect("Candidate should be probed");
     assert_eq!(probed.verdict, crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes);
     assert!(state.status_message.contains("Probed authenticity"));
-    let auth = state.lossless_candidates[0].evaluate_authenticity();
+    let auth = state.picker.candidates[0].evaluate_authenticity();
     assert_eq!(auth.label(), "[VERIFIED HI-RES]");
     assert_eq!(auth.compact_label(), "[HI-RES]");
     assert!(!auth.is_suspect_or_fake());
@@ -1895,12 +1895,12 @@ fn test_probe_authenticity_key_v() {
 #[test]
 fn test_album_track_inspection_all_tracks_and_simplified_labels() {
     let mut state = DownloaderState::new();
-    state.download_entire_album = true;
-    state.show_lossless_selector = true;
-    state.selected_lossless_idx = 0;
+    state.picker.download_entire_album = true;
+    state.picker.is_open = true;
+    state.picker.selected_idx = 0;
 
     // Album with 3 tracks: 2 genuine CD tracks, 1 suspect transcode (128 kbps fake FLAC)
-    state.all_peer_files = vec![
+    state.picker.all_peer_files = vec![
         crate::harvest::slskd::SlskdFileResult {
             username: "audiophile_peer".to_string(),
             filename: "Music/Pink Floyd - The Wall/01 - In the Flesh.flac".to_string(),
@@ -1969,8 +1969,8 @@ async fn test_trigger_direct_cdn_ingest_modal_hotkey_and_state() {
     let mut state = DownloaderState::new();
     state.input_text = "Daft Punk - Get Lucky".to_string();
     state.submit_current();
-    let job_id = state.jobs[0].id;
-    state.pending_job_id = Some(job_id);
+    let job_id = state.queue.jobs[0].id;
+    state.picker.pending_job_id = Some(job_id);
 
     let cand = NicotineCandidate {
         username: "peer1".to_string(),
@@ -1984,13 +1984,13 @@ async fn test_trigger_direct_cdn_ingest_modal_hotkey_and_state() {
         score: 85.0,
         probed_verdict: None,
     };
-    state.lossless_candidates = vec![cand];
-    state.show_lossless_selector = true;
+    state.picker.candidates = vec![cand];
+    state.picker.is_open = true;
 
     // Press 'T' to trigger line-rate direct CDN ingest
     state.handle_key(KeyCode::Char('t'));
-    assert!(!state.show_lossless_selector);
-    assert_eq!(state.jobs[0].policy, AcquisitionPolicy::Fallback);
+    assert!(!state.picker.is_open);
+    assert_eq!(state.queue.jobs[0].policy, AcquisitionPolicy::Fallback);
     assert!(state.status_message.contains("Direct Line-Rate CDN Ingest"));
 }
 
@@ -2096,7 +2096,7 @@ fn test_disc_subfolder_resolution_preserves_album_name() {
     use crate::harvest::slskd::SlskdFileResult;
     let mut state = DownloaderState::new();
     state.selected_policy = AcquisitionPolicy::LosslessOnly;
-    state.all_peer_files = vec![
+    state.picker.all_peer_files = vec![
         SlskdFileResult {
             username: "peer1".to_string(),
             filename: "/Music/Radiohead - OK Computer (1997)/CD1/01 Airbag.flac".to_string(),
@@ -2132,7 +2132,7 @@ fn test_full_context_filtering_matches_across_release_hierarchy() {
     use crate::harvest::slskd::SlskdFileResult;
     let mut state = DownloaderState::new();
     state.selected_policy = AcquisitionPolicy::LosslessOnly;
-    state.all_peer_files = vec![
+    state.picker.all_peer_files = vec![
         SlskdFileResult {
             username: "flac_collector".to_string(),
             filename: "/Music/Radiohead/(2007) In Rainbows/01 15 Step.flac".to_string(),
@@ -2156,7 +2156,7 @@ fn test_full_context_filtering_matches_across_release_hierarchy() {
             probed_verdict: None,
         },
     ];
-    state.lossless_candidates = vec![
+    state.picker.candidates = vec![
         NicotineCandidate {
             username: "flac_collector".to_string(),
             filename: "/Music/Radiohead/(2007) In Rainbows/01 15 Step.flac".to_string(),
@@ -2172,7 +2172,7 @@ fn test_full_context_filtering_matches_across_release_hierarchy() {
     ];
 
     // Filtering for 'Radiohead In Rainbows' (artist in parent dir, album in sub dir)
-    state.lossless_filter_text = "Radiohead In Rainbows".to_string();
+    state.picker.filter_text = "Radiohead In Rainbows".to_string();
     let clusters = state.album_release_clusters();
     assert_eq!(clusters.len(), 1, "Should match release across full directory hierarchy");
 
@@ -2180,7 +2180,7 @@ fn test_full_context_filtering_matches_across_release_hierarchy() {
     assert_eq!(indices.len(), 1, "Track list filtering should also match full context");
 
     // Negative test: unrelated filter
-    state.lossless_filter_text = "Pink Floyd The Wall".to_string();
+    state.picker.filter_text = "Pink Floyd The Wall".to_string();
     let empty_clusters = state.album_release_clusters();
     assert_eq!(empty_clusters.len(), 0);
     let empty_indices = state.filtered_lossless_indices();
@@ -2192,10 +2192,10 @@ fn test_relevance_scoring_ranks_matching_album_above_fast_unrelated_peer() {
     use crate::harvest::slskd::SlskdFileResult;
     let mut state = DownloaderState::new();
     state.selected_policy = AcquisitionPolicy::LosslessOnly;
-    state.target_search_artist = "Radiohead".to_string();
-    state.target_search_title = "In Rainbows".to_string();
+    state.picker.target_artist = "Radiohead".to_string();
+    state.picker.target_title = "In Rainbows".to_string();
 
-    state.all_peer_files = vec![
+    state.picker.all_peer_files = vec![
         // Unrelated album from an ultra-fast peer (10 MB/s, 2 tracks)
         SlskdFileResult {
             username: "fast_peer".to_string(),
@@ -2249,4 +2249,59 @@ fn test_relevance_scoring_ranks_matching_album_above_fast_unrelated_peer() {
     assert_eq!(clusters[0].directory, "In Rainbows (FLAC)", "Relevant album should rank #1 despite lower peer speed");
     assert!(clusters[0].relevance_score("Radiohead", "In Rainbows") >= 100_000);
     assert_eq!(clusters[1].relevance_score("Radiohead", "In Rainbows"), 0);
+}
+
+#[test]
+fn test_lossless_picker_close_and_clear_stale_data() {
+    let mut state = DownloaderState::new();
+    state.picker.is_open = true;
+    state.picker.is_filtering = true;
+    state.picker.show_manual_entry_modal = true;
+    state.picker.show_swarm_dropdown = true;
+    state.picker.bypass_fake_warning = true;
+    state.picker.deep_search_running = true;
+    state.picker.deep_search_progress = "Searching...".to_string();
+    state.picker.filter_text = "flac".to_string();
+    state.picker.pending_job_id = Some(42);
+    state.picker.selected_idx = 3;
+    state.picker.candidates.push(make_test_candidate("peer1", "Artist/Album", "01.flac"));
+    let gen_before = state.picker.deep_search_gen;
+
+    state.picker.close();
+    assert!(!state.picker.is_open);
+    assert!(!state.picker.is_filtering);
+    assert!(!state.picker.show_manual_entry_modal);
+    assert!(!state.picker.show_swarm_dropdown);
+    assert!(!state.picker.bypass_fake_warning);
+    assert!(!state.picker.deep_search_running);
+    assert!(state.picker.deep_search_progress.is_empty());
+    assert!(state.picker.deep_search_gen > gen_before);
+    assert_eq!(state.picker.candidates.len(), 1);
+
+    state.picker.clear_stale_data();
+    assert!(state.picker.candidates.is_empty());
+    assert!(state.picker.all_peer_files.is_empty());
+    assert!(state.picker.filter_text.is_empty());
+    assert_eq!(state.picker.pending_job_id, None);
+    assert_eq!(state.picker.selected_idx, 0);
+}
+
+#[test]
+fn test_seed_expansion_close_and_clear_resets_state() {
+    let mut state = DownloaderState::new();
+    state.seed_expansion.is_open = true;
+    state.seed_expansion.editing_time = true;
+    state.seed_expansion.search_id = Some("sid-123".to_string());
+    state.seed_expansion.job_id = Some(7);
+    state.seed_expansion.found_count = 5;
+    state.seed_expansion.candidates.push(make_test_candidate("peer2", "Artist/Album", "02.flac"));
+
+    state.seed_expansion.close_and_clear();
+    assert!(!state.seed_expansion.is_open);
+    assert!(!state.seed_expansion.editing_time);
+    assert_eq!(state.seed_expansion.search_id, None);
+    assert_eq!(state.seed_expansion.job_id, None);
+    assert_eq!(state.seed_expansion.found_count, 0);
+    assert!(state.seed_expansion.candidates.is_empty());
+    assert!(state.seed_expansion.all_files.is_empty());
 }

@@ -240,11 +240,11 @@ impl App {
         match action {
             // Release Picker (Picture 1)
             ContextAction::ReleaseDownloadTrack => {
-                self.downloader.download_entire_album = false;
+                self.downloader.picker.download_entire_album = false;
                 self.downloader.confirm_lossless_selection();
             }
             ContextAction::ReleaseDownloadAlbum => {
-                self.downloader.download_entire_album = true;
+                self.downloader.picker.download_entire_album = true;
                 self.downloader.confirm_lossless_selection();
             }
             ContextAction::ReleaseCheckQuality => {
@@ -288,7 +288,7 @@ impl App {
                 self.downloader.handle_key(KeyCode::Char('s'));
             }
             ContextAction::ReleaseFilter => {
-                self.downloader.is_filtering_lossless = true;
+                self.downloader.picker.is_filtering = true;
             }
             ContextAction::ReleaseEditSearch => {
                 self.downloader.handle_key(KeyCode::F(2));
@@ -296,16 +296,16 @@ impl App {
 
             // Download Queue (Picture 2)
             ContextAction::JobPlayTrack(idx) => {
-                if idx < self.downloader.jobs.len() {
-                    self.downloader.selected_job_idx = idx;
-                    self.downloader.job_list_state.select(Some(idx));
+                if idx < self.downloader.queue.jobs.len() {
+                    self.downloader.queue.selected_idx = idx;
+                    self.downloader.queue.list_state.select(Some(idx));
                     self.downloader.active_tab = DownloaderTab::Visuals;
                     self.downloader.load_selected_track_into_player();
                 }
             }
             ContextAction::JobOpenReleasePicker(idx) => {
                 if !self.downloader.open_picker_for_job(idx) {
-                    if let Some(job) = self.downloader.jobs.get(idx) {
+                    if let Some(job) = self.downloader.queue.jobs.get(idx) {
                         let name = job.display_name.clone();
                         self.downloader.open_search_modal_with_text(&name);
                         self.set_status("No cached picker list — opened Search & Download for this track.");
@@ -313,20 +313,20 @@ impl App {
                 }
             }
             ContextAction::JobEnhanceQuality(idx) => {
-                if idx < self.downloader.jobs.len() {
-                    self.downloader.selected_job_idx = idx;
-                    self.downloader.job_list_state.select(Some(idx));
+                if idx < self.downloader.queue.jobs.len() {
+                    self.downloader.queue.selected_idx = idx;
+                    self.downloader.queue.list_state.select(Some(idx));
                     self.downloader.trigger_enhancement();
                 }
             }
             ContextAction::JobSearchSameTrackAgain(idx) => {
-                if let Some(job) = self.downloader.jobs.get(idx) {
+                if let Some(job) = self.downloader.queue.jobs.get(idx) {
                     let query = job.display_name.clone();
                     self.downloader.open_search_modal_with_text(&query);
                 }
             }
             ContextAction::JobCopyTrackTitle(idx) => {
-                if let Some(job) = self.downloader.jobs.get(idx) {
+                if let Some(job) = self.downloader.queue.jobs.get(idx) {
                     let name = job.display_name.clone();
                     match copy_to_clipboard(&name) {
                         Ok(()) => self.set_status(&format!("Copied: {}", name)),

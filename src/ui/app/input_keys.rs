@@ -230,9 +230,9 @@ impl App {
             }
             // Allow `?` to open Keybinds modal from Release Picker when not typing filter/manual search
             if key.code == KeyCode::Char('?')
-                && self.downloader.show_lossless_selector
-                && !self.downloader.is_filtering_lossless
-                && !self.downloader.show_manual_entry_modal
+                && self.downloader.picker.is_open
+                && !self.downloader.picker.is_filtering
+                && !self.downloader.picker.show_manual_entry_modal
             {
                 self.keybinds_modal.open(KeybindsCategory::ReleasePicker);
                 return KeyOutcome::Continue;
@@ -445,9 +445,9 @@ impl App {
             KeyCode::Char('?')
                 if !self.is_capturing_text_input()
                     || (self.active_mode == WorkstationMode::Downloader
-                        && self.downloader.show_lossless_selector
-                        && !self.downloader.is_filtering_lossless
-                        && !self.downloader.show_manual_entry_modal) =>
+                        && self.downloader.picker.is_open
+                        && !self.downloader.picker.is_filtering
+                        && !self.downloader.picker.show_manual_entry_modal) =>
             {
                 let cat = self.active_keybinds_category();
                 self.keybinds_modal.toggle(cat);

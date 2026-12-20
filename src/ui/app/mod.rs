@@ -578,6 +578,7 @@ impl App {
                 .unwrap_or(false);
         let active_downloads = self
             .downloader
+            .queue
             .jobs
             .iter()
             .filter(|j| {
@@ -720,7 +721,7 @@ impl App {
                 || self.preset_modal.is_active()
                 || self.nicotine_modal.is_open;
             let busy_for_auto_relaunch = self.streamer.player.is_playing()
-                || self.downloader.jobs.iter().any(|j| {
+                || self.downloader.queue.jobs.iter().any(|j| {
                     !matches!(
                         j.phase,
                         crate::ui::downloader::JobPhase::Completed
@@ -750,7 +751,7 @@ impl App {
                 && !self.streamer.player.is_playing()
                 && !self.streaming_hub.is_actively_playing();
             let worker_busy = self.nicotine_modal.is_connecting
-                || self.downloader.deep_search_running
+                || self.downloader.picker.deep_search_running
                 || self.streaming_hub.account_modal.is_syncing
                 || !self.streaming_hub.account_modal.active_fetches.is_empty();
             let tick_rate = if audio_idle && !worker_busy {

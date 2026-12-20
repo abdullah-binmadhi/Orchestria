@@ -317,44 +317,44 @@ impl App {
         }
 
         // 4. Unified Search & Download Modal (Picture 4)
-        if self.active_mode == WorkstationMode::Downloader && self.downloader.show_advanced_search_modal {
+        if self.active_mode == WorkstationMode::Downloader && self.downloader.adv_search.is_open {
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     let hb = self.downloader.hitboxes.clone();
                     if rect_contains(hb.search_keybinds_btn, col, row) {
                         self.keybinds_modal.open(KeybindsCategory::Downloads);
                     } else if rect_contains(hb.search_field_link, col, row) {
-                        self.downloader.adv_search_focused_field = 0;
+                        self.downloader.adv_search.focused_field = 0;
                     } else if rect_contains(hb.search_field_artist, col, row) {
-                        self.downloader.adv_search_focused_field = 1;
+                        self.downloader.adv_search.focused_field = 1;
                     } else if rect_contains(hb.search_field_track, col, row) {
-                        self.downloader.adv_search_focused_field = 2;
+                        self.downloader.adv_search.focused_field = 2;
                     } else if rect_contains(hb.search_field_album, col, row) {
-                        self.downloader.adv_search_focused_field = 3;
+                        self.downloader.adv_search.focused_field = 3;
                     } else if rect_contains(hb.search_mode_lossless, col, row) {
-                        self.downloader.adv_search_focused_field = 4;
-                        self.downloader.adv_search_target_engine = crate::ui::AcquisitionPolicy::LosslessOnly;
+                        self.downloader.adv_search.focused_field = 4;
+                        self.downloader.adv_search.target_engine = crate::ui::AcquisitionPolicy::LosslessOnly;
                     } else if rect_contains(hb.search_mode_fallback, col, row) {
-                        self.downloader.adv_search_focused_field = 4;
-                        self.downloader.adv_search_target_engine = crate::ui::AcquisitionPolicy::Fallback;
+                        self.downloader.adv_search.focused_field = 4;
+                        self.downloader.adv_search.target_engine = crate::ui::AcquisitionPolicy::Fallback;
                     } else if rect_contains(hb.search_mode_mp3, col, row) {
-                        self.downloader.adv_search_focused_field = 4;
-                        self.downloader.adv_search_target_engine = crate::ui::AcquisitionPolicy::StandardMp3;
+                        self.downloader.adv_search.focused_field = 4;
+                        self.downloader.adv_search.target_engine = crate::ui::AcquisitionPolicy::StandardMp3;
                     } else if rect_contains(hb.search_format_prev, col, row) {
-                        self.downloader.adv_search_focused_field = 5;
+                        self.downloader.adv_search.focused_field = 5;
                         self.downloader.selected_quality = self.downloader.selected_quality.prev();
                     } else if rect_contains(hb.search_format_next, col, row) {
-                        self.downloader.adv_search_focused_field = 5;
+                        self.downloader.adv_search.focused_field = 5;
                         self.downloader.selected_quality = self.downloader.selected_quality.next();
                     } else if rect_contains(hb.search_lyrics_toggle, col, row) {
-                        self.downloader.adv_search_focused_field = 5;
+                        self.downloader.adv_search.focused_field = 5;
                         self.downloader.download_lyrics = !self.downloader.download_lyrics;
                     } else if rect_contains(hb.search_submit_btn, col, row) {
                         self.downloader.submit_unified_search_modal();
                     } else if rect_contains(hb.search_cancel_btn, col, row)
                         || !rect_contains(hb.search_modal_rect, col, row)
                     {
-                        self.downloader.show_advanced_search_modal = false;
+                        self.downloader.adv_search.is_open = false;
                         self.set_status("Closed Search & Download.");
                     }
                 }
@@ -364,20 +364,20 @@ impl App {
         }
 
         // 5. Release Picker Modal (Picture 1 -> Pick a Download) & Manual Entry overlay
-        if self.active_mode == WorkstationMode::Downloader && self.downloader.show_lossless_selector {
+        if self.active_mode == WorkstationMode::Downloader && self.downloader.picker.is_open {
             let hb = self.downloader.hitboxes.clone();
-            if self.downloader.show_swarm_dropdown {
+            if self.downloader.picker.show_swarm_dropdown {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                     if rect_contains(hb.picker_swarm_dropdown_btn, col, row) {
-                        self.downloader.show_swarm_dropdown = false;
+                        self.downloader.picker.show_swarm_dropdown = false;
                         return Some(false);
                     }
                     let presets = crate::ui::downloader::SwarmDepthPreset::all();
                     for (idx, opt_rect) in hb.picker_swarm_option_rects.iter().enumerate() {
                         if rect_contains(*opt_rect, col, row) {
                             let chosen = presets[idx];
-                            self.downloader.deep_search_swarm_count = chosen.count();
-                            self.downloader.show_swarm_dropdown = false;
+                            self.downloader.picker.deep_search_swarm_count = chosen.count();
+                            self.downloader.picker.show_swarm_dropdown = false;
                             self.downloader.status_message = format!(
                                 "Swarm depth set to {} — click [ + Search More ] to scan deeper.",
                                 chosen.short_label()
@@ -386,26 +386,26 @@ impl App {
                         }
                     }
                     if !rect_contains(hb.picker_swarm_dropdown_rect, col, row) {
-                        self.downloader.show_swarm_dropdown = false;
+                        self.downloader.picker.show_swarm_dropdown = false;
                     }
                 } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
-                    self.downloader.show_swarm_dropdown = false;
+                    self.downloader.picker.show_swarm_dropdown = false;
                 }
                 return Some(false);
             }
-            if self.downloader.show_manual_entry_modal {
+            if self.downloader.picker.show_manual_entry_modal {
                 if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                     for (idx, field_rect) in hb.manual_fields.iter().enumerate() {
                         if rect_contains(*field_rect, col, row) {
-                            self.downloader.manual_entry_focused_field = idx;
+                            self.downloader.picker.manual_entry_focused_field = idx;
                             return Some(false);
                         }
                     }
                     if !rect_contains(hb.manual_modal_rect, col, row) {
-                        self.downloader.show_manual_entry_modal = false;
+                        self.downloader.picker.show_manual_entry_modal = false;
                     }
                 } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
-                    self.downloader.show_manual_entry_modal = false;
+                    self.downloader.picker.show_manual_entry_modal = false;
                 }
                 return Some(false);
             }
@@ -418,73 +418,73 @@ impl App {
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
                     if rect_contains(hb.picker_keybinds_btn, col, row) {
-                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.picker.is_filtering = false;
                         self.keybinds_modal.open(KeybindsCategory::ReleasePicker);
                     } else if rect_contains(hb.picker_scope_single, col, row) {
-                        self.downloader.is_filtering_lossless = false;
-                        self.downloader.download_entire_album = false;
-                        self.downloader.selected_lossless_idx = 0;
-                        self.downloader.lossless_list_state.select(Some(0));
+                        self.downloader.picker.is_filtering = false;
+                        self.downloader.picker.download_entire_album = false;
+                        self.downloader.picker.selected_idx = 0;
+                        self.downloader.picker.list_state.select(Some(0));
                     } else if rect_contains(hb.picker_scope_album, col, row) {
-                        self.downloader.is_filtering_lossless = false;
-                        self.downloader.download_entire_album = true;
-                        self.downloader.selected_lossless_idx = 0;
-                        self.downloader.lossless_list_state.select(Some(0));
+                        self.downloader.picker.is_filtering = false;
+                        self.downloader.picker.download_entire_album = true;
+                        self.downloader.picker.selected_idx = 0;
+                        self.downloader.picker.list_state.select(Some(0));
                     } else if rect_contains(hb.picker_sort_btn, col, row) {
-                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.picker.is_filtering = false;
                         self.downloader.handle_key(KeyCode::Char('s'));
                     } else if rect_contains(hb.picker_filter_btn, col, row) {
-                        self.downloader.is_filtering_lossless = true;
+                        self.downloader.picker.is_filtering = true;
                     } else if rect_contains(hb.picker_swarm_dropdown_btn, col, row) {
-                        self.downloader.is_filtering_lossless = false;
-                        self.downloader.show_swarm_dropdown = !self.downloader.show_swarm_dropdown;
+                        self.downloader.picker.is_filtering = false;
+                        self.downloader.picker.show_swarm_dropdown = !self.downloader.picker.show_swarm_dropdown;
                     } else if rect_contains(hb.picker_search_more_btn, col, row) {
-                        self.downloader.is_filtering_lossless = false;
-                        if !self.downloader.deep_search_running {
+                        self.downloader.picker.is_filtering = false;
+                        if !self.downloader.picker.deep_search_running {
                             self.downloader.start_deep_swarm_search();
                         }
                     } else if rect_contains(hb.picker_stop_search_btn, col, row) {
                         self.downloader.stop_deep_swarm_search();
                     } else if rect_contains(hb.picker_download_btn, col, row) {
-                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.picker.is_filtering = false;
                         self.downloader.stop_deep_swarm_search();
                         self.downloader.confirm_lossless_selection();
                     } else if rect_contains(hb.picker_fast_web_btn, col, row) {
-                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.picker.is_filtering = false;
                         self.downloader.trigger_direct_cdn_ingest();
                     } else if rect_contains(hb.picker_check_quality_btn, col, row) {
-                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.picker.is_filtering = false;
                         self.downloader.probe_selected_candidate_authenticity();
                     } else if rect_contains(hb.picker_view_album_btn, col, row) {
-                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.picker.is_filtering = false;
                         self.downloader.jump_to_matching_album_for_selected_track();
                     } else if let Some(track_idx) = self.downloader.picker_album_track_at(col, row) {
-                        self.downloader.is_filtering_lossless = false;
+                        self.downloader.picker.is_filtering = false;
                         if self.is_double_click(col, row) {
                             self.downloader.download_single_track_from_selected_album(track_idx);
                         }
                     } else if let Some(idx) = self.downloader.picker_row_at(col, row) {
-                        self.downloader.is_filtering_lossless = false;
-                        self.downloader.bypass_fake_warning = false;
-                        self.downloader.selected_lossless_idx = idx;
-                        self.downloader.lossless_list_state.select(Some(idx));
+                        self.downloader.picker.is_filtering = false;
+                        self.downloader.picker.bypass_fake_warning = false;
+                        self.downloader.picker.selected_idx = idx;
+                        self.downloader.picker.list_state.select(Some(idx));
                         if self.is_double_click(col, row) {
                             self.downloader.confirm_lossless_selection();
                         }
                     }
                 }
                 MouseEventKind::Down(MouseButton::Right) => {
-                    self.downloader.is_filtering_lossless = false;
+                    self.downloader.picker.is_filtering = false;
                     if let Some(idx) = self.downloader.picker_row_at(col, row) {
-                        self.downloader.selected_lossless_idx = idx;
-                        self.downloader.lossless_list_state.select(Some(idx));
+                        self.downloader.picker.selected_idx = idx;
+                        self.downloader.picker.list_state.select(Some(idx));
                         self.context_menu = Some(ContextMenuState::open(
                             ContextTarget::ReleaseCandidate(idx),
                             col,
                             row,
                         ));
                     } else {
-                        let idx = self.downloader.selected_lossless_idx;
+                        let idx = self.downloader.picker.selected_idx;
                         self.context_menu = Some(ContextMenuState::open(
                             ContextTarget::ReleaseCandidate(idx),
                             col,
@@ -498,10 +498,10 @@ impl App {
         }
 
         // 5b. Intercept Workspace Secondary Modals BEFORE Top Header so clicks never leak or strand modals
-        if self.active_mode == WorkstationMode::Downloader && self.downloader.show_seed_expansion_modal {
+        if self.active_mode == WorkstationMode::Downloader && self.downloader.seed_expansion.is_open {
             let hb = self.downloader.hitboxes.clone();
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.downloader.seed_expansion_editing_time = false;
+                self.downloader.seed_expansion.editing_time = false;
                 if rect_contains(hb.seed_btn_expand, col, row) {
                     self.downloader.handle_key(KeyCode::Char('p'));
                 } else if rect_contains(hb.seed_btn_use, col, row) {
@@ -512,7 +512,7 @@ impl App {
                     self.downloader.handle_key(KeyCode::Esc);
                 }
             } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
-                self.downloader.seed_expansion_editing_time = false;
+                self.downloader.seed_expansion.editing_time = false;
                 self.downloader.handle_key(KeyCode::Esc);
             }
             return Some(false);
@@ -767,7 +767,7 @@ impl App {
         let row = mouse.row;
                 let hb = self.downloader.hitboxes.clone();
                 // Secondary Downloader Modals (Seed Expansion & Query Override)
-                if self.downloader.show_seed_expansion_modal {
+                if self.downloader.seed_expansion.is_open {
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                         if rect_contains(hb.seed_btn_expand, col, row) {
                             self.downloader.handle_key(KeyCode::Char('p'));
@@ -798,7 +798,7 @@ impl App {
                         DownloaderTab::Eq => {
                             for (i, band_rect) in hb.eq_band_cols.iter().enumerate() {
                                 if rect_contains(*band_rect, col, row) {
-                                    self.downloader.selected_band = i;
+                                    self.downloader.eq.selected_band = i;
                                     break;
                                 }
                             }
@@ -816,7 +816,7 @@ impl App {
                         DownloaderTab::Eq => {
                             for (i, band_rect) in hb.eq_band_cols.iter().enumerate() {
                                 if rect_contains(*band_rect, col, row) {
-                                    self.downloader.selected_band = i;
+                                    self.downloader.eq.selected_band = i;
                                     break;
                                 }
                             }
@@ -844,10 +844,10 @@ impl App {
                             match self.downloader.active_tab {
                                 DownloaderTab::Queue => {
                                     if let Some(idx) = self.downloader.queue_row_at(col, row) {
-                                        self.downloader.selected_job_idx = idx;
-                                        self.downloader.job_list_state.select(Some(idx));
+                                        self.downloader.queue.selected_idx = idx;
+                                        self.downloader.queue.list_state.select(Some(idx));
                                         if self.is_double_click(col, row) {
-                                            if let Some(job) = self.downloader.jobs.get(idx) {
+                                            if let Some(job) = self.downloader.queue.jobs.get(idx) {
                                                 match &job.phase {
                                                     JobPhase::AwaitingSelection(_, _) => {
                                                         self.downloader.open_picker_for_job(idx);
@@ -875,14 +875,14 @@ impl App {
                                     } else {
                                         for (i, band_rect) in hb.eq_band_cols.iter().enumerate() {
                                             if rect_contains(*band_rect, col, row) {
-                                                self.downloader.selected_band = i;
+                                                self.downloader.eq.selected_band = i;
                                                 let track_top = band_rect.y.saturating_add(2);
                                                 let track_bottom = band_rect.y.saturating_add(band_rect.height.saturating_sub(2));
                                                 if row >= track_top && track_bottom > track_top {
                                                     let norm = 1.0 - ((row - track_top) as f32 / (track_bottom - track_top) as f32).clamp(0.0, 1.0);
                                                     let raw_db = -12.0 + norm * 24.0;
                                                     let snapped = (raw_db * 2.0).round() / 2.0;
-                                                    self.downloader.band_gains[i] = snapped.clamp(-12.0, 12.0);
+                                                    self.downloader.eq.band_gains[i] = snapped.clamp(-12.0, 12.0);
                                                     self.sync_downloader_eq();
                                                 }
                                                 break;
@@ -910,8 +910,8 @@ impl App {
                     }
                     MouseEventKind::Down(MouseButton::Right) => {
                         if let Some(idx) = self.downloader.queue_row_at(col, row) {
-                            self.downloader.selected_job_idx = idx;
-                            self.downloader.job_list_state.select(Some(idx));
+                            self.downloader.queue.selected_idx = idx;
+                            self.downloader.queue.list_state.select(Some(idx));
                             self.context_menu = Some(ContextMenuState::open(
                                 ContextTarget::DownloadJob(idx),
                                 col,
