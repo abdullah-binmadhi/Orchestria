@@ -68,6 +68,7 @@ fn install_panic_hook() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    dsp::streamer::silence_platform_audio_stderr();
     harvest::updater::capture_launch_exe_path();
     install_panic_hook();
     harvest::updater::cleanup_legacy_update_files();

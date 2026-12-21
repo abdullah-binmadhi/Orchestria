@@ -114,6 +114,81 @@ pub fn is_internal_raw_linux_sink(name: &str) -> bool {
     low.contains("rawspeakers") || low.contains("raw_speakers")
 }
 
+/// Priority tier for choosing a physical Linux output sink when no explicit default is active:
+/// `0` = external USB DAC / dongle / Bluetooth / headset,
+/// `1` = built-in headphone jack (IEMs / wired headphones),
+/// `2` = built-in speakers / convolver / HDMI / other.
+pub fn linux_sink_priority(name: &str) -> u8 {
+    linux_sink_priority_with_port(name, None)
+}
+
+fn linux_sink_priority_with_port(name: &str, active_port: Option<&str>) -> u8 {
+    let low = name.to_lowercase();
+    let port_low = active_port.unwrap_or("").to_lowercase();
+    let combined = format!("{} {}", low, port_low);
+    let has_token = |needle: &str| {
+        combined
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == needle)
+    };
+
+    if low.starts_with("usb-")
+        || low.contains(".usb-")
+        || low.contains("bluez_output")
+        || has_token("dac")
+        || has_token("schiit")
+        || has_token("fiio")
+        || has_token("focusrite")
+        || has_token("scarlett")
+        || has_token("motu")
+        || has_token("rme")
+        || has_token("topping")
+        || has_token("chord")
+        || has_token("ifi")
+        || has_token("qudelix")
+        || has_token("dragonfly")
+        || has_token("dongle")
+        || combined.contains("headset")
+    {
+        0
+    } else if combined.contains("headphone") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Selects the best physical Linux output sink given `available_sinks` (already sorted by
+/// `(priority, state_rank)`), the current OS `live_default` sink, and `current_sink`.
+///
+/// - If `live_default` is a real available physical sink, honors it directly.
+/// - Otherwise (e.g. while `Orchestria_Audio` is the system default), upgrades immediately
+///   to a higher-priority newly plugged sink (such as plugging IEMs into the headphone jack
+///   or attaching a USB DAC dongle) and falls back cleanly when the current sink is unplugged.
+pub fn select_preferred_linux_sink(
+    available_sinks: &[String],
+    live_default: Option<&str>,
+    current_sink: Option<&str>,
+) -> Option<String> {
+    if let Some(def) = live_default {
+        if available_sinks.iter().any(|s| s == def) {
+            return Some(def.to_string());
+        }
+    }
+
+    let best = available_sinks.first()?;
+    if let Some(cur) = current_sink {
+        if available_sinks.iter().any(|s| s == cur) {
+            if linux_sink_priority(best) < linux_sink_priority(cur) {
+                return Some(best.clone());
+            }
+            return Some(cur.to_string());
+        }
+    }
+
+    Some(best.clone())
+}
+
 pub fn get_default_sink() -> Option<String> {
     let out = pactl_cmd().args(["get-default-sink"]).output().ok()?;
     if !out.status.success() {
@@ -181,7 +256,7 @@ pub fn parse_available_physical_sinks(output: &str) -> Vec<String> {
         sinks.push(s);
     }
 
-    let mut filtered: Vec<(u8, String)> = sinks
+    let mut filtered: Vec<(u8, u8, String)> = sinks
         .into_iter()
         .filter(|s| {
             !s.name.is_empty()
@@ -193,11 +268,14 @@ pub fn parse_available_physical_sinks(output: &str) -> Vec<String> {
                     .map(|ap| s.unavailable_ports.iter().any(|u| u == ap))
                     .unwrap_or(false)
         })
-        .map(|s| (s.state_rank, s.name))
+        .map(|s| {
+            let prio = linux_sink_priority_with_port(&s.name, s.active_port.as_deref());
+            (prio, s.state_rank, s.name)
+        })
         .collect();
 
-    filtered.sort_by_key(|(rank, _)| *rank);
-    filtered.into_iter().map(|(_, name)| name).collect()
+    filtered.sort_by_key(|(prio, rank, _)| (*prio, *rank));
+    filtered.into_iter().map(|(_, _, name)| name).collect()
 }
 
 pub fn list_physical_sinks() -> Vec<String> {
@@ -530,6 +608,84 @@ Sink #123
 ";
         let avail = parse_available_physical_sinks(sample);
         assert_eq!(avail, vec!["audio_effect.j413-convolver".to_string()]);
+    }
+
+    #[test]
+    fn plugged_in_headphones_outrank_running_speakers_and_hotplug_switches() {
+        let sample = "\
+Sink #64
+\tState: SUSPENDED
+\tName: alsa_output.platform-sound.HiFi__Headphones__sink
+\tPorts:
+\t\t[Out] Headphones: Headphones (type: Headphones, priority: 300, availability group: Headphone, available)
+\tActive Port: [Out] Headphones
+
+Sink #81
+\tState: RUNNING
+\tName: audio_effect.j413-convolver
+
+Sink #458
+\tState: RUNNING
+\tName: Orchestria_Audio
+";
+        let avail = parse_available_physical_sinks(sample);
+        assert_eq!(
+            avail,
+            vec![
+                "alsa_output.platform-sound.HiFi__Headphones__sink".to_string(),
+                "audio_effect.j413-convolver".to_string(),
+            ]
+        );
+
+        // Plugging IEMs into headphone jack while Orchestria_Audio is default upgrades speakers -> headphones
+        assert_eq!(
+            select_preferred_linux_sink(
+                &avail,
+                Some("Orchestria_Audio"),
+                Some("audio_effect.j413-convolver"),
+            ),
+            Some("alsa_output.platform-sound.HiFi__Headphones__sink".to_string())
+        );
+
+        // Unplugging headphones falls back cleanly to speakers
+        let speakers_only = vec!["audio_effect.j413-convolver".to_string()];
+        assert_eq!(
+            select_preferred_linux_sink(
+                &speakers_only,
+                Some("Orchestria_Audio"),
+                Some("alsa_output.platform-sound.HiFi__Headphones__sink"),
+            ),
+            Some("audio_effect.j413-convolver".to_string())
+        );
+
+        // Plugging in an external USB DAC upgrades headphones -> USB DAC
+        let with_dac = vec![
+            "alsa_output.usb-Apple__Inc_USB-C_to_3.5mm_Headphone_Jack_Adapter-00.analog-stereo"
+                .to_string(),
+            "alsa_output.platform-sound.HiFi__Headphones__sink".to_string(),
+            "audio_effect.j413-convolver".to_string(),
+        ];
+        assert_eq!(
+            select_preferred_linux_sink(
+                &with_dac,
+                Some("Orchestria_Audio"),
+                Some("alsa_output.platform-sound.HiFi__Headphones__sink"),
+            ),
+            Some(
+                "alsa_output.usb-Apple__Inc_USB-C_to_3.5mm_Headphone_Jack_Adapter-00.analog-stereo"
+                    .to_string()
+            )
+        );
+
+        // Explicit physical OS default is always honored directly
+        assert_eq!(
+            select_preferred_linux_sink(
+                &avail,
+                Some("audio_effect.j413-convolver"),
+                Some("alsa_output.platform-sound.HiFi__Headphones__sink"),
+            ),
+            Some("audio_effect.j413-convolver".to_string())
+        );
     }
 
     #[test]

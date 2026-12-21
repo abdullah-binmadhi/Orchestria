@@ -156,3 +156,5 @@ pub(crate) fn heal_routing_platform(_streamer: &mut AudioStreamer) {}
 pub(crate) fn poll_platform_health(_streamer: &mut AudioStreamer, _now_ms: u64) {}
 
 pub(crate) fn sync_master_volume(_streamer: &AudioStreamer, _safe_vol: f32) {}
+
+pub(crate) fn silence_audio_stderr() {}

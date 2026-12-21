@@ -361,6 +361,8 @@ impl LinuxCaptureHandle {
 #[derive(Default)]
 pub(crate) struct PlatformState {
     saved_linux_sink: Option<String>,
+    active_linux_sink: Option<String>,
+    last_linux_sink_poll_ms: u64,
     linux_null_sink_module: Option<u32>,
     linux_capture: Option<LinuxCaptureHandle>,
     linux_output: Option<LinuxOutputStream>,
@@ -410,21 +412,18 @@ where
     Cb: FnMut(&mut [f32]) + Send + 'static,
 {
     let available_sinks = crate::driver::linux::list_physical_sinks();
-    // Prefer the live OS default sink if it is an available physical sink (respects newly
-    // plugged Bluetooth/USB DACs), falling back to saved_linux_sink or first physical sink.
-    let target_sink = crate::driver::linux::get_default_sink()
-        .filter(|s| available_sinks.iter().any(|a| a == s))
-        .or_else(|| {
-            streamer
-                .platform
-                .saved_linux_sink
-                .clone()
-                .filter(|s| available_sinks.iter().any(|a| a == s))
-        })
-        .or_else(|| available_sinks.into_iter().next());
+    let live_default = crate::driver::linux::get_default_sink();
+    // Prefer the live OS default if it is an available physical sink; otherwise prefer
+    // the highest-priority plugged-in output (USB DAC/dongle > headphone jack > speakers).
+    let target_sink = crate::driver::linux::select_preferred_linux_sink(
+        &available_sinks,
+        live_default.as_deref(),
+        streamer.platform.saved_linux_sink.as_deref(),
+    );
 
     if let Some(ref sink) = target_sink {
         streamer.platform.saved_linux_sink = Some(sink.clone());
+        streamer.platform.active_linux_sink = Some(sink.clone());
     }
 
     let mut local_config = config.clone();
@@ -576,8 +575,128 @@ pub(crate) fn terminate_platform(streamer: &mut AudioStreamer) {
     );
 }
 
-pub(crate) fn heal_routing_platform(_streamer: &mut AudioStreamer) {}
+pub(crate) fn heal_routing_platform(streamer: &mut AudioStreamer) {
+    streamer.platform.last_linux_sink_poll_ms = 0;
+    reconcile_active_linux_sink(streamer);
+}
 
-pub(crate) fn poll_platform_health(_streamer: &mut AudioStreamer, _now_ms: u64) {}
+#[cfg(not(test))]
+fn reconcile_active_linux_sink(streamer: &mut AudioStreamer) {
+    if streamer.platform.linux_output.is_none() {
+        return;
+    }
+    let available_sinks = crate::driver::linux::list_physical_sinks();
+    if available_sinks.is_empty() {
+        return;
+    }
+    let live_default = crate::driver::linux::get_default_sink();
+    let preferred = crate::driver::linux::select_preferred_linux_sink(
+        &available_sinks,
+        live_default.as_deref(),
+        streamer.platform.active_linux_sink.as_deref(),
+    );
+    if let Some(new_sink) = preferred {
+        let changed = streamer.platform.active_linux_sink.as_deref() != Some(new_sink.as_str());
+        if changed {
+            crate::driver::linux::route_pid_sink_inputs(std::process::id(), &new_sink);
+            streamer.platform.active_linux_sink = Some(new_sink.clone());
+            streamer.platform.saved_linux_sink = Some(new_sink);
+        }
+        // If WirePlumber flipped the OS default sink away from `Orchestria_Audio` on hot-plug,
+        // pull it right back so system-wide EQ stays routed through the newly plugged output.
+        if streamer.platform.linux_capture.is_some()
+            && !live_default
+                .as_deref()
+                .map(crate::driver::linux::is_virtual_linux_sink)
+                .unwrap_or(false)
+        {
+            let _ = crate::driver::linux::set_default_sink(
+                crate::driver::linux::ORCHESTRIA_LINUX_SINK,
+            );
+            crate::driver::linux::move_user_sink_inputs(
+                std::process::id(),
+                crate::driver::linux::ORCHESTRIA_LINUX_SINK,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+fn reconcile_active_linux_sink(_streamer: &mut AudioStreamer) {}
+
+pub(crate) fn poll_platform_health(streamer: &mut AudioStreamer, now_ms: u64) {
+    if now_ms.saturating_sub(streamer.platform.last_linux_sink_poll_ms) < 1500 {
+        return;
+    }
+    streamer.platform.last_linux_sink_poll_ms = now_ms;
+    reconcile_active_linux_sink(streamer);
+}
 
 pub(crate) fn sync_master_volume(_streamer: &AudioStreamer, _safe_vol: f32) {}
+
+/// Silences ALSA's stderr noise (e.g. `ALSA lib pcm_dmix.c:1000` / `pcm_dsnoop.c:572`
+/// emitted when cpal enumerates virtual PCM plugins on PipeWire/Arch Linux).
+/// Installs both the legacy `snd_lib_error_set_handler` and (when present in
+/// `alsa-lib >= 1.2.15`) the newer `snd_lib_log_set_handler` resolved via `dlsym`.
+pub(crate) fn silence_audio_stderr() {
+    use std::ffi::c_void;
+    use std::os::raw::{c_char, c_int};
+
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        extern "C" fn noop_error_handler(
+            _file: *const c_char,
+            _line: c_int,
+            _function: *const c_char,
+            _errcode: c_int,
+            _fmt: *const c_char,
+        ) {
+        }
+
+        extern "C" fn noop_log_handler(
+            _prio: c_int,
+            _interface: c_int,
+            _file: *const c_char,
+            _line: c_int,
+            _function: *const c_char,
+            _errcode: c_int,
+            _fmt: *const c_char,
+            _arg: *mut c_void,
+        ) {
+        }
+
+        type ErrorHandlerFn = extern "C" fn(*const c_char, c_int, *const c_char, c_int, *const c_char);
+        type LogHandlerFn = extern "C" fn(
+            c_int,
+            c_int,
+            *const c_char,
+            c_int,
+            *const c_char,
+            c_int,
+            *const c_char,
+            *mut c_void,
+        );
+        type SetLogHandlerFn = unsafe extern "C" fn(Option<LogHandlerFn>) -> Option<LogHandlerFn>;
+
+        #[link(name = "asound")]
+        extern "C" {
+            fn snd_lib_error_set_handler(handler: Option<ErrorHandlerFn>) -> c_int;
+        }
+
+        extern "C" {
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+
+        const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
+        const SYM_LOG_SET_HANDLER: &[u8] = b"snd_lib_log_set_handler\0";
+
+        unsafe {
+            let _ = snd_lib_error_set_handler(Some(noop_error_handler));
+            let sym = dlsym(RTLD_DEFAULT, SYM_LOG_SET_HANDLER.as_ptr() as *const c_char);
+            if !sym.is_null() {
+                let set_log: SetLogHandlerFn = std::mem::transmute(sym);
+                let _ = set_log(Some(noop_log_handler));
+            }
+        }
+    });
+}

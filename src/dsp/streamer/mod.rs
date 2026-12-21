@@ -82,8 +82,13 @@ pub struct AudioStreamer {
     pub(super) platform: platform::PlatformState,
 }
 
+pub fn silence_platform_audio_stderr() {
+    platform::silence_audio_stderr();
+}
+
 impl AudioStreamer {
     pub fn new(mut pipeline: AudioPipeline) -> Self {
+        platform::silence_audio_stderr();
         let sr = pipeline.sample_rate;
         let saved_flavor = crate::dsp::volume_storage::load_dac_flavor_setting();
         pipeline.set_dac_flavor(saved_flavor);

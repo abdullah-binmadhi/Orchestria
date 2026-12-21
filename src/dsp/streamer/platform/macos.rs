@@ -386,3 +386,5 @@ pub(crate) fn sync_master_volume(streamer: &AudioStreamer, safe_vol: f32) {
         let _ = crate::driver::set_device_volume(phys_id, safe_vol);
     }
 }
+
+pub(crate) fn silence_audio_stderr() {}
