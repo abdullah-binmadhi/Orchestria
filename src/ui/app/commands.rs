@@ -303,6 +303,186 @@ impl App {
                     self.downloader.load_selected_track_into_player();
                 }
             }
+            ContextAction::JobSendToEq(idx) => {
+                if let Some(job) = self.downloader.queue.jobs.get(idx).cloned() {
+                    if let Some(path) = self.downloader.find_audio_for_job(&job) {
+                        self.downloader.send_path_to_eq_lab(&path);
+                    } else {
+                        self.set_status("Track file not yet downloaded or not found on disk.");
+                    }
+                }
+            }
+            ContextAction::JobSendToEditor(idx) => {
+                if let Some(job) = self.downloader.queue.jobs.get(idx).cloned() {
+                    if let Some(path) = self.downloader.find_audio_for_job(&job) {
+                        self.downloader.send_path_to_editor(&path);
+                    } else {
+                        self.set_status("Track file not yet downloaded or not found on disk.");
+                    }
+                }
+            }
+
+            // Downloaded Library & Editing Lab
+            ContextAction::LibraryPlay(path) => {
+                self.downloader.load_path_into_player(&path, true);
+            }
+            ContextAction::LibrarySendToEq(path) => {
+                self.downloader.send_path_to_eq_lab(&path);
+            }
+            ContextAction::LibrarySendToEditor(path) => {
+                self.downloader.send_path_to_editor(&path);
+            }
+            ContextAction::LibraryAddToMerge(path) => {
+                self.downloader.add_path_to_merge_queue(&path);
+            }
+            ContextAction::LibraryExportTrackEq(path) => {
+                self.downloader.active_lab_track = Some(path.clone());
+                let root = DownloaderState::downloads_directory();
+                self.downloader.export_modal.open_for_eq(path, &root);
+            }
+            ContextAction::LibraryOpenFolder(path) => {
+                let dir = path
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(DownloaderState::downloads_directory);
+                match open_folder_in_file_manager(&dir) {
+                    Ok(()) => self.set_status(&format!("Opened {}", dir.display())),
+                    Err(e) => self.set_status(&e),
+                }
+            }
+            ContextAction::LibraryDeleteTrack(path) => {
+                match self.downloader.library.request_or_confirm_delete(&path) {
+                    Ok(Some(msg)) => self.set_status(&msg),
+                    Ok(None) => {
+                        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("track");
+                        self.set_status(&format!("Press [Del] again (or click Delete again) to permanently remove '{}'.", name));
+                    }
+                    Err(e) => self.set_status(&e),
+                }
+            }
+            ContextAction::LibraryToggleAlbum(idx) => {
+                self.downloader.library.toggle_expand_album(idx);
+            }
+            ContextAction::LibraryPlayAlbumFirst(idx) => {
+                if let Some(first) = self
+                    .downloader
+                    .library
+                    .albums
+                    .get(idx)
+                    .and_then(|a| a.tracks.first())
+                    .map(|t| t.path.clone())
+                {
+                    self.downloader.load_path_into_player(&first, true);
+                }
+            }
+            ContextAction::LibraryExportAlbumEq(idx) => {
+                if let Some(alb) = self.downloader.library.albums.get(idx) {
+                    self.downloader.export_modal.open_for_album(
+                        idx,
+                        &alb.name,
+                        alb.dir_path.clone(),
+                        alb.tracks.len(),
+                    );
+                }
+            }
+            ContextAction::LibraryRefresh => {
+                self.downloader
+                    .library
+                    .scan_directory(&DownloaderState::downloads_directory());
+                self.set_status(&format!(
+                    "Library refreshed: {} albums, {} songs.",
+                    self.downloader.library.albums.len(),
+                    self.downloader.library.total_track_count()
+                ));
+            }
+
+            // Audio Editor & EQ Lab / Player
+            ContextAction::DownloaderTogglePlay => {
+                let playing = self.downloader.player.toggle();
+                self.set_status(if playing { "Playback: [PLAYING]" } else { "Playback: [PAUSED]" });
+            }
+            ContextAction::DownloaderEqToggleBypass => {
+                self.downloader.handle_key(KeyCode::Char('b'));
+                self.sync_downloader_eq();
+            }
+            ContextAction::DownloaderEqToggleHpf => {
+                self.downloader.handle_key(KeyCode::Char('h'));
+                self.sync_downloader_eq();
+            }
+            ContextAction::DownloaderEqToggleAir => {
+                self.downloader.handle_key(KeyCode::Char('a'));
+                self.sync_downloader_eq();
+            }
+            ContextAction::DownloaderEqReset => {
+                self.downloader.handle_key(KeyCode::Char('r'));
+                self.sync_downloader_eq();
+            }
+            ContextAction::DownloaderPlayerRestart => {
+                self.downloader.player.restart();
+                self.set_status("Audio Player: Restarted from beginning (0:00).");
+            }
+            ContextAction::DownloaderPlayerPrevTrack => {
+                if !self.downloader.play_adjacent_library_track(-1) {
+                    self.set_status("No previous track in current album.");
+                }
+            }
+            ContextAction::DownloaderPlayerNextTrack => {
+                if !self.downloader.play_adjacent_library_track(1) {
+                    self.set_status("No next track in current album.");
+                }
+            }
+            ContextAction::DownloaderPlayerToggleMute => {
+                self.downloader.handle_key(KeyCode::Char('m'));
+            }
+            ContextAction::DownloaderPlayerSendToEq => {
+                if let Some(p) = self.downloader.active_lab_track.clone() {
+                    self.downloader.send_path_to_eq_lab(&p);
+                } else {
+                    self.downloader.active_tab = DownloaderTab::Eq;
+                }
+            }
+            ContextAction::DownloaderPlayerSendToEditor => {
+                if let Some(p) = self.downloader.active_lab_track.clone() {
+                    self.downloader.send_path_to_editor(&p);
+                } else {
+                    self.downloader.active_tab = DownloaderTab::Editor;
+                    self.set_status("Load a track from [2] Library to start editing.");
+                }
+            }
+            ContextAction::EditorSetInAtFrame(frame) => {
+                if self.downloader.editor.has_buffer() {
+                    self.downloader.editor.set_in_at_frame(frame);
+                    if self.downloader.editor.loop_preview {
+                        if let Some((s, e)) = self.downloader.editor.selected_range() {
+                            self.downloader.player.set_loop_region(true, s, e);
+                        }
+                    }
+                    let secs = self.downloader.editor.frame_to_secs(frame);
+                    self.set_status(&format!("Set In-Point [A] at {:.2}s.", secs));
+                }
+            }
+            ContextAction::EditorSetOutAtFrame(frame) => {
+                if self.downloader.editor.has_buffer() {
+                    self.downloader.editor.set_out_at_frame(frame);
+                    if self.downloader.editor.loop_preview {
+                        if let Some((s, e)) = self.downloader.editor.selected_range() {
+                            self.downloader.player.set_loop_region(true, s, e);
+                        }
+                    }
+                    let secs = self.downloader.editor.frame_to_secs(frame);
+                    self.set_status(&format!("Set Out-Point [B] at {:.2}s.", secs));
+                }
+            }
+            ContextAction::EditorTrim => self.downloader.handle_key(KeyCode::Char('t')),
+            ContextAction::EditorCut => self.downloader.handle_key(KeyCode::Char('d')),
+            ContextAction::EditorToggleLoop => self.downloader.handle_key(KeyCode::Char('l')),
+            ContextAction::EditorBakeLoop => self.downloader.handle_key(KeyCode::Char('o')),
+            ContextAction::EditorFade => self.downloader.handle_key(KeyCode::Char('f')),
+            ContextAction::EditorNormalize => self.downloader.handle_key(KeyCode::Char('n')),
+            ContextAction::EditorBakeMerge => self.downloader.bake_merge_queue(),
+            ContextAction::EditorUndo => self.downloader.handle_key(KeyCode::Char('u')),
+            ContextAction::EditorRedo => self.downloader.handle_key(KeyCode::Char('y')),
+            ContextAction::OpenExportModal => self.downloader.open_export_modal_for_context(),
             ContextAction::JobOpenReleasePicker(idx) => {
                 if !self.downloader.open_picker_for_job(idx) {
                     if let Some(job) = self.downloader.queue.jobs.get(idx) {

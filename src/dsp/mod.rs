@@ -1,6 +1,7 @@
 //! Digital Signal Processing (DSP) and Audio Pipeline module.
 
 pub mod biquad;
+pub mod editor_dsp;
 pub mod enhancer;
 pub mod hardware_detect;
 pub mod hearing_safety;

@@ -235,16 +235,40 @@ pub struct DownloadJob {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloaderTab {
     Queue,
+    Library,
     Eq,
+    Editor,
     Visuals,
 }
 
 impl DownloaderTab {
     pub fn label(&self) -> &'static str {
         match self {
-            DownloaderTab::Queue => "[1] Downloads",
-            DownloaderTab::Eq => "[2] EQ",
-            DownloaderTab::Visuals => "[3] Player",
+            DownloaderTab::Queue => "[1] Queue",
+            DownloaderTab::Library => "[2] Library",
+            DownloaderTab::Eq => "[3] EQ Lab",
+            DownloaderTab::Editor => "[4] Editor",
+            DownloaderTab::Visuals => "[5] Player",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            DownloaderTab::Queue => DownloaderTab::Library,
+            DownloaderTab::Library => DownloaderTab::Eq,
+            DownloaderTab::Eq => DownloaderTab::Editor,
+            DownloaderTab::Editor => DownloaderTab::Visuals,
+            DownloaderTab::Visuals => DownloaderTab::Queue,
+        }
+    }
+
+    pub fn prev(&self) -> Self {
+        match self {
+            DownloaderTab::Queue => DownloaderTab::Visuals,
+            DownloaderTab::Library => DownloaderTab::Queue,
+            DownloaderTab::Eq => DownloaderTab::Library,
+            DownloaderTab::Editor => DownloaderTab::Eq,
+            DownloaderTab::Visuals => DownloaderTab::Editor,
         }
     }
 }
@@ -254,7 +278,9 @@ impl DownloaderTab {
 pub struct DownloaderHitboxes {
     // Top action bar
     pub tab_queue: Rect,
+    pub tab_library: Rect,
     pub tab_eq: Rect,
+    pub tab_editor: Rect,
     pub tab_visuals: Rect,
     pub btn_search_download: Rect,
     pub btn_soulseek_account: Rect,
@@ -262,6 +288,39 @@ pub struct DownloaderHitboxes {
     // Downloads queue table
     pub queue_list_area: Rect,
     pub queue_row_rects: Vec<(Rect, usize)>,
+
+    // Downloaded Library tab
+    pub lib_list_area: Rect,
+    pub lib_row_rects: Vec<(Rect, usize)>,
+    pub lib_filter_box: Rect,
+    pub lib_refresh_btn: Rect,
+
+    // Shared Mini Transport Bar (Library & EQ Lab)
+    pub mini_play_btn: Rect,
+    pub mini_seek_bar: Rect,
+    pub eq_export_btn: Rect,
+
+    // Audio Editor tab
+    pub editor_waveform_area: Rect,
+    pub editor_btn_in: Rect,
+    pub editor_btn_out: Rect,
+    pub editor_btn_trim: Rect,
+    pub editor_btn_cut: Rect,
+    pub editor_btn_loop_preview: Rect,
+    pub editor_btn_loop_bake: Rect,
+    pub editor_btn_fade: Rect,
+    pub editor_btn_norm: Rect,
+    pub editor_btn_merge: Rect,
+    pub editor_btn_export: Rect,
+    pub editor_btn_undo: Rect,
+    pub editor_btn_redo: Rect,
+    pub editor_transition_btn: Rect,
+    pub editor_merge_rows: Vec<(Rect, usize)>,
+
+    // Export Modal
+    pub export_modal_rect: Rect,
+    pub export_confirm_btn: Rect,
+    pub export_cancel_btn: Rect,
 
     // Release Picker (Picture 1)
     pub picker_modal_rect: Rect,

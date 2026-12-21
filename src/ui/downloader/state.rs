@@ -10,6 +10,8 @@ use crate::harvest::nicotine::NicotineCandidate;
 use crate::harvest::soulseek::SoulseekOrchestrator;
 use crate::harvest::title_cleaner::clean_title;
 
+use super::editor::{EditorState, ExportModalState, ExportSource, ExportUpdate};
+use super::library::{is_audio_file, LibraryState, TrackOrigin};
 use super::types::{
     AcquisitionPolicy, AlbumReleaseCluster, AlbumSortMode, DeepSearchUpdate,
     DownloadJob, DownloaderHitboxes, DownloaderTab, JobPhase, Mp3Quality, SearchTargetEngine,
@@ -260,6 +262,11 @@ pub struct DownloaderState {
     pub eq: DownloadEqState,
     pub seed_expansion: SeedExpansionState,
     pub adv_search: AdvancedSearchState,
+    pub library: LibraryState,
+    pub editor: EditorState,
+    pub export_modal: ExportModalState,
+    pub active_lab_track: Option<std::path::PathBuf>,
+    pub active_album_context: Option<(usize, usize)>,
     pub player: std::sync::Arc<crate::dsp::TrackPlayer>,
     pub live_spectrum: [f32; 32],
     pub hitboxes: DownloaderHitboxes,
@@ -272,6 +279,11 @@ impl DownloaderState {
         let (tx, rx) = channel(64);
         let active_soulseek_user = crate::harvest::slskd::SlskdClient::detect_configured_username()
             .or_else(|| crate::harvest::nicotine::NicotineConfig::detect_local().map(|c| c.username));
+
+        #[cfg_attr(test, allow(unused_mut))]
+        let mut library = LibraryState::default();
+        #[cfg(not(test))]
+        library.scan_directory(&Self::downloads_directory());
 
         Self {
             active_tab: DownloaderTab::Queue,
@@ -291,6 +303,11 @@ impl DownloaderState {
             eq: DownloadEqState::default(),
             seed_expansion: SeedExpansionState::default(),
             adv_search: AdvancedSearchState::default(),
+            library,
+            editor: EditorState::default(),
+            export_modal: ExportModalState::default(),
+            active_lab_track: None,
+            active_album_context: None,
             player: std::sync::Arc::new(crate::dsp::TrackPlayer::default()),
             live_spectrum: [0.0; 32],
             hitboxes: DownloaderHitboxes::default(),
@@ -308,6 +325,8 @@ impl DownloaderState {
             || self.show_query_override_modal
             || self.seed_expansion.is_open
             || self.adv_search.is_open
+            || self.export_modal.is_open
+            || self.library.is_filtering
     }
 
     /// Deletes the currently selected search or download job from the queue.
@@ -394,33 +413,66 @@ impl DownloaderState {
             }
         }
 
-        // 2. Search subdirectories inside Music dir
+        // 2. Search subdirectories inside Music dir (and resolve album folders like `[ALBUM] K1 (2025)`)
         if let Ok(entries) = std::fs::read_dir(&music_dir) {
+            let clean_lower = clean_name.to_lowercase();
             for entry in entries.flatten() {
                 let sub_dir = entry.path();
                 if sub_dir.is_dir() {
+                    let dir_matches = !is_url
+                        && sub_dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(|n| {
+                                let nl = n.to_lowercase();
+                                nl == clean_lower
+                                    || (nl.len() >= 2
+                                        && clean_lower.len() >= 2
+                                        && (nl.contains(&clean_lower) || clean_lower.contains(&nl)))
+                            })
+                            .unwrap_or(false);
                     if let Ok(sub_entries) = std::fs::read_dir(&sub_dir) {
-                        for sub_entry in sub_entries.flatten() {
-                            let p = sub_entry.path();
-                            if p.is_file() {
-                                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                                if matches!(ext, "mp3" | "flac" | "m4a" | "wav" | "aac" | "opus") {
-                                    if let Some(file_name) = p.file_name().and_then(|s| s.to_str()) {
-                                        if let Some(vid) = video_id_opt {
-                                            if file_name.contains(vid) {
-                                                return Some(p);
-                                            }
+                        let mut sub_files: Vec<std::path::PathBuf> =
+                            sub_entries.flatten().map(|e| e.path()).collect();
+                        sub_files.sort();
+                        for p in sub_files {
+                            if is_audio_file(&p) {
+                                if dir_matches {
+                                    return Some(p);
+                                }
+                                if let Some(file_name) = p.file_name().and_then(|s| s.to_str()) {
+                                    if let Some(vid) = video_id_opt {
+                                        if file_name.contains(vid) {
+                                            return Some(p);
                                         }
-                                        if !is_url {
-                                            if file_name.to_lowercase().contains(&clean_name.to_lowercase())
-                                                || clean_name.to_lowercase().contains(&file_name.to_lowercase())
-                                            {
-                                                return Some(p);
-                                            }
+                                    }
+                                    if !is_url {
+                                        if file_name.to_lowercase().contains(&clean_lower)
+                                            || clean_lower.contains(&file_name.to_lowercase())
+                                        {
+                                            return Some(p);
                                         }
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. Check spectral verdict for `"Album saved to <dir>"`
+        if let Some(ref v) = job.spectral_verdict {
+            if let Some(after) = v.strip_prefix("Album saved to ") {
+                let dir_str = after.split(" (").next().unwrap_or(after).trim();
+                let dir_path = std::path::PathBuf::from(dir_str);
+                if dir_path.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(&dir_path) {
+                        let mut files: Vec<std::path::PathBuf> =
+                            entries.flatten().map(|e| e.path()).filter(|p| is_audio_file(p)).collect();
+                        files.sort();
+                        if let Some(first) = files.into_iter().next() {
+                            return Some(first);
                         }
                     }
                 }
@@ -485,6 +537,8 @@ impl DownloaderState {
             let display_name = self.queue.jobs[idx].display_name.clone();
             match self.player.load_file(&path) {
                 Ok(_) => {
+                    self.active_lab_track = Some(path.clone());
+                    self.active_album_context = self.library.find_album_track_context(&path);
                     self.player.pause();
                     self.status_message = format!(
                         "Audio Player: Loaded '{}' (Paused). Press [Space] to play.",
@@ -1091,6 +1145,370 @@ impl DownloaderState {
         let next = (self.queue.selected_idx as i32 + delta).clamp(0, (self.queue.jobs.len() - 1) as i32) as usize;
         self.queue.selected_idx = next;
         self.queue.list_state.select(Some(next));
+    }
+
+    pub fn lib_row_at(&self, col: u16, row: u16) -> Option<usize> {
+        for &(rect, idx) in &self.hitboxes.lib_row_rects {
+            if crate::ui::keybinds_modal::rect_contains(rect, col, row) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn load_path_into_player(&mut self, path: &std::path::Path, autoplay: bool) -> bool {
+        match self.player.load_file(path) {
+            Ok(info) => {
+                self.active_lab_track = Some(path.to_path_buf());
+                self.active_album_context = self.library.find_album_track_context(path);
+                if autoplay {
+                    self.player.play();
+                } else {
+                    self.player.pause();
+                }
+                self.status_message = format!(
+                    "{}: '{}'{}",
+                    if autoplay { "Playing" } else { "Loaded" },
+                    info.title,
+                    if autoplay { "" } else { " (Paused — press Space to play)" }
+                );
+                true
+            }
+            Err(e) => {
+                self.status_message = format!("Failed to load '{}': {}", path.display(), e);
+                false
+            }
+        }
+    }
+
+    pub fn send_path_to_eq_lab(&mut self, path: &std::path::Path) {
+        if self.load_path_into_player(path, false) {
+            self.active_tab = DownloaderTab::Eq;
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("track");
+            self.status_message = format!(
+                "EQ Lab: Loaded '{}'. Press [Space] to audition, [X] to export EQ version.",
+                name
+            );
+        }
+    }
+
+    pub fn send_path_to_editor(&mut self, path: &std::path::Path) {
+        if self.load_path_into_player(path, false) {
+            if let Some((samples, sr)) = self.player.clone_samples() {
+                let title = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Track")
+                    .to_string();
+                self.editor.load_buffer(Some(path.to_path_buf()), title.clone(), samples, sr as f32);
+                self.active_tab = DownloaderTab::Editor;
+                self.status_message = format!(
+                    "Editor: Loaded '{}'. Set [A]/[B] markers, [T] Trim, [D] Cut, [L] Loop, [X] Export.",
+                    title
+                );
+            }
+        }
+    }
+
+    pub fn add_path_to_merge_queue(&mut self, path: &std::path::Path) {
+        let track = crate::ui::downloader::library::inspect_audio_track(path, None, 0);
+        let dur = track.duration_secs.unwrap_or(0.0);
+        self.editor.add_to_merge_queue(path.to_path_buf(), track.filename(), dur);
+        self.status_message = format!(
+            "Added '{}' to Editor Merge Queue ({} tracks queued).",
+            track.filename(),
+            self.editor.merge_queue.len()
+        );
+    }
+
+    pub fn sync_editor_to_player(&mut self, keep_playing: bool) {
+        if !self.editor.has_buffer() {
+            return;
+        }
+        let sr = self.editor.sample_rate as u32;
+        let info = crate::dsp::TrackInfo {
+            file_path: self
+                .editor
+                .source_path
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from("edited_buffer.flac")),
+            title: self.editor.track_title.clone(),
+            artist: "Orchestria Editor".to_string(),
+            duration_secs: self.editor.duration_secs(),
+            sample_rate: sr,
+            channels: 2,
+            format: "PCM".to_string(),
+        };
+        self.player.load_pcm_buffer(self.editor.samples.clone(), info);
+        if self.editor.loop_preview {
+            if let Some((s, e)) = self.editor.selected_range() {
+                self.player.set_loop_region(true, s, e);
+            }
+        }
+        if keep_playing {
+            self.player.play();
+        }
+    }
+
+    pub fn bake_merge_queue(&mut self) {
+        if self.editor.merge_queue.len() < 2 {
+            self.status_message = "Add at least 2 tracks to Merge Queue (press [+] in Library).".to_string();
+            return;
+        }
+        let target_sr = self.player.sample_rate();
+        let decoder = crate::dsp::TrackPlayer::new(target_sr);
+        let mut buffers: Vec<Vec<[f32; 2]>> = Vec::with_capacity(self.editor.merge_queue.len());
+        let mut first_title = String::new();
+        for (i, entry) in self.editor.merge_queue.iter().enumerate() {
+            match decoder.load_file(&entry.path) {
+                Ok(_) => {
+                    if let Some((pcm, _)) = decoder.clone_samples() {
+                        if i == 0 {
+                            first_title = entry.title.clone();
+                        }
+                        buffers.push(pcm);
+                    }
+                }
+                Err(e) => {
+                    self.status_message = format!("Merge failed decoding '{}': {}", entry.title, e);
+                    return;
+                }
+            }
+        }
+        if buffers.len() < 2 {
+            self.status_message = "Merge aborted: fewer than 2 readable tracks.".to_string();
+            return;
+        }
+        let merged = crate::dsp::editor_dsp::merge_buffers(&buffers, self.editor.merge_transition, target_sr);
+        let title = format!("{} + {} more (Merged)", first_title, buffers.len() - 1);
+        self.editor.replace_with_merged_buffer(merged, title, target_sr);
+        self.sync_editor_to_player(false);
+        self.status_message = format!(
+            "Merged {} tracks ({}) — length {:.1}s. Press [Space] to preview or [X] to export.",
+            buffers.len(),
+            self.editor.merge_transition.label(),
+            self.editor.duration_secs()
+        );
+    }
+
+    pub fn play_adjacent_library_track(&mut self, delta: isize) -> bool {
+        let Some((ai, ti)) = self.active_album_context else {
+            return false;
+        };
+        let Some(album) = self.library.albums.get(ai) else {
+            return false;
+        };
+        if album.tracks.is_empty() {
+            return false;
+        }
+        let next_ti = ti as isize + delta;
+        if next_ti < 0 || next_ti >= album.tracks.len() as isize {
+            return false;
+        }
+        let next_path = album.tracks[next_ti as usize].path.clone();
+        self.load_path_into_player(&next_path, true)
+    }
+
+    pub fn open_export_modal_for_context(&mut self) {
+        let root = Self::downloads_directory();
+        match self.active_tab {
+            DownloaderTab::Editor => {
+                if !self.editor.has_buffer() {
+                    self.status_message = "Load a track into Editor before exporting.".to_string();
+                    return;
+                }
+                self.export_modal.open_for_editor(
+                    &self.editor.track_title,
+                    self.editor.source_path.as_deref(),
+                    &root,
+                );
+            }
+            DownloaderTab::Library => {
+                if let Some(row) = self.library.selected_row_item() {
+                    match row {
+                        super::library::LibraryRow::AlbumHeader(ai) => {
+                            if let Some(alb) = self.library.albums.get(ai) {
+                                self.export_modal.open_for_album(
+                                    ai,
+                                    &alb.name,
+                                    alb.dir_path.clone(),
+                                    alb.tracks.len(),
+                                );
+                            }
+                        }
+                        _ => {
+                            if let Some(p) = self.library.selected_track_path() {
+                                self.active_lab_track = Some(p.clone());
+                                self.export_modal.open_for_eq(p, &root);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let target = self
+                    .active_lab_track
+                    .clone()
+                    .or_else(|| {
+                        self.queue
+                            .jobs
+                            .get(self.queue.selected_idx)
+                            .and_then(|j| self.find_audio_for_job(j))
+                    });
+                if let Some(p) = target {
+                    self.export_modal.open_for_eq(p, &root);
+                } else {
+                    self.status_message = "Select a downloaded track in [2] Library first to export.".to_string();
+                }
+            }
+        }
+    }
+
+    pub fn start_export(&mut self) {
+        if self.export_modal.is_exporting {
+            return;
+        }
+        let Some(source) = self.export_modal.source.clone() else {
+            return;
+        };
+        let root = Self::downloads_directory();
+        let format = self.export_modal.format;
+        let apply_eq = self.export_modal.apply_eq;
+        let apply_restoration = self.export_modal.apply_restoration;
+        let apply_limiter = self.export_modal.apply_limiter;
+        let preserve_tags = self.export_modal.preserve_tags;
+        let eq_gains = self.eq.band_gains;
+        let hpf_30hz = self.eq.hpf_30hz;
+        let air_boost = self.eq.air_boost;
+        let save_to_exports = self.export_modal.save_to_exports_dir;
+        let sr = self.player.sample_rate();
+
+        let (tx, rx) = std::sync::mpsc::channel::<ExportUpdate>();
+        self.export_modal.rx = Some(rx);
+        self.export_modal.is_exporting = true;
+        self.export_modal.progress_msg = "Rendering audio...".to_string();
+
+        match source {
+            ExportSource::EditorBuffer => {
+                let samples = self.editor.samples.clone();
+                let source_path = self.editor.source_path.clone();
+                let out_path = self.export_modal.resolved_output_path(&root);
+                std::thread::spawn(move || {
+                    let cfg = crate::dsp::editor_dsp::ExportConfig {
+                        output_path: out_path,
+                        source_path,
+                        format,
+                        apply_eq,
+                        eq_gains,
+                        hpf_30hz,
+                        air_boost,
+                        apply_restoration,
+                        apply_limiter,
+                        preserve_tags,
+                        title_suffix: Some(if apply_eq { "(EQ + Edited)".into() } else { "(Edited)".into() }),
+                    };
+                    match crate::dsp::editor_dsp::export_processed_audio(&samples, sr, &cfg) {
+                        Ok(p) => {
+                            let _ = tx.send(ExportUpdate::Completed(p, TrackOrigin::EditorExport));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ExportUpdate::Failed(e));
+                        }
+                    }
+                });
+            }
+            ExportSource::EqLabTrack(path) => {
+                let out_path = self.export_modal.resolved_output_path(&root);
+                std::thread::spawn(move || {
+                    let decoder = crate::dsp::TrackPlayer::new(sr);
+                    if let Err(e) = decoder.load_file(&path) {
+                        let _ = tx.send(ExportUpdate::Failed(format!("Decode failed: {}", e)));
+                        return;
+                    }
+                    let Some((samples, decoded_sr)) = decoder.clone_samples() else {
+                        let _ = tx.send(ExportUpdate::Failed("Decoded zero samples.".to_string()));
+                        return;
+                    };
+                    let cfg = crate::dsp::editor_dsp::ExportConfig {
+                        output_path: out_path,
+                        source_path: Some(path),
+                        format,
+                        apply_eq,
+                        eq_gains,
+                        hpf_30hz,
+                        air_boost,
+                        apply_restoration,
+                        apply_limiter,
+                        preserve_tags,
+                        title_suffix: Some("(EQ)".to_string()),
+                    };
+                    match crate::dsp::editor_dsp::export_processed_audio(&samples, decoded_sr as f32, &cfg) {
+                        Ok(p) => {
+                            let _ = tx.send(ExportUpdate::Completed(p, TrackOrigin::EqExport));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ExportUpdate::Failed(e));
+                        }
+                    }
+                });
+            }
+            ExportSource::AlbumBatch(album_idx) => {
+                let Some(album) = self.library.albums.get(album_idx) else {
+                    self.export_modal.is_exporting = false;
+                    self.status_message = "Album no longer exists in Library.".to_string();
+                    return;
+                };
+                let tracks: Vec<std::path::PathBuf> =
+                    album.tracks.iter().map(|t| t.path.clone()).collect();
+                let album_name = album.name.clone();
+                let out_dir = if save_to_exports {
+                    root.join("Orchestria Exports").join(format!("{} (EQ)", album_name))
+                } else {
+                    album.dir_path.join("EQ Export")
+                };
+                std::thread::spawn(move || {
+                    let decoder = crate::dsp::TrackPlayer::new(sr);
+                    let mut saved = Vec::new();
+                    let total = tracks.len();
+                    for (i, src) in tracks.into_iter().enumerate() {
+                        let stem = src
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("track");
+                        let _ = tx.send(ExportUpdate::Progress(format!(
+                            "Exporting {}/{}: {}",
+                            i + 1,
+                            total,
+                            stem
+                        )));
+                        if decoder.load_file(&src).is_err() {
+                            continue;
+                        }
+                        let Some((samples, decoded_sr)) = decoder.clone_samples() else {
+                            continue;
+                        };
+                        let out_path = out_dir.join(format!("{} (EQ).{}", stem, format.ext()));
+                        let cfg = crate::dsp::editor_dsp::ExportConfig {
+                            output_path: out_path,
+                            source_path: Some(src),
+                            format,
+                            apply_eq,
+                            eq_gains,
+                            hpf_30hz,
+                            air_boost,
+                            apply_restoration,
+                            apply_limiter,
+                            preserve_tags,
+                            title_suffix: Some("(EQ)".to_string()),
+                        };
+                        if let Ok(p) = crate::dsp::editor_dsp::export_processed_audio(&samples, decoded_sr as f32, &cfg) {
+                            saved.push(p);
+                        }
+                    }
+                    let _ = tx.send(ExportUpdate::BatchCompleted(saved, album_name));
+                });
+            }
+        }
     }
 
 }

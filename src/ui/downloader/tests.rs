@@ -7,22 +7,31 @@ fn test_downloader_tab_switching() {
     let mut state = DownloaderState::new();
     assert_eq!(state.active_tab, DownloaderTab::Queue);
 
-    // Switch to EQ tab via F2
+    // Switch through all 5 tabs via F1..F5 and '5'
     state.handle_key(KeyCode::F(2));
+    assert_eq!(state.active_tab, DownloaderTab::Library);
+
+    state.handle_key(KeyCode::F(3));
     assert_eq!(state.active_tab, DownloaderTab::Eq);
 
-    // Switch to Visuals tab via F3
-    state.handle_key(KeyCode::F(3));
+    state.handle_key(KeyCode::F(4));
+    assert_eq!(state.active_tab, DownloaderTab::Editor);
+
+    state.handle_key(KeyCode::Char('5'));
     assert_eq!(state.active_tab, DownloaderTab::Visuals);
 
     // Switch back to Queue via F1
     state.handle_key(KeyCode::F(1));
     assert_eq!(state.active_tab, DownloaderTab::Queue);
 
-    // Switch via Tab from EQ
+    // Switch via Tab from EQ -> Editor -> Visuals -> Queue
     state.active_tab = DownloaderTab::Eq;
     state.handle_key(KeyCode::Tab);
+    assert_eq!(state.active_tab, DownloaderTab::Editor);
+    state.handle_key(KeyCode::Tab);
     assert_eq!(state.active_tab, DownloaderTab::Visuals);
+    state.handle_key(KeyCode::Tab);
+    assert_eq!(state.active_tab, DownloaderTab::Queue);
 }
 
 #[test]
@@ -113,12 +122,17 @@ fn test_number_keys_switch_tabs_directly() {
     assert_eq!(state.active_tab, DownloaderTab::Queue);
     assert!(!state.is_editing_url);
 
-    // Pressing '2' switches directly to EQ tab!
+    // Pressing '2' switches to Library, '3' to EQ Lab, '4' to Editor, '5' to Player
     state.handle_key(KeyCode::Char('2'));
+    assert_eq!(state.active_tab, DownloaderTab::Library);
+
+    state.handle_key(KeyCode::Char('3'));
     assert_eq!(state.active_tab, DownloaderTab::Eq);
 
-    // Pressing '3' switches to Visuals tab!
-    state.handle_key(KeyCode::Char('3'));
+    state.handle_key(KeyCode::Char('4'));
+    assert_eq!(state.active_tab, DownloaderTab::Editor);
+
+    state.handle_key(KeyCode::Char('5'));
     assert_eq!(state.active_tab, DownloaderTab::Visuals);
 
     // Pressing '1' switches back to Queue!
@@ -145,8 +159,8 @@ fn test_url_edit_mode_and_escape() {
     state.handle_key(KeyCode::Esc);
     assert!(!state.adv_search.is_open);
 
-    // Now pressing '2' switches to EQ tab
-    state.handle_key(KeyCode::Char('2'));
+    // Now pressing '3' switches to EQ Lab tab
+    state.handle_key(KeyCode::Char('3'));
     assert_eq!(state.active_tab, DownloaderTab::Eq);
 }
 
@@ -1365,10 +1379,10 @@ async fn test_audio_player_workflow_and_eq_persistence() {
     // Load mock audio samples so Space toggle has real audio frames to play
     state.player.load_test_samples(vec![[0.1, 0.1]; 48000 * 10]);
 
-    // 1. Switch to Tab 3 (Audio Player) via '3'
-    state.handle_key(KeyCode::Char('3'));
+    // 1. Switch to Tab 5 (Audio Player) via '5'
+    state.handle_key(KeyCode::Char('5'));
     assert_eq!(state.active_tab, DownloaderTab::Visuals);
-    assert_eq!(DownloaderTab::Visuals.label(), "[3] Player");
+    assert_eq!(DownloaderTab::Visuals.label(), "[5] Player");
 
     // 2. Audio Player hotkeys
     // Space toggles playback
@@ -1387,13 +1401,13 @@ async fn test_audio_player_workflow_and_eq_persistence() {
     state.handle_key(KeyCode::Char('r'));
     assert!(state.status_message.contains("Restarted from beginning"));
 
-    // 3. Option A: Switch to Tab 2 (10-Band EQ) while playback remains active
-    state.handle_key(KeyCode::Char('2'));
+    // 3. Option A: Switch to Tab 3 (EQ Lab) while playback remains active
+    state.handle_key(KeyCode::Char('3'));
     assert_eq!(state.active_tab, DownloaderTab::Eq);
     // Playback remains active during live auditioning of EQ rails
     assert!(state.player.is_playing());
 
-    // 4. Save enhanced master via 's' in Tab 2
+    // 4. Save enhanced master via 's' in EQ Lab
     state.handle_key(KeyCode::Char('s'));
     assert!(state.status_message.contains("Enhancing track #1"));
 }

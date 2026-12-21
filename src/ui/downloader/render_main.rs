@@ -31,19 +31,34 @@ impl DownloaderState {
         let mut lx = bar_area.x + 1;
         left_spans.push(Span::raw(" "));
 
-        let subtabs = [
-            (DownloaderTab::Queue, "[1] Downloads"),
-            (DownloaderTab::Eq, "[2] EQ"),
-            (DownloaderTab::Visuals, "[3] Player"),
-        ];
+        let compact = bar_area.width < 110;
+        let subtabs = if compact {
+            [
+                (DownloaderTab::Queue, "[1]Queue"),
+                (DownloaderTab::Library, "[2]Lib"),
+                (DownloaderTab::Eq, "[3]EQ"),
+                (DownloaderTab::Editor, "[4]Edit"),
+                (DownloaderTab::Visuals, "[5]Play"),
+            ]
+        } else {
+            [
+                (DownloaderTab::Queue, "[1] Queue"),
+                (DownloaderTab::Library, "[2] Library"),
+                (DownloaderTab::Eq, "[3] EQ Lab"),
+                (DownloaderTab::Editor, "[4] Editor"),
+                (DownloaderTab::Visuals, "[5] Player"),
+            ]
+        };
         for (tab, label) in subtabs {
             let active = self.active_tab == tab;
-            let text = format!(" {} ", label);
+            let text = if compact { label.to_string() } else { format!(" {} ", label) };
             let w = text.chars().count() as u16;
             let rect = Rect::new(lx, bar_area.y, w.min(bar_area.x + bar_area.width - lx.min(bar_area.x + bar_area.width)), 1);
             match tab {
                 DownloaderTab::Queue => self.hitboxes.tab_queue = rect,
+                DownloaderTab::Library => self.hitboxes.tab_library = rect,
                 DownloaderTab::Eq => self.hitboxes.tab_eq = rect,
+                DownloaderTab::Editor => self.hitboxes.tab_editor = rect,
                 DownloaderTab::Visuals => self.hitboxes.tab_visuals = rect,
             }
             let style = if active {
@@ -113,12 +128,16 @@ impl DownloaderState {
         // 2. Tab Content Routing
         match self.active_tab {
             DownloaderTab::Queue => self.render_queue_tab(f, root_chunks[1], theme),
+            DownloaderTab::Library => self.render_library_tab(f, root_chunks[1], theme),
             DownloaderTab::Eq => self.render_eq_tab(f, root_chunks[1], theme),
+            DownloaderTab::Editor => self.render_editor_tab(f, root_chunks[1], theme),
             DownloaderTab::Visuals => self.render_visuals_tab(f, root_chunks[1], theme),
         }
 
         // 3. Modals & Overlays
-        if self.adv_search.is_open {
+        if self.export_modal.is_open {
+            self.render_export_modal(f, area, theme);
+        } else if self.adv_search.is_open {
             self.render_advanced_search_modal(f, area, theme);
         } else if self.picker.is_open {
             self.render_lossless_selector_modal(f, area, theme);
@@ -342,10 +361,14 @@ impl DownloaderState {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(3), // Live Mini Transport + [X Export EQ] bar
                 Constraint::Length(3), // Top EQ Status & Master Switch bar
-                Constraint::Min(12),   // 10-Band Sliders Rails
+                Constraint::Min(10),   // 10-Band Sliders Rails
             ])
             .split(area);
+
+        // 0. Live Lab Track Mini Transport + Export Button
+        self.render_mini_transport_bar(f, chunks[0], theme, true);
 
         // 1. Status Bar
         let bypass_str = if self.eq.bypass { "[BYPASSED (FLAT)]" } else { "[ACTIVE]" };
@@ -373,8 +396,8 @@ impl DownloaderState {
 
         let p_status = Paragraph::new(Line::from(status_spans))
             .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(theme.primary)));
-        let st_y = chunks[0].y + 1;
-        let st_x = chunks[0].x + 1;
+        let st_y = chunks[1].y + 1;
+        let st_x = chunks[1].x + 1;
         let bypass_x = st_x + " MASTER EQ STATUS: ".chars().count() as u16;
         let bypass_w = bypass_str.chars().count() as u16;
         self.hitboxes.eq_bypass_btn = Rect::new(bypass_x, st_y, bypass_w, 1);
@@ -388,15 +411,15 @@ impl DownloaderState {
         let air_x = after_dac_x + hpf_full_w + "   |   ".chars().count() as u16;
         let air_full_w = ("Air Boost: ".chars().count() + air_str.chars().count()) as u16;
         self.hitboxes.eq_air_btn = Rect::new(air_x, st_y, air_full_w, 1);
-        f.render_widget(p_status, chunks[0]);
+        f.render_widget(p_status, chunks[1]);
 
         // 2. 10 Vertical Bands
         let bands_block = Block::default()
             .title(" 10-BAND ISO GRAPHIC EQUALIZER RAILS (-12.0 dB to +12.0 dB) ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border));
-        let bands_inner = bands_block.inner(chunks[1]);
-        f.render_widget(bands_block, chunks[1]);
+        let bands_inner = bands_block.inner(chunks[2]);
+        f.render_widget(bands_block, chunks[2]);
 
         let col_constraints = vec![Constraint::Ratio(1, 10); 10];
         let cols = Layout::default()
@@ -512,13 +535,23 @@ impl DownloaderState {
             .split(inner);
 
         // 1. Track Info & Seek Bar
+        let loaded_info = self.player.track_info();
         let selected_job = self.queue.jobs.get(self.queue.selected_idx);
-        let track_title = selected_job
-            .map(|j| j.display_name.as_str())
-            .unwrap_or("No track loaded");
-        let format_label = selected_job
-            .map(|j| j.quality.label())
-            .unwrap_or("Lossless FLAC / High-Res Audio");
+        let track_title = loaded_info
+            .as_ref()
+            .map(|i| i.title.clone())
+            .or_else(|| selected_job.map(|j| j.display_name.clone()))
+            .unwrap_or_else(|| "No track loaded".to_string());
+        let format_label = loaded_info
+            .as_ref()
+            .map(|i| i.format.clone())
+            .or_else(|| selected_job.map(|j| j.quality.label().to_string()))
+            .unwrap_or_else(|| "Lossless FLAC / High-Res Audio".to_string());
+        let album_nav_hint = if self.active_album_context.is_some() {
+            " | [/] Prev/Next"
+        } else {
+            ""
+        };
         let (cur_sec, total_sec) = self.player.position();
         let is_playing = self.player.is_playing();
 
@@ -552,7 +585,7 @@ impl DownloaderState {
                 state_span,
                 vol_gauge,
                 Span::styled(format!("Track: {} ", track_title), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("| Format: {} | 48kHz 24-Bit Stereo", format_label), Style::default().fg(theme.text_dim)),
+                Span::styled(format!("| Format: {}{}", format_label, album_nav_hint), Style::default().fg(theme.text_dim)),
             ]),
             Line::from(vec![
                 Span::styled(" Position: ", Style::default().fg(theme.text_dim)),

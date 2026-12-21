@@ -714,6 +714,14 @@ impl App {
             // Poll any background downloader worker updates
             self.downloader.poll_updates();
 
+            // Auto-advance to the next track when playing an album from Library
+            if !self.downloader.editor.loop_preview
+                && self.downloader.active_album_context.is_some()
+                && self.downloader.player.consume_finished()
+            {
+                let _ = self.downloader.play_adjacent_library_track(1);
+            }
+
             // Poll background streaming hub worker updates
             self.streaming_hub.poll_stream_worker();
 

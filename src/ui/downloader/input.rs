@@ -9,6 +9,14 @@ use super::types::{DownloaderTab, JobPhase, SwarmDepthPreset};
 
 impl DownloaderState {
     pub fn handle_key(&mut self, code: KeyCode) {
+        if self.export_modal.is_open {
+            self.handle_export_modal_key(code);
+            return;
+        }
+        if self.library.is_filtering {
+            self.handle_library_filter_key(code);
+            return;
+        }
         if self.adv_search.is_open {
             match code {
                 KeyCode::Esc => {
@@ -483,7 +491,7 @@ impl DownloaderState {
             return;
         }
 
-        // When not actively editing URL text, numbers 1, 2, 3 switch workspace sub-tabs, 'S' opens Search & Download, and 'F5'/'W' reconnects Soulseek
+        // When not actively editing URL text, numbers 1-5 switch workspace sub-tabs, 'S' opens Search & Download, and 'F5'/'W' reconnects Soulseek
         if !self.is_editing_url {
             match code {
                 KeyCode::F(5) | KeyCode::Char('w') | KeyCode::Char('W') => {
@@ -496,17 +504,32 @@ impl DownloaderState {
                 }
                 KeyCode::Char('1') | KeyCode::F(1) => {
                     self.active_tab = DownloaderTab::Queue;
-                    self.status_message = "View: Downloads".to_string();
+                    self.status_message = "View: Queue".to_string();
                     return;
                 }
                 KeyCode::Char('2') | KeyCode::F(2) => {
-                    self.active_tab = DownloaderTab::Eq;
-                    self.status_message = "View: 10-Band EQ".to_string();
+                    self.active_tab = DownloaderTab::Library;
+                    if self.library.root_dir.is_none() {
+                        self.library.scan_directory(&Self::downloads_directory());
+                    }
+                    self.status_message = "View: Downloaded Library".to_string();
                     return;
                 }
                 KeyCode::Char('3') | KeyCode::F(3) => {
+                    self.active_tab = DownloaderTab::Eq;
+                    self.status_message = "View: EQ Lab (Press [Space] to audition, [X] to export)".to_string();
+                    return;
+                }
+                KeyCode::Char('4') | KeyCode::F(4) => {
+                    self.active_tab = DownloaderTab::Editor;
+                    self.status_message = "View: Audio Editor".to_string();
+                    return;
+                }
+                KeyCode::Char('5') => {
                     self.active_tab = DownloaderTab::Visuals;
-                    self.load_selected_track_into_player();
+                    if !self.player.has_loaded_audio() {
+                        self.load_selected_track_into_player();
+                    }
                     return;
                 }
                 _ => {}
@@ -515,7 +538,9 @@ impl DownloaderState {
 
         match self.active_tab {
             DownloaderTab::Queue => self.handle_queue_key(code),
+            DownloaderTab::Library => self.handle_library_key(code),
             DownloaderTab::Eq => self.handle_eq_key(code),
+            DownloaderTab::Editor => self.handle_editor_key(code),
             DownloaderTab::Visuals => self.handle_visuals_key(code),
         }
     }
@@ -537,6 +562,17 @@ impl DownloaderState {
                     self.input_text.push_str(clean);
                 }
             }
+            return;
+        }
+        if self.export_modal.is_open {
+            if self.export_modal.focused_field == 0 && !self.export_modal.is_exporting {
+                self.export_modal.filename.push_str(clean);
+            }
+            return;
+        }
+        if self.library.is_filtering {
+            self.library.filter_text.push_str(clean);
+            self.library.clamp_selection();
             return;
         }
         if self.show_query_override_modal {
@@ -604,6 +640,12 @@ impl DownloaderState {
             KeyCode::Char('e') | KeyCode::Char('E') => {
                 self.trigger_enhancement();
             }
+            KeyCode::Tab => {
+                self.active_tab = self.active_tab.next();
+            }
+            KeyCode::BackTab => {
+                self.active_tab = self.active_tab.prev();
+            }
             _ => {}
         }
     }
@@ -646,11 +688,367 @@ impl DownloaderState {
             KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.trigger_enhancement();
             }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                self.open_export_modal_for_context();
+            }
+            KeyCode::Char(' ') => {
+                let playing = self.player.toggle();
+                self.status_message = if playing {
+                    "EQ Lab: [PLAYING] Live EQ Audition".to_string()
+                } else {
+                    "EQ Lab: [PAUSED]".to_string()
+                };
+            }
             KeyCode::Tab => {
-                self.active_tab = DownloaderTab::Visuals;
+                self.active_tab = self.active_tab.next();
             }
             KeyCode::BackTab => {
-                self.active_tab = DownloaderTab::Queue;
+                self.active_tab = self.active_tab.prev();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_library_filter_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc => {
+                self.library.is_filtering = false;
+                self.library.filter_text.clear();
+                self.library.clamp_selection();
+            }
+            KeyCode::Enter => {
+                self.library.is_filtering = false;
+                self.library.clamp_selection();
+            }
+            KeyCode::Backspace => {
+                self.library.filter_text.pop();
+                self.library.clamp_selection();
+            }
+            KeyCode::Char(c) => {
+                self.library.filter_text.push(c);
+                self.library.clamp_selection();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_library_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.library.scroll(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.library.scroll(1),
+            KeyCode::Char('/') => {
+                self.library.is_filtering = true;
+                self.status_message = "Library Filter: type to search, Enter to apply, Esc to clear.".to_string();
+            }
+            KeyCode::Esc => {
+                self.library.cancel_pending_delete();
+                if !self.library.filter_text.is_empty() {
+                    self.library.filter_text.clear();
+                    self.library.clamp_selection();
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                self.library.scan_directory(&Self::downloads_directory());
+                self.status_message = format!(
+                    "Library refreshed: {} albums, {} songs.",
+                    self.library.albums.len(),
+                    self.library.total_track_count()
+                );
+            }
+            KeyCode::Enter => {
+                if let Some(row) = self.library.selected_row_item() {
+                    match row {
+                        super::library::LibraryRow::AlbumHeader(ai) => {
+                            self.library.toggle_expand_album(ai);
+                        }
+                        _ => {
+                            if let Some(path) = self.library.selected_track_path() {
+                                self.load_path_into_player(&path, true);
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(' ') => {
+                let playing = self.player.toggle();
+                self.status_message = if playing {
+                    "Library: [PLAYING]".to_string()
+                } else {
+                    "Library: [PAUSED]".to_string()
+                };
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                if let Some(row) = self.library.selected_row_item() {
+                    let path_opt = match row {
+                        super::library::LibraryRow::AlbumHeader(ai) => {
+                            self.library.albums.get(ai).and_then(|a| a.tracks.first()).map(|t| t.path.clone())
+                        }
+                        _ => self.library.selected_track_path(),
+                    };
+                    if let Some(p) = path_opt {
+                        self.load_path_into_player(&p, true);
+                    }
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                if let Some(p) = self.library.selected_track_path() {
+                    self.send_path_to_eq_lab(&p);
+                } else if let Some(ai) = self.library.selected_album_idx() {
+                    if let Some(first) = self.library.albums.get(ai).and_then(|a| a.tracks.first()).map(|t| t.path.clone()) {
+                        self.send_path_to_eq_lab(&first);
+                    }
+                }
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                if let Some(p) = self.library.selected_track_path() {
+                    self.send_path_to_editor(&p);
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => {
+                if let Some(p) = self.library.selected_track_path() {
+                    self.add_path_to_merge_queue(&p);
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                self.open_export_modal_for_context();
+            }
+            KeyCode::Delete | KeyCode::Backspace | KeyCode::Char('d') | KeyCode::Char('D') => {
+                if let Some(p) = self.library.selected_track_path() {
+                    match self.library.request_or_confirm_delete(&p) {
+                        Ok(Some(msg)) => self.status_message = msg,
+                        Ok(None) => {
+                            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("track");
+                            self.status_message = format!("Press [Del] again to permanently delete '{}'.", name);
+                        }
+                        Err(e) => self.status_message = e,
+                    }
+                }
+            }
+            KeyCode::Tab => self.active_tab = self.active_tab.next(),
+            KeyCode::BackTab => self.active_tab = self.active_tab.prev(),
+            _ => {}
+        }
+    }
+
+    fn handle_editor_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char(' ') => {
+                if !self.player.has_loaded_audio() && self.editor.has_buffer() {
+                    self.sync_editor_to_player(true);
+                } else {
+                    let playing = self.player.toggle();
+                    self.status_message = if playing {
+                        "Editor: [PLAYING]".to_string()
+                    } else {
+                        "Editor: [PAUSED]".to_string()
+                    };
+                }
+            }
+            KeyCode::Left => {
+                self.player.seek_by(-5.0);
+            }
+            KeyCode::Right => {
+                self.player.seek_by(5.0);
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                if self.editor.has_buffer() {
+                    let (cur_s, _) = self.player.position();
+                    let frame = (cur_s * self.editor.sample_rate).round() as usize;
+                    self.editor.set_in_at_frame(frame);
+                    if self.editor.loop_preview {
+                        if let Some((s, e)) = self.editor.selected_range() {
+                            self.player.set_loop_region(true, s, e);
+                        }
+                    }
+                    self.status_message = format!("Set In-Point [A] at {:.2}s.", cur_s);
+                }
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                if self.editor.has_buffer() {
+                    let (cur_s, _) = self.player.position();
+                    let frame = (cur_s * self.editor.sample_rate).round() as usize;
+                    self.editor.set_out_at_frame(frame);
+                    if self.editor.loop_preview {
+                        if let Some((s, e)) = self.editor.selected_range() {
+                            self.player.set_loop_region(true, s, e);
+                        }
+                    }
+                    self.status_message = format!("Set Out-Point [B] at {:.2}s.", cur_s);
+                }
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                match self.editor.apply_trim() {
+                    Ok(msg) => {
+                        self.sync_editor_to_player(false);
+                        self.status_message = msg;
+                    }
+                    Err(e) => self.status_message = e,
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                match self.editor.apply_cut() {
+                    Ok(msg) => {
+                        self.sync_editor_to_player(false);
+                        self.status_message = msg;
+                    }
+                    Err(e) => self.status_message = e,
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                if self.editor.has_buffer() {
+                    self.editor.loop_preview = !self.editor.loop_preview;
+                    if let Some((s, e)) = self.editor.selected_range() {
+                        self.player.set_loop_region(self.editor.loop_preview, s, e);
+                    }
+                    self.status_message = format!(
+                        "A-B Loop Preview: {}",
+                        if self.editor.loop_preview { "ON" } else { "OFF" }
+                    );
+                }
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                let n = self.editor.cycle_loop_repeats();
+                self.status_message = format!("Loop bake repeat count set to {}x.", n);
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                match self.editor.apply_loop_bake() {
+                    Ok(msg) => {
+                        self.sync_editor_to_player(false);
+                        self.status_message = msg;
+                    }
+                    Err(e) => self.status_message = e,
+                }
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                match self.editor.apply_fades() {
+                    Ok(msg) => {
+                        self.sync_editor_to_player(false);
+                        self.status_message = msg;
+                    }
+                    Err(e) => self.status_message = e,
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                match self.editor.apply_normalize() {
+                    Ok(msg) => {
+                        self.sync_editor_to_player(false);
+                        self.status_message = msg;
+                    }
+                    Err(e) => self.status_message = e,
+                }
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                if self.editor.undo() {
+                    self.sync_editor_to_player(false);
+                    self.status_message = "Editor: Undid last edit.".to_string();
+                } else {
+                    self.status_message = "Editor: Nothing to undo.".to_string();
+                }
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                if self.editor.redo() {
+                    self.sync_editor_to_player(false);
+                    self.status_message = "Editor: Redid edit.".to_string();
+                } else {
+                    self.status_message = "Editor: Nothing to redo.".to_string();
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => self.editor.zoom_in(),
+            KeyCode::Char('-') | KeyCode::Char('_') => self.editor.zoom_out(),
+            KeyCode::Char('<') | KeyCode::Char(',') => self.editor.pan(-0.25),
+            KeyCode::Char('>') | KeyCode::Char('.') => self.editor.pan(0.25),
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                self.editor.cycle_merge_transition();
+                self.status_message = format!(
+                    "Merge transition: {}",
+                    self.editor.merge_transition.label()
+                );
+            }
+            KeyCode::Char('m') | KeyCode::Char('M') => self.bake_merge_queue(),
+            KeyCode::Up | KeyCode::Char('k') => {
+                if !self.editor.merge_queue.is_empty() {
+                    self.editor.merge_selected_idx = self.editor.merge_selected_idx.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !self.editor.merge_queue.is_empty() {
+                    self.editor.merge_selected_idx =
+                        (self.editor.merge_selected_idx + 1).min(self.editor.merge_queue.len() - 1);
+                }
+            }
+            KeyCode::Delete | KeyCode::Backspace => {
+                if let Some(removed) = self.editor.remove_selected_merge_entry() {
+                    self.status_message = format!("Removed '{}' from Merge Queue.", removed.title);
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                self.open_export_modal_for_context();
+            }
+            KeyCode::Tab => self.active_tab = self.active_tab.next(),
+            KeyCode::BackTab => self.active_tab = self.active_tab.prev(),
+            _ => {}
+        }
+    }
+
+    fn handle_export_modal_key(&mut self, code: KeyCode) {
+        if self.export_modal.is_exporting {
+            if matches!(code, KeyCode::Esc) {
+                self.export_modal.close();
+            }
+            return;
+        }
+        let is_batch = matches!(
+            self.export_modal.source,
+            Some(super::editor::ExportSource::AlbumBatch(_))
+        );
+        match code {
+            KeyCode::Esc => {
+                self.export_modal.close();
+                self.status_message = "Export cancelled.".to_string();
+            }
+            KeyCode::Tab | KeyCode::Down => {
+                let mut next = (self.export_modal.focused_field + 1) % 8;
+                if is_batch && next == 0 {
+                    next = 1;
+                }
+                self.export_modal.focused_field = next;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                let mut prev = (self.export_modal.focused_field + 7) % 8;
+                if is_batch && prev == 0 {
+                    prev = 7;
+                }
+                self.export_modal.focused_field = prev;
+            }
+            KeyCode::Left => match self.export_modal.focused_field {
+                1 => self.export_modal.save_to_exports_dir = !self.export_modal.save_to_exports_dir,
+                2 => self.export_modal.format = self.export_modal.format.prev(),
+                _ => {}
+            },
+            KeyCode::Right => match self.export_modal.focused_field {
+                1 => self.export_modal.save_to_exports_dir = !self.export_modal.save_to_exports_dir,
+                2 => self.export_modal.format = self.export_modal.format.next(),
+                _ => {}
+            },
+            KeyCode::Char(' ') => match self.export_modal.focused_field {
+                0 => self.export_modal.filename.push(' '),
+                1 => self.export_modal.save_to_exports_dir = !self.export_modal.save_to_exports_dir,
+                2 => self.export_modal.format = self.export_modal.format.next(),
+                3 => self.export_modal.apply_eq = !self.export_modal.apply_eq,
+                4 => self.export_modal.apply_restoration = !self.export_modal.apply_restoration,
+                5 => self.export_modal.apply_limiter = !self.export_modal.apply_limiter,
+                6 => self.export_modal.preserve_tags = !self.export_modal.preserve_tags,
+                7 => self.start_export(),
+                _ => {}
+            },
+            KeyCode::Backspace if self.export_modal.focused_field == 0 => {
+                self.export_modal.filename.pop();
+            }
+            KeyCode::Char(c) if self.export_modal.focused_field == 0 => {
+                self.export_modal.filename.push(c);
+            }
+            KeyCode::Enter => {
+                self.start_export();
             }
             _ => {}
         }
@@ -703,22 +1101,17 @@ impl DownloaderState {
                     self.status_message = "Audio Player: Volume [UNMUTED] (100%)".to_string();
                 }
             }
-            KeyCode::Char('1') | KeyCode::F(1) => {
-                self.active_tab = DownloaderTab::Queue;
-                self.status_message = "Tab: Downloads & Queue".to_string();
-            }
-            KeyCode::Char('2') | KeyCode::F(2) => {
-                self.active_tab = DownloaderTab::Eq;
-                self.status_message = "Tab: 10-Band EQ Rails (Auditioning Live)".to_string();
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                self.open_export_modal_for_context();
             }
             KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('e') | KeyCode::Char('E') => {
                 self.trigger_enhancement();
             }
             KeyCode::Tab => {
-                self.active_tab = DownloaderTab::Queue;
+                self.active_tab = self.active_tab.next();
             }
             KeyCode::BackTab => {
-                self.active_tab = DownloaderTab::Eq;
+                self.active_tab = self.active_tab.prev();
             }
             _ => {}
         }

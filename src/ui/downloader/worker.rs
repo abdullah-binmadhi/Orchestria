@@ -20,6 +20,60 @@ use super::types::{
 
 impl DownloaderState {
     pub fn poll_updates(&mut self) {
+        // -1. Drain offline EQ / Editor export updates
+        let mut export_events = Vec::new();
+        let mut export_disconnected = false;
+        if let Some(ref rx) = self.export_modal.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => export_events.push(ev),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        export_disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut clear_export_rx = false;
+        for ev in export_events {
+            match ev {
+                super::editor::ExportUpdate::Progress(msg) => {
+                    self.export_modal.progress_msg = msg;
+                }
+                super::editor::ExportUpdate::Completed(path, origin) => {
+                    clear_export_rx = true;
+                    self.export_modal.close();
+                    self.library.register_file(&path, origin);
+                    self.status_message = format!("Exported to '{}'. Added to [2] Library.", path.display());
+                }
+                super::editor::ExportUpdate::BatchCompleted(paths, album_name) => {
+                    clear_export_rx = true;
+                    self.export_modal.close();
+                    let count = paths.len();
+                    for p in &paths {
+                        self.library.origin_map.insert(p.clone(), super::library::TrackOrigin::EqExport);
+                    }
+                    self.library.persist_index();
+                    self.library.refresh();
+                    self.status_message = format!("Batch exported {} EQ track(s) from '{}'.", count, album_name);
+                }
+                super::editor::ExportUpdate::Failed(err) => {
+                    clear_export_rx = true;
+                    self.export_modal.is_exporting = false;
+                    self.export_modal.progress_msg.clear();
+                    self.status_message = format!("Export failed: {}", err);
+                }
+            }
+        }
+        if export_disconnected && !clear_export_rx {
+            self.export_modal.is_exporting = false;
+            clear_export_rx = true;
+        }
+        if clear_export_rx {
+            self.export_modal.rx = None;
+        }
+
         // 0. Drain live multi-swarm `[ + Search More ]` updates without closing the picker
         let mut pending_deep_updates = Vec::new();
         let mut deep_disconnected = false;
@@ -202,16 +256,25 @@ impl DownloaderState {
                 );
             }
             if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
+                let became_complete = !matches!(job.phase, JobPhase::Completed) && matches!(phase, JobPhase::Completed);
                 job.phase = phase;
                 job.progress = prog;
                 job.speed = speed;
                 job.eta = eta;
+                let mut completed_path_for_lib: Option<std::path::PathBuf> = None;
+                let mut completed_album_dir: Option<std::path::PathBuf> = None;
                 if let Some(ref v) = verdict {
                     if let Some(title) = v.strip_prefix("RESOLVED_TITLE:") {
                         job.display_name = title.to_string();
                     } else {
                         job.spectral_verdict = Some(v.clone());
-                        if let Some(saved_idx) = v.find("(Saved to ") {
+                        if let Some(after) = v.strip_prefix("Album saved to ") {
+                            let dir_str = after.split(" (").next().unwrap_or(after).trim();
+                            let d = std::path::PathBuf::from(dir_str);
+                            if d.is_dir() {
+                                completed_album_dir = Some(d);
+                            }
+                        } else if let Some(saved_idx) = v.find("(Saved to ") {
                             let after = &v[saved_idx + 10..];
                             if let Some(end_idx) = after.find(')') {
                                 let path = std::path::PathBuf::from(&after[..end_idx]);
@@ -226,10 +289,20 @@ impl DownloaderState {
                                             };
                                         }
                                     }
+                                    completed_path_for_lib = Some(path.clone());
                                     job.output_path = Some(path);
                                 }
                             }
                         }
+                    }
+                }
+                if became_complete {
+                    if let Some(dir) = completed_album_dir {
+                        self.library.register_album_dir(&dir);
+                    } else if let Some(p) = completed_path_for_lib {
+                        self.library.register_file(&p, super::library::TrackOrigin::Downloaded);
+                    } else {
+                        self.library.refresh();
                     }
                 }
             }

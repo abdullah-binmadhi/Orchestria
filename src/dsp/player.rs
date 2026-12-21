@@ -35,6 +35,9 @@ pub struct TrackPlayer {
     volume: Arc<AtomicUsize>,
     target_sample_rate: f32,
     has_finished: Arc<AtomicBool>,
+    loop_enabled: Arc<AtomicBool>,
+    loop_start_frame: Arc<AtomicUsize>,
+    loop_end_frame: Arc<AtomicUsize>,
 }
 
 impl Default for TrackPlayer {
@@ -54,6 +57,9 @@ impl TrackPlayer {
             volume: Arc::new(AtomicUsize::new(saved_pct)),
             target_sample_rate,
             has_finished: Arc::new(AtomicBool::new(false)),
+            loop_enabled: Arc::new(AtomicBool::new(false)),
+            loop_start_frame: Arc::new(AtomicUsize::new(0)),
+            loop_end_frame: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -245,11 +251,62 @@ impl TrackPlayer {
         self.position.store(0, Ordering::SeqCst);
         self.is_playing.store(false, Ordering::SeqCst);
         self.has_finished.store(false, Ordering::SeqCst);
+        self.loop_enabled.store(false, Ordering::SeqCst);
+        self.loop_start_frame.store(0, Ordering::SeqCst);
+        self.loop_end_frame.store(0, Ordering::SeqCst);
         if let Ok(mut t) = self.track_info.lock() {
             *t = Some(info.clone());
         }
 
         Ok(info)
+    }
+
+    /// Loads an in-memory stereo PCM buffer directly into the player (for instant Editor preview).
+    pub fn load_pcm_buffer(&self, samples: Vec<[f32; 2]>, info: TrackInfo) {
+        self.is_playing.store(false, Ordering::SeqCst);
+        if let Ok(mut s) = self.samples.lock() {
+            *s = samples;
+        }
+        self.position.store(0, Ordering::SeqCst);
+        self.has_finished.store(false, Ordering::SeqCst);
+        self.loop_enabled.store(false, Ordering::SeqCst);
+        self.loop_start_frame.store(0, Ordering::SeqCst);
+        self.loop_end_frame.store(0, Ordering::SeqCst);
+        if let Ok(mut t) = self.track_info.lock() {
+            *t = Some(info);
+        }
+    }
+
+    /// Clones the currently loaded PCM buffer and sample rate without holding the lock across edits.
+    pub fn clone_samples(&self) -> Option<(Vec<[f32; 2]>, u32)> {
+        let s = self.samples.lock().ok()?;
+        if s.is_empty() {
+            return None;
+        }
+        Some((s.clone(), self.target_sample_rate as u32))
+    }
+
+    pub fn sample_rate(&self) -> f32 {
+        self.target_sample_rate
+    }
+
+    /// Configures real-time A-B loop playback. When enabled with `end_frame > start_frame`,
+    /// playback seamlessly wraps back to `start_frame` at `end_frame`.
+    pub fn set_loop_region(&self, enabled: bool, start_frame: usize, end_frame: usize) {
+        let (s, e) = if start_frame <= end_frame {
+            (start_frame, end_frame)
+        } else {
+            (end_frame, start_frame)
+        };
+        // Temporarily pause looping while updating both bounds to avoid torn reads
+        self.loop_enabled.store(false, Ordering::SeqCst);
+        self.loop_start_frame.store(s, Ordering::SeqCst);
+        self.loop_end_frame.store(e, Ordering::SeqCst);
+        self.loop_enabled.store(enabled && e > s, Ordering::SeqCst);
+    }
+
+    pub fn is_loop_enabled(&self) -> bool {
+        self.loop_enabled.load(Ordering::Relaxed)
     }
 
     /// Returns true if decoded audio samples are currently loaded into memory.
@@ -290,6 +347,9 @@ impl TrackPlayer {
         self.pause();
         self.position.store(0, Ordering::SeqCst);
         self.has_finished.store(false, Ordering::SeqCst);
+        self.loop_enabled.store(false, Ordering::SeqCst);
+        self.loop_start_frame.store(0, Ordering::SeqCst);
+        self.loop_end_frame.store(0, Ordering::SeqCst);
         if let Ok(mut s) = self.samples.lock() {
             s.clear();
         }
@@ -325,6 +385,27 @@ impl TrackPlayer {
         let max_pos = total.saturating_sub(1) as isize;
         let new_pos = (cur + delta_frames).clamp(0, max_pos) as usize;
         self.position.store(new_pos, Ordering::SeqCst);
+    }
+
+    pub fn seek_to_secs(&self, target_secs: f32) {
+        let total = self.samples.lock().map(|s| s.len()).unwrap_or(0);
+        if total == 0 {
+            self.position.store(0, Ordering::SeqCst);
+            return;
+        }
+        let target_frame = (target_secs.max(0.0) * self.target_sample_rate).round() as usize;
+        self.position
+            .store(target_frame.min(total.saturating_sub(1)), Ordering::SeqCst);
+    }
+
+    pub fn seek_to_frame(&self, frame: usize) {
+        let total = self.samples.lock().map(|s| s.len()).unwrap_or(0);
+        if total == 0 {
+            self.position.store(0, Ordering::SeqCst);
+            return;
+        }
+        self.position
+            .store(frame.min(total.saturating_sub(1)), Ordering::SeqCst);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -453,20 +534,44 @@ impl TrackPlayer {
             return 0;
         }
 
-        let cur = self.position.load(Ordering::Relaxed);
+        let mut cur = self.position.load(Ordering::Relaxed);
         let needed = out.len();
-        let available = samples.len().saturating_sub(cur);
+        let loop_on = self.loop_enabled.load(Ordering::Relaxed);
+        let l_start = self.loop_start_frame.load(Ordering::Relaxed);
+        let l_end = self.loop_end_frame.load(Ordering::Relaxed).min(samples.len());
 
-        if available == 0 {
-            // Reached end of track: auto-pause
-            self.is_playing.store(false, Ordering::SeqCst);
-            self.has_finished.store(true, Ordering::SeqCst);
-            return 0;
-        }
+        let count = if loop_on && l_end > l_start {
+            let mut written = 0usize;
+            while written < needed {
+                if cur < l_start || cur >= l_end {
+                    cur = l_start;
+                }
+                let avail = l_end - cur;
+                let take = (needed - written).min(avail);
+                out[written..written + take].copy_from_slice(&samples[cur..cur + take]);
+                written += take;
+                cur += take;
+                if cur >= l_end {
+                    cur = l_start;
+                }
+            }
+            self.position.store(cur, Ordering::Relaxed);
+            written
+        } else {
+            let available = samples.len().saturating_sub(cur);
 
-        let count = needed.min(available);
-        out[..count].copy_from_slice(&samples[cur..cur + count]);
-        self.position.store(cur + count, Ordering::Relaxed);
+            if available == 0 {
+                // Reached end of track: auto-pause
+                self.is_playing.store(false, Ordering::SeqCst);
+                self.has_finished.store(true, Ordering::SeqCst);
+                return 0;
+            }
+
+            let count = needed.min(available);
+            out[..count].copy_from_slice(&samples[cur..cur + count]);
+            self.position.store(cur + count, Ordering::Relaxed);
+            count
+        };
 
         #[cfg(all(target_os = "macos", not(test)))]
         {
@@ -661,5 +766,41 @@ mod tests {
         let toggled = player.toggle();
         assert!(!toggled, "Empty TrackPlayer::toggle() must return false");
         assert!(!player.is_playing(), "Empty TrackPlayer::toggle() must keep is_playing=false");
+    }
+
+    #[test]
+    fn test_track_player_load_pcm_and_ab_loop() {
+        let player = TrackPlayer::new(1000.0);
+        let data: Vec<[f32; 2]> = (0..100).map(|i| [i as f32, -(i as f32)]).collect();
+        let info = TrackInfo {
+            file_path: PathBuf::from("mem.wav"),
+            title: "Mem".to_string(),
+            artist: "Test".to_string(),
+            duration_secs: 0.1,
+            sample_rate: 1000,
+            channels: 2,
+            format: "WAV".to_string(),
+        };
+        player.load_pcm_buffer(data, info);
+        player.set_volume(1.0);
+        assert!(player.has_loaded_audio());
+
+        // Loop frames [10..20)
+        player.set_loop_region(true, 10, 20);
+        assert!(player.is_loop_enabled());
+        player.play();
+
+        let mut buf = [[0.0f32; 2]; 25];
+        let read = player.read_frames(&mut buf);
+        assert_eq!(read, 25);
+        assert_eq!(buf[0][0], 10.0);
+        assert_eq!(buf[9][0], 19.0);
+        assert_eq!(buf[10][0], 10.0); // wrapped cleanly!
+        assert_eq!(buf[24][0], 14.0);
+        assert!(player.is_playing());
+        assert!(!player.is_finished());
+
+        player.seek_to_secs(0.05);
+        assert_eq!(player.position.load(Ordering::SeqCst), 50);
     }
 }

@@ -440,7 +440,17 @@ impl App {
                 self.open_exit_confirm();
                 return KeyOutcome::Continue;
             }
-            KeyCode::Char('x') | KeyCode::Char('X') if !self.is_capturing_text_input() => {
+            KeyCode::Char('x') | KeyCode::Char('X')
+                if !self.is_capturing_text_input()
+                    && !(self.active_mode == WorkstationMode::Downloader
+                        && matches!(
+                            self.downloader.active_tab,
+                            crate::ui::downloader::DownloaderTab::Library
+                                | crate::ui::downloader::DownloaderTab::Eq
+                                | crate::ui::downloader::DownloaderTab::Editor
+                                | crate::ui::downloader::DownloaderTab::Visuals
+                        )) =>
+            {
                 let (_, msg) = self.streamer.toggle_input_capture();
                 self.set_status(&msg);
                 return KeyOutcome::Continue;
@@ -450,7 +460,10 @@ impl App {
                 self.set_status(&msg);
                 return KeyOutcome::Continue;
             }
-            KeyCode::Char('M') => {
+            KeyCode::Char('M')
+                if !(self.active_mode == WorkstationMode::Downloader
+                    && self.downloader.active_tab == crate::ui::downloader::DownloaderTab::Editor) =>
+            {
                 let (_, msg) = self.streamer.toggle_input_capture();
                 self.set_status(&msg);
                 return KeyOutcome::Continue;
@@ -463,6 +476,8 @@ impl App {
             KeyCode::Char('m')
                 if !key.modifiers.contains(KeyModifiers::SHIFT)
                     && !self.is_capturing_text_input()
+                    && !(self.active_mode == WorkstationMode::Downloader
+                        && self.downloader.active_tab == crate::ui::downloader::DownloaderTab::Editor)
                     && !(self.active_mode == WorkstationMode::StreamingHub
                         && !self.streaming_hub.jump_input.is_empty()) =>
             {
@@ -484,7 +499,9 @@ impl App {
                 self.command_bar.open();
                 return KeyOutcome::Continue;
             }
-            KeyCode::F(4) => {
+            KeyCode::F(4)
+                if self.active_mode != WorkstationMode::Downloader =>
+            {
                 self.nicotine_modal.is_open = !self.nicotine_modal.is_open;
                 self.set_status("Toggled Nicotine+ Lossless Candidate Browser.");
                 return KeyOutcome::Continue;
@@ -511,7 +528,10 @@ impl App {
             }
             KeyCode::Char('n') | KeyCode::Char('N')
                 if self.active_mode == WorkstationMode::SystemEq
-                    || (self.active_mode == WorkstationMode::Downloader && !self.downloader.is_capturing_input() && self.downloader.focused_field != 0) =>
+                    || (self.active_mode == WorkstationMode::Downloader
+                        && !self.downloader.is_capturing_input()
+                        && self.downloader.active_tab != crate::ui::downloader::DownloaderTab::Editor
+                        && self.downloader.focused_field != 0) =>
             {
                 self.nicotine_modal.is_open = true;
                 self.set_status("Opened Nicotine+ Lossless Candidate Browser.");
@@ -519,13 +539,22 @@ impl App {
             }
             KeyCode::Char('a') | KeyCode::Char('A')
                 if (self.active_mode == WorkstationMode::SystemEq && self.active_tab != 2)
-                    || (self.active_mode == WorkstationMode::Downloader && !self.downloader.is_capturing_input()) =>
+                    || (self.active_mode == WorkstationMode::Downloader
+                        && !self.downloader.is_capturing_input()
+                        && !matches!(
+                            self.downloader.active_tab,
+                            crate::ui::downloader::DownloaderTab::Eq
+                                | crate::ui::downloader::DownloaderTab::Editor
+                        )) =>
             {
                 self.nicotine_modal.open_accounts();
                 self.set_status("Opened Soulseek Account Discovery & Manager.");
                 return KeyOutcome::Continue;
             }
-            KeyCode::Char('t') | KeyCode::Char('T') => {
+            KeyCode::Char('t') | KeyCode::Char('T')
+                if !(self.active_mode == WorkstationMode::Downloader
+                    && self.downloader.active_tab == crate::ui::downloader::DownloaderTab::Editor) =>
+            {
                 self.theme.cycle();
                 self.set_status(&format!("Theme: {}", self.theme.name));
                 return KeyOutcome::Continue;
@@ -648,6 +677,36 @@ impl App {
         // 3. Mode-Specific Key Handlers
         match self.active_mode {
             WorkstationMode::Downloader => {
+                if self.downloader.active_tab == crate::ui::downloader::DownloaderTab::Editor
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    match key.code {
+                        KeyCode::Char('z') | KeyCode::Char('Z') => {
+                            self.downloader.handle_key(KeyCode::Char('u'));
+                            return KeyOutcome::Continue;
+                        }
+                        KeyCode::Char('y') | KeyCode::Char('Y') => {
+                            self.downloader.handle_key(KeyCode::Char('y'));
+                            return KeyOutcome::Continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if self.downloader.active_tab == crate::ui::downloader::DownloaderTab::Editor
+                    && key.modifiers.contains(KeyModifiers::SHIFT)
+                {
+                    match key.code {
+                        KeyCode::Up => {
+                            self.downloader.editor.move_merge_entry(-1);
+                            return KeyOutcome::Continue;
+                        }
+                        KeyCode::Down => {
+                            self.downloader.editor.move_merge_entry(1);
+                            return KeyOutcome::Continue;
+                        }
+                        _ => {}
+                    }
+                }
                 self.downloader.handle_key(key.code);
                 self.sync_downloader_eq();
             }
