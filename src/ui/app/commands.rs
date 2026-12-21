@@ -482,6 +482,8 @@ impl App {
             ContextAction::EditorBakeMerge => self.downloader.bake_merge_queue(),
             ContextAction::EditorUndo => self.downloader.handle_key(KeyCode::Char('u')),
             ContextAction::EditorRedo => self.downloader.handle_key(KeyCode::Char('y')),
+            ContextAction::EditorNextTimelineStyle => self.downloader.handle_key(KeyCode::Char('v')),
+            ContextAction::EditorPrevTimelineStyle => self.downloader.handle_key(KeyCode::Char('V')),
             ContextAction::OpenExportModal => self.downloader.open_export_modal_for_context(),
             ContextAction::JobOpenReleasePicker(idx) => {
                 if !self.downloader.open_picker_for_job(idx) {

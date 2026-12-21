@@ -1030,12 +1030,14 @@ impl App {
                                     }
                                 }
                                 DownloaderTab::Editor => {
-                                    if rect_contains(hb.editor_waveform_area, col, row)
+                                    if rect_contains(hb.editor_style_btn, col, row) {
+                                        self.downloader.handle_key(KeyCode::Char('v'));
+                                    } else if rect_contains(hb.editor_waveform_area, col, row)
                                         && self.downloader.editor.has_buffer()
                                         && hb.editor_waveform_area.width > 0
                                     {
-                                        let rel = col.saturating_sub(hb.editor_waveform_area.x) as f32
-                                            / hb.editor_waveform_area.width.max(1) as f32;
+                                        let denom = hb.editor_waveform_area.width.saturating_sub(1).max(1) as f32;
+                                        let rel = col.saturating_sub(hb.editor_waveform_area.x) as f32 / denom;
                                         let (r0, r1) = self.downloader.editor.visible_ratio_range();
                                         let abs_ratio = (r0 + rel.clamp(0.0, 1.0) * (r1 - r0)).clamp(0.0, 1.0);
                                         let target_secs = abs_ratio * self.downloader.editor.duration_secs();
@@ -1141,8 +1143,8 @@ impl App {
                                     && self.downloader.editor.has_buffer()
                                     && hb.editor_waveform_area.width > 0
                                 {
-                                    let rel = col.saturating_sub(hb.editor_waveform_area.x) as f32
-                                        / hb.editor_waveform_area.width.max(1) as f32;
+                                    let denom = hb.editor_waveform_area.width.saturating_sub(1).max(1) as f32;
+                                    let rel = col.saturating_sub(hb.editor_waveform_area.x) as f32 / denom;
                                     let (r0, r1) = self.downloader.editor.visible_ratio_range();
                                     let abs_ratio = (r0 + rel.clamp(0.0, 1.0) * (r1 - r0)).clamp(0.0, 1.0);
                                     let frame = (abs_ratio * self.downloader.editor.samples.len() as f32)

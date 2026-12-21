@@ -15,7 +15,9 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-pub use editor::{EditorState, ExportModalState, ExportSource, ExportUpdate, MergeEntry};
+pub use editor::{
+    EditorState, ExportModalState, ExportSource, ExportUpdate, MergeEntry, TimelineVisualStyle,
+};
 pub use library::{LibraryAlbum, LibraryRow, LibraryState, LibraryTrack, TrackOrigin};
 pub use state::{
     AdvancedSearchState, BatchQueueState, DownloadEqState, DownloaderState,

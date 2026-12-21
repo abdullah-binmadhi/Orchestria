@@ -5,13 +5,134 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
 use crate::dsp::editor_dsp::{
-    apply_fades, compute_waveform_peaks, cut_out_region, loop_region, normalize_peak,
-    trim_buffer, ExportFormat, MergeTransition,
+    apply_fades, compute_waveform_buckets, compute_waveform_peaks, cut_out_region, loop_region,
+    normalize_peak, trim_buffer, ExportFormat, MergeTransition, WaveformBucket,
 };
 
 use super::library::TrackOrigin;
 
 const MAX_UNDO_STEPS: usize = 10;
+
+/// Selectable visual rendering styles for the `[4] Editor` Waveform Timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum TimelineVisualStyle {
+    #[default]
+    MirrorStudio,
+    StereoSplit,
+    SilkBraille,
+    DjSpectral,
+    SoundCloudBars,
+    ClassicScope,
+}
+
+impl TimelineVisualStyle {
+    pub const fn all() -> &'static [TimelineVisualStyle] {
+        &[
+            TimelineVisualStyle::MirrorStudio,
+            TimelineVisualStyle::StereoSplit,
+            TimelineVisualStyle::SilkBraille,
+            TimelineVisualStyle::DjSpectral,
+            TimelineVisualStyle::SoundCloudBars,
+            TimelineVisualStyle::ClassicScope,
+        ]
+    }
+
+    pub const fn count() -> usize {
+        Self::all().len()
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            TimelineVisualStyle::MirrorStudio => 0,
+            TimelineVisualStyle::StereoSplit => 1,
+            TimelineVisualStyle::SilkBraille => 2,
+            TimelineVisualStyle::DjSpectral => 3,
+            TimelineVisualStyle::SoundCloudBars => 4,
+            TimelineVisualStyle::ClassicScope => 5,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            TimelineVisualStyle::MirrorStudio => "Mirror Studio",
+            TimelineVisualStyle::StereoSplit => "Stereo L/R",
+            TimelineVisualStyle::SilkBraille => "Silk HD",
+            TimelineVisualStyle::DjSpectral => "DJ Spectral",
+            TimelineVisualStyle::SoundCloudBars => "SoundCloud Bars",
+            TimelineVisualStyle::ClassicScope => "Classic Scope",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            TimelineVisualStyle::MirrorStudio => "Mirror",
+            TimelineVisualStyle::StereoSplit => "Stereo L/R",
+            TimelineVisualStyle::SilkBraille => "Silk HD",
+            TimelineVisualStyle::DjSpectral => "Spectral",
+            TimelineVisualStyle::SoundCloudBars => "Bars",
+            TimelineVisualStyle::ClassicScope => "Scope",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        let all = Self::all();
+        all[(self.index() + 1) % all.len()]
+    }
+
+    pub const fn prev(self) -> Self {
+        let all = Self::all();
+        all[(self.index() + all.len() - 1) % all.len()]
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct EditorPrefs {
+    #[serde(default)]
+    timeline_style: TimelineVisualStyle,
+}
+
+fn editor_prefs_path() -> PathBuf {
+    #[cfg(test)]
+    {
+        return std::env::temp_dir().join(format!(
+            "orchestria_test_editor_prefs_{}_{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+    }
+    #[allow(unreachable_code)]
+    if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home)
+            .join(".config")
+            .join("orchestria")
+            .join("editor_prefs.json")
+    } else if let Ok(profile) = std::env::var("USERPROFILE") {
+        PathBuf::from(profile)
+            .join(".config")
+            .join("orchestria")
+            .join("editor_prefs.json")
+    } else {
+        PathBuf::from(".config/orchestria/editor_prefs.json")
+    }
+}
+
+fn load_editor_prefs() -> EditorPrefs {
+    let path = editor_prefs_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return EditorPrefs::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_editor_prefs(prefs: &EditorPrefs) {
+    let path = editor_prefs_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(&path, json);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MergeEntry {
@@ -54,12 +175,16 @@ pub struct EditorState {
     pub is_modified: bool,
     pub edit_count: usize,
     pub fade_secs: f32,
+    pub timeline_style: TimelineVisualStyle,
     waveform_cache: Vec<f32>,
     waveform_cache_key: (usize, usize, u32, u32),
+    bucket_cache: Vec<WaveformBucket>,
+    bucket_cache_key: (usize, usize, u32, u32),
 }
 
 impl Default for EditorState {
     fn default() -> Self {
+        let prefs = load_editor_prefs();
         Self {
             source_path: None,
             track_title: "No track loaded".to_string(),
@@ -79,8 +204,11 @@ impl Default for EditorState {
             is_modified: false,
             edit_count: 0,
             fade_secs: 1.5,
+            timeline_style: prefs.timeline_style,
             waveform_cache: Vec::new(),
             waveform_cache_key: (0, 0, 0, 0),
+            bucket_cache: Vec::new(),
+            bucket_cache_key: (0, 0, 0, 0),
         }
     }
 }
@@ -131,6 +259,23 @@ impl EditorState {
 
     fn invalidate_waveform(&mut self) {
         self.waveform_cache_key = (0, 0, 0, 0);
+        self.bucket_cache_key = (0, 0, 0, 0);
+    }
+
+    pub fn next_timeline_style(&mut self) -> TimelineVisualStyle {
+        self.timeline_style = self.timeline_style.next();
+        save_editor_prefs(&EditorPrefs {
+            timeline_style: self.timeline_style,
+        });
+        self.timeline_style
+    }
+
+    pub fn prev_timeline_style(&mut self) -> TimelineVisualStyle {
+        self.timeline_style = self.timeline_style.prev();
+        save_editor_prefs(&EditorPrefs {
+            timeline_style: self.timeline_style,
+        });
+        self.timeline_style
     }
 
     fn push_undo(&mut self) {
@@ -372,6 +517,7 @@ impl EditorState {
     }
 
     /// Returns cached peak buckets for the current zoom/pan viewport.
+    #[allow(dead_code)]
     pub fn waveform_peaks(&mut self, width: usize) -> &[f32] {
         let (r0, r1) = self.visible_ratio_range();
         let key = (self.samples.len(), width, self.zoom.to_bits(), r0.to_bits());
@@ -380,6 +526,17 @@ impl EditorState {
             self.waveform_cache_key = key;
         }
         &self.waveform_cache
+    }
+
+    /// Returns cached stereo peak/RMS/brightness buckets for the current zoom/pan viewport.
+    pub fn waveform_buckets(&mut self, width: usize) -> &[WaveformBucket] {
+        let (r0, r1) = self.visible_ratio_range();
+        let key = (self.samples.len(), width, self.zoom.to_bits(), r0.to_bits());
+        if self.bucket_cache_key != key {
+            self.bucket_cache = compute_waveform_buckets(&self.samples, width, r0, r1);
+            self.bucket_cache_key = key;
+        }
+        &self.bucket_cache
     }
 
     pub fn add_to_merge_queue(&mut self, path: PathBuf, title: String, duration_secs: f32) {

@@ -910,6 +910,9 @@ impl AudioStreamer {
         } else {
             AudioPipeline::new(sample_rate as f32)
         };
+        // Keep the in-memory TrackPlayer locked to the active hardware DAC sample rate
+        // so song playback speed, duration, and waveform timeline match wall-clock time 1:1.
+        self.player.set_target_sample_rate(sample_rate);
 
         let (writer, mut reader) = create_servo_ring_buffer(32768, self.sync_mode.target_frames());
         let initial_resampler = if self.is_game_mode_enabled() {

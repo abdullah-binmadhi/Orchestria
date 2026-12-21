@@ -107,6 +107,8 @@ pub enum ContextAction {
     EditorBakeMerge,
     EditorUndo,
     EditorRedo,
+    EditorNextTimelineStyle,
+    EditorPrevTimelineStyle,
     OpenExportModal,
 
     // Downloader Canvas
@@ -553,6 +555,9 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
                 entry("Set In-Point [A] Here", "", ContextAction::EditorSetInAtFrame(*frame), EntryTone::Primary),
                 entry("Set Out-Point [B] Here", "", ContextAction::EditorSetOutAtFrame(*frame), EntryTone::Accent),
                 ContextMenuItem::Divider,
+                entry("Next Timeline Style", "V", ContextAction::EditorNextTimelineStyle, EntryTone::Accent),
+                entry("Previous Timeline Style", "Shift+V", ContextAction::EditorPrevTimelineStyle, EntryTone::Normal),
+                ContextMenuItem::Divider,
                 entry("Trim (Keep A..B)", "T", ContextAction::EditorTrim, EntryTone::Primary),
                 entry("Cut Out (Delete A..B)", "D", ContextAction::EditorCut, EntryTone::Danger),
                 entry("Toggle A-B Loop Preview", "L", ContextAction::EditorToggleLoop, EntryTone::Accent),
@@ -570,6 +575,9 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
         ContextTarget::EditorCanvas => (
             " Audio Editor ".to_string(),
             vec![
+                entry("Next Timeline Style", "V", ContextAction::EditorNextTimelineStyle, EntryTone::Accent),
+                entry("Previous Timeline Style", "Shift+V", ContextAction::EditorPrevTimelineStyle, EntryTone::Normal),
+                ContextMenuItem::Divider,
                 entry("Trim (Keep A..B)", "T", ContextAction::EditorTrim, EntryTone::Primary),
                 entry("Cut Out (Delete A..B)", "D", ContextAction::EditorCut, EntryTone::Danger),
                 entry("Toggle A-B Loop Preview", "L", ContextAction::EditorToggleLoop, EntryTone::Accent),

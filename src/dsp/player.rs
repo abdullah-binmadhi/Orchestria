@@ -6,7 +6,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -33,7 +33,7 @@ pub struct TrackPlayer {
     is_playing: Arc<AtomicBool>,
     track_info: Arc<Mutex<Option<TrackInfo>>>,
     volume: Arc<AtomicUsize>,
-    target_sample_rate: f32,
+    target_sample_rate: Arc<AtomicU32>,
     has_finished: Arc<AtomicBool>,
     loop_enabled: Arc<AtomicBool>,
     loop_start_frame: Arc<AtomicUsize>,
@@ -55,7 +55,7 @@ impl TrackPlayer {
             is_playing: Arc::new(AtomicBool::new(false)),
             track_info: Arc::new(Mutex::new(None)),
             volume: Arc::new(AtomicUsize::new(saved_pct)),
-            target_sample_rate,
+            target_sample_rate: Arc::new(AtomicU32::new(target_sample_rate.max(1.0).round() as u32)),
             has_finished: Arc::new(AtomicBool::new(false)),
             loop_enabled: Arc::new(AtomicBool::new(false)),
             loop_start_frame: Arc::new(AtomicUsize::new(0)),
@@ -88,7 +88,8 @@ impl TrackPlayer {
             .ok_or_else(|| "No supported audio track found in file".to_string())?;
 
         let track_id = track.id;
-        let original_rate = track.codec_params.sample_rate.unwrap_or(44100);
+        let mut original_rate = track.codec_params.sample_rate.unwrap_or(44100);
+        let expected_frames = track.codec_params.n_frames;
         let channels = track.codec_params.channels.map(|c| c.count() as u32).unwrap_or(2);
 
         let decoder_opts = DecoderOptions::default();
@@ -112,22 +113,30 @@ impl TrackPlayer {
 
             match decoder.decode(&packet) {
                 Ok(audio_buf) => {
-                    let mut sample_buf = SampleBuffer::<f32>::new(audio_buf.capacity() as u64, *audio_buf.spec());
+                    let spec = *audio_buf.spec();
+                    if spec.rate > 0 {
+                        original_rate = spec.rate;
+                    }
+                    let buf_channels = spec.channels.count().max(1);
+                    let mut sample_buf = SampleBuffer::<f32>::new(audio_buf.capacity() as u64, spec);
                     sample_buf.copy_interleaved_ref(audio_buf);
                     let raw_samples = sample_buf.samples();
 
-                    if channels >= 2 {
-                        for chunk in raw_samples.chunks_exact(channels as usize) {
+                    if buf_channels >= 2 {
+                        for chunk in raw_samples.chunks_exact(buf_channels) {
                             decoded_stereo.push([chunk[0], chunk[1]]);
                         }
-                    } else if channels == 1 {
+                    } else if channels == 1 || buf_channels == 1 {
                         for &s in raw_samples {
                             decoded_stereo.push([s, s]);
                         }
                     }
                 }
                 Err(Error::DecodeError(_)) => continue,
-                Err(Error::ResetRequired) => continue,
+                Err(Error::ResetRequired) => {
+                    decoder.reset();
+                    continue;
+                }
                 Err(_) => break,
             }
         }
@@ -136,12 +145,23 @@ impl TrackPlayer {
             return Err("Decoded zero audio samples from track".to_string());
         }
 
+        if let Some(expected) = expected_frames {
+            if expected > 0 && (decoded_stereo.len() as f64) < (expected as f64) * 0.95 {
+                return Err(format!(
+                    "Symphonia decoded incomplete stream ({} of {} frames)",
+                    decoded_stereo.len(),
+                    expected
+                ));
+            }
+        }
+
         Ok((decoded_stereo, original_rate))
     }
 
     /// Decodes an audio file using ffmpeg fallback (seamlessly decodes WebM, Opus, AAC, M4A, ALAC, etc.).
     pub fn decode_with_ffmpeg(&self, path: &Path) -> Result<(Vec<[f32; 2]>, u32), String> {
-        let sr_str = format!("{}", self.target_sample_rate as u32);
+        let target_sr = self.target_sample_rate.load(Ordering::Relaxed).max(8000);
+        let sr_str = format!("{}", target_sr);
         let mut decode_proc = Command::new("ffmpeg")
             .args([
                 "-nostdin",
@@ -179,7 +199,7 @@ impl TrackPlayer {
             buffer.push([left, right]);
         }
 
-        Ok((buffer, self.target_sample_rate as u32))
+        Ok((buffer, target_sr))
     }
 
     /// Loads and decodes an audio file into in-memory stereo 32-bit floating point frames.
@@ -201,30 +221,15 @@ impl TrackPlayer {
         // Resample to target DAC rate if necessary (e.g. 44.1kHz -> 48kHz, 96kHz, 192kHz)
         // Uses mathematical 16-point Blackman-Harris windowed sinc interpolation to guarantee
         // ruler-flat frequency response up to 20kHz with -100dB alias noise rejection.
-        let final_samples = if (original_rate as f32 - self.target_sample_rate).abs() > 1.0 {
-            let ratio = original_rate as f64 / self.target_sample_rate as f64;
-            let out_len = ((decoded_stereo.len() as f64) / ratio) as usize;
-            let mut resampled = Vec::with_capacity(out_len);
-            let mut history = [[0.0f32; 2]; 16];
-            let n_samples = decoded_stereo.len();
-
-            for i in 0..out_len {
-                let src_pos = i as f64 * ratio;
-                let center_idx = src_pos.floor() as isize;
-                let frac = (src_pos - center_idx as f64) as f32;
-
-                for k in 0..16 {
-                    let sample_idx = (center_idx - 7 + k as isize).clamp(0, n_samples.saturating_sub(1) as isize) as usize;
-                    history[k] = decoded_stereo[sample_idx];
-                }
-                resampled.push(crate::dsp::servo::sinc_interp_16(&history, frac));
-            }
-            resampled
+        let target_sr = self.sample_rate();
+        let target_sr_u32 = target_sr.round() as u32;
+        let final_samples = if (original_rate as f32 - target_sr).abs() > 1.0 {
+            Self::resample_stereo(&decoded_stereo, original_rate, target_sr_u32)
         } else {
             decoded_stereo
         };
 
-        let duration_secs = final_samples.len() as f32 / self.target_sample_rate;
+        let duration_secs = final_samples.len() as f32 / target_sr;
         let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown Track");
         let format_ext = path.extension().and_then(|e| e.to_str()).unwrap_or("audio").to_uppercase();
 
@@ -239,7 +244,7 @@ impl TrackPlayer {
             title,
             artist,
             duration_secs,
-            sample_rate: self.target_sample_rate as u32,
+            sample_rate: target_sr_u32,
             channels: 2,
             format: format_ext,
         };
@@ -277,17 +282,95 @@ impl TrackPlayer {
         }
     }
 
+    fn resample_stereo(src: &[[f32; 2]], src_rate: u32, dst_rate: u32) -> Vec<[f32; 2]> {
+        if src.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
+            return src.to_vec();
+        }
+        let ratio = src_rate as f64 / dst_rate as f64;
+        let out_len = ((src.len() as f64) / ratio).round() as usize;
+        let mut resampled = Vec::with_capacity(out_len);
+        let mut history = [[0.0f32; 2]; 16];
+        let n_samples = src.len();
+
+        for i in 0..out_len {
+            let src_pos = i as f64 * ratio;
+            let center_idx = src_pos.floor() as isize;
+            let frac = (src_pos - center_idx as f64) as f32;
+
+            for k in 0..16 {
+                let sample_idx =
+                    (center_idx - 7 + k as isize).clamp(0, n_samples.saturating_sub(1) as isize) as usize;
+                history[k] = src[sample_idx];
+            }
+            resampled.push(crate::dsp::servo::sinc_interp_16(&history, frac));
+        }
+        resampled
+    }
+
+    /// Updates the player's target DAC sample rate. If a track is currently loaded in
+    /// memory, resamples it cleanly so playback speed, pitch, duration, playhead, and
+    /// loop markers stay locked 1:1 to real wall-clock time.
+    pub fn set_target_sample_rate(&self, new_rate: u32) {
+        let clamped = new_rate.max(8000);
+        let old_rate = self.target_sample_rate.swap(clamped, Ordering::SeqCst).max(1);
+        if old_rate == clamped {
+            return;
+        }
+
+        let scale = clamped as f64 / old_rate as f64;
+        let new_len = if let Ok(mut s) = self.samples.lock() {
+            if s.is_empty() {
+                0
+            } else {
+                let resampled = Self::resample_stereo(&s, old_rate, clamped);
+                let len = resampled.len();
+                *s = resampled;
+                len
+            }
+        } else {
+            return;
+        };
+
+        if new_len > 0 {
+            let max_pos = new_len.saturating_sub(1);
+            let old_pos = self.position.load(Ordering::SeqCst);
+            let new_pos = ((old_pos as f64) * scale).round() as usize;
+            self.position.store(new_pos.min(max_pos), Ordering::SeqCst);
+
+            let old_ls = self.loop_start_frame.load(Ordering::SeqCst);
+            let old_le = self.loop_end_frame.load(Ordering::SeqCst);
+            let new_ls = (((old_ls as f64) * scale).round() as usize).min(new_len);
+            let new_le = (((old_le as f64) * scale).round() as usize).min(new_len);
+            self.loop_start_frame.store(new_ls, Ordering::SeqCst);
+            self.loop_end_frame.store(new_le, Ordering::SeqCst);
+
+            if let Ok(mut t) = self.track_info.lock() {
+                if let Some(ref mut info) = *t {
+                    info.sample_rate = clamped;
+                    info.duration_secs = new_len as f32 / clamped as f32;
+                }
+            }
+        }
+    }
+
     /// Clones the currently loaded PCM buffer and sample rate without holding the lock across edits.
     pub fn clone_samples(&self) -> Option<(Vec<[f32; 2]>, u32)> {
         let s = self.samples.lock().ok()?;
         if s.is_empty() {
             return None;
         }
-        Some((s.clone(), self.target_sample_rate as u32))
+        Some((s.clone(), self.target_sample_rate.load(Ordering::Relaxed).max(1)))
     }
 
     pub fn sample_rate(&self) -> f32 {
-        self.target_sample_rate
+        self.target_sample_rate.load(Ordering::Relaxed).max(1) as f32
+    }
+
+    /// Returns `(current_frame, total_frames)` for exact frame-locked timeline tracking.
+    pub fn position_frame(&self) -> (usize, usize) {
+        let cur = self.position.load(Ordering::SeqCst);
+        let total = self.samples.lock().map(|s| s.len()).unwrap_or(0);
+        (cur.min(total), total)
     }
 
     /// Configures real-time A-B loop playback. When enabled with `end_frame > start_frame`,
@@ -380,7 +463,7 @@ impl TrackPlayer {
             self.position.store(0, Ordering::SeqCst);
             return;
         }
-        let delta_frames = (delta_secs * self.target_sample_rate) as isize;
+        let delta_frames = (delta_secs * self.sample_rate()) as isize;
         let cur = self.position.load(Ordering::SeqCst) as isize;
         let max_pos = total.saturating_sub(1) as isize;
         let new_pos = (cur + delta_frames).clamp(0, max_pos) as usize;
@@ -393,7 +476,7 @@ impl TrackPlayer {
             self.position.store(0, Ordering::SeqCst);
             return;
         }
-        let target_frame = (target_secs.max(0.0) * self.target_sample_rate).round() as usize;
+        let target_frame = (target_secs.max(0.0) * self.sample_rate()).round() as usize;
         self.position
             .store(target_frame.min(total.saturating_sub(1)), Ordering::SeqCst);
     }
@@ -435,8 +518,9 @@ impl TrackPlayer {
     pub fn progress(&self) -> (f32, f32) {
         let cur = self.position.load(Ordering::SeqCst);
         let total = self.samples.lock().map(|s| s.len()).unwrap_or(0);
-        let cur_secs = cur as f32 / self.target_sample_rate;
-        let total_secs = total as f32 / self.target_sample_rate;
+        let sr = self.sample_rate();
+        let cur_secs = cur as f32 / sr;
+        let total_secs = total as f32 / sr;
         (cur_secs, total_secs)
     }
 
@@ -802,5 +886,41 @@ mod tests {
 
         player.seek_to_secs(0.05);
         assert_eq!(player.position.load(Ordering::SeqCst), 50);
+    }
+
+    #[test]
+    fn test_track_player_set_target_sample_rate_preserves_duration_and_position() {
+        let player = TrackPlayer::new(44100.0);
+        let one_sec_44k = vec![[0.5, -0.5]; 44100];
+        let info = TrackInfo {
+            file_path: PathBuf::from("tone.wav"),
+            title: "Tone".to_string(),
+            artist: "Test".to_string(),
+            duration_secs: 1.0,
+            sample_rate: 44100,
+            channels: 2,
+            format: "WAV".to_string(),
+        };
+        player.load_pcm_buffer(one_sec_44k, info);
+        player.seek_to_secs(0.5);
+        player.set_loop_region(true, 11025, 33075);
+
+        // Upsample 44.1 kHz -> 48 kHz (mimicking hardware DAC stream startup)
+        player.set_target_sample_rate(48000);
+        assert_eq!(player.sample_rate() as u32, 48000);
+        let (cur_s, total_s) = player.progress();
+        assert!((total_s - 1.0).abs() < 0.01, "Expected ~1.0s duration, got {}", total_s);
+        assert!((cur_s - 0.5).abs() < 0.01, "Expected ~0.5s position, got {}", cur_s);
+        let (cur_f, total_f) = player.position_frame();
+        assert_eq!(total_f, 48000);
+        assert!((cur_f as isize - 24000).abs() <= 2);
+        assert_eq!(player.track_info().unwrap().sample_rate, 48000);
+
+        // Downsample 48 kHz -> 44.1 kHz
+        player.set_target_sample_rate(44100);
+        assert_eq!(player.sample_rate() as u32, 44100);
+        let (cur_s2, total_s2) = player.progress();
+        assert!((total_s2 - 1.0).abs() < 0.01, "Expected ~1.0s duration, got {}", total_s2);
+        assert!((cur_s2 - 0.5).abs() < 0.01, "Expected ~0.5s position, got {}", cur_s2);
     }
 }

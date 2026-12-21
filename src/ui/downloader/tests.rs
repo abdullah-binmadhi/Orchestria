@@ -2319,3 +2319,128 @@ fn test_seed_expansion_close_and_clear_resets_state() {
     assert!(state.seed_expansion.candidates.is_empty());
     assert!(state.seed_expansion.all_files.is_empty());
 }
+
+#[test]
+fn test_editor_timeline_styles_cycle_and_render_full_height_transparent() {
+    use ratatui::backend::TestBackend;
+    use ratatui::style::{Color, Modifier};
+    use ratatui::Terminal;
+    use crate::ui::theme::ThemePalette;
+
+    let mut state = DownloaderState::new();
+    state.active_tab = DownloaderTab::Editor;
+
+    // Generate 2 seconds of dynamic stereo audio so peaks, RMS, and brightness vary across columns
+    let sr = 8000.0f32;
+    let total = 16000usize;
+    let mut pcm = Vec::with_capacity(total);
+    for i in 0..total {
+        let t = i as f32 / sr;
+        let env = (t * std::f32::consts::PI * 1.5).sin().abs().clamp(0.08, 0.98);
+        let l = (t * std::f32::consts::TAU * (120.0 + 3000.0 * (t / 2.0))).sin() * env;
+        let r = (t * std::f32::consts::TAU * (240.0 + 1800.0 * (1.0 - t / 2.0))).sin() * env * 0.8;
+        pcm.push([l, r]);
+    }
+    state
+        .editor
+        .load_buffer(None, "Dynamic Test Track".to_string(), pcm.clone(), sr);
+    state.editor.set_in_at_frame(2000);
+    state.editor.set_out_at_frame(12000);
+    state.player.load_pcm_buffer(
+        pcm,
+        crate::dsp::TrackInfo {
+            file_path: std::path::PathBuf::from("dyn.wav"),
+            title: "Dynamic Test Track".to_string(),
+            artist: "Test".to_string(),
+            duration_secs: 2.0,
+            sample_rate: sr as u32,
+            channels: 2,
+            format: "WAV".to_string(),
+        },
+    );
+    state.player.seek_to_secs(0.75);
+
+    let theme = ThemePalette::default();
+    let start_style = state.editor.timeline_style;
+
+    for (w, h) in [(140u16, 40u16), (80u16, 24u16), (22u16, 16u16)] {
+        for &style in TimelineVisualStyle::all() {
+            state.editor.timeline_style = style;
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| {
+                    state.render_editor_tab(f, f.area(), &theme);
+                })
+                .unwrap();
+
+            let buf = terminal.backend().buffer();
+            // Guarantee transparent backgrounds and zero underlines across every single cell
+            for y in 0..h {
+                for x in 0..w {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(
+                        cell.bg,
+                        Color::Reset,
+                        "Style {:?} at {}x{} leaked colored bg {:?} at ({},{})",
+                        style,
+                        w,
+                        h,
+                        cell.bg,
+                        x,
+                        y
+                    );
+                    assert!(
+                        !cell.modifier.contains(Modifier::UNDERLINED),
+                        "Style {:?} at {}x{} set UNDERLINED at ({},{})",
+                        style,
+                        w,
+                        h,
+                        x,
+                        y
+                    );
+                }
+            }
+
+            // At 140x40, confirm waveform fills past the old 7-row clamp
+            if w == 140 && h == 40 {
+                let wf = state.hitboxes.editor_waveform_area;
+                assert!(
+                    wf.height >= 20,
+                    "Expected full-height waveform area >= 20 rows at 140x40, got {}",
+                    wf.height
+                );
+                assert!(state.hitboxes.editor_style_btn.width > 0);
+                // Ensure non-empty glyphs appear in lower waveform rows (beyond row + 9)
+                let deep_y = wf.y + 12;
+                let non_empty_deep = (wf.x..wf.x + wf.width)
+                    .filter(|&x| buf[(x, deep_y)].symbol() != " ")
+                    .count();
+                assert!(
+                    non_empty_deep > 0,
+                    "Style {:?} left lower waveform row {} empty!",
+                    style,
+                    deep_y
+                );
+            }
+        }
+    }
+
+    // Verify v / Shift+V cycling wraps cleanly around all 6 styles
+    state.editor.timeline_style = start_style;
+    for _ in 0..TimelineVisualStyle::count() {
+        state.handle_key(KeyCode::Char('v'));
+    }
+    assert_eq!(state.editor.timeline_style, start_style);
+    state.handle_key(KeyCode::Char('V'));
+    assert_eq!(state.editor.timeline_style, start_style.prev());
+
+    // Verify undo/redo invalidates cached buckets cleanly
+    let b_before = state.editor.waveform_buckets(40).to_vec();
+    assert!(state.editor.apply_trim().is_ok());
+    let b_after_trim = state.editor.waveform_buckets(40).to_vec();
+    assert_ne!(b_before, b_after_trim);
+    assert!(state.editor.undo());
+    let b_after_undo = state.editor.waveform_buckets(40).to_vec();
+    assert_eq!(b_before, b_after_undo);
+}

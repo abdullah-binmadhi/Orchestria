@@ -560,7 +560,10 @@ impl App {
                 return KeyOutcome::Continue;
             }
             KeyCode::Char('v') | KeyCode::Char('V')
-                if !(self.active_mode == WorkstationMode::SystemEq && self.active_tab == 3) =>
+                if !(self.active_mode == WorkstationMode::SystemEq && self.active_tab == 3)
+                    && !(self.active_mode == WorkstationMode::Downloader
+                        && self.downloader.active_tab
+                            == crate::ui::downloader::DownloaderTab::Editor) =>
             {
                 self.visuals.cycle_mode();
                 self.set_status(&format!(

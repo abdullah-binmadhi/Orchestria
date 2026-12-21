@@ -302,6 +302,7 @@ pub struct DownloaderHitboxes {
 
     // Audio Editor tab
     pub editor_waveform_area: Rect,
+    pub editor_style_btn: Rect,
     pub editor_btn_in: Rect,
     pub editor_btn_out: Rect,
     pub editor_btn_trim: Rect,

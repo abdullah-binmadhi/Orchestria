@@ -484,6 +484,131 @@ pub fn compute_waveform_peaks(
     peaks
 }
 
+/// Rich per-column stereo & spectral summary for multi-style waveform timelines.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WaveformBucket {
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub rms_l: f32,
+    pub rms_r: f32,
+    pub brightness: f32,
+}
+
+/// Computes `num_buckets` stereo peak, RMS, and spectral brightness summaries over
+/// `[view_start_ratio, view_end_ratio]` using a fast strided single-pass scan.
+pub fn compute_waveform_buckets(
+    samples: &[[f32; 2]],
+    num_buckets: usize,
+    view_start_ratio: f32,
+    view_end_ratio: f32,
+) -> Vec<WaveformBucket> {
+    if num_buckets == 0 {
+        return Vec::new();
+    }
+    if samples.is_empty() {
+        return vec![WaveformBucket::default(); num_buckets];
+    }
+
+    let len = samples.len();
+    let r0 = view_start_ratio.clamp(0.0, 1.0);
+    let r1 = view_end_ratio.clamp(r0, 1.0);
+    let start_idx = ((r0 * len as f32).floor() as usize).min(len.saturating_sub(1));
+    let mut end_idx = ((r1 * len as f32).ceil() as usize).min(len);
+    if end_idx <= start_idx {
+        end_idx = (start_idx + 1).min(len);
+    }
+
+    let slice = &samples[start_idx..end_idx];
+    let span = slice.len();
+    let mut buckets = Vec::with_capacity(num_buckets);
+
+    for b in 0..num_buckets {
+        let b_start = (b as f64 * span as f64 / num_buckets as f64).floor() as usize;
+        let b_end = (((b + 1) as f64 * span as f64 / num_buckets as f64).ceil() as usize)
+            .max(b_start + 1)
+            .min(span);
+
+        if b_start >= span {
+            buckets.push(WaveformBucket::default());
+            continue;
+        }
+
+        let chunk = &slice[b_start..b_end];
+        // Stride large buckets to ~128 samples so even 10-min lossless files render in <2ms.
+        let step = (chunk.len() / 128).max(1);
+        let mut peak_l = 0.0f32;
+        let mut peak_r = 0.0f32;
+        let mut sum_sq_l = 0.0f32;
+        let mut sum_sq_r = 0.0f32;
+        let mut sum_sq_m = 0.0f32;
+        let mut diff_sum = 0.0f32;
+        let mut prev_m: Option<f32> = None;
+        let mut count = 0usize;
+        let mut diff_count = 0usize;
+
+        let mut idx = 0;
+        while idx < chunk.len() {
+            let l = sanitize_sample(chunk[idx][0]);
+            let r = sanitize_sample(chunk[idx][1]);
+            let al = l.abs();
+            let ar = r.abs();
+            if al > peak_l {
+                peak_l = al;
+            }
+            if ar > peak_r {
+                peak_r = ar;
+            }
+            sum_sq_l += l * l;
+            sum_sq_r += r * r;
+
+            let m = 0.5 * (l + r);
+            sum_sq_m += m * m;
+            // Measure high-frequency energy via adjacent sample slope when contiguous,
+            // or step-1 neighbor directly inside `chunk` so striding never aliases pitch.
+            let prev_val = if step == 1 {
+                prev_m
+            } else if idx > 0 {
+                let pl = sanitize_sample(chunk[idx - 1][0]);
+                let pr = sanitize_sample(chunk[idx - 1][1]);
+                Some(0.5 * (pl + pr))
+            } else {
+                None
+            };
+            if let Some(pm) = prev_val {
+                diff_sum += (m - pm).abs();
+                diff_count += 1;
+            }
+            prev_m = Some(m);
+            count += 1;
+            idx += step;
+        }
+
+        let inv_n = 1.0 / count.max(1) as f32;
+        let pl = peak_l.clamp(0.0, 1.0);
+        let pr = peak_r.clamp(0.0, 1.0);
+        let rms_l = (sum_sq_l * inv_n).sqrt().clamp(0.0, pl);
+        let rms_r = (sum_sq_r * inv_n).sqrt().clamp(0.0, pr);
+        let rms_m = (sum_sq_m * inv_n).sqrt();
+        let brightness = if diff_count > 0 && rms_m > 1e-4 {
+            let avg_diff = diff_sum / diff_count as f32;
+            // Map normalized first-difference slope into perceptual [0.0, 1.0] spectral warmth.
+            ((avg_diff / (rms_m * 1.65)).clamp(0.0, 1.0)).powf(0.85)
+        } else {
+            0.0
+        };
+
+        buckets.push(WaveformBucket {
+            peak_l: pl,
+            peak_r: pr,
+            rms_l,
+            rms_r,
+            brightness,
+        });
+    }
+
+    buckets
+}
+
 /// Applies the offline EQ / restoration / brickwall-limiter chain to `buffer` in-place.
 pub fn apply_processing_chain(buffer: &mut [[f32; 2]], sample_rate: f32, config: &ExportConfig) {
     if buffer.is_empty() {
@@ -826,6 +951,44 @@ mod tests {
 
         assert_eq!(compute_waveform_peaks(&[], 10, 0.0, 1.0), vec![0.0; 10]);
         assert!(compute_waveform_peaks(&buf, 0, 0.0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn test_compute_waveform_buckets_stereo_rms_and_brightness() {
+        // Stereo separation: L loud, R quiet
+        let stereo = vec![[0.8, 0.1]; 256];
+        let buckets = compute_waveform_buckets(&stereo, 4, 0.0, 1.0);
+        assert_eq!(buckets.len(), 4);
+        for b in &buckets {
+            assert!(b.peak_l > 0.75 && b.peak_r < 0.15);
+            assert!(b.rms_l <= b.peak_l + 1e-5 && b.rms_r <= b.peak_r + 1e-5);
+            assert!((0.0..=1.0).contains(&b.peak_l));
+            assert!((0.0..=1.0).contains(&b.peak_r));
+            assert!((0.0..=1.0).contains(&b.brightness));
+        }
+
+        // Brightness ordering: low bass sine < high treble sine
+        let sr = 48000.0;
+        let bass = sine_buffer(4096, 80.0, sr, 0.7);
+        let treble = sine_buffer(4096, 12000.0, sr, 0.7);
+        let bass_b = compute_waveform_buckets(&bass, 4, 0.0, 1.0);
+        let treble_b = compute_waveform_buckets(&treble, 4, 0.0, 1.0);
+        let avg_bass: f32 = bass_b.iter().map(|b| b.brightness).sum::<f32>() / bass_b.len() as f32;
+        let avg_treble: f32 =
+            treble_b.iter().map(|b| b.brightness).sum::<f32>() / treble_b.len() as f32;
+        assert!(
+            avg_treble > avg_bass + 0.3,
+            "Treble brightness ({:.3}) should exceed bass ({:.3})",
+            avg_treble,
+            avg_bass
+        );
+
+        // Edge cases
+        assert!(compute_waveform_buckets(&bass, 0, 0.0, 1.0).is_empty());
+        assert_eq!(
+            compute_waveform_buckets(&[], 3, 0.0, 1.0),
+            vec![WaveformBucket::default(); 3]
+        );
     }
 
     #[test]

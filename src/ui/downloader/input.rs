@@ -957,6 +957,24 @@ impl DownloaderState {
             KeyCode::Char('-') | KeyCode::Char('_') => self.editor.zoom_out(),
             KeyCode::Char('<') | KeyCode::Char(',') => self.editor.pan(-0.25),
             KeyCode::Char('>') | KeyCode::Char('.') => self.editor.pan(0.25),
+            KeyCode::Char('v') => {
+                let style = self.editor.next_timeline_style();
+                self.status_message = format!(
+                    "Timeline style ({}/{}): {}",
+                    style.index() + 1,
+                    super::editor::TimelineVisualStyle::count(),
+                    style.label()
+                );
+            }
+            KeyCode::Char('V') => {
+                let style = self.editor.prev_timeline_style();
+                self.status_message = format!(
+                    "Timeline style ({}/{}): {}",
+                    style.index() + 1,
+                    super::editor::TimelineVisualStyle::count(),
+                    style.label()
+                );
+            }
             KeyCode::Char('g') | KeyCode::Char('G') => {
                 self.editor.cycle_merge_transition();
                 self.status_message = format!(
