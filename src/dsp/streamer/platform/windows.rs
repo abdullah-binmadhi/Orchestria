@@ -212,7 +212,7 @@ pub(crate) fn heal_routing_platform(streamer: &mut AudioStreamer) {
     if crate::driver::windows::is_headless_windows_ci() {
         return;
     }
-    if streamer.input_capture_enabled {
+    if streamer.is_input_capture_enabled() {
         if let Some(ref sink) = streamer.platform.active_virtual_sink_name {
             let _ = crate::driver::windows::set_default_playback_device_by_name(sink);
         }
