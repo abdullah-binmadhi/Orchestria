@@ -7,9 +7,167 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use super::DriverInstallOutcome;
+use std::path::Path;
 use std::process::Command;
 
 pub const ORCHESTRIA_LINUX_SINK: &str = "Orchestria_Audio";
+
+/// Diagnostic status of the Linux PipeWire / PulseAudio user-space audio stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxAudioStackStatus {
+    pub has_pactl: bool,
+    pub has_pacat: bool,
+    pub has_parec: bool,
+    pub server_reachable: bool,
+    pub server_name: Option<String>,
+    pub missing_tools: Vec<String>,
+    pub install_hint: Option<String>,
+}
+
+impl LinuxAudioStackStatus {
+    pub fn is_system_wide_ready(&self) -> bool {
+        self.has_pactl && self.has_parec && self.server_reachable
+    }
+}
+
+fn command_exists_in_path(name: &str) -> bool {
+    let Ok(path_var) = std::env::var("PATH") else {
+        return false;
+    };
+    path_var.split(':').any(|dir| {
+        !dir.is_empty() && Path::new(dir).join(name).is_file()
+    })
+}
+
+/// Pure helper mapping `/etc/os-release` contents to the exact 1-line package install command
+/// for PipeWire/PulseAudio user-space routing tools (`pactl`, `pacat`, `parec`).
+pub fn distro_audio_install_hint(os_release: &str) -> &'static str {
+    let mut id = String::new();
+    let mut id_like = String::new();
+    for line in os_release.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ID=") {
+            id = rest.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+        } else if let Some(rest) = trimmed.strip_prefix("ID_LIKE=") {
+            id_like = rest.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+        }
+    }
+    let combined = format!("{} {}", id, id_like);
+    if combined.contains("arch")
+        || combined.contains("manjaro")
+        || combined.contains("endeavour")
+        || combined.contains("cachyos")
+        || combined.contains("steamos")
+    {
+        "sudo pacman -S pipewire-pulse"
+    } else if combined.contains("ubuntu")
+        || combined.contains("debian")
+        || combined.contains("pop")
+        || combined.contains("mint")
+        || combined.contains("kali")
+    {
+        "sudo apt update && sudo apt install -y pipewire-pulse pulseaudio-utils"
+    } else if combined.contains("fedora")
+        || combined.contains("rhel")
+        || combined.contains("centos")
+        || combined.contains("rocky")
+        || combined.contains("alma")
+        || combined.contains("nobara")
+    {
+        "sudo dnf install -y pipewire-pulseaudio pulseaudio-utils"
+    } else if combined.contains("suse") || combined.contains("opensuse") {
+        "sudo zypper install -y pipewire-pulseaudio pulseaudio-utils"
+    } else if combined.contains("void") {
+        "sudo xbps-install -S pipewire pulseaudio-utils"
+    } else if combined.contains("alpine") {
+        "sudo apk add pipewire-pulse pulseaudio-utils"
+    } else if combined.contains("nixos") {
+        "Enable services.pipewire.pulse.enable = true; and add pulseaudio to environment.systemPackages"
+    } else {
+        "Install 'pipewire-pulse' (or 'pulseaudio-utils') so pactl, pacat, and parec are available"
+    }
+}
+
+/// Parses `Server Name: ...` from `pactl info` output.
+pub fn parse_pactl_server_name(info_output: &str) -> Option<String> {
+    for line in info_output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Server Name:") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Probes the local Linux PipeWire/PulseAudio stack (`pactl`, `pacat`, `parec`, and live daemon).
+pub fn check_linux_audio_stack() -> LinuxAudioStackStatus {
+    let has_pactl = command_exists_in_path("pactl");
+    let has_pacat = command_exists_in_path("pacat");
+    let has_parec = command_exists_in_path("parec");
+
+    let mut missing_tools = Vec::new();
+    if !has_pactl {
+        missing_tools.push("pactl".to_string());
+    }
+    if !has_pacat {
+        missing_tools.push("pacat".to_string());
+    }
+    if !has_parec {
+        missing_tools.push("parec".to_string());
+    }
+
+    let (server_reachable, server_name) = if has_pactl {
+        match pactl_cmd().arg("info").output() {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                (true, parse_pactl_server_name(&text))
+            }
+            _ => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+
+    let install_hint = if !missing_tools.is_empty() || !server_reachable {
+        let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+        let pkg_hint = distro_audio_install_hint(&os_release);
+        if !missing_tools.is_empty() {
+            Some(pkg_hint.to_string())
+        } else {
+            Some(format!(
+                "PipeWire/PulseAudio daemon not reachable — try: systemctl --user restart pipewire pipewire-pulse (or {})",
+                pkg_hint
+            ))
+        }
+    } else {
+        None
+    };
+
+    LinuxAudioStackStatus {
+        has_pactl,
+        has_pacat,
+        has_parec,
+        server_reachable,
+        server_name,
+        missing_tools,
+        install_hint,
+    }
+}
+
+/// If a previous hard kill (`SIGKILL`) left desktop audio stranded on `Orchestria_Audio`,
+/// restores the highest-priority physical sink and returns its name.
+pub fn rescue_stranded_virtual_sink() -> Option<String> {
+    let cur = get_default_sink()?;
+    if !is_virtual_linux_sink(&cur) && !is_internal_raw_linux_sink(&cur) {
+        return None;
+    }
+    let target = list_physical_sinks().into_iter().next()?;
+    teardown_virtual_sink(None, Some(&target));
+    set_default_sink(&target).ok()?;
+    Some(target)
+}
 
 fn pactl_cmd() -> Command {
     let mut cmd = Command::new("pactl");
@@ -553,6 +711,18 @@ fn move_user_sink_inputs_from_sink(pid: u32, from_sink_idx: &str, target_sink: &
 }
 
 pub fn install_driver_gui() -> Result<DriverInstallOutcome, String> {
+    let stack = check_linux_audio_stack();
+    if !stack.is_system_wide_ready() {
+        let missing = if stack.missing_tools.is_empty() {
+            "PipeWire/PulseAudio daemon is not running".to_string()
+        } else {
+            format!("Missing Linux audio tool(s): {}", stack.missing_tools.join(", "))
+        };
+        let hint = stack
+            .install_hint
+            .unwrap_or_else(|| "Install pipewire-pulse / pulseaudio-utils".to_string());
+        return Err(format!("{}. Run: {}", missing, hint));
+    }
     ensure_virtual_sink()?;
     Ok(DriverInstallOutcome::ActivatedImmediate(
         "PipeWire/PulseAudio user-space virtual sink (Orchestria_Audio) activated with zero sudo."
@@ -737,5 +907,28 @@ Sink Input #19030
         assert!((parse_pactl_sink_volume_scalar(boosted).unwrap() - 1.2).abs() < 1e-4);
 
         assert!(parse_pactl_sink_volume_scalar("invalid output").is_none());
+    }
+
+    #[test]
+    fn distro_audio_install_hint_matches_major_linux_distros() {
+        assert!(distro_audio_install_hint("ID=arch\n").contains("pacman -S pipewire-pulse"));
+        assert!(distro_audio_install_hint("ID=ubuntu\nID_LIKE=debian\n").contains("apt install"));
+        assert!(distro_audio_install_hint("ID=debian\n").contains("apt install"));
+        assert!(distro_audio_install_hint("ID=fedora\n").contains("dnf install"));
+        assert!(distro_audio_install_hint("ID=opensuse-tumbleweed\n").contains("zypper install"));
+        assert!(distro_audio_install_hint("ID=void\n").contains("xbps-install"));
+        assert!(distro_audio_install_hint("ID=alpine\n").contains("apk add"));
+        assert!(distro_audio_install_hint("ID=nixos\n").contains("services.pipewire.pulse.enable"));
+        assert!(distro_audio_install_hint("").contains("pipewire-pulse"));
+    }
+
+    #[test]
+    fn parse_pactl_server_name_extracts_pipewire_and_pulseaudio() {
+        let pw = "User Name: user\nServer Name: PulseAudio (on PipeWire 1.2.7)\nServer Version: 15.0.0\n";
+        assert_eq!(
+            parse_pactl_server_name(pw).as_deref(),
+            Some("PulseAudio (on PipeWire 1.2.7)")
+        );
+        assert!(parse_pactl_server_name("no server field here").is_none());
     }
 }

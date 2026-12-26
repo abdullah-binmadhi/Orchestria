@@ -35,6 +35,17 @@ fn checksum_urls_sit_next_to_the_archive() {
 }
 
 #[test]
+fn test_embedded_minisign_public_key_is_valid() {
+    assert!(!UPDATE_PUBLIC_KEY.trim().is_empty());
+    let pk = minisign_verify::PublicKey::from_base64(UPDATE_PUBLIC_KEY);
+    assert!(
+        pk.is_ok(),
+        "Embedded UPDATE_PUBLIC_KEY must be a valid Ed25519 Minisign public key: {:?}",
+        pk.err()
+    );
+}
+
+#[test]
 fn test_expected_asset_name_not_empty() {
     let asset = expected_asset_name();
     assert!(!asset.is_empty());
@@ -114,10 +125,13 @@ fn test_evaluate_release_update_detects_rolling_sha_change() {
         "0.2.0",
         "aaaaaaa111111122222223333333444444455555",
         1000,
-        "orchestria-linux-aarch64.tar.gz",
+        "orchestria-linux-arm64.tar.gz",
         false,
     );
     assert!(!missing_arch.has_update);
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    assert_eq!(expected_asset_name(), "orchestria-linux-arm64.tar.gz");
 }
 
 #[test]

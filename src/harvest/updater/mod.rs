@@ -19,7 +19,7 @@ pub const MIN_VALID_BINARY_BYTES: u64 = 1_000_000;
 /// Release signing key, in minisign's base64 format.
 /// When configured (non-empty), `apply_self_update` enforces Ed25519 signature verification on
 /// `SHA256SUMS.minisig` in addition to `SHA256SUMS` digest and native binary magic verification.
-pub const UPDATE_PUBLIC_KEY: &str = "";
+pub const UPDATE_PUBLIC_KEY: &str = "RWQoxXAAqo6ZNmIo4jcnQER2kQq5TbsafoxxljDBJ94yl1OLYLPfqEHs";
 
 /// GitHub Release API JSON structures.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -482,7 +482,7 @@ pub fn expected_asset_name() -> &'static str {
     return "orchestria-linux-x86_64.tar.gz";
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    return "orchestria-linux-aarch64.tar.gz";
+    return "orchestria-linux-arm64.tar.gz";
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     return "orchestria-windows-x64.zip";

@@ -50,10 +50,11 @@ Orchestria is distributed as a self-contained, statically linked standalone exec
 
 | Target Architecture | Distribution File | Contents | OS Compatibility |
 | :--- | :--- | :--- | :--- |
-| **macOS Apple Silicon (M1/M2/M3/M4)** | `orchestria-macos-arm64.tar.gz` | `orchestria` binary, `OrchestriaAudio.driver` bundle, `README.md` | macOS 12 Monterey through macOS 15 Sequoia |
-| **macOS Intel (x86_64)** | `orchestria-macos-x86_64.tar.gz` | `orchestria` binary, `OrchestriaAudio.driver` bundle, `README.md` | macOS 11 Big Sur through macOS 15 Sequoia |
-| **Linux (x86_64)** | `orchestria-linux-x86_64.tar.gz` | `orchestria` binary, `README.md` | Ubuntu 20.04+, Debian 11+, Arch, Fedora |
-| **Windows 11 / 10 (x64)** | `orchestria-windows-x64.zip` | `orchestria.exe`, `install.ps1`, `README.md` | Windows 10/11 64-bit |
+| **macOS Apple Silicon (M1/M2/M3/M4)** | `orchestria-macos-arm64.tar.gz` | `orchestria` binary, `OrchestriaAudio.driver` (HAL v2), `install.sh`, `install.command`, `README.md`, `LICENSE` | macOS 12 Monterey through macOS 15 Sequoia |
+| **macOS Intel (x86_64)** | `orchestria-macos-x86_64.tar.gz` | `orchestria` binary, `OrchestriaAudio.driver` (HAL v2), `install.sh`, `install.command`, `README.md`, `LICENSE` | macOS 11 Big Sur through macOS 15 Sequoia |
+| **Linux (x86_64)** | `orchestria-linux-x86_64.tar.gz` | `orchestria` binary, `install.sh`, `README.md`, `LICENSE` | Ubuntu 22.04+, Debian 12+, Arch, Fedora, RHEL 9+ (glibc 2.35+) |
+| **Linux (ARM64 / aarch64)** | `orchestria-linux-arm64.tar.gz` | `orchestria` binary, `install.sh`, `README.md`, `LICENSE` | Ubuntu 22.04+ ARM64, Debian 12+ ARM64, Arch / Asahi Linux, Raspberry Pi 4/5 |
+| **Windows 11 / 10 (x64)** | `orchestria-windows-x64.zip` | `orchestria.exe`, `install.ps1`, `README.md`, `LICENSE` | Windows 10/11 64-bit |
 
 ### Single-File Binary Architecture
 The compiled release executable contains:
@@ -81,39 +82,19 @@ chmod +x orchestria
 sudo mv orchestria /usr/local/bin/
 ```
 
-### B. macOS Microphone / Input Capture Permission Prompt
-When Orchestria initializes the system audio capture engine or when you activate input monitoring, macOS displays:
-`"orchestria would like to access the microphone"`.
+### B. Zero-Dot macOS System Audio Capture (HAL v2)
+Orchestria ships an output-only CoreAudio AudioServerPlugIn (`OrchestriaAudio.driver` v2) that streams audio frames directly over POSIX shared memory (`/orchestria_audio_shm`) without exposing a microphone input stream.
 
 > [!NOTE]
-> Orchestria captures loopback system audio through CoreAudio to apply system-wide equalization and mastering. On macOS, CoreAudio classifies all input streams as "microphone input", causing the macOS orange indicator dot to appear in the menu bar.
+> Because HAL v2 does not open a CoreAudio microphone input stream, macOS **does not show the orange microphone indicator dot** in your menu bar during system-wide EQ playback.
 
-**Solution**:
-- Click **Allow** when prompted by macOS.
-- To completely dismiss the orange dot whenever input monitoring is not needed, press **`X`** or **`Shift+M`** inside Orchestria to terminate the capture stream and close the hardware port.
+### C. System Audio Setup Across Platforms
+- **macOS**: Launch `orchestria` (or run `orchestria driver install-gui`) to install `OrchestriaAudio.driver` v2 into `/Library/Audio/Plug-Ins/HAL/` via native Touch ID / Admin dialog.
+- **Linux**: Zero `sudo` required — Orchestria creates a user-space PipeWire/PulseAudio null sink (`Orchestria_Audio`) automatically. If `pactl`/`parec` are missing, `orchestria doctor` prints the exact 1-line package command for your distro.
+- **Windows**: The First-Run Setup Wizard detects any existing virtual cable (`Orchestria Virtual`, `VB-Audio Virtual Cable`, `VoiceMeeter`) or offers 1-click guided VB-Cable UAC setup, switching playback natively via Win32 COM `IPolicyConfig` (no PowerShell modules required) and automatically restoring speakers on exit or crash.
 
-### C. System Audio HAL Driver Installation (`sudo` Requirement)
-To capture global macOS desktop audio (YouTube in browser, Spotify app, Apple Music app, games) without third-party cables, Orchestria includes a CoreAudio AudioServerPlugIn (`OrchestriaAudio.driver`).
-
-> [!IMPORTANT]
-> Installing files into `/Library/Audio/Plug-Ins/HAL/` requires administrative root permissions because it integrates directly into the macOS `coreaudiod` system daemon.
-
-**Solution**:
-Run the built-in installer:
-```bash
-sudo orchestria driver install
-```
-This automatically compiles or copies `OrchestriaAudio.driver` into `/Library/Audio/Plug-Ins/HAL/` and executes `sudo killall coreaudiod`. Audio routing auto-heals within 2 seconds.
-
-### D. Downloader CLI Dependencies
-Workstation 1 (Downloader) and Workstation 3 (Archiver) rely on `ffmpeg` for audio conversion and `yt-dlp` for media stream extraction.
-
-**Solution**:
-Install via Homebrew:
-```bash
-brew install ffmpeg yt-dlp
-```
-Orchestria detects these binaries dynamically on the system `PATH`.
+### D. Automatic Media Helpers (`yt-dlp`, `ffmpeg`, `slskd`)
+Orchestria automatically downloads standalone `yt-dlp` (including native `yt-dlp_linux_aarch64`), static `ffmpeg` builds across Linux/macOS/Windows, and `slskd` into `~/.local/share/orchestria/` (`%APPDATA%\Orchestria\` on Windows) — no manual package manager setup required.
 
 ---
 
@@ -296,15 +277,15 @@ flowchart TD
 
 ## 6. Verification and Health Checking
 
-To verify that your installation is running in optimal condition:
+To verify that your installation and system-wide sound engine are running in optimal condition:
 
 ```bash
-# 1. Run driver and audio health diagnostics
+# 1. Full installation, PATH, sound engine, and helper diagnostic
+orchestria doctor
+
+# 2. Rescue speakers/headphones if a virtual sink was ever left active after a crash
+orchestria doctor --fix
+
+# 3. Check driver status or open 1-click guided setup
 orchestria driver status
-
-# 2. Test output device resolution
-orchestria --help
-
-# 3. Test Soulseek P2P swarm connectivity
-# Inside Orchestria: Press ':' and enter ':chip' or ':dac status'
 ```

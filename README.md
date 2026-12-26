@@ -12,9 +12,9 @@
 
 ### Download real high-quality music, stream all your playlists, and make everything on your computer sound richer — in one fast, distraction-free app.
 
-![Version](https://img.shields.io/badge/version-v1.3.2-6366f1?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.3.3-6366f1?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-~380%20passing-10b981?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-445%20passing-10b981?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)
 
 Works with **mouse & keyboard** · Runs on **macOS, Windows & Linux** · **Updates itself** automatically
@@ -81,15 +81,17 @@ Every option adds `orchestria` straight to your computer so you can run it from 
 
 | Platform | Recommended command |
 | :--- | :--- |
-| **macOS & Linux** *(one-line)* | `curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Orchestria/main/scripts/install.sh \| bash` |
+| **macOS & Linux** *(x86_64 & ARM64)* | `curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Orchestria/main/scripts/install.sh \| bash` |
 | **Homebrew** *(macOS & Linux)* | `brew tap abdullah-binmadhi/tap && brew install orchestria` |
-| **Windows** *(PowerShell)* | `irm https://raw.githubusercontent.com/abdullah-binmadhi/Orchestria/main/scripts/install.ps1 \| iex` |
-| **Build from source** | `cargo install --path . --locked` |
+| **Windows 10/11** *(PowerShell)* | `irm https://raw.githubusercontent.com/abdullah-binmadhi/Orchestria/main/scripts/install.ps1 \| iex` |
+| **Build from source** *(Cargo)* | `cargo install --git https://github.com/abdullah-binmadhi/Orchestria.git --locked` |
 
 ### Everyday Commands
 
 ```text
   orchestria                  Open Orchestria
+  orchestria doctor           Check installation, PATH, system-wide audio & media helpers
+  orchestria doctor --fix     Restore physical speakers/headphones if a virtual sink was left active
   orchestria update           Check for and install the latest version
   orchestria driver status    Check your system-wide sound setup
   orchestria --rollback       Switch back to the previous version anytime
@@ -128,9 +130,9 @@ flowchart LR
 
 | Platform | Setup experience | Everyday comfort |
 | :--- | :--- | :--- |
-| **macOS** | One quick Touch ID or password prompt | **Zero orange mic dot** in your menu bar |
-| **Windows** | One standard Windows permission prompt | Guides you cleanly if a restart is needed |
-| **Linux** | Automatic — no password required | Works right out of the box with PipeWire / PulseAudio |
+| **macOS** *(Apple Silicon & Intel)* | One quick Touch ID or password prompt | **Zero orange mic dot** (HAL v2 shared memory) |
+| **Windows** *(10/11 x64)* | 1-click guided VB-Cable UAC setup + native Win32 COM routing | Zero-echo, panic-safe speaker restore |
+| **Linux** *(x86_64 & ARM64)* | Automatic zero-sudo PipeWire / PulseAudio sink | Distro-aware `orchestria doctor` preflight |
 
 > **Always clean when you turn it off:** Pressing **`X`** instantly restores your normal speakers or headphones. Quitting (`Q`, with a friendly confirmation popup) does the same automatically.
 

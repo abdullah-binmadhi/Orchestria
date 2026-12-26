@@ -1,7 +1,7 @@
 class Orchestria < Formula
   desc "Audiophile Studio System EQ, Mastering Suite & Lossless Music Harvester"
   homepage "https://github.com/abdullah-binmadhi/Orchestria"
-  version "0.2.0"
+  version "1.3.3"
   license "MIT"
 
   on_macos do
@@ -13,7 +13,9 @@ class Orchestria < Formula
   end
 
   on_linux do
-    if Hardware::CPU.intel?
+    if Hardware::CPU.arm?
+      url "https://github.com/abdullah-binmadhi/Orchestria/releases/download/v#{version}/orchestria-linux-arm64.tar.gz"
+    else
       url "https://github.com/abdullah-binmadhi/Orchestria/releases/download/v#{version}/orchestria-linux-x86_64.tar.gz"
     end
   end
@@ -29,6 +31,9 @@ class Orchestria < Formula
     <<~EOS
       Launch Orchestria by running:
         orchestria
+
+      Run a full audio & install check anytime with:
+        orchestria doctor
 
       On macOS, the First-Run Setup Wizard will automatically guide you through
       enabling the zero-dot System-Wide Sound Engine via Touch ID / Password

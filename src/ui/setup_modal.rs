@@ -78,6 +78,7 @@ pub enum SetupWorkerEvent {
     DriverActivated(String),
     DriverRebootRequired(String),
     DriverUninstalled(String),
+    InfoComplete(String),
     Error(String),
 }
 
@@ -184,9 +185,8 @@ impl SetupModalState {
         }
         #[cfg(target_os = "linux")]
         {
-            // Linux creates the user-space PipeWire/PulseAudio virtual sink transparently per session.
-            let _ = health;
-            true
+            // Verify PipeWire/PulseAudio tools (pactl, parec) and daemon reachability instead of blindly returning true.
+            health.driver_installed
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
@@ -316,6 +316,14 @@ impl SetupModalState {
                     self.download_status = msg.clone();
                     action = SetupModalAction::StatusUpdate(msg);
                 }
+                SetupWorkerEvent::InfoComplete(msg) => {
+                    self.refresh();
+                    self.is_downloading = false;
+                    self.download_progress_pct = 100;
+                    self.phase = SetupPhase::Overview;
+                    self.download_status = msg.clone();
+                    action = SetupModalAction::StatusUpdate(msg);
+                }
                 SetupWorkerEvent::Error(err) => {
                     self.refresh();
                     self.is_downloading = false;
@@ -373,6 +381,14 @@ impl SetupModalState {
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     self.refresh();
                     SetupModalAction::StatusUpdate("Refreshed dependency and driver health checks.".to_string())
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    if !self.is_downloading {
+                        self.start_audio_self_test();
+                        SetupModalAction::StatusUpdate("Running Sound Engine & physical output self-test...".to_string())
+                    } else {
+                        SetupModalAction::None
+                    }
                 }
                 KeyCode::Char('u') | KeyCode::Char('U') => {
                     if !self.is_downloading {
@@ -633,47 +649,175 @@ impl SetupModalState {
         }
     }
 
-    /// Start asynchronous self-update of Orchestria.
+    /// Start asynchronous self-update of Orchestria (reports progress and results cleanly over
+    /// `worker_rx` without printing raw stdout/stderr over the raw-mode TUI).
     pub fn start_self_update(&mut self) {
         self.phase = SetupPhase::Running;
         self.is_downloading = true;
         self.download_tool = "Orchestria Update".to_string();
-        self.download_progress_pct = 0;
+        self.download_progress_pct = 10;
         self.download_status = "Checking latest release on GitHub...".to_string();
         self.cancel_signal = Arc::new(AtomicBool::new(false));
 
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
         let cancel_signal = Arc::clone(&self.cancel_signal);
 
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let release_res = crate::harvest::updater::check_latest_release("abdullah-binmadhi/Orchestria").await;
-                match release_res {
-                    Ok(Some(info)) => {
-                        let apply_res = crate::harvest::updater::apply_self_update_with_info(
-                            &info,
-                            |_dl, _tot| {},
-                            cancel_signal,
-                        )
-                        .await;
+        std::thread::spawn(move || {
+            if cfg!(test) {
+                let _ = tx.send(SetupWorkerEvent::InfoComplete(
+                    "Update check simulated in test mode.".to_string(),
+                ));
+                return;
+            }
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = tx.send(SetupWorkerEvent::Error(
+                    "Could not initialize async runtime for update check.".to_string(),
+                ));
+                return;
+            };
 
-                        match apply_res {
-                            Ok(exe_path) => {
-                                println!("[Update] Successfully updated executable: {:?}", exe_path);
+            let release_res = rt.block_on(crate::harvest::updater::check_latest_release(
+                crate::harvest::updater::UPDATE_REPO,
+            ));
+
+            match release_res {
+                Ok(Some(info)) if !info.has_update => {
+                    let _ = tx.send(SetupWorkerEvent::InfoComplete(format!(
+                        "Orchestria is already up to date ({}).",
+                        info.current_display_version()
+                    )));
+                }
+                Ok(Some(info)) if info.is_externally_managed() => {
+                    let hint = info
+                        .external_upgrade_hint()
+                        .unwrap_or_else(|| "Update via your system package manager.".to_string());
+                    let _ = tx.send(SetupWorkerEvent::InfoComplete(format!(
+                        "Update {} available — {}",
+                        info.display_version(),
+                        hint
+                    )));
+                }
+                Ok(Some(info)) => {
+                    let _ = tx.send(SetupWorkerEvent::Progress {
+                        pct: 20,
+                        tool: "Orchestria Update".to_string(),
+                        status: format!("Downloading {}...", info.display_version()),
+                    });
+                    let tx_prog = tx.clone();
+                    let label = info.display_version();
+                    let apply_res = rt.block_on(crate::harvest::updater::apply_self_update_with_info(
+                        &info,
+                        move |dl, tot| {
+                            if let Some(t) = tot {
+                                if t > 0 {
+                                    let pct = (20 + ((dl * 75) / t)).min(95) as u16;
+                                    let _ = tx_prog.send(SetupWorkerEvent::Progress {
+                                        pct,
+                                        tool: "Orchestria Update".to_string(),
+                                        status: format!(
+                                            "Downloading {} ({} KB)...",
+                                            label,
+                                            dl / 1024
+                                        ),
+                                    });
+                                }
                             }
-                            Err(e) => {
-                                eprintln!("[Update] Update failed: {}", e);
-                            }
+                        },
+                        cancel_signal,
+                    ));
+
+                    match apply_res {
+                        Ok(_) => {
+                            crate::harvest::updater::record_pending_post_update_welcome(&info);
+                            let _ = tx.send(SetupWorkerEvent::InfoComplete(format!(
+                                "Updated to {}. Restart `orchestria` to launch the new version.",
+                                info.display_version()
+                            )));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(SetupWorkerEvent::Error(format!(
+                                "Self-update failed: {}",
+                                e
+                            )));
                         }
                     }
-                    Ok(None) => {
-                        println!("[Update] Orchestria is already at the latest version.");
-                    }
-                    Err(e) => {
-                        eprintln!("[Update] Failed to query releases: {}", e);
-                    }
                 }
+                Ok(None) => {
+                    let _ = tx.send(SetupWorkerEvent::InfoComplete(
+                        "Orchestria is already at the latest version.".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(SetupWorkerEvent::Error(format!(
+                        "Failed to query GitHub releases: {}",
+                        e
+                    )));
+                }
+            }
+        });
+    }
+
+    /// Runs a quick non-blocking Sound Engine & physical output verification check, playing a soft
+    /// verification chime (when audio hardware is present) to confirm speakers/headphones are live.
+    pub fn start_audio_self_test(&mut self) {
+        self.phase = SetupPhase::Running;
+        self.is_downloading = true;
+        self.download_tool = "Audio Self-Test".to_string();
+        self.download_progress_pct = 25;
+        self.download_status = "Probing audio backend & physical output device...".to_string();
+
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let health = check_system_audio_health();
+            let _ = tx.send(SetupWorkerEvent::Progress {
+                pct: 55,
+                tool: "Audio Self-Test".to_string(),
+                status: format!(
+                    "Checking output: {}",
+                    health
+                        .physical_output_name
+                        .as_deref()
+                        .unwrap_or("system default")
+                ),
             });
-        }
+
+            let chime_result = play_gentle_verification_chime();
+            let out_name = health
+                .physical_output_name
+                .as_deref()
+                .unwrap_or("Default Output");
+
+            match (health.driver_installed, chime_result) {
+                (true, Ok(())) => {
+                    let _ = tx.send(SetupWorkerEvent::InfoComplete(format!(
+                        "Audio Self-Test PASSED — chime verified on '{}' & system-wide bridge ready.",
+                        out_name
+                    )));
+                }
+                (false, Ok(())) => {
+                    let extra = health
+                        .fix_hint
+                        .as_deref()
+                        .unwrap_or("press [Enter] to finish System-Wide EQ setup");
+                    let _ = tx.send(SetupWorkerEvent::InfoComplete(format!(
+                        "Physical output '{}' works! For System-Wide EQ: {}",
+                        out_name, extra
+                    )));
+                }
+                (_, Err(e)) => {
+                    let _ = tx.send(SetupWorkerEvent::Error(format!(
+                        "Audio output test could not open playback stream: {}",
+                        e
+                    )));
+                }
+            }
+        });
     }
 
     /// Render the setup modal interface.
@@ -885,15 +1029,21 @@ impl SetupModalState {
             )
         } else {
             #[cfg(target_os = "linux")]
-            let msg = "[READY] Zero-Sudo PipeWire Sink Auto-Activated on Start";
-            #[cfg(not(target_os = "linux"))]
+            let msg = if !self.audio_health.missing_system_packages.is_empty() {
+                "[ACTION NEEDED] Missing PipeWire/PulseAudio CLI tools"
+            } else {
+                "[ACTION NEEDED] PipeWire/PulseAudio daemon not reachable"
+            };
+            #[cfg(target_os = "windows")]
+            let msg = "[NOT INSTALLED] Press [Enter] for 1-Click Guided VB-Cable Setup";
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let msg = "[NOT INSTALLED] Press [Enter] for 1-Click OS Setup";
             Span::styled(msg, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
         };
 
         let tools_dir_str = ToolResolver::user_tools_dir().to_string_lossy().to_string();
 
-        let health_p = Paragraph::new(vec![
+        let mut health_lines = vec![
             Line::from(vec![
                 Span::styled("1. System-Wide Sound Engine : ", Style::default().fg(Color::White)),
                 driver_status,
@@ -920,7 +1070,16 @@ impl SetupModalState {
                 Span::styled("   User Tools Directory     : ", Style::default().fg(Color::DarkGray)),
                 Span::styled(tools_dir_str, Style::default().fg(Color::DarkGray)),
             ]),
-        ]);
+        ];
+        if !self.audio_health.driver_installed {
+            if let Some(ref hint) = self.audio_health.fix_hint {
+                health_lines.push(Line::from(vec![
+                    Span::styled("   Recommended Fix          : ", Style::default().fg(Color::Yellow)),
+                    Span::styled(hint.as_str(), Style::default().fg(Color::Yellow)),
+                ]));
+            }
+        }
+        let health_p = Paragraph::new(health_lines);
         f.render_widget(health_p, chunks[1]);
 
         if self.is_downloading {
@@ -941,10 +1100,22 @@ impl SetupModalState {
                 Line::from(Span::styled("Press [Enter] to retry or [L] for App-Only EQ mode.", Style::default().fg(Color::DarkGray))),
             ]);
             f.render_widget(err_p, chunks[2]);
+        } else if !self.download_status.is_empty() {
+            let note = Paragraph::new(vec![
+                Line::from(Span::styled(
+                    self.download_status.as_str(),
+                    Style::default().fg(Color::Green),
+                )),
+                Line::from(Span::styled(
+                    "Press [Enter] to set up everything automatically, [T] to test audio, or [L] for App-Only EQ.",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ]);
+            f.render_widget(note, chunks[2]);
         } else {
             let note = Paragraph::new(vec![
                 Line::from(Span::styled(
-                    "Press [Enter] to set up everything automatically (recommended), or [L] for App-Only EQ.",
+                    "Press [Enter] to set up everything automatically (recommended), [T] to test audio, or [L] for App-Only.",
                     Style::default().fg(Color::Gray),
                 )),
             ]);
@@ -955,16 +1126,150 @@ impl SetupModalState {
             Line::from(""),
             Line::from(vec![
                 Span::styled("[Enter] Set Up All  ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-                Span::styled("[I] Install/Upgrade Driver  ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-                Span::styled("[X] Uninstall Driver  ", Style::default().fg(Color::Red)),
+                Span::styled("[T] Test Audio  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled("[I] Install Driver  ", Style::default().fg(Color::Magenta)),
+                Span::styled("[X] Uninstall  ", Style::default().fg(Color::Red)),
                 Span::styled("[L] App-Only  ", Style::default().fg(Color::Yellow)),
-                Span::styled("[U] Update App  ", Style::default().fg(Color::Cyan)),
+                Span::styled("[U] Update  ", Style::default().fg(Color::Cyan)),
                 Span::styled("[R] Rescan  ", Style::default().fg(Color::White)),
                 Span::styled("[Esc] Close", Style::default().fg(Color::DarkGray)),
             ]),
         ]);
         f.render_widget(footer, chunks[3]);
     }
+}
+
+/// Plays a brief, gentle two-note chime (440 Hz -> 660 Hz at -18 dBFS) on a physical output device
+/// to verify audio hardware is unmuted and live. Handles F32, I16, and U16 sample formats cleanly
+/// and skips actual playback in tests/CI.
+fn play_gentle_verification_chime() -> Result<(), String> {
+    if cfg!(test)
+        || std::env::var_os("CI").is_some()
+        || std::env::var_os("GITHUB_ACTIONS").is_some()
+    {
+        return Ok(());
+    }
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let host = cpal::default_host();
+
+    #[cfg(target_os = "linux")]
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "No default audio output device found.".to_string())?;
+
+    #[cfg(not(target_os = "linux"))]
+    let device = {
+        let default_dev = host.default_output_device();
+        let default_is_virtual = default_dev
+            .as_ref()
+            .and_then(|d| d.name().ok())
+            .map(|n| crate::driver::is_virtual_audio_device_name(&n))
+            .unwrap_or(false);
+        if default_is_virtual {
+            host.output_devices()
+                .ok()
+                .and_then(|mut iter| {
+                    iter.find(|d| {
+                        d.name()
+                            .map(|n| !crate::driver::is_virtual_audio_device_name(&n))
+                            .unwrap_or(false)
+                    })
+                })
+                .or(default_dev)
+                .ok_or_else(|| "No physical audio output device found.".to_string())?
+        } else {
+            default_dev.ok_or_else(|| "No default audio output device found.".to_string())?
+        }
+    };
+
+    let supported = device
+        .default_output_config()
+        .map_err(|e| format!("Could not query default output config: {}", e))?;
+    let sample_format = supported.sample_format();
+    let sample_rate = supported.sample_rate().0 as f32;
+    let channels = (supported.channels() as usize).max(1);
+    let config: cpal::StreamConfig = supported.into();
+
+    let total_frames = (sample_rate * 0.36) as usize;
+    let half_frames = total_frames / 2;
+
+    let synth_sample = move |frame_idx: usize| -> f32 {
+        if frame_idx < total_frames {
+            let freq = if frame_idx < half_frames { 440.0 } else { 660.0 };
+            let local = if frame_idx < half_frames {
+                frame_idx
+            } else {
+                frame_idx - half_frames
+            };
+            let env_in = (local as f32 / (sample_rate * 0.015)).min(1.0);
+            let env_out = ((half_frames.saturating_sub(local)) as f32 / (sample_rate * 0.03))
+                .min(1.0);
+            let phase = 2.0 * std::f32::consts::PI * freq * (frame_idx as f32) / sample_rate;
+            phase.sin() * 0.12 * env_in * env_out
+        } else {
+            0.0
+        }
+    };
+
+    let mut frame_idx = 0usize;
+    let stream = match sample_format {
+        cpal::SampleFormat::F32 => device.build_output_stream(
+            &config,
+            move |data: &mut [f32], _| {
+                for frame in data.chunks_mut(channels) {
+                    let s = synth_sample(frame_idx);
+                    frame_idx = frame_idx.saturating_add(1);
+                    for out in frame.iter_mut() {
+                        *out = s;
+                    }
+                }
+            },
+            |_err| {},
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_output_stream(
+            &config,
+            move |data: &mut [i16], _| {
+                for frame in data.chunks_mut(channels) {
+                    let s = (synth_sample(frame_idx) * i16::MAX as f32) as i16;
+                    frame_idx = frame_idx.saturating_add(1);
+                    for out in frame.iter_mut() {
+                        *out = s;
+                    }
+                }
+            },
+            |_err| {},
+            None,
+        ),
+        cpal::SampleFormat::U16 => device.build_output_stream(
+            &config,
+            move |data: &mut [u16], _| {
+                for frame in data.chunks_mut(channels) {
+                    let s = ((synth_sample(frame_idx) * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                    frame_idx = frame_idx.saturating_add(1);
+                    for out in frame.iter_mut() {
+                        *out = s;
+                    }
+                }
+            },
+            |_err| {},
+            None,
+        ),
+        other => {
+            return Err(format!(
+                "Unsupported sample format {:?} on output device.",
+                other
+            ));
+        }
+    }
+    .map_err(|e| format!("Failed to build verification output stream: {}", e))?;
+
+    stream
+        .play()
+        .map_err(|e| format!("Failed to start verification audio stream: {}", e))?;
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    drop(stream);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1028,5 +1333,43 @@ mod tests {
         modal.open();
         modal.phase = SetupPhase::RebootRequired("Windows 3010".to_string());
         assert_eq!(modal.handle_key(KeyCode::Char('r')), SetupModalAction::TriggerOsReboot);
+    }
+
+    #[test]
+    fn test_setup_modal_update_wires_worker_rx_and_audio_self_test_works() {
+        let mut modal = SetupModalState::new();
+        modal.open();
+        let action = modal.handle_key(KeyCode::Char('u'));
+        assert!(matches!(action, SetupModalAction::StatusUpdate(_)));
+        assert!(modal.worker_rx.is_some(), "Self-update must wire worker_rx so the modal never hangs");
+
+        let mut modal2 = SetupModalState::new();
+        modal2.open();
+        let test_action = modal2.handle_key(KeyCode::Char('t'));
+        assert!(matches!(test_action, SetupModalAction::StatusUpdate(_)));
+        assert!(modal2.worker_rx.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_readiness_checks_driver_installed_flag() {
+        let missing = SystemAudioHealth {
+            driver_installed: false,
+            driver_loaded: false,
+            driver_version: None,
+            expected_version: 2,
+            needs_upgrade: false,
+            zero_dot_shm_ready: false,
+            physical_output_name: None,
+            default_output_name: None,
+            missing_system_packages: vec!["pactl".to_string(), "parec".to_string()],
+            fix_hint: Some("sudo apt install pipewire-pulse pulseaudio-utils".to_string()),
+            audio_server_name: None,
+        };
+        assert!(!SetupModalState::is_system_wide_ready(&missing));
+
+        let mut ready = missing;
+        ready.driver_installed = true;
+        assert!(SetupModalState::is_system_wide_ready(&ready));
     }
 }

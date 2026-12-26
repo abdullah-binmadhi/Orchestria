@@ -10,6 +10,7 @@ use orchestria::{driver, dsp, harvest, ui};
 const USAGE: &str = "\
 Usage:
   orchestria                              start the TUI
+  orchestria doctor [--fix] [--brief]     diagnose installation, PATH, audio & media helpers
   orchestria update                       check & install the latest Orchestria release
   orchestria driver [status|install|install-gui|uninstall|uninstall-gui]
   orchestria feed [--file <path>]         feed raw 48 kHz f32 stereo PCM into the engine
@@ -23,6 +24,7 @@ enum Command {
     Tui,
     Help,
     Version,
+    Doctor(Vec<String>),
     Update,
     Rollback,
     Driver(Vec<String>),
@@ -38,6 +40,7 @@ fn parse_command(args: &[String]) -> Command {
         None | Some("--no-mic") => Command::Tui,
         Some("-h") | Some("--help") | Some("help") => Command::Help,
         Some("-V") | Some("--version") => Command::Version,
+        Some("doctor") | Some("--doctor") => Command::Doctor(args[2..].to_vec()),
         Some("update") | Some("--update") => Command::Update,
         Some("--rollback") | Some("rollback") => Command::Rollback,
         Some("driver") => Command::Driver(args[2..].to_vec()),
@@ -93,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
+        Command::Doctor(rest) => return driver::run_doctor_cli(&rest),
         Command::Update => {
             if let Err(e) = harvest::updater::run_update_cli().await {
                 eprintln!("orchestria update failed: {}", e);
@@ -178,6 +182,14 @@ mod tests {
         assert_eq!(
             parse_command(&args(&["orchestria", "driver", "status"])),
             Command::Driver(args(&["status"]))
+        );
+        assert_eq!(
+            parse_command(&args(&["orchestria", "doctor"])),
+            Command::Doctor(args(&[]))
+        );
+        assert_eq!(
+            parse_command(&args(&["orchestria", "doctor", "--fix", "--brief"])),
+            Command::Doctor(args(&["--fix", "--brief"]))
         );
         assert_eq!(
             parse_command(&args(&["orchestria", "feed", "--file", "a.raw"])),

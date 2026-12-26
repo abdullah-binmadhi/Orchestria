@@ -269,7 +269,11 @@ impl AudioStreamer {
             let n = name.to_lowercase();
             if n.contains("orchestria") {
                 0
-            } else if n.contains("blackhole") || n.contains("vb-audio") || n.contains("cable") {
+            } else if n.contains("blackhole")
+                || n.contains("vb-audio")
+                || n.contains("cable")
+                || n.contains("voicemeeter")
+            {
                 1
             } else {
                 2
@@ -547,7 +551,11 @@ impl AudioStreamer {
             for dev in &in_devs {
                 if let Ok(name) = dev.name() {
                     let n = name.to_lowercase();
-                    if (n.contains("blackhole") || n.contains("vb-audio") || n.contains("cable") || n.contains(".monitor"))
+                    if (n.contains("blackhole")
+                        || n.contains("vb-audio")
+                        || n.contains("cable")
+                        || n.contains("voicemeeter")
+                        || n.contains(".monitor"))
                         && !n.contains("mic")
                     {
                         in_dev = Some(dev.clone());
