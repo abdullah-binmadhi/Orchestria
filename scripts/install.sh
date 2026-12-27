@@ -38,7 +38,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
             if [ "$#" -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
-                echo "Error: --version requires a release tag (e.g. --version v1.3.5)." >&2
+                echo "Error: --version requires a release tag (e.g. --version v1.3.6)." >&2
                 exit 2
             fi
             VERSION="$2"

@@ -109,9 +109,7 @@ pub fn parse_recording_json(json: &serde_json::Value) -> Result<MusicBrainzMetad
             release_mbid = rel.get("id").and_then(|id| id.as_str()).map(|s| s.to_string());
 
             if let Some(date_str) = rel.get("date").and_then(|d| d.as_str()) {
-                if date_str.len() >= 4 {
-                    year = date_str[..4].parse::<u32>().ok();
-                }
+                year = date_str.get(..4).and_then(|prefix| prefix.parse().ok());
             }
 
             if let Some(media) = rel.get("media").and_then(|m| m.as_array()) {
@@ -209,6 +207,12 @@ mod tests {
         assert_eq!(meta.year, Some(1997));
         assert_eq!(meta.track_number, Some(6));
         assert_eq!(meta.nicotine_query, "Radiohead Karma Police");
+    }
+
+    #[test]
+    fn malformed_release_date_keeps_recording() {
+        let sample = serde_json::json!({"recordings":[{"releases":[{"date":"未知"}]}]});
+        assert_eq!(parse_recording_json(&sample).unwrap().year, None);
     }
 
     #[test]

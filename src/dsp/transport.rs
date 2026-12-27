@@ -9,11 +9,13 @@
 //! validated before any payload is read, so a client cannot force a large allocation.
 
 use super::servo::ServoWriter;
+#[cfg(unix)]
 use std::fs;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -148,6 +150,7 @@ fn frame_from_bytes(chunk: &[u8; FRAME_BYTES]) -> [f32; 2] {
         f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
         f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
     ]
+    .map(|sample| if sample.is_finite() { sample } else { 0.0 })
 }
 
 /// Decodes one complete packet (header plus payload) into stereo frames.
@@ -252,8 +255,9 @@ fn serve_websocket(stream: std::net::TcpStream, running: &AtomicBool, sink: &Fra
 
 /// Sends a TCP connection to the WebSocket or native handler, based on its first bytes.
 fn serve_tcp_client(mut stream: std::net::TcpStream, running: &AtomicBool, sink: &FrameSink) {
-    let mut probe = [0u8; 4];
-    let is_websocket = matches!(stream.peek(&mut probe), Ok(4)) && &probe == b"GET ";
+    // TCP may deliver only the first byte. Native packets start with I, HTTP with G.
+    let mut probe = [0u8; 1];
+    let is_websocket = matches!(stream.peek(&mut probe), Ok(1)) && probe == *b"G";
     if is_websocket {
         serve_websocket(stream, running, sink);
     } else {
@@ -293,6 +297,7 @@ pub struct IpcAudioServer {
     active_clients: Arc<AtomicUsize>,
     total_packets: Arc<AtomicU64>,
     total_frames: Arc<AtomicU64>,
+    lifecycle: Mutex<()>,
     listener_threads: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
@@ -304,6 +309,7 @@ impl IpcAudioServer {
             active_clients: Arc::new(AtomicUsize::new(0)),
             total_packets: Arc::new(AtomicU64::new(0)),
             total_frames: Arc::new(AtomicU64::new(0)),
+            lifecycle: Mutex::new(()),
             listener_threads: Mutex::new(Vec::new()),
         }
     }
@@ -322,9 +328,21 @@ impl IpcAudioServer {
 
     /// Starts the Unix socket and TCP listeners. Calling this while already running does nothing.
     pub fn start(&self) -> io::Result<()> {
-        if self.is_running.swap(true, Ordering::SeqCst) {
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_running.load(Ordering::SeqCst) {
             return Ok(());
         }
+        // Claim the shared port before touching the Unix socket of a running instance.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", ORCHESTRIA_TCP_PORT))?;
+        self.is_running.store(true, Ordering::SeqCst);
+        let result = self.start_listeners(listener);
+        if result.is_err() {
+            self.stop_listeners();
+        }
+        result
+    }
+
+    fn start_listeners(&self, listener: std::net::TcpListener) -> io::Result<()> {
         let sink = FrameSink {
             writer: Arc::clone(&self.writer),
             packets: Arc::clone(&self.total_packets),
@@ -333,8 +351,16 @@ impl IpcAudioServer {
 
         #[cfg(unix)]
         {
-            let _ = fs::remove_file(ORCHESTRIA_SOCKET_PATH);
-            if let Ok(listener) = UnixListener::bind(ORCHESTRIA_SOCKET_PATH) {
+            let path = ORCHESTRIA_SOCKET_PATH;
+            if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+                && UnixStream::connect(path)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
+            {
+                let _ = fs::remove_file(path);
+            }
+            if let Ok(listener) = UnixListener::bind(path) {
+                let original = fs::symlink_metadata(path)?;
+                listener.set_nonblocking(true)?;
                 let running = Arc::clone(&self.is_running);
                 let clients = Arc::clone(&self.active_clients);
                 let sink = sink.clone();
@@ -362,10 +388,17 @@ impl IpcAudioServer {
                                     );
                                 }
                                 Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    thread::sleep(Duration::from_millis(10));
+                                }
                                 Err(_) => break,
                             }
                         }
-                        let _ = fs::remove_file(ORCHESTRIA_SOCKET_PATH);
+                        if fs::symlink_metadata(path)
+                            .is_ok_and(|m| m.dev() == original.dev() && m.ino() == original.ino())
+                        {
+                            let _ = fs::remove_file(path);
+                        }
                     })?;
                 if let Ok(mut threads) = self.listener_threads.lock() {
                     threads.push(handle);
@@ -373,7 +406,6 @@ impl IpcAudioServer {
             }
         }
 
-        let listener = std::net::TcpListener::bind(("127.0.0.1", ORCHESTRIA_TCP_PORT))?;
         let running = Arc::clone(&self.is_running);
         let clients = Arc::clone(&self.active_clients);
         let tcp_handle = thread::Builder::new()
@@ -390,9 +422,14 @@ impl IpcAudioServer {
                             }
                             let _ = stream.set_nonblocking(false);
                             let (running, sink) = (Arc::clone(&running), sink.clone());
-                            spawn_client(&clients, "orchestria-tcp-client", stream, move |stream| {
-                                serve_tcp_client(stream, &running, &sink);
-                            });
+                            spawn_client(
+                                &clients,
+                                "orchestria-tcp-client",
+                                stream,
+                                move |stream| {
+                                    serve_tcp_client(stream, &running, &sink);
+                                },
+                            );
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
@@ -406,13 +443,14 @@ impl IpcAudioServer {
     }
 
     pub fn stop(&self) {
+        let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_listeners();
+    }
+
+    fn stop_listeners(&self) {
         let was_running = self.is_running.swap(false, Ordering::SeqCst);
         if was_running {
-            // Wake blocking accept() threads cleanly without busy-polling.
-            #[cfg(unix)]
-            {
-                let _ = UnixStream::connect(ORCHESTRIA_SOCKET_PATH);
-            }
+            // Wake the TCP accept thread.
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ORCHESTRIA_TCP_PORT));
             let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50));
         }
@@ -424,9 +462,6 @@ impl IpcAudioServer {
             .unwrap_or_default();
         for h in handles {
             let _ = h.join();
-        }
-        if Path::new(ORCHESTRIA_SOCKET_PATH).exists() {
-            let _ = fs::remove_file(ORCHESTRIA_SOCKET_PATH);
         }
     }
 }
@@ -545,6 +580,11 @@ impl IpcAudioClient {
 
 /// Helper function to handle `orchestria feed` CLI execution.
 pub fn run_feed_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let file_path = match args {
+        [] => None,
+        [flag, path] if flag == "--file" && !path.is_empty() => Some(path),
+        _ => return Err("Usage: orchestria feed [--file PATH]".into()),
+    };
     println!(
         "[Orchestria Feeder] Checking for running Orchestria audio engine at {}...",
         ORCHESTRIA_SOCKET_PATH
@@ -571,17 +611,6 @@ pub fn run_feed_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     println!("[Orchestria Feeder] Ready! Streaming raw 48.0 kHz 32-bit float PCM...");
-
-    // Check if --file was specified
-    let mut file_path = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--file" && i + 1 < args.len() {
-            file_path = Some(args[i + 1].clone());
-            i += 1;
-        }
-        i += 1;
-    }
 
     let total = if let Some(path) = file_path {
         println!("[Orchestria Feeder] Streaming from file: {}", path);
@@ -688,6 +717,22 @@ pub fn run_stream_cli(url: &str) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_feed_arguments_fail_before_starting_audio() {
+        for args in [vec!["--file".into()], vec!["--bad".into()]] {
+            assert!(run_feed_cli(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("Usage"));
+        }
+    }
+
+    #[test]
+    fn invalid_pcm_samples_only_silence_the_affected_channel() {
+        let bytes = packet_bytes(48000, &[[f32::NAN, 0.5], [-0.25, f32::INFINITY]]);
+        assert_eq!(decode_packet(&bytes).unwrap(), [[0.0, 0.5], [-0.25, 0.0]]);
+    }
 
     fn packet_bytes(sample_rate: u32, frames: &[[f32; 2]]) -> Vec<u8> {
         let header = AudioPacketHeader::new(7, sample_rate, frames.len() as u16);

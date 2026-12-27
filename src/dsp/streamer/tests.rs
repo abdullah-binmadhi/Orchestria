@@ -135,6 +135,13 @@ fn test_pure_rust_ipc_stream_and_telemetry() {
         }
         assert!(bound, "Unix domain socket must be created after streamer.start()");
 
+        let (writer, _reader) = crate::dsp::servo::create_servo_ring_buffer(4096, 256);
+        let competing = super::super::transport::IpcAudioServer::new(writer);
+        assert!(competing.start().is_err());
+        assert!(competing.start().is_err(), "failed starts must be retryable");
+        drop(competing);
+        assert!(std::os::unix::net::UnixStream::connect(socket_path).is_ok());
+
         let mut client_opt = None;
         for _ in 0..10 {
             if let Ok(c) = IpcAudioClient::connect() {

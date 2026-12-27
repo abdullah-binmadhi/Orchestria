@@ -1,6 +1,9 @@
 /// Curated, jargon-free release highlights for the current Orchestria build.
 /// Also read by `.github/workflows/release.yml` to publish clean GitHub Release notes.
 pub const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[FIXED] v1.3.6 keeps audio connected when another copy of Orchestria opens. Browser audio can now connect even when the handshake arrives in pieces, and invalid samples are silenced without muting the other channel.",
+    "[FIXED] Interrupted updates now check where the download resumes and keep unfinished files out of the installer. Update extraction also handles special characters in folder names.",
+    "[IMPROVED] MusicBrainz imports keep tracks with unreadable release dates. The feed command now explains invalid file arguments before starting the audio engine.",
     "[FIXED] Zero-Hiccup Audio Delay Preset Switching & Re-Sync Audio: Eliminated the 'Occasional hiccups' warning loop when changing between Instant, Fast, Balanced, and Extra Smooth or pressing [ Re-Sync Audio ]. Switching presets on Linux now adjusts the ring cushion lock-free in place with zero audio gap, and a drift-free burst-limiter pacer prevents PipeWire startup drains from starving the buffer.",
     "[IMPROVED] Smooth Crossfaded Cushion Transitions & Smart Silence Handling: Added two-zone PLL slewing for rapid upward buffer fills (e.g. Balanced -> Extra Smooth), 128-sample clickless crossfading for instant downward latency drops, PipeWire minimum-quantum awareness, silence-aware underrun detection so pausing music never triggers false warnings, and grace-window-protected Re-Sync with fast 4-second recovery.",
     "[FIXED] Windows PowerShell 5.1 Installer & PATH Safety: Fixed SHA-256 checksum parsing on default Windows 10/11 PowerShell 5.1, prevented single-entry User PATH corruption, preserved TLS 1.3, and mapped declined UAC prompts cleanly.",

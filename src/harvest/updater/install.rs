@@ -171,6 +171,17 @@ pub fn cleanup_legacy_update_files() {
     }
 }
 
+// Require the requested suffix through EOF, even for chunked transfers.
+pub(super) fn resume_total(range: &str, offset: u64) -> Option<u64> {
+    let (span, size) = range.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let size = size.parse::<u64>().ok()?;
+    (start.parse::<u64>().ok()? == offset
+        && offset < size
+        && end.parse::<u64>().ok()? == size - 1)
+        .then_some(size)
+}
+
 /// Downloads `url` into `dest_path` with HTTP Range resume (`Range: bytes={offset}-`),
 /// up to 3 automatic retries, and mandatory SHA-256 verification.
 pub async fn download_archive_with_resume<F>(
@@ -191,6 +202,7 @@ where
     let ua = updater_user_agent();
 
     let mut last_err = String::new();
+    let mut complete = false;
     for attempt in 1..=3 {
         if cancel_signal.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(&part_path);
@@ -223,10 +235,20 @@ where
             continue;
         }
 
-        let is_partial = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
-        let total_size = res
-            .content_length()
-            .map(|len| if is_partial { existing_len + len } else { len });
+        let is_partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        let total_size = if is_partial {
+            let total = res.headers().get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|range| resume_total(range, existing_len));
+            if total.is_none() || existing_len == 0 {
+                last_err = "Unexpected update download range.".into();
+                let _ = std::fs::remove_file(&part_path);
+                continue;
+            }
+            total
+        } else {
+            res.content_length()
+        };
 
         let file_res = if is_partial {
             std::fs::OpenOptions::new().append(true).open(&part_path)
@@ -261,7 +283,7 @@ where
                 }
             }
         }
-        let _ = file.flush();
+        file.flush().map_err(|e| format!("Failed to flush update archive: {e}"))?;
         drop(file);
 
         if stream_ok {
@@ -272,11 +294,12 @@ where
                 let _ = std::fs::remove_file(&part_path);
                 continue;
             }
+            complete = true;
             break;
         }
     }
 
-    if !part_path.is_file() {
+    if !complete {
         return Err(if last_err.is_empty() {
             "Download failed.".to_string()
         } else {
@@ -376,22 +399,18 @@ where
 
     if is_zip {
         let status = Command::new("tar")
-            .args([
-                "-xf",
-                archive_path.to_str().unwrap(),
-                "-C",
-                extract_dir.to_str().unwrap(),
-            ])
+            .arg("-xf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&extract_dir)
             .status();
 
         if status.is_err() || !status.unwrap().success() {
-            let ps_cmd = format!(
-                "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                archive_path.to_str().unwrap(),
-                extract_dir.to_str().unwrap()
-            );
             let ps_status = Command::new("powershell")
-                .args(["-Command", &ps_cmd])
+                .env("ORCHESTRIA_ARCHIVE", &archive_path)
+                .env("ORCHESTRIA_EXTRACT", &extract_dir)
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "Expand-Archive -LiteralPath $env:ORCHESTRIA_ARCHIVE -DestinationPath $env:ORCHESTRIA_EXTRACT -Force -ErrorAction Stop"])
                 .status()
                 .map_err(|e| format!("Failed to unpack zip archive: {}", e))?;
 
@@ -401,12 +420,10 @@ where
         }
     } else {
         let status = Command::new("tar")
-            .args([
-                "-xzf",
-                archive_path.to_str().unwrap(),
-                "-C",
-                extract_dir.to_str().unwrap(),
-            ])
+            .arg("-xzf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&extract_dir)
             .status()
             .map_err(|e| format!("Failed to invoke tar: {}", e))?;
 

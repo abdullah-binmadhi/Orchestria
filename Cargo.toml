@@ -1,6 +1,6 @@
 [package]
 name = "orchestria"
-version = "1.3.5"
+version = "1.3.6"
 edition = "2021"
 authors = ["Orchestria Team"]
 description = "Audiophile Studio System EQ, Mastering Suite & Lossless Music Harvester in Rust"

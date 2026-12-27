@@ -307,3 +307,24 @@ fn test_auto_update_mode_defaults_to_auto_install_and_persists() {
     assert_eq!(AutoUpdateMode::Disabled.next(), AutoUpdateMode::AutoInstall);
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn resumed_download_requires_the_exact_missing_suffix() {
+    assert_eq!(install::resume_total("bytes 4-9/10", 4), Some(10));
+    for range in ["bytes 3-9/10", "bytes 4-8/10", "bytes 4-9/*", "bytes 4-9/0"] {
+        assert_eq!(install::resume_total(range, 4), None);
+    }
+}
+
+#[tokio::test]
+async fn failed_retries_never_publish_a_partial_archive() {
+    let dest = std::env::temp_dir().join(format!("orch-retry-{}.zip", std::process::id()));
+    let part = dest.with_extension("part");
+    std::fs::write(&part, b"incomplete").unwrap();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let result = download_archive_with_resume("invalid url", &dest, &|_, _| {}, &cancel, None).await;
+    assert!(result.is_err());
+    assert!(!dest.exists());
+    assert_eq!(std::fs::read(&part).unwrap(), b"incomplete");
+    std::fs::remove_file(part).unwrap();
+}
