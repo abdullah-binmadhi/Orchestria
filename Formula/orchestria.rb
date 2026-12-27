@@ -1,7 +1,7 @@
 class Orchestria < Formula
   desc "Audiophile Studio System EQ, Mastering Suite & Lossless Music Harvester"
   homepage "https://github.com/abdullah-binmadhi/Orchestria"
-  version "1.3.4"
+  version "1.3.5"
   license "MIT"
 
   on_macos do

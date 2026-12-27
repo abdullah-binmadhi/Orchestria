@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use cpal::{Device, StreamConfig};
 
 use super::super::callback::open_cpal_output_stream;
-use super::super::types::CaptureBackendKind;
+use super::super::types::{CaptureBackendKind, SyncMode};
 use super::super::AudioStreamer;
 use crate::dsp::servo::{ServoControl, ServoWriter};
 
@@ -41,6 +41,14 @@ pub(crate) fn is_headless_ci() -> bool {
 
 pub(crate) fn should_probe_hotplug() -> bool {
     true
+}
+
+pub(crate) fn requires_restart_on_sync_mode_change(prev: SyncMode, next: SyncMode) -> bool {
+    prev.hardware_buffer_frames() != next.hardware_buffer_frames()
+}
+
+pub(crate) fn min_safe_target_frames() -> usize {
+    256
 }
 
 pub(crate) fn augment_available_inputs(_list: &mut Vec<String>) {}

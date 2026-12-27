@@ -255,6 +255,17 @@ impl ServoControl {
         self.0.auto_cushion_bumped.load(Ordering::Relaxed)
     }
 
+    /// Extends the transition/resync grace window until at least `now_ms + duration_ms`.
+    pub fn start_grace_window(&self, now_ms: u64, duration_ms: u64) {
+        let until = now_ms.saturating_add(duration_ms);
+        self.0.grace_until_epoch_ms.fetch_max(until, Ordering::Relaxed);
+    }
+
+    /// Returns true while inside the post-start, preset-switch, or resync settling window.
+    pub fn is_in_grace_window(&self, now_ms: u64) -> bool {
+        now_ms < self.0.grace_until_epoch_ms.load(Ordering::Relaxed)
+    }
+
     /// Quietly steps the safety cushion up one notch after repeated underruns,
     /// respecting the post-start/mode-switch grace window, 10s cooldown, and mode cap.
     pub fn maybe_step_up_cushion(&self, now_ms: u64, recent_underruns: u64) -> Option<usize> {
@@ -305,6 +316,9 @@ pub struct ServoReader {
     primed: bool,
     gain_env: f32,
     in_underrun_recovery: bool,
+    recent_signal_peak: f32,
+    xfade_tail: [[f32; 2]; 128],
+    xfade_pos: usize,
     pub resampling_mode: ResamplingMode,
 }
 
@@ -361,8 +375,63 @@ impl ServoReader {
         self.drift_ppm = 0.0;
         self.gain_env = 1.0;
         self.in_underrun_recovery = false;
+        self.recent_signal_peak = 0.0;
+        self.xfade_pos = self.xfade_tail.len();
         self.shared.0.pending_trim.store(false, Ordering::Relaxed);
         self.shared.0.pending_reset.store(false, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn track_signal_amp(&mut self, frame: [f32; 2]) {
+        let amp = frame[0].abs().max(frame[1].abs());
+        self.recent_signal_peak = self.recent_signal_peak.max(amp) * 0.9992;
+    }
+
+    /// Trims excess frames down to `desired_remaining`, preserving continuity via a 128-sample
+    /// smooth crossfade whenever audible audio is actively playing.
+    fn trim_ring_smoothly(&mut self, desired_remaining: usize) {
+        let avail_now = self.consumer.slots();
+        if avail_now <= desired_remaining {
+            return;
+        }
+        let to_drop = avail_now.saturating_sub(desired_remaining);
+        if self.primed && self.recent_signal_peak > 1e-4 && to_drop >= 144 {
+            // Capture 128 frames from the old read cursor to crossfade smoothly into the new cursor.
+            self.xfade_tail[..8].copy_from_slice(&self.history[8..16]);
+            let mut last = self.history[15];
+            for k in 8..128 {
+                if let Ok(s) = self.consumer.pop() {
+                    last = s;
+                }
+                self.xfade_tail[k] = last;
+            }
+            let skip = to_drop.saturating_sub(120 + 16);
+            for _ in 0..skip {
+                let _ = self.consumer.pop();
+            }
+            let mut h_last = last;
+            for k in 0..16 {
+                if let Ok(s) = self.consumer.pop() {
+                    self.track_signal_amp(s);
+                    h_last = s;
+                }
+                self.history[k] = h_last;
+            }
+            self.phase = 0.0;
+            self.xfade_pos = 0;
+            self.integral_err = 0.0;
+            self.prev_err = 0.0;
+        } else {
+            for _ in 0..to_drop {
+                let _ = self.consumer.pop();
+            }
+            if self.primed && self.recent_signal_peak > 1e-4 {
+                self.in_underrun_recovery = true;
+                self.gain_env = 0.0;
+            }
+            self.integral_err = 0.0;
+            self.prev_err = 0.0;
+        }
     }
 
     /// Reads requested `frames` into `out`, dynamically applying continuous-phase resampling
@@ -382,40 +451,32 @@ impl ServoReader {
 
         if self.shared.0.pending_reset.swap(false, Ordering::AcqRel) {
             let target = self.shared.target_frames();
-            let avail_now = self.consumer.slots();
-            if avail_now > target {
-                let to_drop = avail_now.saturating_sub(target);
-                for _ in 0..to_drop {
-                    let _ = self.consumer.pop();
-                }
-            }
-            self.primed = false;
-            self.phase = 0.0;
-            self.history = [[0.0, 0.0]; 16];
+            self.trim_ring_smoothly(target);
             self.integral_err = 0.0;
             self.prev_err = 0.0;
             self.drift_ppm = 0.0;
-            self.gain_env = 0.0;
-            self.in_underrun_recovery = true;
             self.shared.0.pending_trim.store(false, Ordering::Relaxed);
+
+            // Only drop `primed` if the ring is actually starved (< half target);
+            // keeping healthy buffers primed prevents self-inflicted silence stalls on Re-Sync.
+            let healthy_floor = (target / 2).max(128);
+            if !self.primed || self.consumer.slots() < healthy_floor {
+                self.primed = false;
+                self.phase = 0.0;
+                self.history = [[0.0, 0.0]; 16];
+                self.gain_env = 0.0;
+                self.in_underrun_recovery = true;
+                self.xfade_pos = self.xfade_tail.len();
+            }
         }
 
-        // Fast smooth backlog trim when switching down from e.g. STABLE (2048f) -> EXTREME (256f)
+        // Fast clickless backlog trim when switching down from e.g. STABLE (2048f) -> EXTREME (256f)
         if self.shared.0.pending_trim.swap(false, Ordering::Relaxed) {
             let target = self.shared.target_frames();
             let avail_now = self.consumer.slots();
             let trim_threshold = target.saturating_add(target / 2).max(target + 64);
             if avail_now > trim_threshold {
-                let to_drop = avail_now.saturating_sub(target + 32);
-                for _ in 0..to_drop {
-                    let _ = self.consumer.pop();
-                }
-                // Re-anchor interpolation history smoothly with fade-in to avoid click across skipped span
-                if self.primed {
-                    self.in_underrun_recovery = true;
-                    self.gain_env = 0.0;
-                }
-                self.integral_err = 0.0;
+                self.trim_ring_smoothly(target + 32);
             }
         }
 
@@ -451,9 +512,12 @@ impl ServoReader {
             } else {
                 // Prime the 16-sample history
                 let first = self.consumer.pop().unwrap_or([0.0, 0.0]);
+                self.track_signal_amp(first);
                 self.history[0] = first;
                 for k in 1..16 {
-                    self.history[k] = self.consumer.pop().unwrap_or(self.history[k - 1]);
+                    let s = self.consumer.pop().unwrap_or(self.history[k - 1]);
+                    self.track_signal_amp(s);
+                    self.history[k] = s;
                 }
                 self.phase = 0.0;
                 self.primed = true;
@@ -465,15 +529,21 @@ impl ServoReader {
             }
         }
 
-        // 2. Proportional-Integral-Derivative (PID) Phase-Locked Loop (PLL) Clock Servo
+        // 2. Two-Zone PID Phase-Locked Loop (PLL) Clock Servo:
+        //    - Near target (|error| <= 0.10): ultra-gentle audiophile PLL (+/-1000 ppm).
+        //    - Far from target (preset switch / jitter recovery): smooth slew (+/-8000 ppm)
+        //      so upward switches (e.g. 512 -> 2048f) converge cleanly within seconds.
         let error = (avail as f32 - target) / target.max(1.0);
         let derivative = error - self.prev_err;
         self.prev_err = error;
         self.integral_err = (self.integral_err + error * 0.01).clamp(-5.0, 5.0);
 
-        // Dynamic control authority: wide recovery window if off-target, tight audiophile window near target
-        let max_correction = if error.abs() > 0.35 { 0.008 } else { 0.001 };
-        let control = (0.00035 * error + 0.000035 * self.integral_err + 0.00012 * derivative)
+        let (kp, max_correction) = if error.abs() > 0.10 {
+            (0.015, 0.008)
+        } else {
+            (0.00035, 0.001)
+        };
+        let control = (kp * error + 0.000035 * self.integral_err + 0.00012 * derivative)
             .clamp(-max_correction, max_correction);
         let ratio = (self.nominal_ratio * (1.0 + control as f64))
             .clamp(self.nominal_ratio * 0.95, self.nominal_ratio * 1.05);
@@ -488,12 +558,16 @@ impl ServoReader {
                     self.history[k] = self.history[k + 1];
                 }
                 if let Ok(next) = self.consumer.pop() {
+                    self.track_signal_amp(next);
                     self.history[15] = next;
                 } else {
-                    // Underflow concealment: ramp gain smoothly down instead of hard step to zero
+                    // Underflow concealment: ramp gain smoothly down instead of hard step to zero.
+                    // Only count audible underruns (ignore digital silence when desktop playback pauses).
                     if !hit_underrun {
                         hit_underrun = true;
-                        self.shared.0.underrun_count.fetch_add(1, Ordering::Relaxed);
+                        if self.recent_signal_peak > 1e-4 {
+                            self.shared.0.underrun_count.fetch_add(1, Ordering::Relaxed);
+                        }
                         self.in_underrun_recovery = true;
                     }
                     self.history[15] = [
@@ -506,19 +580,31 @@ impl ServoReader {
             }
 
             let frac = self.phase as f32;
-            let raw = match self.resampling_mode {
+            let mut raw = match self.resampling_mode {
                 ResamplingMode::AudiophileSinc => sinc_interp_16(&self.history, frac),
                 ResamplingMode::FastHermite => {
                     hermite_interp_4(self.history[6], self.history[7], self.history[8], self.history[9], frac)
                 }
             };
 
+            // Apply smooth 128-sample crossfade after an in-place downward trim/resync.
+            if self.xfade_pos < self.xfade_tail.len() {
+                let t = (self.xfade_pos as f32 + 0.5) / (self.xfade_tail.len() as f32);
+                let w = t * t * (3.0 - 2.0 * t); // C1-continuous smoothstep
+                let old = self.xfade_tail[self.xfade_pos];
+                raw = [
+                    old[0] * (1.0 - w) + raw[0] * w,
+                    old[1] * (1.0 - w) + raw[1] * w,
+                ];
+                self.xfade_pos += 1;
+            }
+
             if !self.primed {
                 // Mid-callback underrun tail: clickless fade down to 0
                 self.gain_env = (self.gain_env - RAMP_STEP).max(0.0);
                 *out_frame = [raw[0] * self.gain_env, raw[1] * self.gain_env];
             } else if self.in_underrun_recovery {
-                // Recovering after an underrun or mode switch trim: clickless fade up to 1.0
+                // Recovering after an underrun: clickless fade up to 1.0
                 self.gain_env = (self.gain_env + RAMP_STEP).min(1.0);
                 *out_frame = [raw[0] * self.gain_env, raw[1] * self.gain_env];
                 if self.gain_env >= 0.9999 {
@@ -565,6 +651,9 @@ pub fn create_servo_ring_buffer(
         primed: false,
         gain_env: 1.0,
         in_underrun_recovery: false,
+        recent_signal_peak: 0.0,
+        xfade_tail: [[0.0, 0.0]; 128],
+        xfade_pos: 128,
         resampling_mode: ResamplingMode::AudiophileSinc,
     };
 
@@ -865,5 +954,133 @@ mod tests {
         assert_eq!(ctrl.maybe_step_up_cushion(52_100, 3), Some(1536));
         assert_eq!(ctrl.maybe_step_up_cushion(62_200, 3), Some(2048));
         assert_eq!(ctrl.maybe_step_up_cushion(80_000, 9), None);
+    }
+
+    #[test]
+    fn test_servo_silence_starvation_does_not_count_underrun() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(4096, 256);
+        writer.write(&vec![[0.0f32, 0.0f32]; 300]);
+
+        let mut out = vec![[0.0f32; 2]; 512];
+        reader.read(&mut out);
+        assert_eq!(
+            reader.underrun_count(),
+            0,
+            "Draining pure digital silence must not count as an audible hiccup"
+        );
+
+        // Now feed an audible 440 Hz sine and intentionally starve -> must count as an underrun.
+        let sine: Vec<[f32; 2]> = (0..300)
+            .map(|i| {
+                let s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48000.0)).sin();
+                [s, s]
+            })
+            .collect();
+        writer.write(&sine);
+        reader.read(&mut out);
+        assert!(
+            reader.underrun_count() >= 1,
+            "Draining audible audio must increment underrun_count"
+        );
+    }
+
+    #[test]
+    fn test_servo_upward_preset_switch_converges_smoothly_without_underrun() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(16_384, 512);
+        let ctrl = reader.control();
+
+        let mut idx = 0usize;
+        let mut next_block = |len: usize| -> Vec<[f32; 2]> {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                let s = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * (idx as f32 / 48000.0)).sin();
+                v.push([s, s]);
+                idx += 1;
+            }
+            v
+        };
+
+        // Prime at 512 frames (Fast)
+        writer.write(&next_block(512));
+        let mut out = vec![[0.0f32; 2]; 256];
+        reader.read(&mut out);
+
+        // Switch UP in-place to 2048 frames (Extra Smooth)
+        ctrl.set_user_target_frames(2048, 2048, 10_000);
+
+        // Stream 1200 blocks (~6.4 seconds at 256f/48kHz) at 1:1 nominal rate
+        for _ in 0..1200 {
+            writer.write(&next_block(256));
+            let n = reader.read(&mut out);
+            assert_eq!(n, 256);
+        }
+
+        assert_eq!(reader.underrun_count(), 0, "Upward preset switch must produce zero underruns");
+        assert!(
+            reader.available() >= 1550,
+            "Two-zone PLL should converge smoothly toward 2048f (post-read >= 1550 / pre-read >= 1806), got {}",
+            reader.available()
+        );
+    }
+
+    #[test]
+    fn test_servo_downward_preset_switch_crossfades_clicklessly() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(16_384, 2048);
+        let ctrl = reader.control();
+
+        let sine: Vec<[f32; 2]> = (0..3000)
+            .map(|i| {
+                let s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48000.0)).sin();
+                [s, s]
+            })
+            .collect();
+        writer.write(&sine);
+
+        let mut out = vec![[0.0f32; 2]; 256];
+        reader.read(&mut out);
+        assert!(reader.available() > 2000);
+
+        // Switch DOWN in-place from 2048 -> 256
+        ctrl.set_user_target_frames(256, 2048, 10_000);
+        let n = reader.read(&mut out);
+        assert_eq!(n, 256);
+        assert_eq!(reader.underrun_count(), 0);
+        assert!(
+            reader.available() < 512,
+            "Downward trim must reduce backlog immediately, got {}",
+            reader.available()
+        );
+        // Crossfade must keep transitions smooth without hard step pops or muting to 0.
+        let peak = out.iter().fold(0.0f32, |acc, f| acc.max(f[0].abs()));
+        assert!(peak > 0.2, "Crossfade should preserve audible continuity, peak={}", peak);
+        for pair in out.windows(2) {
+            let step = (pair[1][0] - pair[0][0]).abs();
+            assert!(step < 0.20, "Click detected during downward preset crossfade: {:.4}", step);
+        }
+    }
+
+    #[test]
+    fn test_servo_resync_keeps_healthy_buffer_continuous() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(8192, 1024);
+        let ctrl = reader.control();
+
+        let sine: Vec<[f32; 2]> = (0..1200)
+            .map(|i| {
+                let s = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48000.0)).sin();
+                [s, s]
+            })
+            .collect();
+        writer.write(&sine);
+
+        let mut out = vec![[0.0f32; 2]; 256];
+        assert_eq!(reader.read(&mut out), 256);
+
+        // Healthy buffer (~928f >= 512f): request_reset must keep streaming continuously without silence stall.
+        ctrl.request_reset();
+        let n = reader.read(&mut out);
+        assert_eq!(n, 256, "Re-Sync on a healthy buffer must not inject a silence stall");
+        assert_eq!(reader.underrun_count(), 0);
+        let peak = out.iter().fold(0.0f32, |acc, f| acc.max(f[0].abs()));
+        assert!(peak > 0.2, "Expected continuous audio across Re-Sync, got peak={}", peak);
     }
 }

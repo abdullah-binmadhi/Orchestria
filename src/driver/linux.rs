@@ -105,6 +105,50 @@ pub fn distro_audio_install_hint(os_release: &str) -> &'static str {
     }
 }
 
+/// Parses `clock.min-quantum` from `pw-metadata -n settings 0` output.
+pub fn parse_pipewire_min_quantum(metadata_output: &str) -> Option<usize> {
+    for line in metadata_output.lines() {
+        if !line.contains("clock.min-quantum") {
+            continue;
+        }
+        if let Some(idx) = line.find("value:'") {
+            let rest = &line[idx + "value:'".len()..];
+            if let Some(end) = rest.find('\'') {
+                if let Ok(q) = rest[..end].trim().parse::<usize>() {
+                    if q >= 64 {
+                        return Some(q.clamp(64, 1024));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort cached probe of PipeWire's `clock.min-quantum` so Orchestria's lowest delay
+/// preset never requests a servo cushion smaller than PipeWire's hardware minimum burst size.
+#[cfg(not(test))]
+pub fn detect_pipewire_min_quantum() -> Option<usize> {
+    static CACHED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let out = Command::new("pw-metadata")
+            .args(["-n", "settings", "0"])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_pipewire_min_quantum(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+#[cfg(test)]
+pub fn detect_pipewire_min_quantum() -> Option<usize> {
+    None
+}
+
 /// Parses `Server Name: ...` from `pactl info` output.
 pub fn parse_pactl_server_name(info_output: &str) -> Option<String> {
     for line in info_output.lines() {
@@ -968,5 +1012,18 @@ Sink Input #19030
         status.has_pacat = true;
         status.server_reachable = false;
         assert!(!status.is_system_wide_ready());
+    }
+
+    #[test]
+    fn parses_pipewire_min_quantum_from_pw_metadata() {
+        let sample = "\
+Found \"settings\" metadata 32
+update: id:0 key:'clock.rate' value:'48000' type:''
+update: id:0 key:'clock.quantum' value:'1024' type:''
+update: id:0 key:'clock.min-quantum' value:'512' type:''
+update: id:0 key:'clock.max-quantum' value:'2048' type:''
+";
+        assert_eq!(parse_pipewire_min_quantum(sample), Some(512));
+        assert_eq!(parse_pipewire_min_quantum("no metadata"), None);
     }
 }

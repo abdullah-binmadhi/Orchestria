@@ -589,3 +589,104 @@ fn test_underrun_sliding_window_decays_and_resets() {
     streamer.reset_underrun_window();
     assert_eq!(streamer.recent_underruns_10s(), 0);
 }
+
+#[test]
+fn test_underrun_window_fast_clears_after_two_clean_windows() {
+    let pipe = AudioPipeline::new(48000.0);
+    let mut streamer = AudioStreamer::new(pipe);
+
+    streamer.record_underrun_window(2_000, 4);
+    assert_eq!(streamer.recent_underruns_10s(), 4);
+
+    // First clean 2s window keeps recent count visible briefly
+    streamer.record_underrun_window(4_000, 0);
+    assert_eq!(streamer.recent_underruns_10s(), 4);
+
+    // Second consecutive clean 2s window (4s smooth playback) clears stale hiccup warning
+    streamer.record_underrun_window(6_000, 0);
+    assert_eq!(streamer.recent_underruns_10s(), 0);
+}
+
+#[test]
+fn test_force_resync_sets_grace_window_and_clears_hiccups() {
+    let pipe = AudioPipeline::new(48000.0);
+    let mut streamer = AudioStreamer::new(pipe);
+    let (_writer, reader) = create_servo_ring_buffer(4096, 1024);
+    let ctrl = reader.control();
+    streamer.servo_control = Some(ctrl.clone());
+    streamer.is_running.store(true, Ordering::SeqCst);
+
+    streamer.record_underrun_window(now_epoch_ms(), 5);
+    assert_eq!(streamer.recent_underruns_10s(), 5);
+
+    streamer.force_resync();
+    assert_eq!(streamer.recent_underruns_10s(), 0);
+    assert!(
+        ctrl.is_in_grace_window(now_epoch_ms()),
+        "force_resync must activate a grace window so re-sync never triggers immediate hiccups"
+    );
+    assert_eq!(streamer.health_state(), AudioHealthState::Smooth);
+}
+
+#[test]
+fn test_grace_window_suppresses_transition_underruns_in_poll_health() {
+    let _audio_guard = lock_audio_hw();
+    let pipe = AudioPipeline::new(48000.0);
+    let mut streamer = AudioStreamer::new(pipe);
+    let (mut writer, mut reader) = create_servo_ring_buffer(4096, 256);
+    let ctrl = reader.control();
+    streamer.servo_control = Some(ctrl.clone());
+    streamer.is_running.store(true, Ordering::SeqCst);
+    let now = now_epoch_ms();
+    streamer.last_callback_epoch_ms.store(now, Ordering::SeqCst);
+
+    // Activate grace window and induce 4 audible underruns during transition
+    ctrl.start_grace_window(now, 5_000);
+    let sine: Vec<[f32; 2]> = (0..300)
+        .map(|i| {
+            let s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48000.0)).sin();
+            [s, s]
+        })
+        .collect();
+    let mut out = vec![[0.0f32; 2]; 512];
+    for _ in 0..4 {
+        writer.write(&sine);
+        reader.read(&mut out);
+    }
+    assert!(ctrl.underrun_count() >= 4);
+
+    // Simulate a 2-second poll tick while still inside grace window -> must NOT record hiccups
+    streamer.last_underrun_sample = (now.saturating_sub(2_500), 0);
+    streamer.poll_health();
+    assert_eq!(
+        streamer.recent_underruns_10s(),
+        0,
+        "Underruns inside the transition grace window must not trigger the UI hiccup banner"
+    );
+}
+
+#[test]
+fn test_sync_mode_restart_policy_is_glitch_free_on_linux() {
+    #[cfg(target_os = "linux")]
+    {
+        assert!(!platform::requires_restart_on_sync_mode_change(
+            SyncMode::Balanced,
+            SyncMode::Stable
+        ));
+        assert!(!platform::requires_restart_on_sync_mode_change(
+            SyncMode::Stable,
+            SyncMode::Extreme
+        ));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(platform::requires_restart_on_sync_mode_change(
+            SyncMode::Balanced,
+            SyncMode::Stable
+        ));
+        assert!(!platform::requires_restart_on_sync_mode_change(
+            SyncMode::Balanced,
+            SyncMode::Balanced
+        ));
+    }
+}

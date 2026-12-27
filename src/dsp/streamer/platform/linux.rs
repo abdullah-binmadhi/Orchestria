@@ -47,9 +47,17 @@ impl LinuxOutputStream {
     /// Bypasses ALSA's `libasound_module_pcm_pipewire.so` (which can deadlock in `snd_pcm_prepare`
     /// on Asahi Linux / multi-channel convolver graphs) and pins output straight to the hardware sink
     /// so `Orchestria_Audio` capture never feeds back.
+    ///
+    /// Runs at a consistent low-jitter 256-frame (~5.3ms) transport block with a drift-free
+    /// monotonic burst-limiter pacer:
+    /// - During steady state, `stdin.write_all()` blocks on PipeWire's hardware clock, so the pacer
+    ///   re-anchors on every write with zero sleep and zero drift.
+    /// - During cold start or PipeWire burst drains (when the 16 KiB pipe + `tlength` would accept
+    ///   4,000+ frames in <1ms), the burst limiter caps consumption to ~1x real-time so `pacat`
+    ///   never sucks the `ServoRingBuffer` dry.
     fn start_pacat<F>(
         sample_rate: u32,
-        sync_mode: SyncMode,
+        _sync_mode: SyncMode,
         target_sink: Option<&str>,
         needs_rebuild: Arc<AtomicBool>,
         mut render_block: F,
@@ -59,19 +67,21 @@ impl LinuxOutputStream {
     {
         use std::io::Write;
         use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
 
-        let pacat_latency = sync_mode.linux_pacat_latency_ms();
-        let pacat_process = sync_mode.linux_pacat_process_ms();
-        let block_frames = sync_mode.linux_block_frames();
+        const PACAT_LATENCY_MS: u32 = 16;
+        const PACAT_PROCESS_MS: u32 = 5;
+        const BLOCK_FRAMES: usize = 256;
 
+        let rate = sample_rate.max(8000);
         let mut cmd = Command::new("pacat");
         cmd.args([
             "--playback",
             "--format=float32le",
-            &format!("--rate={}", sample_rate.max(8000)),
+            &format!("--rate={}", rate),
             "--channels=2",
-            &format!("--latency-msec={}", pacat_latency),
-            &format!("--process-time-msec={}", pacat_process),
+            &format!("--latency-msec={}", PACAT_LATENCY_MS),
+            &format!("--process-time-msec={}", PACAT_PROCESS_MS),
             "--client-name=Orchestria",
             "--stream-name=Orchestria DSP Output",
         ]);
@@ -108,12 +118,16 @@ impl LinuxOutputStream {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
         let child_arc = Arc::new(Mutex::new(Some(child)));
+        let block_dur = Duration::from_secs_f64(BLOCK_FRAMES as f64 / rate as f64);
 
         let thread = std::thread::Builder::new()
             .name("orchestria-linux-pacat".to_string())
             .spawn(move || {
-                let mut pcm = vec![0.0f32; block_frames * 2];
-                let mut bytes = vec![0u8; block_frames * 2 * 4];
+                let mut pcm = vec![0.0f32; BLOCK_FRAMES * 2];
+                let mut bytes = vec![0u8; BLOCK_FRAMES * 2 * 4];
+                // Allow a 1-block burst budget so steady-state PipeWire wakes never wait on software timers,
+                // while preventing startup/drain bursts from emptying ServoRingBuffer in <1ms.
+                let mut next_deadline = Instant::now();
 
                 while !stop_clone.load(Ordering::Relaxed) {
                     pcm.fill(0.0);
@@ -138,6 +152,21 @@ impl LinuxOutputStream {
                             needs_rebuild.store(true, Ordering::SeqCst);
                         }
                         break;
+                    }
+
+                    next_deadline += block_dur;
+                    let now = Instant::now();
+                    if now >= next_deadline {
+                        // Hardware clock paced this write; re-anchor so zero software drift accumulates.
+                        next_deadline = now;
+                    } else {
+                        let ahead = next_deadline.duration_since(now);
+                        if ahead > block_dur {
+                            let sleep_for = ahead.saturating_sub(block_dur);
+                            if sleep_for >= Duration::from_millis(1) {
+                                std::thread::sleep(sleep_for);
+                            }
+                        }
                     }
                 }
             })
@@ -224,7 +253,7 @@ struct LinuxCaptureHandle {
 impl LinuxCaptureHandle {
     fn start(
         sample_rate: u32,
-        sync_mode: SyncMode,
+        _sync_mode: SyncMode,
         writer: Arc<Mutex<ServoWriter>>,
         is_paused: Arc<AtomicBool>,
         captured_frames_total: Arc<AtomicU64>,
@@ -233,8 +262,8 @@ impl LinuxCaptureHandle {
         use std::io::Read;
         use std::process::{Command, Stdio};
 
-        let parec_latency = sync_mode.linux_parec_latency_ms();
-        let parec_process = sync_mode.linux_parec_process_ms();
+        const PAREC_LATENCY_MS: u32 = 12;
+        const PAREC_PROCESS_MS: u32 = 4;
 
         let mut child = Command::new("parec")
             .args([
@@ -243,8 +272,8 @@ impl LinuxCaptureHandle {
                 "--format=float32le",
                 &format!("--rate={}", sample_rate),
                 "--channels=2",
-                &format!("--latency-msec={}", parec_latency),
-                &format!("--process-time-msec={}", parec_process),
+                &format!("--latency-msec={}", PAREC_LATENCY_MS),
+                &format!("--process-time-msec={}", PAREC_PROCESS_MS),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -264,8 +293,8 @@ impl LinuxCaptureHandle {
         let thread = std::thread::Builder::new()
             .name("orchestria-linux-capture".to_string())
             .spawn(move || {
-                let mut byte_buf = [0u8; 4096]; // 512 stereo f32 frames
-                let mut frames = [[0.0f32, 0.0f32]; 512];
+                let mut byte_buf = [0u8; 2048]; // 256 stereo f32 frames — matches pacat transport block
+                let mut frames = [[0.0f32, 0.0f32]; 256];
                 let mut carry = [0u8; 8];
                 let mut carry_len = 0usize;
 
@@ -376,6 +405,19 @@ pub(crate) fn should_probe_hotplug() -> bool {
     false
 }
 
+/// On Linux PipeWire/PulseAudio, `pacat` and `parec` run continuously at a fixed low-jitter
+/// 256-frame transport block, so switching delay presets adjusts `ServoRingBuffer` lock-free
+/// in place with zero stream teardown or audio dropout.
+pub(crate) fn requires_restart_on_sync_mode_change(_prev: SyncMode, _next: SyncMode) -> bool {
+    false
+}
+
+/// Respect PipeWire's `clock.min-quantum` floor so `Instant` (256f) never starves on hosts
+/// configured with `clock.min-quantum = 512`.
+pub(crate) fn min_safe_target_frames() -> usize {
+    crate::driver::linux::detect_pipewire_min_quantum().unwrap_or(256)
+}
+
 pub(crate) fn augment_available_inputs(_list: &mut Vec<String>) {}
 
 pub(crate) fn physical_output_device_id(_streamer: &AudioStreamer) -> Option<u32> {
@@ -439,7 +481,7 @@ where
             Ok(out) => {
                 streamer
                     .active_hw_buffer_frames
-                    .store(sync_mode.linux_block_frames(), Ordering::Relaxed);
+                    .store(256, Ordering::Relaxed);
                 out
             }
             Err(_) => LinuxOutputStream::open_with_timeout(

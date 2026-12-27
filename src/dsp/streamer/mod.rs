@@ -927,7 +927,11 @@ impl AudioStreamer {
         // so song playback speed, duration, and waveform timeline match wall-clock time 1:1.
         self.player.set_target_sample_rate(sample_rate);
 
-        let (writer, mut reader) = create_servo_ring_buffer(32768, self.sync_mode.target_frames());
+        let effective_target = self
+            .sync_mode
+            .target_frames()
+            .max(platform::min_safe_target_frames());
+        let (writer, mut reader) = create_servo_ring_buffer(32768, effective_target);
         let initial_resampler = if self.is_game_mode_enabled() {
             crate::dsp::servo::ResamplingMode::FastHermite
         } else {
@@ -935,15 +939,13 @@ impl AudioStreamer {
         };
         let servo_ctrl = reader.control();
         let initial_max_auto = if self.is_game_mode_enabled() {
-            512
+            512.max(effective_target)
         } else {
             2048
         };
-        servo_ctrl.set_user_target_frames(
-            self.sync_mode.target_frames(),
-            initial_max_auto,
-            now_epoch_ms(),
-        );
+        let start_now = now_epoch_ms();
+        servo_ctrl.set_user_target_frames(effective_target, initial_max_auto, start_now);
+        servo_ctrl.start_grace_window(start_now, 3_500);
         reader.set_resampling_mode(initial_resampler);
         self.servo_control = Some(servo_ctrl);
 
@@ -1008,6 +1010,11 @@ impl AudioStreamer {
                 self.engine_type = AudioEngineType::DirectHardware;
                 self.deactivate_system_capture_streams();
                 self.health_state = AudioHealthState::AppOnlyFallback(reason);
+            } else if let Some(ctrl) = &self.servo_control {
+                // Start the 3.5s grace window AFTER capture streams finish attaching
+                // so startup prefill / PipeWire routing never counts as user-facing hiccups.
+                ctrl.start_grace_window(now_epoch_ms(), 3_500);
+                self.reset_underrun_window();
             }
         } else {
             self.engine_type = AudioEngineType::DirectHardware;

@@ -167,8 +167,14 @@ impl AudioStreamer {
                 let avail_frames = ctrl.pll_telemetry().0;
                 let streamed_now = self.total_streamed_frames();
                 let playback_active = avail_frames > 0 || streamed_now > self.last_streamed_frames_sample;
+                let in_grace = ctrl.is_in_grace_window(now_ms);
                 let mut window_delta: Option<u64> = None;
-                if prev_ms == 0 {
+                if in_grace {
+                    // Advance baseline silently during startup, preset-switch, or Re-Sync grace
+                    // windows so transient re-priming never triggers false hiccup banners.
+                    self.last_underrun_sample = (now_ms, current_count);
+                    self.last_streamed_frames_sample = streamed_now;
+                } else if prev_ms == 0 {
                     self.last_underrun_sample = (now_ms, current_count);
                     self.last_streamed_frames_sample = streamed_now;
                 } else if now_ms.saturating_sub(prev_ms) >= 2000 {
@@ -208,9 +214,24 @@ impl AudioStreamer {
     }
 
     pub fn record_underrun_window(&mut self, now_ms: u64, delta: u64) {
-        let idx = self.recent_underrun_cursor % self.recent_underrun_buckets.len();
+        let len = self.recent_underrun_buckets.len();
+        let prev_idx = (self.recent_underrun_cursor + len - 1) % len;
+        let prev_was_clean = self.recent_underrun_buckets[prev_idx].0 > 0
+            && self.recent_underrun_buckets[prev_idx].1 == 0;
+
+        let idx = self.recent_underrun_cursor % len;
         self.recent_underrun_buckets[idx] = (now_ms, delta);
-        self.recent_underrun_cursor = (idx + 1) % self.recent_underrun_buckets.len();
+        self.recent_underrun_cursor = (idx + 1) % len;
+
+        // If the last two consecutive 2-second windows (4s total) had zero underruns,
+        // clear stale transient spikes promptly so the Health badge recovers cleanly.
+        if delta == 0 && prev_was_clean {
+            self.recent_underrun_buckets = [(0, 0); 5];
+            self.recent_underrun_buckets[idx] = (now_ms, 0);
+            self.recent_underruns_10s = 0;
+            return;
+        }
+
         self.recent_underruns_10s = self
             .recent_underrun_buckets
             .iter()
@@ -240,20 +261,34 @@ impl AudioStreamer {
             mode.recommended_resampler()
         };
 
+        let effective_target = mode
+            .target_frames()
+            .max(platform::min_safe_target_frames());
         let max_auto = if self.is_game_mode_enabled() {
-            512
+            512.max(effective_target)
         } else {
             2048
         };
+        let now_ms = now_epoch_ms();
         if let Some(ctrl) = &self.servo_control {
-            ctrl.set_user_target_frames(mode.target_frames(), max_auto, now_epoch_ms());
+            ctrl.set_user_target_frames(effective_target, max_auto, now_ms);
+            ctrl.start_grace_window(now_ms, 3_500);
             ctrl.set_resampling_mode(resampler);
         }
         self.reset_underrun_window();
+        if self.is_running.load(Ordering::SeqCst)
+            && !matches!(self.health_state, AudioHealthState::AppOnlyFallback(_))
+        {
+            self.health_state = AudioHealthState::Smooth;
+        }
 
-        // Rebuild OS audio stream cleanly whenever preset changes so Linux pacat/parec
-        // and CoreAudio / WASAPI buffers reconfigure immediately.
-        if prev_mode != mode && self.is_running.load(Ordering::SeqCst) {
+        // Only rebuild OS audio streams on platforms where the hardware callback quantum
+        // actually changes (macOS CoreAudio / Windows WASAPI). On Linux PipeWire/PulseAudio,
+        // pacat/parec stay running continuously so preset changes are 100% glitch-free in place.
+        if prev_mode != mode
+            && self.is_running.load(Ordering::SeqCst)
+            && platform::requires_restart_on_sync_mode_change(prev_mode, mode)
+        {
             let _ = self.restart();
         }
     }
@@ -305,10 +340,21 @@ impl AudioStreamer {
             .active_hw_buffer_frames
             .load(Ordering::Relaxed)
             .max(64);
+        let now_ms = now_epoch_ms();
         let (ring_frames, underruns) = self
             .servo_control
             .as_ref()
-            .map(|c| (c.pll_telemetry().0, c.underrun_count()))
+            .map(|c| {
+                let (avail, target, _) = c.pll_telemetry();
+                // While settling during a grace window right after a preset switch or Re-Sync,
+                // avoid displaying a transient half-filled value while slewing smoothly to target.
+                let display_frames = if c.is_in_grace_window(now_ms) && avail < target {
+                    target
+                } else {
+                    avail
+                };
+                (display_frames, c.underrun_count())
+            })
             .unwrap_or_else(|| (self.sync_mode.target_frames(), 0));
         let hw_ms = (hw_frames as f32 * 1000.0) / sr;
         let ring_ms = (ring_frames as f32 * 1000.0) / sr;
@@ -333,14 +379,20 @@ impl AudioStreamer {
         self.publish_pipeline_params();
         if let Some(ctrl) = &self.servo_control {
             let now_ms = now_epoch_ms();
+            let min_floor = platform::min_safe_target_frames();
             if enabled {
-                ctrl.set_user_target_frames(256, 512, now_ms);
+                let target = 256usize.max(min_floor);
+                ctrl.set_user_target_frames(target, 512usize.max(target), now_ms);
+                ctrl.start_grace_window(now_ms, 3_500);
                 ctrl.set_resampling_mode(crate::dsp::servo::ResamplingMode::FastHermite);
             } else {
-                ctrl.set_user_target_frames(self.sync_mode.target_frames(), 2048, now_ms);
+                let target = self.sync_mode.target_frames().max(min_floor);
+                ctrl.set_user_target_frames(target, 2048, now_ms);
+                ctrl.start_grace_window(now_ms, 3_500);
                 ctrl.set_resampling_mode(self.sync_mode.recommended_resampler());
             }
         }
+        self.reset_underrun_window();
         let msg = if enabled {
             "Low-Latency Esports Gaming Mode: [ON] (256f cushion, Fast Hermite resampler active)".to_string()
         } else {
@@ -374,7 +426,13 @@ impl AudioStreamer {
     pub fn force_resync(&mut self) {
         self.reset_underrun_window();
         if let Some(ctrl) = &self.servo_control {
+            ctrl.start_grace_window(now_epoch_ms(), 3_500);
             ctrl.request_reset();
+        }
+        if self.is_running.load(Ordering::SeqCst)
+            && !matches!(self.health_state, AudioHealthState::AppOnlyFallback(_))
+        {
+            self.health_state = AudioHealthState::Smooth;
         }
     }
 
