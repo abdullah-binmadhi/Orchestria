@@ -26,7 +26,24 @@ pub struct LinuxAudioStackStatus {
 
 impl LinuxAudioStackStatus {
     pub fn is_system_wide_ready(&self) -> bool {
-        self.has_pactl && self.has_parec && self.server_reachable
+        self.has_pactl && self.has_pacat && self.has_parec && self.server_reachable
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -35,7 +52,7 @@ fn command_exists_in_path(name: &str) -> bool {
         return false;
     };
     path_var.split(':').any(|dir| {
-        !dir.is_empty() && Path::new(dir).join(name).is_file()
+        !dir.is_empty() && is_executable_file(&Path::new(dir).join(name))
     })
 }
 
@@ -930,5 +947,26 @@ Sink Input #19030
             Some("PulseAudio (on PipeWire 1.2.7)")
         );
         assert!(parse_pactl_server_name("no server field here").is_none());
+    }
+
+    #[test]
+    fn linux_audio_stack_requires_pactl_pacat_parec_and_server() {
+        let mut status = LinuxAudioStackStatus {
+            has_pactl: true,
+            has_pacat: true,
+            has_parec: true,
+            server_reachable: true,
+            server_name: Some("PulseAudio (on PipeWire 1.2.7)".to_string()),
+            missing_tools: Vec::new(),
+            install_hint: None,
+        };
+        assert!(status.is_system_wide_ready());
+
+        status.has_pacat = false;
+        assert!(!status.is_system_wide_ready());
+
+        status.has_pacat = true;
+        status.server_reachable = false;
+        assert!(!status.is_system_wide_ready());
     }
 }

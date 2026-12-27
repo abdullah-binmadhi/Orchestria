@@ -372,6 +372,34 @@ impl App {
                 update_modal.queue_post_update_welcome(ver_label, notes);
             }
             update_modal.spawn_update_check(2000);
+
+            // When the OS audio driver is already ready (e.g. Linux or macOS after install.sh),
+            // the first-run modal is skipped — silently auto-bootstrap any missing media helpers
+            // (`yt-dlp` / `ffmpeg`) in the background so first-launch behavior matches `orchestria doctor`.
+            if !setup_modal.is_open
+                && (!setup_modal.ytdlp_info.is_installed || !setup_modal.ffmpeg_info.is_installed)
+            {
+                let need_ytdlp = !setup_modal.ytdlp_info.is_installed;
+                let need_ffmpeg = !setup_modal.ffmpeg_info.is_installed;
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        if need_ytdlp {
+                            let _ = crate::harvest::bootstrap::ToolBootstrapper::bootstrap_yt_dlp(
+                                |_, _| {},
+                                std::sync::Arc::clone(&cancel),
+                            )
+                            .await;
+                        }
+                        if need_ffmpeg {
+                            let _ = crate::harvest::bootstrap::ToolBootstrapper::bootstrap_ffmpeg_if_missing(
+                                cancel,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            }
         }
         let saved_capture_pref =
             crate::dsp::volume_storage::load_system_capture_setting().unwrap_or(true);

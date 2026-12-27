@@ -37,12 +37,36 @@ EOF
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
-            VERSION="${2:-}"
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
+                echo "Error: --version requires a release tag (e.g. --version v1.3.4)." >&2
+                exit 2
+            fi
+            VERSION="$2"
             shift 2
             ;;
+        --version=*)
+            VERSION="${1#*=}"
+            if [ -z "$VERSION" ]; then
+                echo "Error: --version requires a non-empty release tag." >&2
+                exit 2
+            fi
+            shift
+            ;;
         --dir)
-            CUSTOM_DIR="${2:-}"
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
+                echo "Error: --dir requires a directory path." >&2
+                exit 2
+            fi
+            CUSTOM_DIR="$2"
             shift 2
+            ;;
+        --dir=*)
+            CUSTOM_DIR="${1#*=}"
+            if [ -z "$CUSTOM_DIR" ]; then
+                echo "Error: --dir requires a non-empty directory path." >&2
+                exit 2
+            fi
+            shift
             ;;
         --no-modify-path)
             MODIFY_PATH=0
@@ -63,6 +87,17 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+for req in curl tar; do
+    if ! command -v "$req" >/dev/null 2>&1; then
+        echo "Error: required tool '$req' is not installed. Please install '$req' and re-run." >&2
+        exit 1
+    fi
+done
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    echo "Error: neither 'sha256sum' nor 'shasum' is available to verify downloads." >&2
+    exit 1
+fi
 
 case "$(uname -s)" in
     Darwin) PLATFORM="macos" ;;
@@ -153,6 +188,13 @@ find_binary() {
         if [ -f "$repo_root/Cargo.toml" ] && grep -qs '^name = "orchestria"' "$repo_root/Cargo.toml" && command -v cargo >/dev/null 2>&1; then
             echo "  [1/4] Building orchestria from local source checkout ......... building" >&2
             cargo build --release --locked --manifest-path "$repo_root/Cargo.toml" >&2
+            if [ "$PLATFORM" = "macos" ] && [ -f "$repo_root/drivers/orchestria_hal/Makefile" ] && command -v make >/dev/null 2>&1 && command -v clang >/dev/null 2>&1; then
+                make -C "$repo_root/drivers/orchestria_hal" >&2 || true
+                if [ -d "$repo_root/drivers/orchestria_hal/OrchestriaAudio.driver" ]; then
+                    rm -rf "$repo_root/target/release/OrchestriaAudio.driver"
+                    cp -R "$repo_root/drivers/orchestria_hal/OrchestriaAudio.driver" "$repo_root/target/release/OrchestriaAudio.driver"
+                fi
+            fi
             echo "  [2/4] Local Cargo release build complete ..................... ok" >&2
             echo "$repo_root/target/release/orchestria"
             return
@@ -160,13 +202,17 @@ find_binary() {
     fi
 
     local archive="orchestria-${PLATFORM}-${ARCH}.tar.gz"
+    local curl_opts=(--fail --silent --show-error --location --retry 3 --retry-delay 1 --connect-timeout 15)
     echo "  [1/4] Downloading ${archive} (${RELEASE_LABEL}) ..." >&2
-    if ! curl -fsSL -o "$WORK_DIR/$archive" "$RELEASE_BASE/$archive"; then
+    if ! curl "${curl_opts[@]}" -o "$WORK_DIR/$archive" "$RELEASE_BASE/$archive"; then
         echo "Download failed for ${archive} from ${RELEASE_BASE}." >&2
         echo "Tip: You can also build from source with: cargo install --git https://github.com/${REPO}.git --locked" >&2
         exit 1
     fi
-    curl -fsSL -o "$WORK_DIR/SHA256SUMS" "$RELEASE_BASE/SHA256SUMS"
+    if ! curl "${curl_opts[@]}" -o "$WORK_DIR/SHA256SUMS" "$RELEASE_BASE/SHA256SUMS"; then
+        echo "Failed to download SHA256SUMS from ${RELEASE_BASE}. Nothing was installed." >&2
+        exit 1
+    fi
 
     local expected actual
     expected="$(awk -v name="$archive" '{ file = $2; sub(/^\*/, "", file) } file == name { print $1 }' "$WORK_DIR/SHA256SUMS")"
@@ -177,12 +223,16 @@ find_binary() {
         exit 1
     fi
 
-    if command -v minisign >/dev/null 2>&1 && curl -fsSL -o "$WORK_DIR/SHA256SUMS.minisig" "$RELEASE_BASE/SHA256SUMS.minisig" 2>/dev/null; then
-        if ! minisign -V -q -P "$MINISIGN_PUBKEY" -m "$WORK_DIR/SHA256SUMS" -x "$WORK_DIR/SHA256SUMS.minisig"; then
-            echo "Minisign signature verification failed for SHA256SUMS! Nothing was installed." >&2
-            exit 1
+    if command -v minisign >/dev/null 2>&1; then
+        if curl "${curl_opts[@]}" -o "$WORK_DIR/SHA256SUMS.minisig" "$RELEASE_BASE/SHA256SUMS.minisig" 2>/dev/null; then
+            if ! minisign -V -q -P "$MINISIGN_PUBKEY" -m "$WORK_DIR/SHA256SUMS" -x "$WORK_DIR/SHA256SUMS.minisig"; then
+                echo "Minisign signature verification failed for SHA256SUMS! Nothing was installed." >&2
+                exit 1
+            fi
+            echo "  [2/4] Verified SHA-256 & Minisign Ed25519 signature .......... ok" >&2
+        else
+            echo "  [2/4] Verified SHA-256 checksum (minisig unavailable) ........ ok" >&2
         fi
-        echo "  [2/4] Verified SHA-256 & Minisign Ed25519 signature .......... ok" >&2
     else
         echo "  [2/4] Verified SHA-256 checksum .............................. ok" >&2
     fi
@@ -197,11 +247,13 @@ TMP_BIN="$INSTALL_DIR/orchestria.new.$$"
 install -m 0755 "$BIN_SRC" "$TMP_BIN"
 mv -f "$TMP_BIN" "$INSTALL_DIR/orchestria"
 
-# Keep ~/.cargo/bin/orchestria synced too if a separate non-symlink copy exists to avoid PATH shadowing
-if [ -f "$HOME/.cargo/bin/orchestria" ] && [ ! -L "$HOME/.cargo/bin/orchestria" ] && [ "$HOME/.cargo/bin/orchestria" != "$INSTALL_DIR/orchestria" ]; then
+# Keep ~/.cargo/bin/orchestria synced on default installs if a separate non-symlink copy exists
+# to avoid PATH shadowing (never touch ~/.cargo/bin when --dir was explicitly specified).
+if [ -z "$CUSTOM_DIR" ] && [ -f "$HOME/.cargo/bin/orchestria" ] && [ ! -L "$HOME/.cargo/bin/orchestria" ] && [ -w "$HOME/.cargo/bin" ] && [ "$HOME/.cargo/bin/orchestria" != "$INSTALL_DIR/orchestria" ]; then
     TMP_CARGO="$HOME/.cargo/bin/orchestria.new.$$"
-    install -m 0755 "$BIN_SRC" "$TMP_CARGO"
-    mv -f "$TMP_CARGO" "$HOME/.cargo/bin/orchestria"
+    if install -m 0755 "$BIN_SRC" "$TMP_CARGO" 2>/dev/null; then
+        mv -f "$TMP_CARGO" "$HOME/.cargo/bin/orchestria" || rm -f "$TMP_CARGO"
+    fi
 fi
 
 # Stage macOS HAL v2 driver bundle cleanly into ~/.local/share/orchestria/ instead of cluttering bin/
@@ -210,6 +262,7 @@ if [ -d "$BIN_DIR/OrchestriaAudio.driver" ]; then
     mkdir -p "$DATA_DIR"
     rm -rf "$DATA_DIR/OrchestriaAudio.driver"
     cp -R "$BIN_DIR/OrchestriaAudio.driver" "$DATA_DIR/OrchestriaAudio.driver"
+    chmod -R a+rX "$DATA_DIR/OrchestriaAudio.driver" 2>/dev/null || true
     # Clean up any legacy copy inside INSTALL_DIR/OrchestriaAudio.driver
     if [ -d "$INSTALL_DIR/OrchestriaAudio.driver" ]; then
         rm -rf "$INSTALL_DIR/OrchestriaAudio.driver" 2>/dev/null || true
@@ -237,7 +290,7 @@ configure_shell_path() {
     if [ "$shell_name" = "fish" ]; then
         local fish_cfg="$HOME/.config/fish/config.fish"
         mkdir -p "$(dirname "$fish_cfg")"
-        if ! grep -qs "# Added by Orchestria installer" "$fish_cfg" 2>/dev/null; then
+        if ! grep -Fqs "fish_add_path \"${target_dir}\"" "$fish_cfg" 2>/dev/null; then
             {
                 echo ""
                 echo "# Added by Orchestria installer"
@@ -249,21 +302,28 @@ configure_shell_path() {
     fi
 
     local rc_file=""
-    if [ "$shell_name" = "zsh" ] || [ "$PLATFORM" = "macos" ]; then
+    if [ "$shell_name" = "zsh" ]; then
         rc_file="$HOME/.zshrc"
     elif [ "$shell_name" = "bash" ]; then
-        if [ -f "$HOME/.bashrc" ]; then
+        if [ "$PLATFORM" = "macos" ]; then
+            if [ -f "$HOME/.bash_profile" ]; then
+                rc_file="$HOME/.bash_profile"
+            else
+                rc_file="$HOME/.bashrc"
+            fi
+        elif [ -f "$HOME/.bashrc" ]; then
             rc_file="$HOME/.bashrc"
         else
             rc_file="$HOME/.profile"
         fi
+    elif [ "$PLATFORM" = "macos" ]; then
+        rc_file="$HOME/.zshrc"
     else
         rc_file="$HOME/.profile"
     fi
 
     touch "$rc_file"
-    if ! grep -qs "# Added by Orchestria installer" "$rc_file" 2>/dev/null && \
-       ! grep -qs "${target_dir}" "$rc_file" 2>/dev/null; then
+    if ! grep -Fqs "export PATH=\"${target_dir}:\$PATH\"" "$rc_file" 2>/dev/null; then
         {
             echo ""
             echo "# Added by Orchestria installer"

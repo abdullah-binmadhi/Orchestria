@@ -26,7 +26,11 @@ if ([IntPtr]::Size -ne 8) {
     exit 1
 }
 
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 $BinaryPath = Join-Path $InstallDir "orchestria.exe"
@@ -58,7 +62,11 @@ function Install-BinarySafely {
             # If the running binary couldn't be renamed, fallback to Copy-Item -Force
         }
     }
-    Copy-Item -Path $SourceExe -Destination $DestExe -Force
+    try {
+        Copy-Item -Path $SourceExe -Destination $DestExe -Force
+    } catch {
+        throw "Failed to install $DestExe (close any running Orchestria window and retry): $($_.Exception.Message)"
+    }
 }
 
 $TempRoot = Join-Path $env:TEMP ("orchestria_install_" + [Guid]::NewGuid().ToString("N"))
@@ -72,28 +80,48 @@ try {
         if (Test-Path $BundledDrivers) {
             Copy-Item -Path $BundledDrivers -Destination (Join-Path $InstallDir "drivers") -Recurse -Force
         }
+        Write-Host "[2/4] Installed binary at $BinaryPath" -ForegroundColor Green
     } elseif (-not $Version -and $RepoRoot -and (Test-Path (Join-Path $RepoRoot "Cargo.toml")) -and (Get-Command "cargo" -ErrorAction SilentlyContinue)) {
         Write-Host "[1/4] Building Orchestria from local source checkout with Cargo..." -ForegroundColor Yellow
-        cargo build --release --locked --manifest-path (Join-Path $RepoRoot "Cargo.toml")
+        & cargo build --release --locked --manifest-path (Join-Path $RepoRoot "Cargo.toml")
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE. Nothing was installed."
+        }
         Install-BinarySafely -SourceExe (Join-Path $RepoRoot "target\release\orchestria.exe") -DestExe $BinaryPath
+        Write-Host "[2/4] Built and installed binary at $BinaryPath" -ForegroundColor Green
     } else {
         Write-Host "[1/4] Downloading Orchestria ($ReleaseLabel)..." -ForegroundColor Yellow
         $Archive = "orchestria-windows-x64.zip"
         $TempZip = Join-Path $TempRoot $Archive
+        $TempSums = Join-Path $TempRoot "SHA256SUMS"
         $ExtractDir = Join-Path $TempRoot "extracted"
 
         Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseBase/$Archive" -OutFile $TempZip
-        $Sums = (Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseBase/SHA256SUMS").Content
-        $Line = ($Sums -split "`n" | Where-Object { $_ -match [regex]::Escape($Archive) } | Select-Object -First 1)
-        if (-not $Line) {
+        # Save SHA256SUMS to disk and read as UTF-8 text so Windows PowerShell 5.1 does not
+        # return a raw byte[] when GitHub serves SHA256SUMS as application/octet-stream.
+        Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseBase/SHA256SUMS" -OutFile $TempSums
+        $SumLines = Get-Content -Path $TempSums -Encoding UTF8
+
+        $Expected = $null
+        foreach ($RawLine in $SumLines) {
+            $Trimmed = $RawLine.Trim()
+            if (-not $Trimmed) { continue }
+            $Tokens = $Trimmed -split '\s+', 2
+            if ($Tokens.Count -lt 2) { continue }
+            $CandidateHash = $Tokens[0].ToLowerInvariant()
+            $CandidateFile = $Tokens[1].Trim().TrimStart('*')
+            if ($CandidateFile -eq $Archive -and $CandidateHash -match '^[0-9a-f]{64}$') {
+                $Expected = $CandidateHash
+                break
+            }
+        }
+        if (-not $Expected) {
             throw "$Archive is missing from SHA256SUMS. Nothing was installed."
         }
-        $Expected = ($Line.Trim() -split '\s+')[0].ToLower()
-        $Actual = (Get-FileHash -Algorithm SHA256 -Path $TempZip).Hash.ToLower()
+        $Actual = (Get-FileHash -Algorithm SHA256 -Path $TempZip).Hash.ToLowerInvariant()
         if ($Expected -ne $Actual) {
             throw "Checksum mismatch for $Archive (expected $Expected, got $Actual). Nothing was installed."
         }
-        Write-Host "[2/4] Verified SHA-256 checksum." -ForegroundColor Green
 
         Expand-Archive -Path $TempZip -DestinationPath $ExtractDir -Force
         $ExtractedExe = Get-ChildItem -Path $ExtractDir -Filter "orchestria.exe" -Recurse | Select-Object -First 1
@@ -106,19 +134,18 @@ try {
         if (Test-Path $ExtractedDrivers) {
             Copy-Item -Path $ExtractedDrivers -Destination (Join-Path $InstallDir "drivers") -Recurse -Force
         }
+        Write-Host "[2/4] Verified SHA-256 checksum and installed binary at $BinaryPath" -ForegroundColor Green
     }
 } finally {
     Remove-Item -Path $TempRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
-
-Write-Host "[2/4] Installed binary at $BinaryPath" -ForegroundColor Green
 
 # Cleanly update User PATH without leading semicolons or duplicates
 if (-not $NoModifyPath) {
     $RawUserPath = [Environment]::GetEnvironmentVariable("Path", [EnvironmentVariableTarget]::User)
     $Parts = @()
     if (-not [string]::IsNullOrWhiteSpace($RawUserPath)) {
-        $Parts = $RawUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        $Parts = @($RawUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
     $NormalizedInstall = $InstallDir.TrimEnd('\').ToLowerInvariant()
     $HasEntry = $false
@@ -136,7 +163,18 @@ if (-not $NoModifyPath) {
     } else {
         Write-Host "[3/4] User PATH already includes $InstallDir." -ForegroundColor Green
     }
-    if ($env:Path -notlike "*$InstallDir*") {
+    $SessionParts = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:Path)) {
+        $SessionParts = @($env:Path -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $InSessionPath = $false
+    foreach ($sp in $SessionParts) {
+        if ($sp.TrimEnd('\').ToLowerInvariant() -eq $NormalizedInstall) {
+            $InSessionPath = $true
+            break
+        }
+    }
+    if (-not $InSessionPath) {
         $env:Path = "$InstallDir;$env:Path"
     }
 }

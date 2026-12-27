@@ -633,8 +633,10 @@ fn download_and_stage_vbcable_installer() -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to create driver cache directory: {}", e))?;
 
     let extract_dir = driver_dir.join("vbcable_pack");
-    let cached_exe = extract_dir.join("VBCABLE_Setup_x64.exe");
-    if cached_exe.is_file() {
+    if let Some(cached_exe) = crate::harvest::bootstrap::ToolBootstrapper::find_extracted_binary(
+        &extract_dir,
+        "VBCABLE_Setup_x64.exe",
+    ) {
         return Ok(cached_exe);
     }
 
@@ -647,7 +649,7 @@ fn download_and_stage_vbcable_installer() -> Result<PathBuf, String> {
 
     let ps_download = format!(
         "$ErrorActionPreference = 'Stop'; \
-         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+         try {{ [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 }} catch {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 }}; \
          Invoke-WebRequest -UseBasicParsing -Uri '{url_escaped}' -OutFile '{zip_escaped}'; \
          Expand-Archive -Path '{zip_escaped}' -DestinationPath '{ext_escaped}' -Force"
     );
@@ -714,29 +716,34 @@ pub fn install_driver_gui() -> Result<DriverInstallOutcome, String> {
         let is_vbcable = file_name.contains("vbcable");
         let is_msi = file_name.ends_with(".msi");
 
-        let ps_cmd = if is_inf {
+        let launch_expr = if is_inf {
             format!(
-                "$p = Start-Process -FilePath 'pnputil.exe' -ArgumentList @('/add-driver', '{}', '/install') -WorkingDirectory '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+                "Start-Process -FilePath 'pnputil.exe' -ArgumentList @('/add-driver', '{}', '/install') -WorkingDirectory '{}' -Verb RunAs -Wait -PassThru",
                 path_str, work_dir_str
             )
         } else if is_vbcable {
             // `-i -h` installs VB-Cable silently with a single native UAC elevation prompt;
             // WorkingDirectory must point to the extracted folder so it finds its sibling .inf/.sys files.
             format!(
-                "$p = Start-Process -FilePath '{}' -ArgumentList @('-i', '-h') -WorkingDirectory '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+                "Start-Process -FilePath '{}' -ArgumentList @('-i', '-h') -WorkingDirectory '{}' -Verb RunAs -Wait -PassThru",
                 path_str, work_dir_str
             )
         } else if is_msi {
             format!(
-                "$p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '{}', '/qn', '/norestart') -WorkingDirectory '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+                "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '{}', '/qn', '/norestart') -WorkingDirectory '{}' -Verb RunAs -Wait -PassThru",
                 path_str, work_dir_str
             )
         } else {
             format!(
-                "$p = Start-Process -FilePath '{}' -ArgumentList '/S' -WorkingDirectory '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+                "Start-Process -FilePath '{}' -ArgumentList '/S' -WorkingDirectory '{}' -Verb RunAs -Wait -PassThru",
                 path_str, work_dir_str
             )
         };
+        // Catch Win32Exception 1223 when the user clicks "No" on UAC so Rust maps it cleanly to cancellation.
+        let ps_cmd = format!(
+            "try {{ $p = {}; exit $p.ExitCode }} catch {{ if ($_.Exception.NativeErrorCode -eq 1223 -or $_.Exception.Message -match 'canceled by the user') {{ exit 1223 }}; throw }}",
+            launch_expr
+        );
 
         let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps_cmd])

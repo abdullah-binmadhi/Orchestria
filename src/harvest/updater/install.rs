@@ -297,6 +297,10 @@ where
         }
     }
 
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(dest_path);
+    }
     std::fs::rename(&part_path, dest_path)
         .map_err(|e| format!("Failed to finalize downloaded archive: {}", e))
 }
@@ -447,20 +451,25 @@ where
     // 7. Perform atomic swap over current_exe (with macOS quarantine strip + ad-hoc codesign).
     atomic_replace_binary(&new_bin_path, &current_exe)?;
 
-    // 8. Stage updated HAL driver bundle if present in the archive so next launch offers v2 upgrade.
+    // 8. Stage updated HAL driver bundle cleanly into ~/.local/share/orchestria/ (matching install.sh)
+    //    instead of cluttering bin/, and remove any legacy sibling copy if writable.
     let extracted_driver = extract_dir.join("OrchestriaAudio.driver");
     if extracted_driver.is_dir() {
-        let sibling_dest = current_exe
-            .parent()
-            .map(|p| p.join("OrchestriaAudio.driver"));
-        let copied_sibling = sibling_dest
-            .as_ref()
-            .map(|dst| copy_dir_recursive(&extracted_driver, dst).is_ok())
-            .unwrap_or(false);
-        if !copied_sibling {
-            let cache_dest =
-                crate::driver::bundle::user_driver_cache_dir().join("OrchestriaAudio.driver");
-            let _ = copy_dir_recursive(&extracted_driver, &cache_dest);
+        let cache_dest =
+            crate::driver::bundle::user_driver_cache_dir().join("OrchestriaAudio.driver");
+        let _ = copy_dir_recursive(&extracted_driver, &cache_dest);
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("xattr")
+                .args(["-dr", "com.apple.quarantine"])
+                .arg(&cache_dest)
+                .output();
+        }
+        if let Some(legacy_sibling) = current_exe.parent().map(|p| p.join("OrchestriaAudio.driver"))
+        {
+            if legacy_sibling.is_dir() && legacy_sibling != cache_dest {
+                let _ = std::fs::remove_dir_all(&legacy_sibling);
+            }
         }
     }
 

@@ -239,6 +239,7 @@ impl SetupModalState {
 
     fn setup_needs_action(&self) -> bool {
         !self.ytdlp_info.is_installed
+            || !self.ffmpeg_info.is_installed
             || !self.audio_health.driver_installed
             || !self.audio_health.driver_loaded
             || self.audio_health.needs_upgrade
@@ -634,7 +635,7 @@ impl SetupModalState {
                 match res {
                     Ok(_) => {
                         let _ = tx.send(SetupWorkerEvent::RefreshHealth);
-                        let _ = tx.send(SetupWorkerEvent::DriverActivated(
+                        let _ = tx.send(SetupWorkerEvent::InfoComplete(
                             "yt-dlp installed and verified.".to_string(),
                         ));
                     }
@@ -1153,9 +1154,11 @@ fn play_gentle_verification_chime() -> Result<(), String> {
     let host = cpal::default_host();
 
     #[cfg(target_os = "linux")]
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| "No default audio output device found.".to_string())?;
+    let device = {
+        crate::driver::linux::ensure_valid_default_sink_before_open();
+        host.default_output_device()
+            .ok_or_else(|| "No default audio output device found.".to_string())?
+    };
 
     #[cfg(not(target_os = "linux"))]
     let device = {
@@ -1371,5 +1374,19 @@ mod tests {
         let mut ready = missing;
         ready.driver_installed = true;
         assert!(SetupModalState::is_system_wide_ready(&ready));
+    }
+
+    #[test]
+    fn setup_needs_action_detects_missing_ffmpeg() {
+        let mut modal = SetupModalState::new();
+        modal.audio_health.driver_installed = true;
+        modal.audio_health.driver_loaded = true;
+        modal.audio_health.needs_upgrade = false;
+        modal.ytdlp_info.is_installed = true;
+        modal.ffmpeg_info.is_installed = false;
+        assert!(modal.setup_needs_action());
+
+        modal.ffmpeg_info.is_installed = true;
+        assert!(!modal.setup_needs_action());
     }
 }

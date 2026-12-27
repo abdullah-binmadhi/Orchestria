@@ -12,9 +12,9 @@
 
 ### Download real high-quality music, stream all your playlists, and make everything on your computer sound richer — in one fast, distraction-free app.
 
-![Version](https://img.shields.io/badge/version-v1.3.3-6366f1?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.3.4-6366f1?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-445%20passing-10b981?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-448%20passing-10b981?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)
 
 Works with **mouse & keyboard** · Runs on **macOS, Windows & Linux** · **Updates itself** automatically

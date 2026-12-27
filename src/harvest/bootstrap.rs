@@ -62,6 +62,23 @@ impl ToolResolver {
         None
     }
 
+    fn is_executable_file(path: &Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(path)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
     /// Resolve the executable path of a given tool name using priority:
     /// 1. Orchestria User Tools directory (`~/.local/share/orchestria/bin`)
     /// 2. Sibling directory (`./bin` or `./tools`)
@@ -75,14 +92,14 @@ impl ToolResolver {
 
         // 1. Check user isolated tools directory
         let user_bin = Self::user_tools_dir().join(&exe_name);
-        if user_bin.is_file() {
+        if Self::is_executable_file(&user_bin) {
             return Some(user_bin);
         }
 
         // 2. Check sibling directory
         if let Some(sibling) = Self::sibling_tools_dir() {
             let sibling_bin = sibling.join(&exe_name);
-            if sibling_bin.is_file() {
+            if Self::is_executable_file(&sibling_bin) {
                 return Some(sibling_bin);
             }
         }
@@ -91,8 +108,11 @@ impl ToolResolver {
         if let Ok(path_var) = std::env::var("PATH") {
             let separator = if cfg!(target_os = "windows") { ';' } else { ':' };
             for dir in path_var.split(separator) {
+                if dir.is_empty() {
+                    continue;
+                }
                 let candidate = Path::new(dir).join(&exe_name);
-                if candidate.is_file() {
+                if Self::is_executable_file(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -362,7 +382,7 @@ impl ToolBootstrapper {
 
         let res = crate::harvest::http::shared_client()
             .get(url)
-            .timeout(std::time::Duration::from_secs(120))
+            .timeout(std::time::Duration::from_secs(600))
             .send()
             .await
             .map_err(|e| format!("HTTP request failed: {}", e))?;
@@ -396,6 +416,10 @@ impl ToolBootstrapper {
             }
         }
 
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(dest_path);
+        }
         if let Err(e) = std::fs::rename(&temp_dest, dest_path) {
             let _ = std::fs::remove_file(&temp_dest);
             return Err(format!("Failed to move downloaded file to destination: {}", e));
@@ -673,6 +697,10 @@ impl ToolBootstrapper {
                 let _ = std::fs::set_permissions(&staged_path, perms);
             }
         }
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(&target_path);
+        }
         if let Err(e) = std::fs::rename(&staged_path, &target_path) {
             let _ = std::fs::remove_file(&staged_path);
             let _ = std::fs::remove_dir_all(&temp_root);
@@ -866,7 +894,7 @@ impl ToolBootstrapper {
             }
         }
 
-        Err("Could not extract slskd archive (tried unzip, tar, python3/powershell).".to_string())
+        Err("Could not extract zip archive (tried unzip, tar, python3/powershell).".to_string())
     }
 
     /// Recursively locates an executable named `exe_name` inside `root`.

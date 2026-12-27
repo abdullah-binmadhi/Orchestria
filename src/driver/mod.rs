@@ -543,7 +543,165 @@ mod macos_driver {
         }
     }
 
-    /// Locates or compiles `OrchestriaAudio.driver` cleanly as the current user BEFORE any elevation.
+    /// Downloads and cryptographically verifies the matching macOS release tarball (SHA-256 +
+    /// Minisign Ed25519) to stage `OrchestriaAudio.driver` into `~/.local/share/orchestria/` when
+    /// running from a standalone `cargo install --git` binary without a local driver bundle.
+    fn download_and_stage_macos_driver_bundle() -> Result<PathBuf, String> {
+        let asset = crate::harvest::updater::expected_asset_name();
+        let ver = env!("CARGO_PKG_VERSION");
+        let base_urls = [
+            format!(
+                "https://github.com/{}/releases/download/v{}",
+                crate::harvest::updater::UPDATE_REPO,
+                ver
+            ),
+            format!(
+                "https://github.com/{}/releases/latest/download",
+                crate::harvest::updater::UPDATE_REPO
+            ),
+        ];
+
+        let tmp = std::env::temp_dir().join(format!("orchestria-hal-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)
+            .map_err(|e| format!("Failed to create temporary directory: {}", e))?;
+
+        let archive_path = tmp.join(asset);
+        let sums_path = tmp.join("SHA256SUMS");
+        let sig_path = tmp.join("SHA256SUMS.minisig");
+
+        let mut fetched = false;
+        for base in &base_urls {
+            let ok_archive = Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--retry",
+                    "2",
+                    "--connect-timeout",
+                    "15",
+                    "-o",
+                ])
+                .arg(&archive_path)
+                .arg(format!("{}/{}", base, asset))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let ok_sums = ok_archive
+                && Command::new("curl")
+                    .args([
+                        "-fsSL",
+                        "--retry",
+                        "2",
+                        "--connect-timeout",
+                        "15",
+                        "-o",
+                    ])
+                    .arg(&sums_path)
+                    .arg(format!("{}/SHA256SUMS", base))
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+            let ok_sig = ok_sums
+                && Command::new("curl")
+                    .args([
+                        "-fsSL",
+                        "--retry",
+                        "2",
+                        "--connect-timeout",
+                        "15",
+                        "-o",
+                    ])
+                    .arg(&sig_path)
+                    .arg(format!("{}/SHA256SUMS.minisig", base))
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+            if ok_sig {
+                fetched = true;
+                break;
+            }
+        }
+
+        if !fetched {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(
+                "OrchestriaAudio.driver was not found locally and could not be downloaded from GitHub Releases."
+                    .to_string(),
+            );
+        }
+
+        let sums_bytes = std::fs::read(&sums_path).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            format!("Failed to read downloaded SHA256SUMS: {}", e)
+        })?;
+        let sig_text = std::fs::read_to_string(&sig_path).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            format!("Failed to read downloaded SHA256SUMS.minisig: {}", e)
+        })?;
+        if let Err(e) = crate::harvest::integrity::verify_minisign(
+            &sums_bytes,
+            &sig_text,
+            crate::harvest::updater::UPDATE_PUBLIC_KEY,
+        ) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(format!("Driver release signature verification failed: {}", e));
+        }
+
+        let sums_text = String::from_utf8_lossy(&sums_bytes);
+        let expected = crate::harvest::integrity::expected_sha256_for(&sums_text, asset)
+            .ok_or_else(|| {
+                let _ = std::fs::remove_dir_all(&tmp);
+                format!("{} missing from SHA256SUMS", asset)
+            })?;
+        let actual = crate::harvest::integrity::sha256_file(&archive_path).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            e
+        })?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(format!(
+                "Driver archive checksum mismatch (expected {}, got {})",
+                expected, actual
+            ));
+        }
+
+        let extract_dir = tmp.join("extracted");
+        let _ = std::fs::create_dir_all(&extract_dir);
+        let untar = Command::new("tar")
+            .args(["-xzf"])
+            .arg(&archive_path)
+            .args(["-C"])
+            .arg(&extract_dir)
+            .status();
+        let extracted_driver = extract_dir.join("OrchestriaAudio.driver");
+        if !matches!(untar, Ok(s) if s.success()) || !extracted_driver.is_dir() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err("Downloaded release archive did not contain OrchestriaAudio.driver.".to_string());
+        }
+
+        let cache_dir = super::bundle::user_driver_cache_dir();
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let staged = cache_dir.join("OrchestriaAudio.driver");
+        let _ = std::fs::remove_dir_all(&staged);
+        let cp_ok = Command::new("cp")
+            .args(["-R"])
+            .arg(&extracted_driver)
+            .arg(&staged)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let _ = std::fs::remove_dir_all(&tmp);
+        if !cp_ok || !staged.is_dir() {
+            return Err("Failed to stage OrchestriaAudio.driver into user cache.".to_string());
+        }
+        let _ = Command::new("xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(&staged)
+            .status();
+        Ok(staged)
+    }
+
+    /// Locates, compiles, or downloads `OrchestriaAudio.driver` cleanly as the current user BEFORE any elevation.
     fn prepare_driver_bundle() -> Result<PathBuf, String> {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -564,19 +722,18 @@ mod macos_driver {
                 }
                 Ok(dir.join("OrchestriaAudio.driver"))
             }
-            None => Err(
-                "OrchestriaAudio.driver was not found next to orchestria, in Homebrew pkgshare, or in a source checkout."
-                    .to_string(),
-            ),
+            None => download_and_stage_macos_driver_bundle(),
         }
     }
 
     fn build_elevated_install_shell_cmd(bundle_path: &Path) -> String {
         let quoted_src = shell_single_quote(&bundle_path.to_string_lossy());
         let quoted_dst = shell_single_quote(INSTALLED_DRIVER_PATH);
+        let quoted_hal_dir = shell_single_quote("/Library/Audio/Plug-Ins/HAL");
         let legacy_dst = shell_single_quote("/Library/Audio/Plug-Ins/HAL/OmniRipAudio.driver");
         format!(
-            "rm -rf {dst} {legacy} && cp -R {src} {dst} && chown -R root:wheel {dst} && (xattr -dr com.apple.quarantine {dst} 2>/dev/null || true) && (launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod)",
+            "mkdir -p {hal_dir} && rm -rf {dst} {legacy} && cp -R {src} {dst} && chown -R root:wheel {dst} && chmod -R go+rX {dst} && (xattr -dr com.apple.quarantine {dst} 2>/dev/null || true) && (launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod)",
+            hal_dir = quoted_hal_dir,
             src = quoted_src,
             dst = quoted_dst,
             legacy = legacy_dst
