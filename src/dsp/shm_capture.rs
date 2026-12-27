@@ -126,7 +126,9 @@ mod posix_shm {
 /// Read-only consumer view over either a real POSIX SHM mapping or an in-memory test ring.
 pub struct ShmRingReader {
     ptr: *const OrchestriaShmRing,
+    #[cfg(unix)]
     fd: i32,
+    #[cfg(unix)]
     mapped_len: usize,
     read_cursor: u64,
 }
@@ -203,7 +205,9 @@ impl ShmRingReader {
     pub fn from_test_ring(ring: &OrchestriaShmRing) -> Self {
         Self {
             ptr: ring as *const OrchestriaShmRing,
+            #[cfg(unix)]
             fd: -1,
+            #[cfg(unix)]
             mapped_len: 0,
             read_cursor: 0,
         }

@@ -91,7 +91,6 @@ mod macos_driver {
     pub const K_AUDIO_DEVICE_PROPERTY_MUTE: u32 = 0x6d757465; // 'mute'
 
     #[link(name = "CoreAudio", kind = "framework")]
-    #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         pub fn AudioObjectGetPropertyDataSize(
             in_object_id: u32,
@@ -118,7 +117,10 @@ mod macos_driver {
             in_data_size: u32,
             in_data: *const std::ffi::c_void,
         ) -> i32;
+    }
 
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
         pub fn CFStringGetCString(
             the_string: *const std::ffi::c_void,
             buffer: *mut u8,
