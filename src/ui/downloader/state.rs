@@ -13,8 +13,8 @@ use crate::harvest::title_cleaner::clean_title;
 use super::editor::{EditorState, ExportModalState, ExportSource, ExportUpdate};
 use super::library::{is_audio_file, LibraryState, TrackOrigin};
 use super::types::{
-    AcquisitionPolicy, AlbumReleaseCluster, AlbumSortMode, DeepSearchUpdate,
-    DownloadJob, DownloaderHitboxes, DownloaderTab, JobPhase, Mp3Quality, SearchTargetEngine,
+    AcquisitionPolicy, AlbumReleaseCluster, AlbumSortMode, DeepSearchUpdate, DownloadJob,
+    DownloaderHitboxes, DownloaderTab, JobPhase, Mp3Quality, SearchTargetEngine,
 };
 
 /// Interactive lossless swarm candidate & full-album picker overlay state.
@@ -243,6 +243,24 @@ impl Default for BatchQueueState {
     }
 }
 
+/// Completion message produced off-thread for whole-buffer editing / track merging.
+pub(super) enum EditorPrepUpdate {
+    LoadedTrack {
+        path: std::path::PathBuf,
+        title: String,
+        samples: Vec<[f32; 2]>,
+        sample_rate: f32,
+    },
+    MergedTracks {
+        title: String,
+        samples: Vec<[f32; 2]>,
+        sample_rate: f32,
+        track_count: usize,
+        transition_label: String,
+    },
+    Failed(String),
+}
+
 pub struct DownloaderState {
     pub active_tab: DownloaderTab,
     pub input_text: String,
@@ -270,6 +288,7 @@ pub struct DownloaderState {
     pub player: std::sync::Arc<crate::dsp::TrackPlayer>,
     pub live_spectrum: [f32; 32],
     pub hitboxes: DownloaderHitboxes,
+    pub(super) editor_prep_rx: Option<std::sync::mpsc::Receiver<EditorPrepUpdate>>,
     pub(super) tx: Sender<(usize, JobPhase, f32, String, String, Option<String>)>,
     pub(super) rx: Receiver<(usize, JobPhase, f32, String, String, Option<String>)>,
 }
@@ -278,7 +297,9 @@ impl DownloaderState {
     pub fn new() -> Self {
         let (tx, rx) = channel(64);
         let active_soulseek_user = crate::harvest::slskd::SlskdClient::detect_configured_username()
-            .or_else(|| crate::harvest::nicotine::NicotineConfig::detect_local().map(|c| c.username));
+            .or_else(|| {
+                crate::harvest::nicotine::NicotineConfig::detect_local().map(|c| c.username)
+            });
 
         #[cfg_attr(test, allow(unused_mut))]
         let mut library = LibraryState::default();
@@ -295,7 +316,8 @@ impl DownloaderState {
             is_editing_url: false,
             download_lyrics: true,
             active_soulseek_user,
-            status_message: "Ready · Click [ + Search & Download ] or press S to add music.".to_string(),
+            status_message: "Ready · Click [ + Search & Download ] or press S to add music."
+                .to_string(),
             picker: LosslessPickerState::default(),
             show_query_override_modal: false,
             query_override_input: String::new(),
@@ -311,6 +333,7 @@ impl DownloaderState {
             player: std::sync::Arc::new(crate::dsp::TrackPlayer::default()),
             live_spectrum: [0.0; 32],
             hitboxes: DownloaderHitboxes::default(),
+            editor_prep_rx: None,
             tx,
             rx,
         }
@@ -375,14 +398,24 @@ impl DownloaderState {
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let music_dir = std::path::PathBuf::from(home).join("Music");
         let clean_name = job.display_name.trim_start_matches("[ALBUM] ").trim();
-        let is_url = job.display_name.starts_with("http://") || job.display_name.starts_with("https://")
-            || job.source.starts_with("http://") || job.source.starts_with("https://");
+        let is_url = job.display_name.starts_with("http://")
+            || job.display_name.starts_with("https://")
+            || job.source.starts_with("http://")
+            || job.source.starts_with("https://");
 
         // If job originated from a YouTube URL, extract the video ID (e.g. ?v=... or youtu.be/...)
         let video_id_opt = if job.source.contains("watch?v=") {
-            job.source.split("watch?v=").nth(1).and_then(|v| v.split('&').next()).filter(|id| !id.is_empty())
+            job.source
+                .split("watch?v=")
+                .nth(1)
+                .and_then(|v| v.split('&').next())
+                .filter(|id| !id.is_empty())
         } else if job.source.contains("youtu.be/") {
-            job.source.split("youtu.be/").nth(1).and_then(|v| v.split('?').next()).filter(|id| !id.is_empty())
+            job.source
+                .split("youtu.be/")
+                .nth(1)
+                .and_then(|v| v.split('?').next())
+                .filter(|id| !id.is_empty())
         } else {
             None
         };
@@ -401,8 +434,12 @@ impl DownloaderState {
                                 }
                             }
                             if !is_url {
-                                if file_name.to_lowercase().contains(&clean_name.to_lowercase())
-                                    || clean_name.to_lowercase().contains(&file_name.to_lowercase())
+                                if file_name
+                                    .to_lowercase()
+                                    .contains(&clean_name.to_lowercase())
+                                    || clean_name
+                                        .to_lowercase()
+                                        .contains(&file_name.to_lowercase())
                                 {
                                     return Some(p);
                                 }
@@ -468,8 +505,11 @@ impl DownloaderState {
                 let dir_path = std::path::PathBuf::from(dir_str);
                 if dir_path.is_dir() {
                     if let Ok(entries) = std::fs::read_dir(&dir_path) {
-                        let mut files: Vec<std::path::PathBuf> =
-                            entries.flatten().map(|e| e.path()).filter(|p| is_audio_file(p)).collect();
+                        let mut files: Vec<std::path::PathBuf> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| is_audio_file(p))
+                            .collect();
                         files.sort();
                         if let Some(first) = files.into_iter().next() {
                             return Some(first);
@@ -519,12 +559,17 @@ impl DownloaderState {
             return;
         }
 
-        let idx = self.queue.selected_idx.min(self.queue.jobs.len().saturating_sub(1));
+        let idx = self
+            .queue
+            .selected_idx
+            .min(self.queue.jobs.len().saturating_sub(1));
         let job = &self.queue.jobs[idx];
 
         if let Some(path) = self.find_audio_for_job(job) {
             self.queue.jobs[idx].output_path = Some(path.clone());
-            if self.queue.jobs[idx].display_name.starts_with("http://") || self.queue.jobs[idx].display_name.starts_with("https://") {
+            if self.queue.jobs[idx].display_name.starts_with("http://")
+                || self.queue.jobs[idx].display_name.starts_with("https://")
+            {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     let cleaned = clean_title(stem);
                     self.queue.jobs[idx].display_name = if let Some(ref art) = cleaned.artist {
@@ -535,24 +580,14 @@ impl DownloaderState {
                 }
             }
             let display_name = self.queue.jobs[idx].display_name.clone();
-            match self.player.load_file(&path) {
-                Ok(_) => {
-                    self.active_lab_track = Some(path.clone());
-                    self.active_album_context = self.library.find_album_track_context(&path);
-                    self.player.pause();
-                    self.status_message = format!(
-                        "Audio Player: Loaded '{}' (Paused). Press [Space] to play.",
-                        display_name
-                    );
-                }
-                Err(e) => {
-                    self.status_message = format!(
-                        "Audio Player error decoding '{}': {}",
-                        path.display(),
-                        e
-                    );
-                }
-            }
+            // Decode off the UI thread on a cancellable worker directly into the bounded PCM ring.
+            self.active_lab_track = Some(path.clone());
+            self.active_album_context = self.library.find_album_track_context(&path);
+            let _ = self.player.start_streaming_file(path, false);
+            self.status_message = format!(
+                "Audio Player: Loading '{}' in background (Paused). Press [Space] once ready.",
+                display_name
+            );
         } else {
             let display_name = self.queue.jobs[idx].display_name.clone();
             self.status_message = format!(
@@ -565,7 +600,13 @@ impl DownloaderState {
     /// Groups search results into album release clusters by (peer, parent directory).
     pub fn album_release_clusters(&self) -> Vec<AlbumReleaseCluster> {
         use std::collections::BTreeMap;
-        let mut groups: BTreeMap<(String, String), (Vec<crate::harvest::slskd::SlskdFileResult>, Vec<crate::harvest::slskd::SlskdFileResult>)> = BTreeMap::new();
+        let mut groups: BTreeMap<
+            (String, String),
+            (
+                Vec<crate::harvest::slskd::SlskdFileResult>,
+                Vec<crate::harvest::slskd::SlskdFileResult>,
+            ),
+        > = BTreeMap::new();
 
         for file in &self.picker.all_peer_files {
             let clean = file.filename.replace('\\', "/");
@@ -582,7 +623,11 @@ impl DownloaderState {
                     || leaf_lower == "artwork";
                 if is_subfolder && dir.contains('/') {
                     if let Some((grandparent, _)) = dir.rsplit_once('/') {
-                        grandparent.rsplit_once('/').map(|(_, d)| d).unwrap_or(grandparent).to_string()
+                        grandparent
+                            .rsplit_once('/')
+                            .map(|(_, d)| d)
+                            .unwrap_or(grandparent)
+                            .to_string()
                     } else {
                         leaf.to_string()
                     }
@@ -593,11 +638,14 @@ impl DownloaderState {
                 "Root".to_string()
             };
 
-            let entry = groups.entry((file.username.clone(), parent_dir)).or_insert_with(|| (Vec::new(), Vec::new()));
+            let entry = groups
+                .entry((file.username.clone(), parent_dir))
+                .or_insert_with(|| (Vec::new(), Vec::new()));
             let lower = clean.to_lowercase();
             if lower.ends_with(".flac") || lower.ends_with(".wav") {
                 entry.0.push(file.clone());
-            } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png") {
+            } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".png")
+            {
                 entry.1.push(file.clone());
             }
         }
@@ -613,13 +661,23 @@ impl DownloaderState {
                 let total_size_bytes: u64 = tracks.iter().map(|t| t.size).sum::<u64>()
                     + companion_images.iter().map(|img| img.size).sum::<u64>();
 
-                let peer_match = self.picker.candidates.iter().find(|c| c.username == username);
-                let speed_kbps = peer_match
-                    .and_then(|c| c.speed_kbps)
-                    .or_else(|| tracks.iter().find_map(|t| t.upload_speed.map(|s| (s as f32) / 1024.0)));
-                let in_queue = peer_match
-                    .map(|c| c.in_queue)
-                    .unwrap_or_else(|| tracks.iter().map(|t| t.queue_length as usize).max().unwrap_or(0));
+                let peer_match = self
+                    .picker
+                    .candidates
+                    .iter()
+                    .find(|c| c.username == username);
+                let speed_kbps = peer_match.and_then(|c| c.speed_kbps).or_else(|| {
+                    tracks
+                        .iter()
+                        .find_map(|t| t.upload_speed.map(|s| (s as f32) / 1024.0))
+                });
+                let in_queue = peer_match.map(|c| c.in_queue).unwrap_or_else(|| {
+                    tracks
+                        .iter()
+                        .map(|t| t.queue_length as usize)
+                        .max()
+                        .unwrap_or(0)
+                });
 
                 let target_track_idx = if !target_lower.is_empty() {
                     tracks.iter().position(|t| {
@@ -647,21 +705,29 @@ impl DownloaderState {
         clusters.retain(|c| {
             c.tracks.len() >= 2
                 || c.target_track_idx.is_some()
-                || c.relevance_score(&self.picker.target_artist, &self.picker.target_title) >= 50_000
+                || c.relevance_score(&self.picker.target_artist, &self.picker.target_title)
+                    >= 50_000
         });
 
         // Sort dynamically based on active AlbumSortMode
         match self.picker.album_sort_mode {
             AlbumSortMode::FastestPeer => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_a =
+                        a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     let sp_a = a.speed_kbps.unwrap_or(0.0);
                     let sp_b = b.speed_kbps.unwrap_or(0.0);
-                    rel_b.cmp(&rel_a)
+                    rel_b
+                        .cmp(&rel_a)
                         .then_with(|| sp_b.partial_cmp(&sp_a).unwrap_or(std::cmp::Ordering::Equal))
                         .then_with(|| a.in_queue.cmp(&b.in_queue))
-                        .then_with(|| b.target_track_idx.is_some().cmp(&a.target_track_idx.is_some()))
+                        .then_with(|| {
+                            b.target_track_idx
+                                .is_some()
+                                .cmp(&a.target_track_idx.is_some())
+                        })
                         .then_with(|| b.tracks.len().cmp(&a.tracks.len()))
                         .then_with(|| a.directory.cmp(&b.directory))
                         .then_with(|| a.username.cmp(&b.username))
@@ -669,10 +735,17 @@ impl DownloaderState {
             }
             AlbumSortMode::TargetAndTrackCount => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    rel_b.cmp(&rel_a)
-                        .then_with(|| b.target_track_idx.is_some().cmp(&a.target_track_idx.is_some()))
+                    let rel_a =
+                        a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    rel_b
+                        .cmp(&rel_a)
+                        .then_with(|| {
+                            b.target_track_idx
+                                .is_some()
+                                .cmp(&a.target_track_idx.is_some())
+                        })
                         .then_with(|| b.tracks.len().cmp(&a.tracks.len()))
                         .then_with(|| a.in_queue.cmp(&b.in_queue))
                         .then_with(|| {
@@ -686,16 +759,23 @@ impl DownloaderState {
             }
             AlbumSortMode::ShortestQueue => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    rel_b.cmp(&rel_a)
+                    let rel_a =
+                        a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    rel_b
+                        .cmp(&rel_a)
                         .then_with(|| a.in_queue.cmp(&b.in_queue))
                         .then_with(|| {
                             let sp_a = a.speed_kbps.unwrap_or(0.0);
                             let sp_b = b.speed_kbps.unwrap_or(0.0);
                             sp_b.partial_cmp(&sp_a).unwrap_or(std::cmp::Ordering::Equal)
                         })
-                        .then_with(|| b.target_track_idx.is_some().cmp(&a.target_track_idx.is_some()))
+                        .then_with(|| {
+                            b.target_track_idx
+                                .is_some()
+                                .cmp(&a.target_track_idx.is_some())
+                        })
                         .then_with(|| b.tracks.len().cmp(&a.tracks.len()))
                         .then_with(|| a.directory.cmp(&b.directory))
                         .then_with(|| a.username.cmp(&b.username))
@@ -703,12 +783,27 @@ impl DownloaderState {
             }
             AlbumSortMode::HighestQuality => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    rel_b.cmp(&rel_a)
-                        .then_with(|| b.max_bit_depth().unwrap_or(0).cmp(&a.max_bit_depth().unwrap_or(0)))
-                        .then_with(|| b.max_sample_rate().unwrap_or(0).cmp(&a.max_sample_rate().unwrap_or(0)))
-                        .then_with(|| b.max_bitrate().unwrap_or(0).cmp(&a.max_bitrate().unwrap_or(0)))
+                    let rel_a =
+                        a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    rel_b
+                        .cmp(&rel_a)
+                        .then_with(|| {
+                            b.max_bit_depth()
+                                .unwrap_or(0)
+                                .cmp(&a.max_bit_depth().unwrap_or(0))
+                        })
+                        .then_with(|| {
+                            b.max_sample_rate()
+                                .unwrap_or(0)
+                                .cmp(&a.max_sample_rate().unwrap_or(0))
+                        })
+                        .then_with(|| {
+                            b.max_bitrate()
+                                .unwrap_or(0)
+                                .cmp(&a.max_bitrate().unwrap_or(0))
+                        })
                         .then_with(|| {
                             let sp_a = a.speed_kbps.unwrap_or(0.0);
                             let sp_b = b.speed_kbps.unwrap_or(0.0);
@@ -721,9 +816,12 @@ impl DownloaderState {
             }
             AlbumSortMode::ReleaseTitle => {
                 clusters.sort_by(|a, b| {
-                    let rel_a = a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    rel_b.cmp(&rel_a)
+                    let rel_a =
+                        a.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        b.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    rel_b
+                        .cmp(&rel_a)
                         .then_with(|| a.directory.to_lowercase().cmp(&b.directory.to_lowercase()))
                         .then_with(|| a.username.cmp(&b.username))
                 });
@@ -742,11 +840,18 @@ impl DownloaderState {
                 }
                 let clean_combined: String = combined
                     .chars()
-                    .map(|ch| if ch.is_alphanumeric() || ch.is_whitespace() { ch } else { ' ' })
+                    .map(|ch| {
+                        if ch.is_alphanumeric() || ch.is_whitespace() {
+                            ch
+                        } else {
+                            ' '
+                        }
+                    })
                     .collect();
                 tokens.iter().all(|tok| {
                     let clean_tok: String = tok.chars().filter(|ch| ch.is_alphanumeric()).collect();
-                    (!clean_tok.is_empty() && clean_combined.contains(&clean_tok)) || combined.contains(tok)
+                    (!clean_tok.is_empty() && clean_combined.contains(&clean_tok))
+                        || combined.contains(tok)
                 })
             });
         }
@@ -815,18 +920,27 @@ impl DownloaderState {
             (0..self.picker.candidates.len()).collect()
         } else {
             let tokens: Vec<&str> = filter.split_whitespace().collect();
-            self.picker.candidates
+            self.picker
+                .candidates
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| {
-                    let combined = format!("{} {} {}", c.filename, c.directory_name(), c.username).to_lowercase();
+                    let combined = format!("{} {} {}", c.filename, c.directory_name(), c.username)
+                        .to_lowercase();
                     let clean_combined: String = combined
                         .chars()
-                        .map(|ch| if ch.is_alphanumeric() || ch.is_whitespace() { ch } else { ' ' })
+                        .map(|ch| {
+                            if ch.is_alphanumeric() || ch.is_whitespace() {
+                                ch
+                            } else {
+                                ' '
+                            }
+                        })
                         .collect();
                     tokens.iter().all(|t| {
                         let clean_t: String = t.chars().filter(|ch| ch.is_alphanumeric()).collect();
-                        (!clean_t.is_empty() && clean_combined.contains(&clean_t)) || combined.contains(t)
+                        (!clean_t.is_empty() && clean_combined.contains(&clean_t))
+                            || combined.contains(t)
                     })
                 })
                 .map(|(idx, _)| idx)
@@ -838,12 +952,19 @@ impl DownloaderState {
                 indices.sort_by(|&a, &b| {
                     let ca = &self.picker.candidates[a];
                     let cb = &self.picker.candidates[b];
-                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_a =
+                        ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
                     let speed_a = ca.speed_kbps.unwrap_or(0.0);
                     let speed_b = cb.speed_kbps.unwrap_or(0.0);
-                    rel_b.cmp(&rel_a)
-                        .then_with(|| speed_b.partial_cmp(&speed_a).unwrap_or(std::cmp::Ordering::Equal))
+                    rel_b
+                        .cmp(&rel_a)
+                        .then_with(|| {
+                            speed_b
+                                .partial_cmp(&speed_a)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
                         .then_with(|| ca.in_queue.cmp(&cb.in_queue))
                 });
             }
@@ -851,24 +972,33 @@ impl DownloaderState {
                 indices.sort_by(|&a, &b| {
                     let ca = &self.picker.candidates[a];
                     let cb = &self.picker.candidates[b];
-                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    rel_b.cmp(&rel_a)
-                        .then_with(|| Self::audio_candidate_quality_score(cb).cmp(&Self::audio_candidate_quality_score(ca)))
+                    let rel_a =
+                        ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    rel_b.cmp(&rel_a).then_with(|| {
+                        Self::audio_candidate_quality_score(cb)
+                            .cmp(&Self::audio_candidate_quality_score(ca))
+                    })
                 });
             }
             AlbumSortMode::ShortestQueue => {
                 indices.sort_by(|&a, &b| {
                     let ca = &self.picker.candidates[a];
                     let cb = &self.picker.candidates[b];
-                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    rel_b.cmp(&rel_a)
+                    let rel_a =
+                        ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    rel_b
+                        .cmp(&rel_a)
                         .then_with(|| ca.in_queue.cmp(&cb.in_queue))
                         .then_with(|| {
                             let speed_a = ca.speed_kbps.unwrap_or(0.0);
                             let speed_b = cb.speed_kbps.unwrap_or(0.0);
-                            speed_b.partial_cmp(&speed_a).unwrap_or(std::cmp::Ordering::Equal)
+                            speed_b
+                                .partial_cmp(&speed_a)
+                                .unwrap_or(std::cmp::Ordering::Equal)
                         })
                 });
             }
@@ -876,10 +1006,17 @@ impl DownloaderState {
                 indices.sort_by(|&a, &b| {
                     let ca = &self.picker.candidates[a];
                     let cb = &self.picker.candidates[b];
-                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    rel_b.cmp(&rel_a)
-                        .then_with(|| cb.score.partial_cmp(&ca.score).unwrap_or(std::cmp::Ordering::Equal))
+                    let rel_a =
+                        ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    rel_b
+                        .cmp(&rel_a)
+                        .then_with(|| {
+                            cb.score
+                                .partial_cmp(&ca.score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
                         .then_with(|| ca.filename.len().cmp(&cb.filename.len()))
                 });
             }
@@ -887,9 +1024,12 @@ impl DownloaderState {
                 indices.sort_by(|&a, &b| {
                     let ca = &self.picker.candidates[a];
                     let cb = &self.picker.candidates[b];
-                    let rel_a = ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    let rel_b = cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
-                    rel_b.cmp(&rel_a)
+                    let rel_a =
+                        ca.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    let rel_b =
+                        cb.relevance_score(&self.picker.target_artist, &self.picker.target_title);
+                    rel_b
+                        .cmp(&rel_a)
                         .then_with(|| ca.filename.to_lowercase().cmp(&cb.filename.to_lowercase()))
                 });
             }
@@ -903,7 +1043,8 @@ impl DownloaderState {
         self.adv_search.is_open = true;
         self.adv_search.focused_field = 0;
         self.adv_search.target_engine = self.selected_policy;
-        self.status_message = "Search & Download: paste a link or enter song details, then press Enter.".to_string();
+        self.status_message =
+            "Search & Download: paste a link or enter song details, then press Enter.".to_string();
     }
 
     pub fn open_search_modal_with_text(&mut self, text: &str) {
@@ -915,7 +1056,10 @@ impl DownloaderState {
         self.adv_search.album.clear();
         self.input_text = text.trim().to_string();
         self.adv_search.target_engine = self.selected_policy;
-        self.status_message = format!("Ready to download: {} · Press Enter to start.", self.input_text);
+        self.status_message = format!(
+            "Ready to download: {} · Press Enter to start.",
+            self.input_text
+        );
     }
 
     pub fn downloads_directory() -> std::path::PathBuf {
@@ -963,7 +1107,9 @@ impl DownloaderState {
             self.picker.list_state.select(None);
         } else {
             self.picker.selected_idx = self.picker.selected_idx.min(remaining - 1);
-            self.picker.list_state.select(Some(self.picker.selected_idx));
+            self.picker
+                .list_state
+                .select(Some(self.picker.selected_idx));
         }
         self.status_message = format!("Blocked peer @{} and hid their files.", peer);
         Some(peer)
@@ -993,7 +1139,10 @@ impl DownloaderState {
                 self.picker.target_artist = cleaned.artist.unwrap_or_default();
                 self.picker.target_title = cleaned.title;
                 self.picker.is_open = true;
-                self.status_message = format!("Opened Pick a Download ({} files found).", self.picker.candidates.len());
+                self.status_message = format!(
+                    "Opened Pick a Download ({} files found).",
+                    self.picker.candidates.len()
+                );
                 return true;
             }
         }
@@ -1059,10 +1208,7 @@ impl DownloaderState {
         self.picker.selected_idx = target_idx;
         self.picker.list_state.select(Some(target_idx));
         self.picker.bypass_fake_warning = false;
-        self.status_message = format!(
-            "Viewing full album: {}",
-            clusters[target_idx].directory
-        );
+        self.status_message = format!("Viewing full album: {}", clusters[target_idx].directory);
         true
     }
 
@@ -1104,10 +1250,7 @@ impl DownloaderState {
         self.picker.filter_text.clear();
         self.picker.is_filtering = false;
         let filtered = self.filtered_lossless_indices();
-        let disp_idx = filtered
-            .iter()
-            .position(|&i| i == cand_idx)
-            .unwrap_or(0);
+        let disp_idx = filtered.iter().position(|&i| i == cand_idx).unwrap_or(0);
         self.picker.selected_idx = disp_idx;
         self.picker.list_state.select(Some(disp_idx));
         self.confirm_lossless_selection();
@@ -1142,7 +1285,8 @@ impl DownloaderState {
         if self.queue.jobs.is_empty() {
             return;
         }
-        let next = (self.queue.selected_idx as i32 + delta).clamp(0, (self.queue.jobs.len() - 1) as i32) as usize;
+        let next = (self.queue.selected_idx as i32 + delta)
+            .clamp(0, (self.queue.jobs.len() - 1) as i32) as usize;
         self.queue.selected_idx = next;
         self.queue.list_state.select(Some(next));
     }
@@ -1157,28 +1301,27 @@ impl DownloaderState {
     }
 
     pub fn load_path_into_player(&mut self, path: &std::path::Path, autoplay: bool) -> bool {
-        match self.player.load_file(path) {
-            Ok(info) => {
-                self.active_lab_track = Some(path.to_path_buf());
-                self.active_album_context = self.library.find_album_track_context(path);
-                if autoplay {
-                    self.player.play();
-                } else {
-                    self.player.pause();
-                }
-                self.status_message = format!(
-                    "{}: '{}'{}",
-                    if autoplay { "Playing" } else { "Loaded" },
-                    info.title,
-                    if autoplay { "" } else { " (Paused — press Space to play)" }
-                );
-                true
-            }
-            Err(e) => {
-                self.status_message = format!("Failed to load '{}': {}", path.display(), e);
-                false
-            }
+        if !path.exists() {
+            self.status_message =
+                format!("Failed to load '{}': File does not exist", path.display());
+            return false;
         }
+        self.active_lab_track = Some(path.to_path_buf());
+        self.active_album_context = self.library.find_album_track_context(path);
+        let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+        let _ = self
+            .player
+            .start_streaming_file(path.to_path_buf(), autoplay);
+        self.status_message = format!(
+            "{}: '{}'...",
+            if autoplay {
+                "Loading & playing"
+            } else {
+                "Loading"
+            },
+            title
+        );
+        true
     }
 
     pub fn send_path_to_eq_lab(&mut self, path: &std::path::Path) {
@@ -1186,34 +1329,53 @@ impl DownloaderState {
             self.active_tab = DownloaderTab::Eq;
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("track");
             self.status_message = format!(
-                "EQ Lab: Loaded '{}'. Press [Space] to audition, [X] to export EQ version.",
+                "EQ Lab: Loading '{}'. Press [Space] to audition, [X] to export EQ version.",
                 name
             );
         }
     }
 
     pub fn send_path_to_editor(&mut self, path: &std::path::Path) {
-        if self.load_path_into_player(path, false) {
-            if let Some((samples, sr)) = self.player.clone_samples() {
-                let title = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Track")
-                    .to_string();
-                self.editor.load_buffer(Some(path.to_path_buf()), title.clone(), samples, sr as f32);
-                self.active_tab = DownloaderTab::Editor;
-                self.status_message = format!(
-                    "Editor: Loaded '{}'. Set [A]/[B] markers, [T] Trim, [D] Cut, [L] Loop, [X] Export.",
-                    title
-                );
-            }
+        if !path.exists() {
+            self.status_message = format!("Editor: File does not exist: '{}'", path.display());
+            return;
         }
+        let path_owned = path.to_path_buf();
+        let title = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Track")
+            .to_string();
+        let target_sr = self.player.sample_rate().round() as u32;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.editor_prep_rx = Some(rx);
+        self.active_tab = DownloaderTab::Editor;
+        self.status_message = format!("Editor: Decoding '{}' into editing buffer...", title);
+        std::thread::spawn(move || {
+            match crate::dsp::player::decode_whole_file(&path_owned, target_sr) {
+                Ok((samples, info)) => {
+                    let _ = tx.send(EditorPrepUpdate::LoadedTrack {
+                        path: path_owned,
+                        title,
+                        samples,
+                        sample_rate: info.sample_rate as f32,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(EditorPrepUpdate::Failed(format!(
+                        "Editor decode failed: {}",
+                        e
+                    )));
+                }
+            }
+        });
     }
 
     pub fn add_path_to_merge_queue(&mut self, path: &std::path::Path) {
         let track = crate::ui::downloader::library::inspect_audio_track(path, None, 0);
         let dur = track.duration_secs.unwrap_or(0.0);
-        self.editor.add_to_merge_queue(path.to_path_buf(), track.filename(), dur);
+        self.editor
+            .add_to_merge_queue(path.to_path_buf(), track.filename(), dur);
         self.status_message = format!(
             "Added '{}' to Editor Merge Queue ({} tracks queued).",
             track.filename(),
@@ -1239,7 +1401,8 @@ impl DownloaderState {
             channels: 2,
             format: "PCM".to_string(),
         };
-        self.player.load_pcm_buffer(self.editor.samples.clone(), info);
+        self.player
+            .load_pcm_buffer(self.editor.samples.clone(), info);
         if self.editor.loop_preview {
             if let Some((s, e)) = self.editor.selected_range() {
                 self.player.set_loop_region(true, s, e);
@@ -1252,43 +1415,60 @@ impl DownloaderState {
 
     pub fn bake_merge_queue(&mut self) {
         if self.editor.merge_queue.len() < 2 {
-            self.status_message = "Add at least 2 tracks to Merge Queue (press [+] in Library).".to_string();
+            self.status_message =
+                "Add at least 2 tracks to Merge Queue (press [+] in Library).".to_string();
             return;
         }
         let target_sr = self.player.sample_rate();
-        let decoder = crate::dsp::TrackPlayer::new(target_sr);
-        let mut buffers: Vec<Vec<[f32; 2]>> = Vec::with_capacity(self.editor.merge_queue.len());
-        let mut first_title = String::new();
-        for (i, entry) in self.editor.merge_queue.iter().enumerate() {
-            match decoder.load_file(&entry.path) {
-                Ok(_) => {
-                    if let Some((pcm, _)) = decoder.clone_samples() {
+        let target_sr_u32 = target_sr.round() as u32;
+        let entries: Vec<(std::path::PathBuf, String)> = self
+            .editor
+            .merge_queue
+            .iter()
+            .map(|e| (e.path.clone(), e.title.clone()))
+            .collect();
+        let transition = self.editor.merge_transition;
+        let transition_label = transition.label().to_string();
+        let count = entries.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.editor_prep_rx = Some(rx);
+        self.status_message = format!("Editor: Decoding & merging {} tracks off-thread...", count);
+        std::thread::spawn(move || {
+            let mut buffers: Vec<Vec<[f32; 2]>> = Vec::with_capacity(entries.len());
+            let mut first_title = String::new();
+            for (i, (path, title)) in entries.into_iter().enumerate() {
+                match crate::dsp::player::decode_whole_file(&path, target_sr_u32) {
+                    Ok((pcm, _)) => {
                         if i == 0 {
-                            first_title = entry.title.clone();
+                            first_title = title;
                         }
                         buffers.push(pcm);
                     }
-                }
-                Err(e) => {
-                    self.status_message = format!("Merge failed decoding '{}': {}", entry.title, e);
-                    return;
+                    Err(e) => {
+                        let _ = tx.send(EditorPrepUpdate::Failed(format!(
+                            "Merge failed decoding '{}': {}",
+                            title, e
+                        )));
+                        return;
+                    }
                 }
             }
-        }
-        if buffers.len() < 2 {
-            self.status_message = "Merge aborted: fewer than 2 readable tracks.".to_string();
-            return;
-        }
-        let merged = crate::dsp::editor_dsp::merge_buffers(&buffers, self.editor.merge_transition, target_sr);
-        let title = format!("{} + {} more (Merged)", first_title, buffers.len() - 1);
-        self.editor.replace_with_merged_buffer(merged, title, target_sr);
-        self.sync_editor_to_player(false);
-        self.status_message = format!(
-            "Merged {} tracks ({}) — length {:.1}s. Press [Space] to preview or [X] to export.",
-            buffers.len(),
-            self.editor.merge_transition.label(),
-            self.editor.duration_secs()
-        );
+            if buffers.len() < 2 {
+                let _ = tx.send(EditorPrepUpdate::Failed(
+                    "Merge aborted: fewer than 2 readable tracks.".to_string(),
+                ));
+                return;
+            }
+            let merged = crate::dsp::editor_dsp::merge_buffers(&buffers, transition, target_sr);
+            let title = format!("{} + {} more (Merged)", first_title, buffers.len() - 1);
+            let _ = tx.send(EditorPrepUpdate::MergedTracks {
+                title,
+                samples: merged,
+                sample_rate: target_sr,
+                track_count: buffers.len(),
+                transition_label,
+            });
+        });
     }
 
     pub fn play_adjacent_library_track(&mut self, delta: isize) -> bool {
@@ -1346,19 +1526,17 @@ impl DownloaderState {
                 }
             }
             _ => {
-                let target = self
-                    .active_lab_track
-                    .clone()
-                    .or_else(|| {
-                        self.queue
-                            .jobs
-                            .get(self.queue.selected_idx)
-                            .and_then(|j| self.find_audio_for_job(j))
-                    });
+                let target = self.active_lab_track.clone().or_else(|| {
+                    self.queue
+                        .jobs
+                        .get(self.queue.selected_idx)
+                        .and_then(|j| self.find_audio_for_job(j))
+                });
                 if let Some(p) = target {
                     self.export_modal.open_for_eq(p, &root);
                 } else {
-                    self.status_message = "Select a downloaded track in [2] Library first to export.".to_string();
+                    self.status_message =
+                        "Select a downloaded track in [2] Library first to export.".to_string();
                 }
             }
         }
@@ -1405,7 +1583,11 @@ impl DownloaderState {
                         apply_restoration,
                         apply_limiter,
                         preserve_tags,
-                        title_suffix: Some(if apply_eq { "(EQ + Edited)".into() } else { "(Edited)".into() }),
+                        title_suffix: Some(if apply_eq {
+                            "(EQ + Edited)".into()
+                        } else {
+                            "(Edited)".into()
+                        }),
                     };
                     match crate::dsp::editor_dsp::export_processed_audio(&samples, sr, &cfg) {
                         Ok(p) => {
@@ -1442,7 +1624,11 @@ impl DownloaderState {
                         preserve_tags,
                         title_suffix: Some("(EQ)".to_string()),
                     };
-                    match crate::dsp::editor_dsp::export_processed_audio(&samples, decoded_sr as f32, &cfg) {
+                    match crate::dsp::editor_dsp::export_processed_audio(
+                        &samples,
+                        decoded_sr as f32,
+                        &cfg,
+                    ) {
                         Ok(p) => {
                             let _ = tx.send(ExportUpdate::Completed(p, TrackOrigin::EqExport));
                         }
@@ -1462,7 +1648,8 @@ impl DownloaderState {
                     album.tracks.iter().map(|t| t.path.clone()).collect();
                 let album_name = album.name.clone();
                 let out_dir = if save_to_exports {
-                    root.join("Orchestria Exports").join(format!("{} (EQ)", album_name))
+                    root.join("Orchestria Exports")
+                        .join(format!("{} (EQ)", album_name))
                 } else {
                     album.dir_path.join("EQ Export")
                 };
@@ -1471,10 +1658,7 @@ impl DownloaderState {
                     let mut saved = Vec::new();
                     let total = tracks.len();
                     for (i, src) in tracks.into_iter().enumerate() {
-                        let stem = src
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("track");
+                        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
                         let _ = tx.send(ExportUpdate::Progress(format!(
                             "Exporting {}/{}: {}",
                             i + 1,
@@ -1501,7 +1685,11 @@ impl DownloaderState {
                             preserve_tags,
                             title_suffix: Some("(EQ)".to_string()),
                         };
-                        if let Ok(p) = crate::dsp::editor_dsp::export_processed_audio(&samples, decoded_sr as f32, &cfg) {
+                        if let Ok(p) = crate::dsp::editor_dsp::export_processed_audio(
+                            &samples,
+                            decoded_sr as f32,
+                            &cfg,
+                        ) {
                             saved.push(p);
                         }
                     }
@@ -1510,5 +1698,4 @@ impl DownloaderState {
             }
         }
     }
-
 }

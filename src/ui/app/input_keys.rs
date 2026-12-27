@@ -12,6 +12,7 @@ use crate::ui::mode_modal::WorkstationMode;
 use crate::ui::nicotine_modal::NicotineModalAction;
 use crate::ui::preset_modal::{ModalKeyAction, PresetModalState};
 
+use super::actions::AppAction;
 use super::modals::ActiveModal;
 use super::render_eq::mastering_controls_for_category;
 use super::App;
@@ -50,30 +51,30 @@ impl App {
         // -1. If Right-Click Context Menu is open, intercept navigation & selection
         if self.active_modal() == Some(ActiveModal::ContextMenu) {
             if let Some(ref mut menu) = self.context_menu {
-            match key.code {
-                KeyCode::Esc => {
-                    self.context_menu = None;
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    menu.move_up();
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    menu.move_down();
-                }
-                KeyCode::Enter => {
-                    let act = menu.selected_action();
-                    self.context_menu = None;
-                    if let Some(action) = act {
-                        if self.execute_context_action(action) {
-                            self.streamer.terminate();
-                            return KeyOutcome::Quit;
+                match key.code {
+                    KeyCode::Esc => {
+                        self.context_menu = None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        menu.move_up();
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        menu.move_down();
+                    }
+                    KeyCode::Enter => {
+                        let act = menu.selected_action();
+                        self.context_menu = None;
+                        if let Some(action) = act {
+                            if self.execute_context_action(action) {
+                                self.streamer.terminate();
+                                return KeyOutcome::Quit;
+                            }
                         }
                     }
+                    _ => {
+                        self.context_menu = None;
+                    }
                 }
-                _ => {
-                    self.context_menu = None;
-                }
-            }
             }
             return KeyOutcome::Continue;
         }
@@ -188,6 +189,15 @@ impl App {
                         self.set_status(&msg);
                     }
                 }
+                crate::ui::setup_modal::SetupModalAction::RestoreOriginalRoute => {
+                    if self.streamer.is_input_capture_enabled() {
+                        let (_, msg) = self.streamer.toggle_input_capture();
+                        self.set_status(&format!("Original output restored ({})", msg));
+                    } else {
+                        crate::dsp::streamer::restore_system_output();
+                        self.set_status("Original system audio output route restored.");
+                    }
+                }
                 crate::ui::setup_modal::SetupModalAction::RequestAppQuit => {
                     return KeyOutcome::Quit;
                 }
@@ -195,7 +205,9 @@ impl App {
                     if crate::driver::trigger_system_reboot().is_ok() {
                         return KeyOutcome::Quit;
                     }
-                    self.set_status("OS restart canceled or unavailable; restart manually when ready.");
+                    self.set_status(
+                        "OS restart canceled or unavailable; restart manually when ready.",
+                    );
                 }
             }
             return KeyOutcome::Continue;
@@ -237,17 +249,15 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && (key.code == KeyCode::Char('u') || key.code == KeyCode::Char('U'))
         {
-            if let crate::ui::update_modal::UpdateModalAction::StatusUpdate(msg) =
-                self.update_modal.open_or_check_now()
-            {
-                self.set_status(&msg);
-            }
+            self.dispatch_action(AppAction::OpenUpdateModal);
             return KeyOutcome::Continue;
         }
 
         // 2. If Downloader is actively capturing input or has an interactive modal open, DO NOT intercept global character hotkeys
         if self.active_modal() == Some(ActiveModal::DownloaderOverlay) {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C')) {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C'))
+            {
                 return KeyOutcome::Quit;
             }
             // Allow `?` to open Keybinds modal from Release Picker when not typing filter/manual search
@@ -275,7 +285,9 @@ impl App {
 
         // 2d. If StreamingHub is capturing search input, route directly
         if self.active_modal() == Some(ActiveModal::StreamingOverlay) {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C')) {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C'))
+            {
                 return KeyOutcome::Quit;
             }
             self.streaming_hub.handle_key(key.code);
@@ -295,7 +307,10 @@ impl App {
                     }
                     NicotineModalAction::SelectAccount(acc) => {
                         self.downloader.active_soulseek_user = Some(acc.username.clone());
-                        self.set_status(&format!("Verified Soulseek account: {} ({})", acc.username, acc.source));
+                        self.set_status(&format!(
+                            "Verified Soulseek account: {} ({})",
+                            acc.username, acc.source
+                        ));
                     }
                     NicotineModalAction::Logout => {
                         crate::harvest::soulseek::SoulseekOrchestrator::global()
@@ -327,11 +342,21 @@ impl App {
                         self.set_status(&msg);
                     }
                     NicotineModalAction::RestartDaemon => {
-                        if let Some(acc) = self.nicotine_modal.accounts.get(self.nicotine_modal.selected_account_idx).cloned() {
-                            self.set_status(&format!("Reconnecting to Soulseek as '{}'...", acc.username));
+                        if let Some(acc) = self
+                            .nicotine_modal
+                            .accounts
+                            .get(self.nicotine_modal.selected_account_idx)
+                            .cloned()
+                        {
+                            self.set_status(&format!(
+                                "Reconnecting to Soulseek as '{}'...",
+                                acc.username
+                            ));
                             self.nicotine_modal.start_connect(acc);
                         } else {
-                            self.set_status("No Soulseek account configured. Press [M] to sign in.");
+                            self.set_status(
+                                "No Soulseek account configured. Press [M] to sign in.",
+                            );
                             self.nicotine_modal.rescan();
                         }
                     }
@@ -344,45 +369,48 @@ impl App {
         if self.active_modal() == Some(ActiveModal::ModeSelector) {
             match key.code {
                 KeyCode::Char('1') => {
-                    self.active_mode = WorkstationMode::Downloader;
-                    self.mode_modal.is_open = false;
-                    self.set_status("Workspace: Downloads");
+                    self.dispatch_action(AppAction::SwitchWorkspace(WorkstationMode::Downloader));
                 }
                 KeyCode::Char('2') => {
-                    self.active_mode = WorkstationMode::SystemEq;
-                    self.mode_modal.is_open = false;
-                    self.set_status("Workspace: EQ & Sound");
+                    self.dispatch_action(AppAction::SwitchWorkspace(WorkstationMode::SystemEq));
                 }
                 KeyCode::Char('3') => {
-                    self.active_mode = WorkstationMode::StreamingHub;
-                    self.mode_modal.is_open = false;
-                    self.set_status("Workspace: Stream");
+                    self.dispatch_action(AppAction::SwitchWorkspace(WorkstationMode::StreamingHub));
                 }
                 KeyCode::Up => {
-                    self.mode_modal.selected_index = if self.mode_modal.selected_index == 0 { 2 } else { self.mode_modal.selected_index - 1 };
+                    self.mode_modal.selected_index = if self.mode_modal.selected_index == 0 {
+                        2
+                    } else {
+                        self.mode_modal.selected_index - 1
+                    };
                 }
                 KeyCode::Down => {
                     self.mode_modal.selected_index = (self.mode_modal.selected_index + 1) % 3;
                 }
                 KeyCode::Enter => {
-                    self.active_mode = self.mode_modal.current_mode();
-                    self.mode_modal.is_open = false;
-                    self.set_status(&format!("Workspace: {:?}", self.active_mode));
+                    let chosen = self.mode_modal.current_mode();
+                    self.dispatch_action(AppAction::SwitchWorkspace(chosen));
                 }
                 KeyCode::Esc => {
                     self.mode_modal.is_open = false;
                 }
                 KeyCode::Char('q') | KeyCode::Char('Q') => {
-                    self.open_exit_confirm();
+                    self.dispatch_action(AppAction::OpenExitConfirm);
                 }
-                KeyCode::Char('c') | KeyCode::Char('C') if key.modifiers.contains(KeyModifiers::CONTROL) => return KeyOutcome::Quit,
+                KeyCode::Char('c') | KeyCode::Char('C')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    return KeyOutcome::Quit
+                }
                 _ => {}
             }
             return KeyOutcome::Continue;
         }
 
         // 4. Global Hotkeys
-        if key.modifiers.contains(KeyModifiers::CONTROL) && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C')) {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('C'))
+        {
             return KeyOutcome::Quit;
         }
 
@@ -390,54 +418,58 @@ impl App {
         // Note: bare 'D' / Shift+D is intentionally NOT intercepted here so deleting items works reliably.
         let is_dac_hotkey = match key.code {
             KeyCode::F(6) => true,
-            KeyCode::Char('d') | KeyCode::Char('D') if key.modifiers.contains(KeyModifiers::CONTROL) => true,
+            KeyCode::Char('d') | KeyCode::Char('D')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                true
+            }
             _ => false,
         };
 
         if is_dac_hotkey && !self.is_capturing_text_input() {
-            let reverse = (key.modifiers.contains(KeyModifiers::SHIFT) && key.modifiers.contains(KeyModifiers::CONTROL))
+            let reverse = (key.modifiers.contains(KeyModifiers::SHIFT)
+                && key.modifiers.contains(KeyModifiers::CONTROL))
                 || (key.code == KeyCode::F(6) && key.modifiers.contains(KeyModifiers::SHIFT));
-            let new_flavor = if reverse {
-                self.streamer.cycle_dac_flavor_reverse()
-            } else {
-                self.streamer.cycle_dac_flavor()
-            };
-            self.set_status(&format!("DAC Mimicker: {}", new_flavor.label()));
+            self.dispatch_action(AppAction::CycleDacFlavor { forward: !reverse });
             return KeyOutcome::Continue;
         }
 
         // Preset Management Hotkeys (Shift+S, Shift+I, Shift+U, Shift+R)
         // Active only in SystemEq mode to prevent overriding Downloader keys (such as 'S' for Advanced Search)
         if self.active_mode == WorkstationMode::SystemEq {
-            if (key.modifiers.contains(KeyModifiers::SHIFT) && (key.code == KeyCode::Char('S') || key.code == KeyCode::Char('s')))
+            if (key.modifiers.contains(KeyModifiers::SHIFT)
+                && (key.code == KeyCode::Char('S') || key.code == KeyCode::Char('s')))
                 || key.code == KeyCode::Char('S')
             {
                 self.preset_modal = PresetModalState::new_save_current();
                 return KeyOutcome::Continue;
             }
-            if (key.modifiers.contains(KeyModifiers::SHIFT) && (key.code == KeyCode::Char('I') || key.code == KeyCode::Char('i')))
+            if (key.modifiers.contains(KeyModifiers::SHIFT)
+                && (key.code == KeyCode::Char('I') || key.code == KeyCode::Char('i')))
                 || key.code == KeyCode::Char('I')
             {
                 self.preset_modal = PresetModalState::new_import_squiglink();
                 return KeyOutcome::Continue;
             }
-            if (key.modifiers.contains(KeyModifiers::SHIFT) && (key.code == KeyCode::Char('U') || key.code == KeyCode::Char('u')))
+            if (key.modifiers.contains(KeyModifiers::SHIFT)
+                && (key.code == KeyCode::Char('U') || key.code == KeyCode::Char('u')))
                 || key.code == KeyCode::Char('U')
             {
                 self.preset_modal = PresetModalState::new_download_url();
                 return KeyOutcome::Continue;
             }
 
-            if (key.modifiers.contains(KeyModifiers::SHIFT) && (key.code == KeyCode::Char('R') || key.code == KeyCode::Char('r')))
+            if (key.modifiers.contains(KeyModifiers::SHIFT)
+                && (key.code == KeyCode::Char('R') || key.code == KeyCode::Char('r')))
                 || key.code == KeyCode::Char('R')
             {
-                self.reset_all_settings();
+                self.dispatch_action(AppAction::ResetAllSettings);
                 return KeyOutcome::Continue;
             }
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => {
-                self.open_exit_confirm();
+                self.dispatch_action(AppAction::OpenExitConfirm);
                 return KeyOutcome::Continue;
             }
             KeyCode::Char('x') | KeyCode::Char('X')
@@ -451,8 +483,7 @@ impl App {
                                 | crate::ui::downloader::DownloaderTab::Visuals
                         )) =>
             {
-                let (_, msg) = self.streamer.toggle_input_capture();
-                self.set_status(&msg);
+                self.dispatch_action(AppAction::ToggleInputCapture);
                 return KeyOutcome::Continue;
             }
             KeyCode::Char('G') if key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -462,7 +493,8 @@ impl App {
             }
             KeyCode::Char('M')
                 if !(self.active_mode == WorkstationMode::Downloader
-                    && self.downloader.active_tab == crate::ui::downloader::DownloaderTab::Editor) =>
+                    && self.downloader.active_tab
+                        == crate::ui::downloader::DownloaderTab::Editor) =>
             {
                 let (_, msg) = self.streamer.toggle_input_capture();
                 self.set_status(&msg);
@@ -477,7 +509,8 @@ impl App {
                 if !key.modifiers.contains(KeyModifiers::SHIFT)
                     && !self.is_capturing_text_input()
                     && !(self.active_mode == WorkstationMode::Downloader
-                        && self.downloader.active_tab == crate::ui::downloader::DownloaderTab::Editor)
+                        && self.downloader.active_tab
+                            == crate::ui::downloader::DownloaderTab::Editor)
                     && !(self.active_mode == WorkstationMode::StreamingHub
                         && !self.streaming_hub.jump_input.is_empty()) =>
             {
@@ -491,24 +524,20 @@ impl App {
                         && !self.downloader.picker.is_filtering
                         && !self.downloader.picker.show_manual_entry_modal) =>
             {
-                let cat = self.active_keybinds_category();
-                self.keybinds_modal.toggle(cat);
+                self.dispatch_action(AppAction::ToggleKeybindsModal);
                 return KeyOutcome::Continue;
             }
             KeyCode::Char(':') if !self.is_capturing_text_input() => {
                 self.command_bar.open();
                 return KeyOutcome::Continue;
             }
-            KeyCode::F(4)
-                if self.active_mode != WorkstationMode::Downloader =>
-            {
+            KeyCode::F(4) if self.active_mode != WorkstationMode::Downloader => {
                 self.nicotine_modal.is_open = !self.nicotine_modal.is_open;
                 self.set_status("Toggled Nicotine+ Lossless Candidate Browser.");
                 return KeyOutcome::Continue;
             }
             KeyCode::F(12) if !self.is_capturing_text_input() => {
-                self.setup_modal.open();
-                self.set_status("Opened System Setup & Dependency Health Wizard.");
+                self.dispatch_action(AppAction::OpenSetupModal);
                 return KeyOutcome::Continue;
             }
             KeyCode::F(5) if !self.is_capturing_text_input() => {
@@ -519,10 +548,15 @@ impl App {
                     .get(self.nicotine_modal.selected_account_idx)
                     .cloned()
                 {
-                    self.set_status(&format!("Reconnecting to Soulseek as '{}'...", acc.username));
+                    self.set_status(&format!(
+                        "Reconnecting to Soulseek as '{}'...",
+                        acc.username
+                    ));
                     self.nicotine_modal.start_connect(acc);
                 } else {
-                    self.set_status("No saved Soulseek account found. Press [A] -> [M] to sign in.");
+                    self.set_status(
+                        "No saved Soulseek account found. Press [A] -> [M] to sign in.",
+                    );
                 }
                 return KeyOutcome::Continue;
             }
@@ -530,7 +564,8 @@ impl App {
                 if self.active_mode == WorkstationMode::SystemEq
                     || (self.active_mode == WorkstationMode::Downloader
                         && !self.downloader.is_capturing_input()
-                        && self.downloader.active_tab != crate::ui::downloader::DownloaderTab::Editor
+                        && self.downloader.active_tab
+                            != crate::ui::downloader::DownloaderTab::Editor
                         && self.downloader.focused_field != 0) =>
             {
                 self.nicotine_modal.is_open = true;
@@ -553,10 +588,10 @@ impl App {
             }
             KeyCode::Char('t') | KeyCode::Char('T')
                 if !(self.active_mode == WorkstationMode::Downloader
-                    && self.downloader.active_tab == crate::ui::downloader::DownloaderTab::Editor) =>
+                    && self.downloader.active_tab
+                        == crate::ui::downloader::DownloaderTab::Editor) =>
             {
-                self.theme.cycle();
-                self.set_status(&format!("Theme: {}", self.theme.name));
+                self.dispatch_action(AppAction::CycleTheme { forward: true });
                 return KeyOutcome::Continue;
             }
             KeyCode::Char('v') | KeyCode::Char('V')
@@ -565,33 +600,21 @@ impl App {
                         && self.downloader.active_tab
                             == crate::ui::downloader::DownloaderTab::Editor) =>
             {
-                self.visuals.cycle_mode();
-                self.set_status(&format!(
-                    "Tile {}: {}",
-                    self.visuals.focused_tile + 1,
-                    self.visuals.mode.short_label()
-                ));
+                self.dispatch_action(AppAction::CycleVisualMode);
                 return KeyOutcome::Continue;
             }
-            KeyCode::Char('s') if self.active_mode == WorkstationMode::SystemEq && self.active_tab != 3 && !key.modifiers.contains(KeyModifiers::SHIFT) => {
-                let (_, msg) = self.streamer.cycle_sync_mode(true);
-                self.set_status(&msg);
+            KeyCode::Char('s')
+                if self.active_mode == WorkstationMode::SystemEq
+                    && self.active_tab != 3
+                    && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                self.dispatch_action(AppAction::CycleSyncMode);
                 return KeyOutcome::Continue;
             }
             KeyCode::Char('b') | KeyCode::Char('B')
                 if self.active_mode == WorkstationMode::SystemEq && self.active_tab != 4 =>
             {
-                let new_state = if let Ok(mut pipe) = self.streamer.pipeline.lock() {
-                    pipe.bypass = !pipe.bypass;
-                    Some(pipe.bypass)
-                } else {
-                    None
-                };
-                if let Some(bp) = new_state {
-                    self.streamer.publish_pipeline_params();
-                    let state = if bp { "ON" } else { "OFF" };
-                    self.set_status(&format!("Bypass mode: {}", state));
-                }
+                self.dispatch_action(AppAction::ToggleDspBypass);
                 return KeyOutcome::Continue;
             }
             KeyCode::Char(' ') if self.active_mode == WorkstationMode::SystemEq => {
@@ -617,21 +640,32 @@ impl App {
                 }
                 return KeyOutcome::Continue;
             }
-            KeyCode::Char('e') | KeyCode::Char('E') if self.active_mode == WorkstationMode::SystemEq => {
+            KeyCode::Char('e') | KeyCode::Char('E')
+                if self.active_mode == WorkstationMode::SystemEq =>
+            {
                 let (_, msg) = self.streamer.cycle_engine_mode();
                 self.sync_active_transducer_gear();
                 self.set_status(&msg);
                 return KeyOutcome::Continue;
             }
-            KeyCode::Char('i') if self.active_mode == WorkstationMode::SystemEq && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char('i')
+                if self.active_mode == WorkstationMode::SystemEq
+                    && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 let dev = self.streamer.cycle_input_device();
                 self.set_status(&format!("Input Capture Device switched to: [{}]", dev));
                 return KeyOutcome::Continue;
             }
-            KeyCode::Char('d') if self.active_mode == WorkstationMode::SystemEq && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            KeyCode::Char('d')
+                if self.active_mode == WorkstationMode::SystemEq
+                    && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
                 let dev = self.streamer.cycle_output_device();
                 self.sync_active_transducer_gear();
-                self.set_status(&format!("Output Playback Device switched to: [{}] (Acoustic Gear: {})", dev, self.gear_profile.name));
+                self.set_status(&format!(
+                    "Output Playback Device switched to: [{}] (Acoustic Gear: {})",
+                    dev, self.gear_profile.name
+                ));
                 return KeyOutcome::Continue;
             }
             KeyCode::Char('f') | KeyCode::Char('F')
@@ -640,9 +674,16 @@ impl App {
                 let (dev, changed) = self.streamer.rescan_output_devices(true);
                 self.sync_active_transducer_gear();
                 if changed {
-                    self.set_status(&format!("Rescanned hardware bus -> Active Output switched to [{}]", dev));
+                    self.set_status(&format!(
+                        "Rescanned hardware bus -> Active Output switched to [{}]",
+                        dev
+                    ));
                 } else {
-                    self.set_status(&format!("Hardware bus rescanned: [{}] active ({} outputs detected)", dev, AudioStreamer::available_output_names().len()));
+                    self.set_status(&format!(
+                        "Hardware bus rescanned: [{}] active ({} outputs detected)",
+                        dev,
+                        AudioStreamer::available_output_names().len()
+                    ));
                 }
                 return KeyOutcome::Continue;
             }
@@ -671,7 +712,9 @@ impl App {
                     && !key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
                 self.streamer.force_resync();
-                self.set_status("Pure Rust Master Clock PLL forced re-sync (Phase & Cushion reset)");
+                self.set_status(
+                    "Pure Rust Master Clock PLL forced re-sync (Phase & Cushion reset)",
+                );
                 return KeyOutcome::Continue;
             }
             _ => {}
@@ -713,34 +756,37 @@ impl App {
                 self.downloader.handle_key(key.code);
                 self.sync_downloader_eq();
             }
-            WorkstationMode::SystemEq => {
-                match key.code {
-                    KeyCode::Char('1') => self.active_tab = 0,
-                    KeyCode::Char('2') => self.active_tab = 1,
-                    KeyCode::Char('3') => self.active_tab = 2,
-                    KeyCode::Char('4') => self.active_tab = 3,
-                    KeyCode::Char('5') => self.active_tab = 4,
-                    KeyCode::Tab if self.active_tab != 1 && self.active_tab != 3 => {
-                        self.active_tab = (self.active_tab + 1) % 5;
-                    }
-                    _ => self.handle_tab_key(key.code),
+            WorkstationMode::SystemEq => match key.code {
+                KeyCode::Char('1') => self.active_tab = 0,
+                KeyCode::Char('2') => self.active_tab = 1,
+                KeyCode::Char('3') => self.active_tab = 2,
+                KeyCode::Char('4') => self.active_tab = 3,
+                KeyCode::Char('5') => self.active_tab = 4,
+                KeyCode::Tab if self.active_tab != 1 && self.active_tab != 3 => {
+                    self.active_tab = (self.active_tab + 1) % 5;
                 }
-            }
-            WorkstationMode::StreamingHub => {
-                match key.code {
-                    KeyCode::Char('e') | KeyCode::Char('E') if !self.streaming_hub.is_editing_search => {
-                        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-                        self.cycle_mastering_preset(!shift);
-                        if let Some(p) = self.mastering_presets.get(self.active_mastering_preset_idx) {
-                            self.streaming_hub.status_message = format!("Live System EQ Preset [E]: [{:02}/{:02}] {} ({})",
-                                self.active_mastering_preset_idx + 1, self.mastering_presets.len(), p.name, p.target);
-                        }
-                    }
-                    _ => {
-                        self.streaming_hub.handle_key(key.code);
+                _ => self.handle_tab_key(key.code),
+            },
+            WorkstationMode::StreamingHub => match key.code {
+                KeyCode::Char('e') | KeyCode::Char('E')
+                    if !self.streaming_hub.is_editing_search =>
+                {
+                    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                    self.cycle_mastering_preset(!shift);
+                    if let Some(p) = self.mastering_presets.get(self.active_mastering_preset_idx) {
+                        self.streaming_hub.status_message = format!(
+                            "Live System EQ Preset [E]: [{:02}/{:02}] {} ({})",
+                            self.active_mastering_preset_idx + 1,
+                            self.mastering_presets.len(),
+                            p.name,
+                            p.target
+                        );
                     }
                 }
-            }
+                _ => {
+                    self.streaming_hub.handle_key(key.code);
+                }
+            },
         }
         KeyOutcome::Continue
     }
@@ -837,18 +883,27 @@ impl App {
                             }
                         }
                         KeyCode::Enter => {
-                            if let Some(gear) = self.gear_library.gears.get(self.gear_dropdown_idx).cloned() {
+                            if let Some(gear) =
+                                self.gear_library.gears.get(self.gear_dropdown_idx).cloned()
+                            {
                                 self.activate_gear_profile(gear, true);
                                 self.gear_dropdown_open = false;
                             }
                         }
                         KeyCode::Char('e') | KeyCode::Char('E') => {
-                            if let Some(gear) = self.gear_library.gears.get(self.gear_dropdown_idx).cloned() {
+                            if let Some(gear) =
+                                self.gear_library.gears.get(self.gear_dropdown_idx).cloned()
+                            {
                                 self.open_edit_gear_wizard(&gear);
                             }
                         }
                         KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
-                            if let Some(id) = self.gear_library.gears.get(self.gear_dropdown_idx).map(|g| g.id.clone()) {
+                            if let Some(id) = self
+                                .gear_library
+                                .gears
+                                .get(self.gear_dropdown_idx)
+                                .map(|g| g.id.clone())
+                            {
                                 self.delete_gear_from_library(&id);
                             }
                         }
@@ -860,49 +915,54 @@ impl App {
                     return;
                 }
                 match code {
-                KeyCode::Char('g') | KeyCode::Char('G') => {
-                    self.open_new_gear_wizard();
-                }
-                KeyCode::Left | KeyCode::PageUp => {
-                    self.selected_mastering_preset_idx = self.selected_mastering_preset_idx.saturating_sub(1);
-                }
-                KeyCode::Right | KeyCode::PageDown => {
-                    if self.selected_mastering_preset_idx + 1 < self.mastering_presets.len() {
-                        self.selected_mastering_preset_idx += 1;
+                    KeyCode::Char('g') | KeyCode::Char('G') => {
+                        self.open_new_gear_wizard();
                     }
-                }
-                KeyCode::Up => {
-                    self.selected_mastering_preset_idx = self.selected_mastering_preset_idx.saturating_sub(1);
-                }
-                KeyCode::Down => {
-                    if self.selected_mastering_preset_idx + 1 < self.mastering_presets.len() {
-                        self.selected_mastering_preset_idx += 1;
+                    KeyCode::Left | KeyCode::PageUp => {
+                        self.selected_mastering_preset_idx =
+                            self.selected_mastering_preset_idx.saturating_sub(1);
                     }
+                    KeyCode::Right | KeyCode::PageDown => {
+                        if self.selected_mastering_preset_idx + 1 < self.mastering_presets.len() {
+                            self.selected_mastering_preset_idx += 1;
+                        }
+                    }
+                    KeyCode::Up => {
+                        self.selected_mastering_preset_idx =
+                            self.selected_mastering_preset_idx.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if self.selected_mastering_preset_idx + 1 < self.mastering_presets.len() {
+                            self.selected_mastering_preset_idx += 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        self.apply_mastering_preset_index(self.selected_mastering_preset_idx);
+                    }
+                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                        self.preset_modal = PresetModalState::new_save_current();
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                        self.apply_mastering_preset_index(0);
+                        self.set_status("Reset Mastering Preset to 01. Studio Reference Baseline.");
+                    }
+                    KeyCode::Char('v')
+                    | KeyCode::Char('V')
+                    | KeyCode::Char('f')
+                    | KeyCode::Char('F') => {
+                        self.autoeq_visual_mode = (self.autoeq_visual_mode + 1) % 5;
+                        let mode_name = match self.autoeq_visual_mode {
+                            0 => "High-Resolution Braille Curve",
+                            1 => "Solid Frequency Response Bars",
+                            2 => "Multi-Trace Overlay (Raw / Target / Corrected / Delta)",
+                            3 => "Shaded Acoustic Tolerance Corridor (+/-1.5dB)",
+                            4 => "Phase & Group Delay Acoustic Curve",
+                            _ => "Acoustic Plot",
+                        };
+                        self.set_status(&format!("AutoEQ Visualizer: {}", mode_name));
+                    }
+                    _ => {}
                 }
-                KeyCode::Enter => {
-                    self.apply_mastering_preset_index(self.selected_mastering_preset_idx);
-                }
-                KeyCode::Char('s') | KeyCode::Char('S') => {
-                    self.preset_modal = PresetModalState::new_save_current();
-                }
-                KeyCode::Char('r') | KeyCode::Char('R') => {
-                    self.apply_mastering_preset_index(0);
-                    self.set_status("Reset Mastering Preset to 01. Studio Reference Baseline.");
-                }
-                KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Char('f') | KeyCode::Char('F') => {
-                    self.autoeq_visual_mode = (self.autoeq_visual_mode + 1) % 5;
-                    let mode_name = match self.autoeq_visual_mode {
-                        0 => "High-Resolution Braille Curve",
-                        1 => "Solid Frequency Response Bars",
-                        2 => "Multi-Trace Overlay (Raw / Target / Corrected / Delta)",
-                        3 => "Shaded Acoustic Tolerance Corridor (+/-1.5dB)",
-                        4 => "Phase & Group Delay Acoustic Curve",
-                        _ => "Acoustic Plot",
-                    };
-                    self.set_status(&format!("AutoEQ Visualizer: {}", mode_name));
-                }
-                _ => {}
-            }
             }
             2 => match code {
                 KeyCode::Up => {
@@ -930,7 +990,11 @@ impl App {
             4 => {
                 self.visuals.handle_key(code);
                 match code {
-                    KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Enter => {
+                    KeyCode::Char('b')
+                    | KeyCode::Char('B')
+                    | KeyCode::Char('v')
+                    | KeyCode::Char('V')
+                    | KeyCode::Enter => {
                         self.set_status(&format!(
                             "Tile {}: {}",
                             self.visuals.focused_tile + 1,
@@ -979,13 +1043,15 @@ impl App {
                 2 => {
                     // Aural Air: 0.0 to +6.0 dB
                     let step = if forward { 0.5 } else { -0.5 };
-                    pipe.enhancer.air_clarity_db = (pipe.enhancer.air_clarity_db + step).clamp(0.0, 6.0);
+                    pipe.enhancer.air_clarity_db =
+                        (pipe.enhancer.air_clarity_db + step).clamp(0.0, 6.0);
                     pipe.enhancer.rebuild_filters();
                 }
                 3 => {
                     // Sub-Bass Punch: 0.0 to +6.0 dB
                     let step = if forward { 0.5 } else { -0.5 };
-                    pipe.enhancer.bass_punch_db = (pipe.enhancer.bass_punch_db + step).clamp(0.0, 6.0);
+                    pipe.enhancer.bass_punch_db =
+                        (pipe.enhancer.bass_punch_db + step).clamp(0.0, 6.0);
                     pipe.enhancer.rebuild_filters();
                 }
                 4 => {
@@ -1076,7 +1142,7 @@ impl App {
                     pipe.enhancer.rebuild_filters();
                 }
                 12 => {
-                    // True-Peak Brickwall Limiter
+                    // Sample-Peak Brickwall Limiter
                     pipe.limiter.enabled = !pipe.limiter.enabled;
                 }
                 13 => {
@@ -1098,7 +1164,8 @@ impl App {
                         pipe.enhancer.pultec_low_boost = 1.5;
                     } else if pipe.enhancer.pultec_low_boost < 4.0 {
                         let step = if forward { 1.0 } else { -1.0 };
-                        pipe.enhancer.pultec_low_boost = (pipe.enhancer.pultec_low_boost + step).clamp(0.0, 5.0);
+                        pipe.enhancer.pultec_low_boost =
+                            (pipe.enhancer.pultec_low_boost + step).clamp(0.0, 5.0);
                     } else {
                         pipe.enhancer.pultec_low_boost = 0.0;
                     }
@@ -1193,5 +1260,4 @@ impl App {
         }
         updated
     }
-
 }

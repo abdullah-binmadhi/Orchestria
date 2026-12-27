@@ -4,7 +4,6 @@ use super::{
 };
 use crate::harvest::library_sync::{PlatformColorMode, TrackSortMode};
 use crate::harvest::playlist_parser::StreamingService;
-use crate::harvest::stream_resolver::AudioQualityTier;
 use crate::ui::theme::ThemePalette;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -17,7 +16,7 @@ impl StreamingHubState {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(4), // Search Bar & Platform Status
-                Constraint::Min(10),   // Split Queue / Player (full height — no bottom keybind wall!)
+                Constraint::Min(10), // Split Queue / Player (full height — no bottom keybind wall!)
             ])
             .split(area);
 
@@ -27,10 +26,7 @@ impl StreamingHubState {
         // 2. Main area: Split horizontally (Queue Left, Now Playing Right)
         let mid_chunks = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(58),
-                Constraint::Percentage(42),
-            ])
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
             .split(v_chunks[1]);
 
         self.render_queue_panel(f, mid_chunks[0], theme);
@@ -46,13 +42,21 @@ impl StreamingHubState {
         if self.sort_modal_open {
             self.render_sort_modal(f, area, theme);
         }
+
+        // 5. Playback Source & Alternative Matches Modal (Overlay)
+        if self.match_picker_open {
+            self.render_match_picker_modal(f, area, theme);
+        }
     }
 
     fn render_search_bar(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
         self.hitboxes = StreamingHubHitboxes::default();
         self.hitboxes.search_bar = area;
 
-        let mode_lbl = format!("[ Paste: {} ▾ ]", self.account_modal.playlist_paste_mode.short_label());
+        let mode_lbl = format!(
+            "[ Paste: {} ▾ ]",
+            self.account_modal.playlist_paste_mode.short_label()
+        );
         let import_lbl = "[ + Import Playlist ]";
         let saved_count = self.account_modal.saved_playlists_count();
         let saved_lbl = format!("[ Saved ({}) ]", saved_count);
@@ -61,17 +65,23 @@ impl StreamingHubState {
             Span::raw(" "),
             Span::styled(
                 mode_lbl.clone(),
-                Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
             Span::styled(
                 import_lbl,
-                Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
             Span::styled(
                 saved_lbl.clone(),
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
         ])
@@ -99,7 +109,9 @@ impl StreamingHubState {
         let block = Block::default()
             .title(Span::styled(
                 " Search & Stream ",
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
             ))
             .title_top(right_title)
             .borders(Borders::ALL)
@@ -117,7 +129,9 @@ impl StreamingHubState {
         };
 
         let style = if self.is_editing_search {
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text)
         };
@@ -129,7 +143,7 @@ impl StreamingHubState {
             ]),
             Line::from(vec![
                 Span::styled(
-                    " Supports Spotify, Apple Music, YouTube & YouTube Music — no apps or logins needed",
+                    " Playlist origin: Spotify/Apple/YT · Audio via yt-dlp helper · Local cache <=500 MB",
                     Style::default().fg(theme.text_dim),
                 ),
             ]),
@@ -154,11 +168,16 @@ impl StreamingHubState {
             TrackSortMode::DurationLongest => "Longest",
         };
         let sort_btn_text = format!("[ Sort: {} ▾ ]", short_sort);
-        let sort_btn_style = if self.sort_modal_open || self.sort_mode == TrackSortMode::PlatformDividers {
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
-        };
+        let sort_btn_style =
+            if self.sort_modal_open || self.sort_mode == TrackSortMode::PlatformDividers {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD)
+            };
         let right_title = Line::from(vec![
             Span::raw(" "),
             Span::styled(sort_btn_text.clone(), sort_btn_style),
@@ -169,7 +188,9 @@ impl StreamingHubState {
         // Compute exact hitbox for the clickable top-border [ Sort: ... ▾ ] button
         let btn_w = sort_btn_text.chars().count() as u16;
         let right_edge = area.x.saturating_add(area.width).saturating_sub(2);
-        let min_left = area.x.saturating_add((left_title.chars().count() as u16).min(24) + 1);
+        let min_left = area
+            .x
+            .saturating_add((left_title.chars().count() as u16).min(24) + 1);
         if right_edge > min_left.saturating_add(btn_w) {
             let btn_x = right_edge.saturating_sub(btn_w);
             self.hitboxes.btn_queue_sort = Rect::new(btn_x, area.y, btn_w, 1);
@@ -180,7 +201,9 @@ impl StreamingHubState {
         let block = Block::default()
             .title(Span::styled(
                 left_title,
-                Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
             ))
             .title(right_title)
             .borders(Borders::ALL)
@@ -191,15 +214,23 @@ impl StreamingHubState {
         self.queue_list_area = inner;
 
         if self.queue.is_empty() {
-            let empty_p = Paragraph::new("Queue is empty. Press [S] to search any song or paste a playlist link.")
-                .alignment(Alignment::Center)
-                .style(Style::default().fg(theme.text_dim));
+            let empty_p = Paragraph::new(
+                "Queue is empty. Press [S] to search any song or paste a playlist link.",
+            )
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(theme.text_dim));
             f.render_widget(empty_p, inner);
             return;
         }
 
         let total_w = inner.width as usize;
-        let idx_w = if self.queue.len() >= 1000 { 6 } else if self.queue.len() >= 100 { 5 } else { 4 };
+        let idx_w = if self.queue.len() >= 1000 {
+            6
+        } else if self.queue.len() >= 100 {
+            5
+        } else {
+            4
+        };
         let overhead = 2 + idx_w + 9 + 6; // Cursor(2) + Index(idx_w) + 3 * " | "(9) + Duration(6)
         let status_w = 12.min(total_w.saturating_sub(overhead));
         let content_w = total_w.saturating_sub(overhead + status_w);
@@ -211,7 +242,9 @@ impl StreamingHubState {
         let mut section_counts = std::collections::HashMap::new();
         if is_divider_mode {
             for item in &self.queue {
-                *section_counts.entry((item.service, item.library_name.as_str())).or_insert(0usize) += 1;
+                *section_counts
+                    .entry((item.service, item.library_name.as_str()))
+                    .or_insert(0usize) += 1;
             }
         }
 
@@ -239,17 +272,21 @@ impl StreamingHubState {
                 };
                 let disp_status = pad_display_str(&raw_status, status_w);
                 let status_style = match &item.status {
-                    StreamItemStatus::Playing => Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+                    StreamItemStatus::Playing => Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD),
                     StreamItemStatus::Paused => Style::default().fg(Color::Yellow),
-                    StreamItemStatus::Resolving => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    StreamItemStatus::Resolving => Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                     StreamItemStatus::Failed(_) => Style::default().fg(Color::LightRed),
                     _ => Style::default().fg(theme.text_dim),
                 };
                 let status_span = Span::styled(disp_status, status_style);
 
                 let platform_color = match item.service {
-                    StreamingService::Spotify => Color::Rgb(30, 215, 96),     // Spotify Green
-                    StreamingService::AppleMusic => Color::Rgb(255, 80, 120),  // Apple Music Rose / Coral
+                    StreamingService::Spotify => Color::Rgb(30, 215, 96), // Spotify Green
+                    StreamingService::AppleMusic => Color::Rgb(255, 80, 120), // Apple Music Rose / Coral
                     StreamingService::YouTubeMusic => Color::Rgb(255, 60, 60), // YouTube Red
                     StreamingService::LocalM3u | StreamingService::Unknown => Color::Cyan, // Local / General Cyan
                 };
@@ -259,9 +296,13 @@ impl StreamingHubState {
                 let (idx_style, title_style, artist_style) = match self.platform_color_mode {
                     PlatformColorMode::None => {
                         let t_style = if is_current {
-                            Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(theme.success)
+                                .add_modifier(Modifier::BOLD)
                         } else if is_selected {
-                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(theme.text)
                         };
@@ -271,27 +312,41 @@ impl StreamingHubState {
                     }
                     PlatformColorMode::Accent => {
                         let t_style = if is_current {
-                            Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(theme.success)
+                                .add_modifier(Modifier::BOLD)
                         } else if is_selected {
-                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(theme.text)
                         };
                         let a_style = Style::default().fg(theme.text_dim);
                         let i_style = if is_selected {
-                            Style::default().fg(platform_color).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(platform_color)
+                                .add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default().fg(platform_color).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(platform_color)
+                                .add_modifier(Modifier::BOLD)
                         };
                         (i_style, t_style, a_style)
                     }
                     PlatformColorMode::Full => {
                         let t_style = if is_current {
-                            Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(theme.success)
+                                .add_modifier(Modifier::BOLD)
                         } else if is_selected {
-                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default().fg(platform_color).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(platform_color)
+                                .add_modifier(Modifier::BOLD)
                         };
                         let a_style = if is_selected {
                             Style::default().fg(Color::White)
@@ -307,7 +362,16 @@ impl StreamingHubState {
                 let disp_artist = pad_display_str(&item.artist, artist_w);
 
                 let line = Line::from(vec![
-                    Span::styled(cursor, if is_selected { Style::default().fg(theme.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(theme.text_dim) }),
+                    Span::styled(
+                        cursor,
+                        if is_selected {
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.text_dim)
+                        },
+                    ),
                     Span::styled(disp_idx, idx_style),
                     Span::styled(disp_title, title_style),
                     Span::styled(" | ", Style::default().fg(theme.border)),
@@ -319,16 +383,17 @@ impl StreamingHubState {
                 ]);
 
                 let bg_style = if is_selected {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
                 };
 
-                let is_section_start = is_divider_mode && (
-                    idx == 0
+                let is_section_start = is_divider_mode
+                    && (idx == 0
                         || item.service != self.queue[idx - 1].service
-                        || item.library_name != self.queue[idx - 1].library_name
-                );
+                        || item.library_name != self.queue[idx - 1].library_name);
 
                 if is_section_start {
                     let section_count = section_counts
@@ -349,7 +414,10 @@ impl StreamingHubState {
                         item.library_name.trim().to_string()
                     };
 
-                    let header_prefix = format!("─── {} {} ({} tracks) ", platform_tag, lib_label, section_count);
+                    let header_prefix = format!(
+                        "─── {} {} ({} tracks) ",
+                        platform_tag, lib_label, section_count
+                    );
                     let prefix_len = unicode_display_width(&header_prefix);
                     let divider_text = if prefix_len >= total_w {
                         truncate_display_str(&header_prefix, total_w)
@@ -360,7 +428,9 @@ impl StreamingHubState {
 
                     let divider_line = Line::from(Span::styled(
                         divider_text,
-                        Style::default().fg(platform_color).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(platform_color)
+                            .add_modifier(Modifier::BOLD),
                     ));
 
                     ListItem::new(vec![divider_line, line]).style(bg_style)
@@ -370,7 +440,8 @@ impl StreamingHubState {
             })
             .collect();
 
-        let list_widget = List::new(items).highlight_style(Style::default().add_modifier(Modifier::BOLD));
+        let list_widget =
+            List::new(items).highlight_style(Style::default().add_modifier(Modifier::BOLD));
         f.render_stateful_widget(list_widget, inner, &mut self.queue_list_state);
 
         // Record exact visible row rectangles (accounting for 2-row Platform Divider items)
@@ -482,7 +553,8 @@ impl StreamingHubState {
                         for dx in 0..2 {
                             let h = heights[c * 2 + dx];
                             for dy in 0..4 {
-                                let y_from_bottom = sub_h.saturating_sub(1).saturating_sub(r * 4 + dy);
+                                let y_from_bottom =
+                                    sub_h.saturating_sub(1).saturating_sub(r * 4 + dy);
                                 if y_from_bottom < h {
                                     bits |= dot_bits[dx][dy];
                                 }
@@ -496,7 +568,9 @@ impl StreamingHubState {
                         row_str.push(ch);
                     }
                     let style = if active_signal || is_playing {
-                        Style::default().fg(row_color(r)).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(row_color(r))
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text_dim)
                     };
@@ -525,7 +599,9 @@ impl StreamingHubState {
                         }
                     }
                     let style = if active_signal || is_playing {
-                        Style::default().fg(row_color(r)).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(row_color(r))
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text_dim)
                     };
@@ -534,10 +610,7 @@ impl StreamingHubState {
             }
             NowPlayingVizMode::Mirror => {
                 // Symmetrical center-outward Braille pulse
-                let dot_bits: [[u8; 4]; 2] = [
-                    [0x01, 0x02, 0x04, 0x40],
-                    [0x08, 0x10, 0x20, 0x80],
-                ];
+                let dot_bits: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
                 let sub_w = cols * 2;
                 let sub_h = rows * 4;
                 let mid = (sub_h as f32 - 1.0) * 0.5;
@@ -590,7 +663,12 @@ impl StreamingHubState {
         f.render_widget(Paragraph::new(lines), area);
     }
 
-    fn render_now_playing_panel(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+    fn render_now_playing_panel(
+        &mut self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        theme: &ThemePalette,
+    ) {
         let is_playing_now = self
             .currently_playing_idx
             .and_then(|idx| self.queue.get(idx))
@@ -601,7 +679,9 @@ impl StreamingHubState {
         let block = Block::default()
             .title(Span::styled(
                 " ♫ Now Playing ",
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -613,23 +693,58 @@ impl StreamingHubState {
             return;
         }
 
-        let (title, artist, service, tier, is_playing, is_resolving, has_track) =
+        let (title, artist, service, media_label, playback_src, is_playing, is_resolving, has_track) =
             if let Some(idx) = self.currently_playing_idx {
                 if let Some(item) = self.queue.get(idx) {
+                    let measured = item
+                        .media_info
+                        .as_ref()
+                        .map(|m| m.short_label())
+                        .unwrap_or_else(|| "Unknown".to_string());
+                    let src = self
+                        .match_metadata
+                        .get(&item.entry_id)
+                        .map(|m| {
+                            if m.from_cache {
+                                "yt-dlp (cache)"
+                            } else {
+                                "yt-dlp"
+                            }
+                        })
+                        .unwrap_or("pending");
                     (
                         item.title.as_str(),
                         item.artist.as_str(),
                         Some(item.service),
-                        item.quality_tier,
+                        measured,
+                        src,
                         item.status == StreamItemStatus::Playing,
                         item.status == StreamItemStatus::Resolving,
                         true,
                     )
                 } else {
-                    ("Ready to Play", "Pick a song or press [S] to search", None, AudioQualityTier::CloudOpus160, false, false, false)
+                    (
+                        "Ready to Play",
+                        "Pick a song or press [S] to search",
+                        None,
+                        "Unknown".to_string(),
+                        "—",
+                        false,
+                        false,
+                        false,
+                    )
                 }
             } else {
-                ("Ready to Play", "Pick a song or press [S] to search", None, AudioQualityTier::CloudOpus160, false, false, false)
+                (
+                    "Ready to Play",
+                    "Pick a song or press [S] to search",
+                    None,
+                    "Unknown".to_string(),
+                    "—",
+                    false,
+                    false,
+                    false,
+                )
             };
 
         let compact_h = inner.height < 19;
@@ -638,10 +753,10 @@ impl StreamingHubState {
         let sections = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),      // 0: Track Hero
-                Constraint::Min(4),         // 1: Live Visualizer Card
-                Constraint::Length(ctrl_h), // 2: Seek, Transport & Volume
-                Constraint::Length(sound_h),// 3: Sound Profile Mini-Card
+                Constraint::Length(3),       // 0: Track Hero
+                Constraint::Min(4),          // 1: Live Visualizer Card
+                Constraint::Length(ctrl_h),  // 2: Seek, Transport & Volume
+                Constraint::Length(sound_h), // 3: Sound Profile Mini-Card
             ])
             .split(inner);
 
@@ -668,30 +783,47 @@ impl StreamingHubState {
             Some(StreamingService::LocalM3u) => "Local",
             _ => "Stream",
         };
-        let quality_friendly = match tier {
-            AudioQualityTier::HiResFlac24 => "Hi-Res Lossless",
-            AudioQualityTier::CdFlac16 => "CD Lossless",
-            AudioQualityTier::StudioLossy320 => "High Quality",
-            AudioQualityTier::CloudOpus160 => "Clear Stream",
-            AudioQualityTier::CloudAac128 => "Standard",
-        };
 
         let hero_sub = if has_track {
+            let switch_lbl = "[A]";
+            let switch_w = switch_lbl.len() as u16;
+            let sx = sections[0]
+                .x
+                .saturating_add(sections[0].width.saturating_sub(switch_w + 1));
+            self.hitboxes.btn_alt_match = Rect::new(sx, sections[0].y + 2, switch_w, 1);
             Line::from(vec![
                 Span::raw(" "),
                 Span::styled(
                     format!("{} {}", status_dot, status_word),
-                    Style::default().fg(status_color).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(status_color)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled("  ·  ", Style::default().fg(theme.text_dim)),
-                Span::styled(service_name, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                Span::styled("  ·  ", Style::default().fg(theme.text_dim)),
+                Span::styled(" · ", Style::default().fg(theme.text_dim)),
                 Span::styled(
-                    truncate_display_str(quality_friendly, w.saturating_sub(24).max(8)),
+                    format!("From: {}", service_name),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" · ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    truncate_display_str(
+                        &format!("Via: {} · {}", playback_src, media_label),
+                        w.saturating_sub(36).max(8),
+                    ),
                     Style::default().fg(theme.secondary),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    switch_lbl,
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ])
         } else {
+            self.hitboxes.btn_alt_match = Rect::default();
             Line::from(vec![
                 Span::raw(" "),
                 Span::styled("○ Standby", Style::default().fg(theme.text_dim)),
@@ -722,14 +854,19 @@ impl StreamingHubState {
         let viz_area = sections[1];
         self.hitboxes.viz_area = viz_area;
         let viz_title = if viz_area.width >= 44 {
-            format!(" Live Visualizer · {} (Click to switch) ", self.viz_mode.label())
+            format!(
+                " Live Visualizer · {} (Click to switch) ",
+                self.viz_mode.label()
+            )
         } else {
             format!(" Visualizer · {} ", self.viz_mode.label())
         };
         let viz_block = Block::default()
             .title(Span::styled(
                 viz_title,
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -756,8 +893,16 @@ impl StreamingHubState {
             0.0
         };
 
-        let cur_str = format!("{:02}:{:02}", (cur_secs as u32) / 60, (cur_secs as u32) % 60);
-        let total_str = format!("{:02}:{:02}", (total_secs as u32) / 60, (total_secs as u32) % 60);
+        let cur_str = format!(
+            "{:02}:{:02}",
+            (cur_secs as u32) / 60,
+            (cur_secs as u32) % 60
+        );
+        let total_str = format!(
+            "{:02}:{:02}",
+            (total_secs as u32) / 60,
+            (total_secs as u32) % 60
+        );
 
         let mut ctrl_lines: Vec<Line> = Vec::with_capacity(ctrl_h as usize);
 
@@ -773,10 +918,23 @@ impl StreamingHubState {
 
         ctrl_lines.push(Line::from(vec![
             Span::raw(" "),
-            Span::styled(cur_str, Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                cur_str,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
             Span::raw("  "),
-            Span::styled(filled_str, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-            Span::styled("●", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                filled_str,
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "●",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(empty_str, Style::default().fg(theme.text_dim)),
             Span::raw("  "),
             Span::styled(total_str, Style::default().fg(theme.text_dim)),
@@ -790,7 +948,11 @@ impl StreamingHubState {
         let narrow_ctrl = w < 39;
         let prev_lbl = if narrow_ctrl { "[⏮]" } else { "[ ⏮ Prev ]" };
         let play_lbl = if is_playing {
-            if narrow_ctrl { "[⏸ Pause]" } else { "[ ⏸ Pause ]" }
+            if narrow_ctrl {
+                "[⏸ Pause]"
+            } else {
+                "[ ⏸ Pause ]"
+            }
         } else if narrow_ctrl {
             "[▶ Play]"
         } else {
@@ -814,18 +976,35 @@ impl StreamingHubState {
         self.hitboxes.btn_play_pause = Rect::new(play_x, tr_y, play_w as u16, 1);
         self.hitboxes.btn_next = Rect::new(next_x, tr_y, next_w as u16, 1);
 
-        let play_color = if is_playing { theme.success } else { theme.accent };
+        let play_color = if is_playing {
+            theme.success
+        } else {
+            theme.accent
+        };
         ctrl_lines.push(Line::from(vec![
             Span::raw(" ".repeat(pad_left)),
-            Span::styled(prev_lbl, Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                prev_lbl,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
             Span::raw(gap),
-            Span::styled(play_lbl, Style::default().fg(play_color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                play_lbl,
+                Style::default().fg(play_color).add_modifier(Modifier::BOLD),
+            ),
             Span::raw(gap),
-            Span::styled(next_lbl, Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                next_lbl,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
         ]));
 
         // Mode pills row: centered [ Shuffle: OFF ]   [ Repeat: Off ]
-        let shuf_lbl = if self.shuffle { "[ Shuffle: ON ]" } else { "[ Shuffle: OFF ]" };
+        let shuf_lbl = if self.shuffle {
+            "[ Shuffle: ON ]"
+        } else {
+            "[ Shuffle: OFF ]"
+        };
         let rep_lbl = format!("[ Repeat: {} ]", self.loop_mode.short_label());
         let pill_gap = if w < 38 { "  " } else { "   " };
         let shuf_w = shuf_lbl.chars().count();
@@ -840,14 +1019,20 @@ impl StreamingHubState {
         self.hitboxes.btn_loop = Rect::new(rep_x, pill_y, rep_w as u16, 1);
 
         let shuf_style = if self.shuffle {
-            Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text_dim)
         };
         let rep_style = match self.loop_mode {
             LoopMode::Off => Style::default().fg(theme.text_dim),
-            LoopMode::Single => Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-            LoopMode::All => Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            LoopMode::Single => Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+            LoopMode::All => Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
         };
         ctrl_lines.push(Line::from(vec![
             Span::raw(" ".repeat(pill_pad)),
@@ -866,9 +1051,11 @@ impl StreamingHubState {
         let minus_lbl = "[ - ]";
         let plus_lbl = "[ + ]";
         let pct_lbl = format!("{:>3}%", vol_pct);
-        let v_overhead = vol_prefix.len() + minus_lbl.len() + 2 + 2 + pct_lbl.len() + 2 + plus_lbl.len() + 1;
+        let v_overhead =
+            vol_prefix.len() + minus_lbl.len() + 2 + 2 + pct_lbl.len() + 2 + plus_lbl.len() + 1;
         let v_bar_w = w.saturating_sub(v_overhead).clamp(6, 36);
-        let v_knob = (((vol_pct as f32 / 100.0) * v_bar_w.saturating_sub(1) as f32).round() as usize)
+        let v_knob = (((vol_pct as f32 / 100.0) * v_bar_w.saturating_sub(1) as f32).round()
+            as usize)
             .min(v_bar_w.saturating_sub(1));
         let v_filled = "━".repeat(v_knob);
         let v_empty = "─".repeat(v_bar_w.saturating_sub(v_knob + 1));
@@ -880,18 +1067,39 @@ impl StreamingHubState {
         self.hitboxes.vol_bar = Rect::new(vbar_x, vol_y, v_bar_w as u16, 1);
         self.hitboxes.btn_vol_up = Rect::new(plus_x, vol_y, plus_lbl.len() as u16, 1);
 
-        let vol_color = if vol_pct > 85 { theme.warning } else { theme.success };
+        let vol_color = if vol_pct > 85 {
+            theme.warning
+        } else {
+            theme.success
+        };
         ctrl_lines.push(Line::from(vec![
             Span::styled(vol_prefix, Style::default().fg(theme.text_dim)),
-            Span::styled(minus_lbl, Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                minus_lbl,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
             Span::raw("  "),
-            Span::styled(v_filled, Style::default().fg(vol_color).add_modifier(Modifier::BOLD)),
-            Span::styled("●", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                v_filled,
+                Style::default().fg(vol_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "●",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(v_empty, Style::default().fg(theme.text_dim)),
             Span::raw("  "),
-            Span::styled(pct_lbl, Style::default().fg(vol_color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                pct_lbl,
+                Style::default().fg(vol_color).add_modifier(Modifier::BOLD),
+            ),
             Span::raw("  "),
-            Span::styled(plus_lbl, Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                plus_lbl,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
         ]));
 
         f.render_widget(Paragraph::new(ctrl_lines), ctrl_area);
@@ -902,7 +1110,9 @@ impl StreamingHubState {
             let sound_block = Block::default()
                 .title(Span::styled(
                     " Sound Profile ",
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -941,7 +1151,9 @@ impl StreamingHubState {
                 } else {
                     &self.dsp_telemetry.active_effects_summary
                 };
-                let max_sum_w = sw.saturating_sub(sound_prefix.len() + 2 + tune_w + 2).max(6);
+                let max_sum_w = sw
+                    .saturating_sub(sound_prefix.len() + 2 + tune_w + 2)
+                    .max(6);
                 let sum_disp = truncate_display_str(summary_raw, max_sum_w);
                 let sum_disp_w = unicode_display_width(&sum_disp);
                 let left_used = sound_prefix.len() + 2 + sum_disp_w;
@@ -966,31 +1178,69 @@ impl StreamingHubState {
                 };
                 let eng_x = s_inner.x.saturating_add(engine_prefix.len() as u16);
                 let eng_w = unicode_display_width(eng_lbl) as u16;
-                self.hitboxes.btn_toggle_bypass =
-                    Rect::new(eng_x, s_inner.y + 2, eng_w.min(s_inner.width.saturating_sub(engine_prefix.len() as u16)), 1);
+                self.hitboxes.btn_toggle_bypass = Rect::new(
+                    eng_x,
+                    s_inner.y + 2,
+                    eng_w.min(s_inner.width.saturating_sub(engine_prefix.len() as u16)),
+                    1,
+                );
 
                 let sound_lines = vec![
                     Line::from(vec![
                         Span::styled(style_prefix, Style::default().fg(theme.text_dim)),
-                        Span::styled("◀ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                        Span::styled(preset_disp, Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-                        Span::styled(" ▶", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            "◀ ",
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            preset_disp,
+                            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            " ▶",
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                     ]),
                     Line::from(vec![
                         Span::styled(sound_prefix, Style::default().fg(theme.text_dim)),
                         Span::styled(
-                            if self.dsp_telemetry.is_bypassed { "○ " } else { "● " },
+                            if self.dsp_telemetry.is_bypassed {
+                                "○ "
+                            } else {
+                                "● "
+                            },
                             Style::default()
-                                .fg(if self.dsp_telemetry.is_bypassed { theme.warning } else { theme.success })
+                                .fg(if self.dsp_telemetry.is_bypassed {
+                                    theme.warning
+                                } else {
+                                    theme.success
+                                })
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(sum_disp, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            sum_disp,
+                            Style::default()
+                                .fg(theme.secondary)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::raw(" ".repeat(tune_pad)),
-                        Span::styled(tune_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            tune_lbl,
+                            Style::default()
+                                .fg(theme.primary)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                     ]),
                     Line::from(vec![
                         Span::styled(engine_prefix, Style::default().fg(theme.text_dim)),
-                        Span::styled(eng_lbl, Style::default().fg(eng_color).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            eng_lbl,
+                            Style::default().fg(eng_color).add_modifier(Modifier::BOLD),
+                        ),
                     ]),
                 ];
                 f.render_widget(Paragraph::new(sound_lines), s_inner);

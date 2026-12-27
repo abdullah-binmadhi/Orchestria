@@ -19,12 +19,31 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
+/// Listening mode chosen during onboarding (App-Only Playback vs System-Wide Tuning).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ListeningMode {
+    AppOnly,
+    #[default]
+    SystemWide,
+}
+
+impl ListeningMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ListeningMode::AppOnly => "App-Only Playback",
+            ListeningMode::SystemWide => "System-Wide Tuning",
+        }
+    }
+}
+
 /// Persisted onboarding state so Orchestria remembers setup completion & post-reboot recovery.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SetupPersistence {
     pub completed_driver_version: u32,
     pub limited_mode_accepted: bool,
     pub pending_reboot_verification: bool,
+    #[serde(default)]
+    pub preferred_mode: Option<ListeningMode>,
 }
 
 impl SetupPersistence {
@@ -89,6 +108,7 @@ pub enum SetupModalAction {
     Close,
     StatusUpdate(String),
     HotActivateSoundEngine,
+    RestoreOriginalRoute,
     RequestAppQuit,
     TriggerOsReboot,
 }
@@ -100,6 +120,10 @@ pub struct SetupModalState {
     pub is_open: bool,
     pub first_run_gate: bool,
     pub phase: SetupPhase,
+    pub selected_mode: ListeningMode,
+    pub expert_expanded: bool,
+    pub level_matched_eq_on: bool,
+    pub last_compare_rms_delta_db: f32,
     pub ytdlp_info: ToolInfo,
     pub ffmpeg_info: ToolInfo,
     pub driver_installed: bool,
@@ -121,6 +145,10 @@ impl SetupModalState {
             is_open: false,
             first_run_gate: false,
             phase: SetupPhase::Overview,
+            selected_mode: ListeningMode::SystemWide,
+            expert_expanded: false,
+            level_matched_eq_on: false,
+            last_compare_rms_delta_db: 0.0,
             ytdlp_info: ToolResolver::probe_tool("yt-dlp"),
             ffmpeg_info: ToolResolver::probe_tool("ffmpeg"),
             driver_installed: health.driver_installed,
@@ -163,8 +191,14 @@ impl SetupModalState {
             return true;
         }
 
-        if persisted.limited_mode_accepted {
+        if persisted.limited_mode_accepted
+            || persisted.preferred_mode == Some(ListeningMode::AppOnly)
+        {
+            self.selected_mode = ListeningMode::AppOnly;
             return false;
+        }
+        if let Some(mode) = persisted.preferred_mode {
+            self.selected_mode = mode;
         }
 
         self.open_first_run_gate();
@@ -381,12 +415,16 @@ impl SetupModalState {
                 }
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     self.refresh();
-                    SetupModalAction::StatusUpdate("Refreshed dependency and driver health checks.".to_string())
+                    SetupModalAction::StatusUpdate(
+                        "Refreshed dependency and driver health checks.".to_string(),
+                    )
                 }
                 KeyCode::Char('t') | KeyCode::Char('T') => {
                     if !self.is_downloading {
                         self.start_audio_self_test();
-                        SetupModalAction::StatusUpdate("Running Sound Engine & physical output self-test...".to_string())
+                        SetupModalAction::StatusUpdate(
+                            "Running Sound Engine & physical output self-test...".to_string(),
+                        )
                     } else {
                         SetupModalAction::None
                     }
@@ -394,7 +432,9 @@ impl SetupModalState {
                 KeyCode::Char('u') | KeyCode::Char('U') => {
                     if !self.is_downloading {
                         self.start_self_update();
-                        SetupModalAction::StatusUpdate("Checking for latest release and initiating self-update...".to_string())
+                        SetupModalAction::StatusUpdate(
+                            "Checking for latest release and initiating self-update...".to_string(),
+                        )
                     } else {
                         SetupModalAction::None
                     }
@@ -402,7 +442,9 @@ impl SetupModalState {
                 KeyCode::Char('d') | KeyCode::Char('D') => {
                     if !self.ytdlp_info.is_installed && !self.is_downloading {
                         self.start_yt_dlp_download();
-                        SetupModalAction::StatusUpdate("Started official yt-dlp standalone download...".to_string())
+                        SetupModalAction::StatusUpdate(
+                            "Started official yt-dlp standalone download...".to_string(),
+                        )
                     } else {
                         self.close();
                         SetupModalAction::Close
@@ -411,18 +453,67 @@ impl SetupModalState {
                 KeyCode::Enter => {
                     if self.is_downloading {
                         SetupModalAction::None
+                    } else if self.selected_mode == ListeningMode::AppOnly {
+                        let mut p = SetupPersistence::load();
+                        p.limited_mode_accepted = true;
+                        p.preferred_mode = Some(ListeningMode::AppOnly);
+                        p.save();
+                        self.close();
+                        SetupModalAction::StatusUpdate(
+                            "App-Only Playback active (no OS driver or routing changes). Press F12 anytime to switch."
+                                .to_string(),
+                        )
                     } else if self.setup_needs_action() {
                         self.start_full_guided_setup();
-                        SetupModalAction::StatusUpdate("Starting guided System-Wide Sound Engine & tool setup...".to_string())
+                        SetupModalAction::StatusUpdate(
+                            "Starting guided System-Wide Sound Engine & tool setup...".to_string(),
+                        )
                     } else {
                         self.close();
                         SetupModalAction::Close
                     }
                 }
+                KeyCode::Char('1') => {
+                    self.selected_mode = ListeningMode::AppOnly;
+                    let mut p = SetupPersistence::load();
+                    p.preferred_mode = Some(ListeningMode::AppOnly);
+                    p.limited_mode_accepted = true;
+                    p.save();
+                    SetupModalAction::StatusUpdate(
+                        "Selected App-Only Playback (no system routing changes). Press [Enter] to start."
+                            .to_string(),
+                    )
+                }
+                KeyCode::Char('2') => {
+                    self.selected_mode = ListeningMode::SystemWide;
+                    let mut p = SetupPersistence::load();
+                    p.preferred_mode = Some(ListeningMode::SystemWide);
+                    p.limited_mode_accepted = false;
+                    p.save();
+                    SetupModalAction::StatusUpdate(
+                        "Selected System-Wide Tuning (routes all apps through Orchestria EQ). Press [Enter] to set up."
+                            .to_string(),
+                    )
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    self.toggle_level_matched_comparison()
+                }
+                KeyCode::Char('o') | KeyCode::Char('O') => SetupModalAction::RestoreOriginalRoute,
+                KeyCode::Char('e') | KeyCode::Char('E') => {
+                    self.expert_expanded = !self.expert_expanded;
+                    SetupModalAction::StatusUpdate(if self.expert_expanded {
+                        "Expert setup controls shown ([I] Install, [X] Uninstall, [U] Update, [R] Rescan, [T] Test)."
+                            .to_string()
+                    } else {
+                        "Expert setup controls collapsed.".to_string()
+                    })
+                }
                 KeyCode::Char('i') | KeyCode::Char('I') => {
                     if !self.is_downloading {
                         self.start_driver_install_async();
-                        SetupModalAction::StatusUpdate("Opening native OS permission prompt for Sound Engine...".to_string())
+                        SetupModalAction::StatusUpdate(
+                            "Opening native OS permission prompt for Sound Engine...".to_string(),
+                        )
                     } else {
                         SetupModalAction::None
                     }
@@ -430,23 +521,58 @@ impl SetupModalState {
                 KeyCode::Char('x') | KeyCode::Char('X') => {
                     if !self.is_downloading {
                         self.start_driver_uninstall_async();
-                        SetupModalAction::StatusUpdate("Removing Sound Engine driver via OS authorization...".to_string())
+                        SetupModalAction::StatusUpdate(
+                            "Removing Sound Engine driver via OS authorization...".to_string(),
+                        )
                     } else {
                         SetupModalAction::None
                     }
                 }
                 KeyCode::Char('l') | KeyCode::Char('L') => {
+                    self.selected_mode = ListeningMode::AppOnly;
                     let mut p = SetupPersistence::load();
                     p.limited_mode_accepted = true;
+                    p.preferred_mode = Some(ListeningMode::AppOnly);
                     p.save();
                     self.close();
                     SetupModalAction::StatusUpdate(
-                        "Limited App-Only Mode active (press F12 anytime to enable System-Wide EQ).".to_string(),
+                        "App-Only Playback active (press F12 anytime to enable System-Wide Tuning).".to_string(),
                     )
                 }
                 _ => SetupModalAction::None,
             },
         }
+    }
+
+    /// Toggles the RMS level-matched A/B comparison (Flat Reference vs gentle Warm EQ)
+    /// so loudness differences never bias first-time tuning impressions.
+    pub fn toggle_level_matched_comparison(&mut self) -> SetupModalAction {
+        self.level_matched_eq_on = !self.level_matched_eq_on;
+        let (flat, eq_matched, delta_db) = build_level_matched_comparison_pair(48_000, 0.30);
+        self.last_compare_rms_delta_db = delta_db;
+        let samples = if self.level_matched_eq_on {
+            &eq_matched
+        } else {
+            &flat
+        };
+        let play_note = if play_mono_preview_buffer(samples, 48_000).is_ok() {
+            ""
+        } else {
+            " (audio preview unavailable)"
+        };
+        let msg = if self.level_matched_eq_on {
+            format!(
+                "Level-matched A/B: Warm EQ ON (+3 dB bass / +2 dB presence, RMS Δ {:.2} dB){}.",
+                delta_db, play_note
+            )
+        } else {
+            format!(
+                "Level-matched A/B: Flat Reference (RMS Δ {:.2} dB){}.",
+                delta_db, play_note
+            )
+        };
+        self.download_status = msg.clone();
+        SetupModalAction::StatusUpdate(msg)
     }
 
     /// Runs the complete guided pre-flight setup (yt-dlp + ffmpeg + Sound Engine driver + Touch ID / UAC)
@@ -479,21 +605,26 @@ impl SetupModalState {
                         status: "Downloading official yt-dlp standalone binary...".to_string(),
                     });
                     let tx_prog = tx.clone();
-                    let res = rt.block_on(crate::harvest::bootstrap::ToolBootstrapper::bootstrap_yt_dlp(
-                        move |dl, tot| {
-                            if let Some(t) = tot {
-                                if t > 0 {
-                                    let p = (15 + ((dl * 30) / t)).min(45) as u16;
-                                    let _ = tx_prog.send(SetupWorkerEvent::Progress {
-                                        pct: p,
-                                        tool: "yt-dlp".to_string(),
-                                        status: format!("Downloading yt-dlp ({} KB)...", dl / 1024),
-                                    });
+                    let res = rt.block_on(
+                        crate::harvest::bootstrap::ToolBootstrapper::bootstrap_yt_dlp(
+                            move |dl, tot| {
+                                if let Some(t) = tot {
+                                    if t > 0 {
+                                        let p = (15 + ((dl * 30) / t)).min(45) as u16;
+                                        let _ = tx_prog.send(SetupWorkerEvent::Progress {
+                                            pct: p,
+                                            tool: "yt-dlp".to_string(),
+                                            status: format!(
+                                                "Downloading yt-dlp ({} KB)...",
+                                                dl / 1024
+                                            ),
+                                        });
+                                    }
                                 }
-                            }
-                        },
-                        Arc::clone(&cancel_signal),
-                    ));
+                            },
+                            Arc::clone(&cancel_signal),
+                        ),
+                    );
                     if let Err(e) = res {
                         let _ = tx.send(SetupWorkerEvent::Error(format!(
                             "Failed to bootstrap yt-dlp: {}",
@@ -526,7 +657,8 @@ impl SetupModalState {
                 let _ = tx.send(SetupWorkerEvent::Progress {
                     pct: 65,
                     tool: "Sound Engine Driver".to_string(),
-                    status: "Waiting for native OS permission (Touch ID / UAC / Password)...".to_string(),
+                    status: "Waiting for native OS permission (Touch ID / UAC / Password)..."
+                        .to_string(),
                 });
                 match crate::driver::install_driver_gui() {
                     Ok(DriverInstallOutcome::ActivatedImmediate(msg)) => {
@@ -558,22 +690,21 @@ impl SetupModalState {
         self.is_downloading = true;
         self.download_tool = "Sound Engine Driver".to_string();
         self.download_progress_pct = 35;
-        self.download_status = "Waiting for native OS authorization (Touch ID / UAC / Password)...".to_string();
+        self.download_status =
+            "Waiting for native OS authorization (Touch ID / UAC / Password)...".to_string();
 
         let (tx, rx) = mpsc::channel();
         self.worker_rx = Some(rx);
 
-        std::thread::spawn(move || {
-            match crate::driver::install_driver_gui() {
-                Ok(DriverInstallOutcome::ActivatedImmediate(msg)) => {
-                    let _ = tx.send(SetupWorkerEvent::DriverActivated(msg));
-                }
-                Ok(DriverInstallOutcome::RebootRequired(msg)) => {
-                    let _ = tx.send(SetupWorkerEvent::DriverRebootRequired(msg));
-                }
-                Err(e) => {
-                    let _ = tx.send(SetupWorkerEvent::Error(e));
-                }
+        std::thread::spawn(move || match crate::driver::install_driver_gui() {
+            Ok(DriverInstallOutcome::ActivatedImmediate(msg)) => {
+                let _ = tx.send(SetupWorkerEvent::DriverActivated(msg));
+            }
+            Ok(DriverInstallOutcome::RebootRequired(msg)) => {
+                let _ = tx.send(SetupWorkerEvent::DriverRebootRequired(msg));
+            }
+            Err(e) => {
+                let _ = tx.send(SetupWorkerEvent::Error(e));
             }
         });
     }
@@ -710,26 +841,27 @@ impl SetupModalState {
                     });
                     let tx_prog = tx.clone();
                     let label = info.display_version();
-                    let apply_res = rt.block_on(crate::harvest::updater::apply_self_update_with_info(
-                        &info,
-                        move |dl, tot| {
-                            if let Some(t) = tot {
-                                if t > 0 {
-                                    let pct = (20 + ((dl * 75) / t)).min(95) as u16;
-                                    let _ = tx_prog.send(SetupWorkerEvent::Progress {
-                                        pct,
-                                        tool: "Orchestria Update".to_string(),
-                                        status: format!(
-                                            "Downloading {} ({} KB)...",
-                                            label,
-                                            dl / 1024
-                                        ),
-                                    });
+                    let apply_res =
+                        rt.block_on(crate::harvest::updater::apply_self_update_with_info(
+                            &info,
+                            move |dl, tot| {
+                                if let Some(t) = tot {
+                                    if t > 0 {
+                                        let pct = (20 + ((dl * 75) / t)).min(95) as u16;
+                                        let _ = tx_prog.send(SetupWorkerEvent::Progress {
+                                            pct,
+                                            tool: "Orchestria Update".to_string(),
+                                            status: format!(
+                                                "Downloading {} ({} KB)...",
+                                                label,
+                                                dl / 1024
+                                            ),
+                                        });
+                                    }
                                 }
-                            }
-                        },
-                        cancel_signal,
-                    ));
+                            },
+                            cancel_signal,
+                        ));
 
                     match apply_res {
                         Ok(_) => {
@@ -827,8 +959,8 @@ impl SetupModalState {
             return;
         }
 
-        let modal_w = 82.min(area.width.saturating_sub(4));
-        let modal_h = 24.min(area.height.saturating_sub(2));
+        let modal_w = 84.min(area.width.saturating_sub(4));
+        let modal_h = 26.min(area.height.saturating_sub(2));
 
         let popup_area = Rect {
             x: area.x + (area.width.saturating_sub(modal_w)) / 2,
@@ -857,7 +989,11 @@ impl SetupModalState {
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
-            .border_style(Style::default().fg(border_color).add_modifier(Modifier::BOLD));
+            .border_style(
+                Style::default()
+                    .fg(border_color)
+                    .add_modifier(Modifier::BOLD),
+            );
         f.render_widget(block, popup_area);
 
         let inner = popup_area.inner(ratatui::layout::Margin {
@@ -876,7 +1012,8 @@ impl SetupModalState {
                     ])
                     .split(inner);
 
-                let hdr = Paragraph::new(vec![
+                let hdr =
+                    Paragraph::new(vec![
                     Line::from(Span::styled(
                         "SETUP COMPLETE — ONE-TIME RESTART REQUIRED",
                         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
@@ -904,8 +1041,16 @@ impl SetupModalState {
                 f.render_widget(body, chunks[1]);
 
                 let footer = Paragraph::new(Line::from(vec![
-                    Span::styled("[R / Enter] Restart Computer Now   ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                    Span::styled("[Q / Esc] Save & I'll Restart Later", Style::default().fg(Color::White)),
+                    Span::styled(
+                        "[R / Enter] Restart Computer Now   ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "[Q / Esc] Save & I'll Restart Later",
+                        Style::default().fg(Color::White),
+                    ),
                 ]));
                 f.render_widget(footer, chunks[2]);
                 return;
@@ -923,7 +1068,9 @@ impl SetupModalState {
                 let hdr = Paragraph::new(vec![
                     Line::from(Span::styled(
                         "ORCHESTRIA READY — ALL SYSTEMS GREEN",
-                        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
                     )),
                     Line::from(Span::styled(
                         "No restart required. System-Wide EQ is active across all apps.",
@@ -939,22 +1086,39 @@ impl SetupModalState {
                     .unwrap_or("Detected Hardware Output");
                 let body = Paragraph::new(vec![
                     Line::from(""),
-                    Line::from(Span::styled(format!("  [x] Sound Engine    : {}", msg), Style::default().fg(Color::Green))),
-                    Line::from(Span::styled(format!("  [x] Physical Output : {}", out_lbl), Style::default().fg(Color::Green))),
+                    Line::from(Span::styled(
+                        format!("  [x] Sound Engine    : {}", msg),
+                        Style::default().fg(Color::Green),
+                    )),
+                    Line::from(Span::styled(
+                        format!("  [x] Physical Output : {}", out_lbl),
+                        Style::default().fg(Color::Green),
+                    )),
                     Line::from(Span::styled(
                         format!(
                             "  [x] Media Tools     : yt-dlp={} • ffmpeg={}",
-                            if self.ytdlp_info.is_installed { "Ready" } else { "Optional" },
-                            if self.ffmpeg_info.is_installed { "Ready" } else { "Optional" }
+                            if self.ytdlp_info.is_installed {
+                                "Ready"
+                            } else {
+                                "Optional"
+                            },
+                            if self.ffmpeg_info.is_installed {
+                                "Ready"
+                            } else {
+                                "Optional"
+                            }
                         ),
                         Style::default().fg(Color::Green),
                     )),
                 ]);
                 f.render_widget(body, chunks[1]);
 
-                let footer = Paragraph::new(Line::from(vec![
-                    Span::styled("[Enter / Esc] Launch Orchestria Now", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-                ]));
+                let footer = Paragraph::new(Line::from(vec![Span::styled(
+                    "[Enter / Esc] Launch Orchestria Now",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )]));
                 f.render_widget(footer, chunks[2]);
                 return;
             }
@@ -964,20 +1128,20 @@ impl SetupModalState {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Header description
-                Constraint::Length(8), // Health checks
-                Constraint::Length(4), // Progress / Status
-                Constraint::Min(4),    // Action footer
+                Constraint::Length(3), // Header tagline
+                Constraint::Length(9), // Listening mode choice + output + helpers + restore
+                Constraint::Length(4), // Progress / Status / A-B compare
+                Constraint::Min(3),    // Action footer (calm by default; expert via [E])
             ])
             .split(inner);
 
         let header = Paragraph::new(vec![
             Line::from(Span::styled(
-                "Complete System-Wide Sound Engine & Dependency Pre-Flight",
+                "Tune your headphones across apps. Play and organize your music from the terminal.",
                 Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "Approve Touch ID / Windows Hello / Password when prompted — zero terminal sudo required.",
+                "Pick how you want to start — switch modes or open [E] Expert controls anytime.",
                 Style::default().fg(Color::DarkGray),
             )),
         ]);
@@ -985,80 +1149,150 @@ impl SetupModalState {
 
         let ytdlp_status = if self.ytdlp_info.is_installed {
             Span::styled(
-                format!("[INSTALLED] {}", self.ytdlp_info.version.as_deref().unwrap_or("Active")),
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                format!(
+                    "[INSTALLED] {}",
+                    self.ytdlp_info.version.as_deref().unwrap_or("Active")
+                ),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
             Span::styled(
-                "[MISSING] Will Auto-Download",
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                "[OPTIONAL] Downloaded on setup/stream",
+                Style::default().fg(Color::Yellow),
             )
         };
 
         let ffmpeg_status = if self.ffmpeg_info.is_installed {
             Span::styled(
-                format!("[INSTALLED] {}", self.ffmpeg_info.version.as_deref().unwrap_or("Active")),
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                format!(
+                    "[INSTALLED] {}",
+                    self.ffmpeg_info.version.as_deref().unwrap_or("Active")
+                ),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled("[OPTIONAL] Auto-Checked on Setup", Style::default().fg(Color::Cyan))
+            Span::styled(
+                "[OPTIONAL] Checked on setup",
+                Style::default().fg(Color::Cyan),
+            )
         };
 
         let driver_status = if self.audio_health.needs_upgrade {
             Span::styled(
                 format!(
-                    "[UPGRADE AVAILABLE] v{} -> v{} (Zero-Dot SHM)",
+                    "[UPGRADE] v{} -> v{} (Zero-Dot SHM)",
                     self.audio_health.driver_version.unwrap_or(1),
                     self.audio_health.expected_version
                 ),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             )
         } else if self.audio_health.driver_installed && self.audio_health.driver_loaded {
             #[cfg(target_os = "macos")]
-            let msg = "[ACTIVE] Zero-Dot CoreAudio HAL v2 Loaded";
+            let msg = "[ACTIVE] Zero-Dot CoreAudio HAL v2";
             #[cfg(target_os = "windows")]
-            let msg = "[ACTIVE] Windows Zero-Echo Virtual Endpoint";
+            let msg = "[ACTIVE] Windows Virtual Endpoint";
             #[cfg(target_os = "linux")]
-            let msg = "[ACTIVE] PipeWire/PulseAudio User-Space Sink";
+            let msg = "[ACTIVE] PipeWire/PulseAudio User Sink";
             #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             let msg = "[ACTIVE] Sound Engine Ready";
-            Span::styled(msg, Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+            Span::styled(
+                msg,
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else if self.audio_health.driver_installed {
             Span::styled(
                 "[PENDING] Installed — Waiting for OS Audio Refresh",
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
             #[cfg(target_os = "linux")]
             let msg = if !self.audio_health.missing_system_packages.is_empty() {
-                "[ACTION NEEDED] Missing PipeWire/PulseAudio CLI tools"
+                "[NEEDED FOR SYSTEM-WIDE] Missing pactl/parec tools"
             } else {
-                "[ACTION NEEDED] PipeWire/PulseAudio daemon not reachable"
+                "[NEEDED FOR SYSTEM-WIDE] Audio daemon unreachable"
             };
             #[cfg(target_os = "windows")]
-            let msg = "[NOT INSTALLED] Press [Enter] for 1-Click Guided VB-Cable Setup";
+            let msg = "[NEEDED FOR SYSTEM-WIDE] Guided VB-Cable Setup";
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            let msg = "[NOT INSTALLED] Press [Enter] for 1-Click OS Setup";
-            Span::styled(msg, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+            let msg = "[NEEDED FOR SYSTEM-WIDE] 1-Click OS Bridge Install";
+            Span::styled(
+                msg,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
         };
 
         let tools_dir_str = ToolResolver::user_tools_dir().to_string_lossy().to_string();
+        let app_only_sel = self.selected_mode == ListeningMode::AppOnly;
+        let sys_wide_sel = self.selected_mode == ListeningMode::SystemWide;
+        let compare_label = if self.level_matched_eq_on {
+            format!(
+                "Warm EQ ON (RMS-matched, Δ {:.2} dB)",
+                self.last_compare_rms_delta_db
+            )
+        } else {
+            "Flat Reference (press [C] to compare)".to_string()
+        };
 
         let mut health_lines = vec![
             Line::from(vec![
-                Span::styled("1. System-Wide Sound Engine : ", Style::default().fg(Color::White)),
+                Span::styled(
+                    if app_only_sel {
+                        "▸ [1] App-Only Playback : "
+                    } else {
+                        "  [1] App-Only Playback : "
+                    },
+                    Style::default()
+                        .fg(if app_only_sel {
+                            Color::Cyan
+                        } else {
+                            Color::White
+                        })
+                        .add_modifier(if app_only_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    "Player + EQ inside Orchestria (no driver/route changes)",
+                    Style::default().fg(Color::Gray),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    if sys_wide_sel {
+                        "▸ [2] System-Wide Tuning: "
+                    } else {
+                        "  [2] System-Wide Tuning: "
+                    },
+                    Style::default()
+                        .fg(if sys_wide_sel {
+                            Color::Green
+                        } else {
+                            Color::White
+                        })
+                        .add_modifier(if sys_wide_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
                 driver_status,
             ]),
             Line::from(vec![
-                Span::styled("2. Media Streamer (yt-dlp)  : ", Style::default().fg(Color::White)),
-                ytdlp_status,
-            ]),
-            Line::from(vec![
-                Span::styled("3. Audio Muxer (ffmpeg)     : ", Style::default().fg(Color::White)),
-                ffmpeg_status,
-            ]),
-            Line::from(vec![
-                Span::styled("4. Physical Transducer      : ", Style::default().fg(Color::White)),
+                Span::styled("  Output   : ", Style::default().fg(Color::White)),
                 Span::styled(
                     self.audio_health
                         .physical_output_name
@@ -1068,14 +1302,40 @@ impl SetupModalState {
                 ),
             ]),
             Line::from(vec![
-                Span::styled("   User Tools Directory     : ", Style::default().fg(Color::DarkGray)),
-                Span::styled(tools_dir_str, Style::default().fg(Color::DarkGray)),
+                Span::styled("  Helpers  : ", Style::default().fg(Color::White)),
+                Span::raw("yt-dlp "),
+                ytdlp_status,
+                Span::raw(" · ffmpeg "),
+                ffmpeg_status,
+            ]),
+            Line::from(vec![
+                Span::styled("  Compare  : ", Style::default().fg(Color::White)),
+                Span::styled(
+                    compare_label,
+                    Style::default().fg(if self.level_matched_eq_on {
+                        Color::Green
+                    } else {
+                        Color::Gray
+                    }),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  Restore  : ", Style::default().fg(Color::White)),
+                Span::styled(
+                    "[O] Restore original output · [X] / [Q] in app · `orchestria doctor --fix`",
+                    Style::default().fg(Color::Yellow),
+                ),
             ]),
         ];
-        if !self.audio_health.driver_installed {
+        if self.expert_expanded {
+            health_lines.push(Line::from(vec![
+                Span::styled("  ToolsDir : ", Style::default().fg(Color::DarkGray)),
+                Span::styled(tools_dir_str, Style::default().fg(Color::DarkGray)),
+            ]));
+        } else if !self.audio_health.driver_installed {
             if let Some(ref hint) = self.audio_health.fix_hint {
                 health_lines.push(Line::from(vec![
-                    Span::styled("   Recommended Fix          : ", Style::default().fg(Color::Yellow)),
+                    Span::styled("  Fix Hint : ", Style::default().fg(Color::Yellow)),
                     Span::styled(hint.as_str(), Style::default().fg(Color::Yellow)),
                 ]));
             }
@@ -1093,12 +1353,21 @@ impl SetupModalState {
                 )
                 .gauge_style(Style::default().fg(Color::Magenta))
                 .percent(self.download_progress_pct)
-                .label(format!("{}% - {}", self.download_progress_pct, self.download_status));
+                .label(format!(
+                    "{}% - {}",
+                    self.download_progress_pct, self.download_status
+                ));
             f.render_widget(gauge, chunks[2]);
         } else if let SetupPhase::Failed(err) = &self.phase {
             let err_p = Paragraph::new(vec![
-                Line::from(Span::styled(format!("Error: {}", err), Style::default().fg(Color::Red))),
-                Line::from(Span::styled("Press [Enter] to retry or [L] for App-Only EQ mode.", Style::default().fg(Color::DarkGray))),
+                Line::from(Span::styled(
+                    format!("Error: {}", err),
+                    Style::default().fg(Color::Red),
+                )),
+                Line::from(Span::styled(
+                    "Press [Enter] to retry, [1] for App-Only Playback, or [O] to restore sound.",
+                    Style::default().fg(Color::DarkGray),
+                )),
             ]);
             f.render_widget(err_p, chunks[2]);
         } else if !self.download_status.is_empty() {
@@ -1108,36 +1377,203 @@ impl SetupModalState {
                     Style::default().fg(Color::Green),
                 )),
                 Line::from(Span::styled(
-                    "Press [Enter] to set up everything automatically, [T] to test audio, or [L] for App-Only EQ.",
+                    "In EQ workspace press [B] to bypass/compare processing anytime.",
                     Style::default().fg(Color::DarkGray),
                 )),
             ]);
             f.render_widget(note, chunks[2]);
         } else {
+            let next_step = if app_only_sel {
+                "Press [Enter] to start App-Only Playback (no system routing changes)."
+            } else {
+                "Press [Enter] to configure System-Wide Tuning & helpers, or [1] for App-Only."
+            };
             let note = Paragraph::new(vec![
+                Line::from(Span::styled(next_step, Style::default().fg(Color::Gray))),
                 Line::from(Span::styled(
-                    "Press [Enter] to set up everything automatically (recommended), [T] to test audio, or [L] for App-Only.",
-                    Style::default().fg(Color::Gray),
+                    "A/B comparison is RMS level-matched so louder volume never skews your choice.",
+                    Style::default().fg(Color::DarkGray),
                 )),
             ]);
             f.render_widget(note, chunks[2]);
         }
 
-        let footer = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("[Enter] Set Up All  ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-                Span::styled("[T] Test Audio  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled("[I] Install Driver  ", Style::default().fg(Color::Magenta)),
-                Span::styled("[X] Uninstall  ", Style::default().fg(Color::Red)),
-                Span::styled("[L] App-Only  ", Style::default().fg(Color::Yellow)),
-                Span::styled("[U] Update  ", Style::default().fg(Color::Cyan)),
-                Span::styled("[R] Rescan  ", Style::default().fg(Color::White)),
-                Span::styled("[Esc] Close", Style::default().fg(Color::DarkGray)),
-            ]),
-        ]);
+        let footer_lines = if self.expert_expanded {
+            vec![
+                Line::from(vec![
+                    Span::styled("[1] App-Only  ", Style::default().fg(Color::Cyan)),
+                    Span::styled("[2] System-Wide  ", Style::default().fg(Color::Green)),
+                    Span::styled("[Enter] Continue  ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                    Span::styled("[C] Compare  ", Style::default().fg(Color::Magenta)),
+                    Span::styled("[O] Restore  ", Style::default().fg(Color::Yellow)),
+                    Span::styled("[E] Hide Expert", Style::default().fg(Color::White)),
+                ]),
+                Line::from(vec![
+                    Span::styled("[I] Install Driver  ", Style::default().fg(Color::Magenta)),
+                    Span::styled("[X] Uninstall  ", Style::default().fg(Color::Red)),
+                    Span::styled("[T] Test Audio  ", Style::default().fg(Color::Cyan)),
+                    Span::styled("[U] Update  ", Style::default().fg(Color::Cyan)),
+                    Span::styled("[R] Rescan  ", Style::default().fg(Color::White)),
+                    Span::styled("[Esc] Close", Style::default().fg(Color::DarkGray)),
+                ]),
+            ]
+        } else {
+            vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("[1] App-Only  ", Style::default().fg(Color::Cyan)),
+                    Span::styled("[2] System-Wide  ", Style::default().fg(Color::Green)),
+                    Span::styled("[Enter] Continue  ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                    Span::styled("[C] Compare  ", Style::default().fg(Color::Magenta)),
+                    Span::styled("[O] Restore  ", Style::default().fg(Color::Yellow)),
+                    Span::styled("[E] Expert  ", Style::default().fg(Color::White)),
+                    Span::styled("[Esc] Close", Style::default().fg(Color::DarkGray)),
+                ]),
+            ]
+        };
+        let footer = Paragraph::new(footer_lines);
         f.render_widget(footer, chunks[3]);
     }
+}
+
+/// Computes a safe linear gain multiplier that matches `processed_rms` to `reference_rms`.
+/// Clamped to `±12 dB` (`[0.25, 4.0]`) and returns `1.0` for silent or non-finite inputs.
+pub fn compute_level_match_gain(reference_rms: f32, processed_rms: f32) -> f32 {
+    if !reference_rms.is_finite()
+        || !processed_rms.is_finite()
+        || reference_rms <= 1e-6
+        || processed_rms <= 1e-6
+    {
+        return 1.0;
+    }
+    (reference_rms / processed_rms).clamp(0.25, 4.0)
+}
+
+fn buffer_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+/// Builds a gentle flat reference tone and an RMS level-matched warm EQ variant
+/// (+3.0 dB low shelf @ 120 Hz, +2.0 dB peaking @ 3.5 kHz) for unbiased onboarding A/B comparison.
+/// Returns `(flat_reference, eq_matched, residual_rms_delta_db)`.
+pub fn build_level_matched_comparison_pair(
+    sample_rate: u32,
+    duration_secs: f32,
+) -> (Vec<f32>, Vec<f32>, f32) {
+    use crate::dsp::biquad::{BiquadFilter, BiquadFilterType, FastSosFilter};
+
+    let sr = sample_rate.max(8_000) as f32;
+    let total = (sr * duration_secs.max(0.05)) as usize;
+    let mut flat = Vec::with_capacity(total);
+    let mut stereo = Vec::with_capacity(total);
+
+    let bass = BiquadFilter::new(BiquadFilterType::LowShelf, 120.0, 3.0, 0.707, sr);
+    let pres = BiquadFilter::new(BiquadFilterType::Peaking, 3_500.0, 2.0, 1.2, sr);
+    let mut sos = FastSosFilter::new();
+    sos.update_filters(&[bass, pres]);
+
+    let fade_len = (sr * 0.02).max(1.0);
+    for i in 0..total {
+        let t = i as f32 / sr;
+        let env_in = (i as f32 / fade_len).min(1.0);
+        let env_out = ((total.saturating_sub(i)) as f32 / fade_len).min(1.0);
+        // Gentle chord-like harmonic mix (-18 dBFS nominal) exercising bass, mids & presence.
+        let s = (0.45 * (std::f32::consts::TAU * 110.0 * t).sin()
+            + 0.30 * (std::f32::consts::TAU * 440.0 * t).sin()
+            + 0.25 * (std::f32::consts::TAU * 3_500.0 * t).sin())
+            * 0.14
+            * env_in
+            * env_out;
+        flat.push(s);
+        stereo.push([s, s]);
+    }
+
+    sos.process(&mut stereo);
+    let mut eq: Vec<f32> = stereo.into_iter().map(|f| f[0]).collect();
+
+    let flat_rms = buffer_rms(&flat);
+    let eq_rms = buffer_rms(&eq);
+    let gain = compute_level_match_gain(flat_rms, eq_rms);
+    for sample in &mut eq {
+        *sample = (*sample * gain).clamp(-0.98, 0.98);
+    }
+    let matched_rms = buffer_rms(&eq);
+    let delta_db = if flat_rms > 1e-6 && matched_rms > 1e-6 {
+        20.0 * (matched_rms / flat_rms).log10()
+    } else {
+        0.0
+    };
+    (flat, eq, delta_db)
+}
+
+fn play_mono_preview_buffer(samples: &[f32], sample_rate: u32) -> Result<(), String> {
+    if cfg!(test)
+        || std::env::var_os("CI").is_some()
+        || std::env::var_os("GITHUB_ACTIONS").is_some()
+    {
+        return Ok(());
+    }
+    let buf = samples.to_vec();
+    std::thread::spawn(move || {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            return;
+        };
+        let Ok(supported) = device.default_output_config() else {
+            return;
+        };
+        let format = supported.sample_format();
+        let out_sr = supported.sample_rate().0 as f32;
+        let channels = (supported.channels() as usize).max(1);
+        let config: cpal::StreamConfig = supported.into();
+        let src_sr = sample_rate.max(8_000) as f32;
+        let ratio = src_sr / out_sr.max(1.0);
+        let mut pos = 0.0f32;
+        let stream = match format {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &config,
+                move |data: &mut [f32], _| {
+                    for frame in data.chunks_mut(channels) {
+                        let idx = pos as usize;
+                        let s = buf.get(idx).copied().unwrap_or(0.0);
+                        pos += ratio;
+                        for out in frame.iter_mut() {
+                            *out = s;
+                        }
+                    }
+                },
+                |_err| {},
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_output_stream(
+                &config,
+                move |data: &mut [i16], _| {
+                    for frame in data.chunks_mut(channels) {
+                        let idx = pos as usize;
+                        let s = (buf.get(idx).copied().unwrap_or(0.0) * i16::MAX as f32) as i16;
+                        pos += ratio;
+                        for out in frame.iter_mut() {
+                            *out = s;
+                        }
+                    }
+                },
+                |_err| {},
+                None,
+            ),
+            _ => return,
+        };
+        if let Ok(s) = stream {
+            if s.play().is_ok() {
+                std::thread::sleep(std::time::Duration::from_millis(340));
+            }
+        }
+    });
+    Ok(())
 }
 
 /// Plays a brief, gentle two-note chime (440 Hz -> 660 Hz at -18 dBFS) on a physical output device
@@ -1198,15 +1634,19 @@ fn play_gentle_verification_chime() -> Result<(), String> {
 
     let synth_sample = move |frame_idx: usize| -> f32 {
         if frame_idx < total_frames {
-            let freq = if frame_idx < half_frames { 440.0 } else { 660.0 };
+            let freq = if frame_idx < half_frames {
+                440.0
+            } else {
+                660.0
+            };
             let local = if frame_idx < half_frames {
                 frame_idx
             } else {
                 frame_idx - half_frames
             };
             let env_in = (local as f32 / (sample_rate * 0.015)).min(1.0);
-            let env_out = ((half_frames.saturating_sub(local)) as f32 / (sample_rate * 0.03))
-                .min(1.0);
+            let env_out =
+                ((half_frames.saturating_sub(local)) as f32 / (sample_rate * 0.03)).min(1.0);
             let phase = 2.0 * std::f32::consts::PI * freq * (frame_idx as f32) / sample_rate;
             phase.sin() * 0.12 * env_in * env_out
         } else {
@@ -1319,23 +1759,36 @@ mod tests {
 
     #[test]
     fn test_setup_persistence_roundtrip_and_reboot_phase() {
-        let path = std::env::temp_dir().join(format!("orchestria-setup-test-{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("orchestria-setup-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         let p = SetupPersistence {
             completed_driver_version: 2,
             limited_mode_accepted: false,
             pending_reboot_verification: true,
+            preferred_mode: Some(ListeningMode::SystemWide),
         };
         p.save_to_path(&path).expect("save setup_state");
         let loaded = SetupPersistence::load_from_path(&path);
         assert_eq!(loaded, p);
         let _ = std::fs::remove_file(&path);
 
+        // Legacy JSON without `preferred_mode` must still deserialize cleanly.
+        let legacy: SetupPersistence = serde_json::from_str(
+            r#"{"completed_driver_version":2,"limited_mode_accepted":true,"pending_reboot_verification":false}"#,
+        )
+        .expect("legacy setup_state deserializes");
+        assert_eq!(legacy.preferred_mode, None);
+        assert!(legacy.limited_mode_accepted);
+
         let mut modal = SetupModalState::new();
         modal.open();
         modal.phase = SetupPhase::RebootRequired("Windows 3010".to_string());
-        assert_eq!(modal.handle_key(KeyCode::Char('r')), SetupModalAction::TriggerOsReboot);
+        assert_eq!(
+            modal.handle_key(KeyCode::Char('r')),
+            SetupModalAction::TriggerOsReboot
+        );
     }
 
     #[test]
@@ -1344,7 +1797,10 @@ mod tests {
         modal.open();
         let action = modal.handle_key(KeyCode::Char('u'));
         assert!(matches!(action, SetupModalAction::StatusUpdate(_)));
-        assert!(modal.worker_rx.is_some(), "Self-update must wire worker_rx so the modal never hangs");
+        assert!(
+            modal.worker_rx.is_some(),
+            "Self-update must wire worker_rx so the modal never hangs"
+        );
 
         let mut modal2 = SetupModalState::new();
         modal2.open();
@@ -1388,5 +1844,48 @@ mod tests {
 
         modal.ffmpeg_info.is_installed = true;
         assert!(!modal.setup_needs_action());
+    }
+
+    #[test]
+    fn onboarding_mode_choice_expert_toggle_and_restore_route() {
+        let mut modal = SetupModalState::new();
+        modal.open_first_run_gate();
+        assert!(!modal.expert_expanded);
+        assert_eq!(modal.selected_mode, ListeningMode::SystemWide);
+
+        let _ = modal.handle_key(KeyCode::Char('1'));
+        assert_eq!(modal.selected_mode, ListeningMode::AppOnly);
+
+        let _ = modal.handle_key(KeyCode::Char('2'));
+        assert_eq!(modal.selected_mode, ListeningMode::SystemWide);
+
+        let _ = modal.handle_key(KeyCode::Char('e'));
+        assert!(modal.expert_expanded);
+        let _ = modal.handle_key(KeyCode::Char('e'));
+        assert!(!modal.expert_expanded);
+
+        assert_eq!(
+            modal.handle_key(KeyCode::Char('o')),
+            SetupModalAction::RestoreOriginalRoute
+        );
+    }
+
+    #[test]
+    fn onboarding_level_matched_comparison_matches_rms_within_0_1_db() {
+        let (_flat, _eq, delta_db) = build_level_matched_comparison_pair(48_000, 0.30);
+        assert!(
+            delta_db.abs() < 0.1,
+            "Expected RMS level match within 0.1 dB, got {:.4} dB",
+            delta_db
+        );
+        assert_eq!(compute_level_match_gain(0.0, 0.5), 1.0);
+        assert_eq!(compute_level_match_gain(f32::NAN, 0.5), 1.0);
+
+        let mut modal = SetupModalState::new();
+        modal.open();
+        let action = modal.handle_key(KeyCode::Char('c'));
+        assert!(matches!(action, SetupModalAction::StatusUpdate(_)));
+        assert!(modal.level_matched_eq_on);
+        assert!(modal.last_compare_rms_delta_db.abs() < 0.1);
     }
 }

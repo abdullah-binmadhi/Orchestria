@@ -1,5 +1,8 @@
 # 05 — Fingerprinting & Canonical Metadata
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 Covers Phase 3 and the tagging half of Phase 5. Tools: `fpcalc` (Chromaprint), AcoustID web
 service, MusicBrainz, Cover Art Archive, `mutagen`.
 

@@ -69,11 +69,17 @@ impl ExitConfirmState {
         if !self.is_open {
             return ExitConfirmAction::None;
         }
-        if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) {
+        if modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
             return ExitConfirmAction::ConfirmExit;
         }
         match code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('n') | KeyCode::Char('N') => {
+            KeyCode::Esc
+            | KeyCode::Char('q')
+            | KeyCode::Char('Q')
+            | KeyCode::Char('n')
+            | KeyCode::Char('N') => {
                 self.close();
                 ExitConfirmAction::Cancel
             }
@@ -220,9 +226,7 @@ impl ExitConfirmState {
             )),
             Line::from(Span::styled(
                 "Are you sure you want to leave?",
-                Style::default()
-                    .fg(theme.text)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             )),
         ])
         .alignment(Alignment::Center);
@@ -326,7 +330,10 @@ mod tests {
             system_eq_active: true,
         });
         assert!(modal.is_open);
-        assert_eq!(modal.cursor, 0, "Default selection must safely be Cancel · Stay");
+        assert_eq!(
+            modal.cursor, 0,
+            "Default selection must safely be Cancel · Stay"
+        );
 
         // Esc / q / n cancel safely
         assert_eq!(

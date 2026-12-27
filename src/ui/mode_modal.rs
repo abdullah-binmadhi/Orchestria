@@ -91,7 +91,11 @@ impl ModeModal {
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.primary).add_modifier(Modifier::BOLD));
+            .border_style(
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            );
 
         let inner = block.inner(card_area);
         f.render_widget(block, card_area);
@@ -142,34 +146,48 @@ impl ModeModal {
 
         let lines = vec![
             Line::from(""),
-            Line::from(vec![
-                Span::styled(fit_line(" Click a workspace or press [1-3] to begin:"), Style::default().fg(theme.text_dim)),
-            ]),
+            Line::from(vec![Span::styled(
+                fit_line(" Click a workspace or press [1-3] to begin:"),
+                Style::default().fg(theme.text_dim),
+            )]),
             Line::from(""),
-            Line::from(vec![
-                Span::styled(fit_line(&format!("{}[1] Downloads", opt1_prefix)), opt_style(opt1_selected)),
-            ]),
-            Line::from(vec![
-                Span::styled(fit_line("     Search Soulseek & web for lossless FLAC and MP3 with quality checks."), Style::default().fg(theme.text_dim)),
-            ]),
+            Line::from(vec![Span::styled(
+                fit_line(&format!("{}[1] Downloads", opt1_prefix)),
+                opt_style(opt1_selected),
+            )]),
+            Line::from(vec![Span::styled(
+                fit_line(
+                    "     Search Soulseek & web for lossless FLAC and MP3 with quality checks.",
+                ),
+                Style::default().fg(theme.text_dim),
+            )]),
             Line::from(""),
-            Line::from(vec![
-                Span::styled(fit_line(&format!("{}[2] EQ & Sound", opt2_prefix)), opt_style(opt2_selected)),
-            ]),
-            Line::from(vec![
-                Span::styled(fit_line("     System-wide 10-band EQ, Sound Enhancer, speakers & headphone presets."), Style::default().fg(theme.text_dim)),
-            ]),
+            Line::from(vec![Span::styled(
+                fit_line(&format!("{}[2] EQ & Sound", opt2_prefix)),
+                opt_style(opt2_selected),
+            )]),
+            Line::from(vec![Span::styled(
+                fit_line(
+                    "     System-wide 10-band EQ, Sound Enhancer, speakers & headphone presets.",
+                ),
+                Style::default().fg(theme.text_dim),
+            )]),
             Line::from(""),
-            Line::from(vec![
-                Span::styled(fit_line(&format!("{}[3] Stream", opt3_prefix)), opt_style(opt3_selected)),
-            ]),
-            Line::from(vec![
-                Span::styled(fit_line("     Unified player for Spotify, Apple Music & YouTube Music with live EQ."), Style::default().fg(theme.text_dim)),
-            ]),
+            Line::from(vec![Span::styled(
+                fit_line(&format!("{}[3] Stream", opt3_prefix)),
+                opt_style(opt3_selected),
+            )]),
+            Line::from(vec![Span::styled(
+                fit_line(
+                    "     Unified player for Spotify, Apple Music & YouTube Music with live EQ.",
+                ),
+                Style::default().fg(theme.text_dim),
+            )]),
             Line::from(""),
-            Line::from(vec![
-                Span::styled(fit_line(" Click any workspace · [1-3] Direct · [↑/↓] + [Enter] · [Esc] Close"), Style::default().fg(theme.secondary)),
-            ]),
+            Line::from(vec![Span::styled(
+                fit_line(" Click any workspace · [1-3] Direct · [↑/↓] + [Enter] · [Esc] Close"),
+                Style::default().fg(theme.secondary),
+            )]),
         ];
 
         let p = Paragraph::new(lines).alignment(Alignment::Left);

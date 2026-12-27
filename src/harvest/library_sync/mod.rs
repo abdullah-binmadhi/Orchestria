@@ -22,8 +22,12 @@ impl DividerPlatformPriority {
     pub fn label(&self) -> &'static str {
         match self {
             DividerPlatformPriority::SpotifyFirst => "Spotify First (Spotify → Apple → YouTube)",
-            DividerPlatformPriority::AppleMusicFirst => "Apple Music First (Apple → Spotify → YouTube)",
-            DividerPlatformPriority::YouTubeFirst => "YouTube Music First (YouTube → Spotify → Apple)",
+            DividerPlatformPriority::AppleMusicFirst => {
+                "Apple Music First (Apple → Spotify → YouTube)"
+            }
+            DividerPlatformPriority::YouTubeFirst => {
+                "YouTube Music First (YouTube → Spotify → Apple)"
+            }
         }
     }
 
@@ -290,9 +294,15 @@ impl LinkedAccountsConfig {
         }
         #[cfg(not(test))]
         if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join(".config").join("orchestria").join("accounts.json")
+            PathBuf::from(home)
+                .join(".config")
+                .join("orchestria")
+                .join("accounts.json")
         } else if let Ok(user_profile) = std::env::var("USERPROFILE") {
-            PathBuf::from(user_profile).join(".config").join("orchestria").join("accounts.json")
+            PathBuf::from(user_profile)
+                .join(".config")
+                .join("orchestria")
+                .join("accounts.json")
         } else {
             PathBuf::from(".config/orchestria/accounts.json")
         }
@@ -309,7 +319,8 @@ impl LinkedAccountsConfig {
             if file.read_to_string(&mut contents).is_ok() {
                 if let Ok(mut cfg) = serde_json::from_str::<LinkedAccountsConfig>(&contents) {
                     if cfg.spotify_sources.is_empty() && !cfg.spotify_profile.trim().is_empty() {
-                        cfg.spotify_sources.push(cfg.spotify_profile.trim().to_string());
+                        cfg.spotify_sources
+                            .push(cfg.spotify_profile.trim().to_string());
                     }
                     if let Some(by_artist) = cfg.sort_by_artist {
                         if !by_artist && cfg.sort_mode == TrackSortMode::ArtistAZ {
@@ -369,11 +380,17 @@ pub enum LibrarySyncProgress {
     ServiceProgress(StreamingService, usize, usize, String),
     ServiceCompleted(StreamingService, usize),
     CollectionDiscovered(DiscoveredCollection),
-    CollectionMetadataUpdated { collection_id: String, title: String, track_count: usize },
-    TracksLoaded { collection_id: String, tracks: Vec<DiscoveredTrackItem> },
+    CollectionMetadataUpdated {
+        collection_id: String,
+        title: String,
+        track_count: usize,
+    },
+    TracksLoaded {
+        collection_id: String,
+        tracks: Vec<DiscoveredTrackItem>,
+    },
     Done(String),
     Error(String),
 }
 
 pub struct LibrarySyncEngine;
-

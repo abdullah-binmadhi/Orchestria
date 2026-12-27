@@ -1,5 +1,8 @@
 # 16 — Spectral anti-fraud v2
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 Status: merged (2026-09-22)
 
 Implements the v2 rules promised by `docs/04-spectral-antifraud.md` §9: hi-res void

@@ -20,14 +20,10 @@ fn test_is_newer_version_comparisons() {
 
 #[test]
 fn checksum_urls_sit_next_to_the_archive() {
-    let (sums, sig) = checksum_urls(
-        "https://example.com/releases/download/v1/orchestria-linux-x86_64.tar.gz",
-    )
-    .expect("release asset URL");
-    assert_eq!(
-        sums,
-        "https://example.com/releases/download/v1/SHA256SUMS"
-    );
+    let (sums, sig) =
+        checksum_urls("https://example.com/releases/download/v1/orchestria-linux-x86_64.tar.gz")
+            .expect("release asset URL");
+    assert_eq!(sums, "https://example.com/releases/download/v1/SHA256SUMS");
     assert_eq!(
         sig,
         "https://example.com/releases/download/v1/SHA256SUMS.minisig"
@@ -248,7 +244,9 @@ fn test_clean_relaunch_exe_path_strips_linux_deleted_suffix() {
 #[test]
 fn test_install_channel_classification_and_rolling_gate() {
     assert_eq!(
-        classify_install_channel_by_path(Path::new("/opt/homebrew/Cellar/orchestria/0.2.0/bin/orchestria")),
+        classify_install_channel_by_path(Path::new(
+            "/opt/homebrew/Cellar/orchestria/0.2.0/bin/orchestria"
+        )),
         Some(InstallChannel::Homebrew)
     );
     assert_eq!(
@@ -299,7 +297,10 @@ fn test_auto_update_mode_defaults_to_auto_install_and_persists() {
     ));
     let _ = std::fs::remove_file(&tmp);
 
-    assert_eq!(load_auto_update_mode_from(&tmp), AutoUpdateMode::AutoInstall);
+    assert_eq!(
+        load_auto_update_mode_from(&tmp),
+        AutoUpdateMode::AutoInstall
+    );
     save_auto_update_mode_to(&tmp, AutoUpdateMode::Notify).expect("save prefs");
     assert_eq!(load_auto_update_mode_from(&tmp), AutoUpdateMode::Notify);
     assert_eq!(AutoUpdateMode::AutoInstall.next(), AutoUpdateMode::Notify);
@@ -322,7 +323,8 @@ async fn failed_retries_never_publish_a_partial_archive() {
     let part = dest.with_extension("part");
     std::fs::write(&part, b"incomplete").unwrap();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let result = download_archive_with_resume("invalid url", &dest, &|_, _| {}, &cancel, None).await;
+    let result =
+        download_archive_with_resume("invalid url", &dest, &|_, _| {}, &cancel, None).await;
     assert!(result.is_err());
     assert!(!dest.exists());
     assert_eq!(std::fs::read(&part).unwrap(), b"incomplete");

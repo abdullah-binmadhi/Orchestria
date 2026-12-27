@@ -177,7 +177,10 @@ impl VisualPickerModal {
             }
             KeyCode::Left => {
                 if self.tab == VisualPickerTab::Visuals {
-                    let pos = ALL_FAMILIES.iter().position(|f| *f == self.active_family).unwrap_or(0);
+                    let pos = ALL_FAMILIES
+                        .iter()
+                        .position(|f| *f == self.active_family)
+                        .unwrap_or(0);
                     let prev = (pos + ALL_FAMILIES.len() - 1) % ALL_FAMILIES.len();
                     self.active_family = ALL_FAMILIES[prev];
                     self.selected_idx = 0;
@@ -192,7 +195,10 @@ impl VisualPickerModal {
             }
             KeyCode::Right => {
                 if self.tab == VisualPickerTab::Visuals {
-                    let pos = ALL_FAMILIES.iter().position(|f| *f == self.active_family).unwrap_or(0);
+                    let pos = ALL_FAMILIES
+                        .iter()
+                        .position(|f| *f == self.active_family)
+                        .unwrap_or(0);
                     let next = (pos + 1) % ALL_FAMILIES.len();
                     self.active_family = ALL_FAMILIES[next];
                     self.selected_idx = 0;
@@ -224,7 +230,13 @@ impl VisualPickerModal {
         }
     }
 
-    pub fn handle_mouse(&mut self, col: u16, row: u16, kind: MouseEventKind, is_double_click: bool) -> VisualPickerAction {
+    pub fn handle_mouse(
+        &mut self,
+        col: u16,
+        row: u16,
+        kind: MouseEventKind,
+        is_double_click: bool,
+    ) -> VisualPickerAction {
         match kind {
             MouseEventKind::ScrollUp => self.handle_key(KeyCode::Up),
             MouseEventKind::ScrollDown => self.handle_key(KeyCode::Down),
@@ -300,7 +312,9 @@ impl VisualPickerModal {
         let block = Block::default()
             .title(Span::styled(
                 format!(" Visuals Studio Picker (Tile {}) ", self.target_tile + 1),
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -381,10 +395,14 @@ impl VisualPickerModal {
                 };
                 let pw = pill.chars().count() as u16;
                 if px + pw <= max_x {
-                    self.hitboxes.family_pills.push((Rect::new(px, sections[1].y, pw, 1), fam));
+                    self.hitboxes
+                        .family_pills
+                        .push((Rect::new(px, sections[1].y, pw, 1), fam));
                 }
                 let style = if fam == self.active_family {
-                    Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text_dim)
                 };
@@ -419,7 +437,9 @@ impl VisualPickerModal {
         let detail_block = Block::default()
             .title(Span::styled(
                 " Details ",
-                Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -455,7 +475,9 @@ impl VisualPickerModal {
                     let display: String = short.chars().take(name_w).collect();
                     let pad = name_w.saturating_sub(display.chars().count());
                     let style = if is_sel {
-                        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text)
                     };
@@ -464,11 +486,20 @@ impl VisualPickerModal {
                         Span::styled(format!("{}{}", display, " ".repeat(pad)), style),
                         Span::styled(
                             format!(" {}", badge),
-                            Style::default().fg(if is_sel { theme.primary } else { theme.text_dim }),
+                            Style::default().fg(if is_sel {
+                                theme.primary
+                            } else {
+                                theme.text_dim
+                            }),
                         ),
                     ]));
                     self.hitboxes.item_rows.push((
-                        Rect::new(list_inner.x, list_inner.y + row_i as u16, list_inner.width, 1),
+                        Rect::new(
+                            list_inner.x,
+                            list_inner.y + row_i as u16,
+                            list_inner.width,
+                            1,
+                        ),
                         idx,
                     ));
                 }
@@ -476,12 +507,17 @@ impl VisualPickerModal {
                 if let Some(m) = modes.get(self.selected_idx) {
                     detail_lines.push(Line::from(Span::styled(
                         format!(" {}", m.label()),
-                        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
                     )));
                     detail_lines.push(Line::from(""));
                     detail_lines.push(Line::from(vec![
                         Span::styled(" Target:  ", Style::default().fg(theme.text_dim)),
-                        Span::styled(format!("Tile {}", self.target_tile + 1), Style::default().fg(theme.text)),
+                        Span::styled(
+                            format!("Tile {}", self.target_tile + 1),
+                            Style::default().fg(theme.text),
+                        ),
                     ]));
                     detail_lines.push(Line::from(vec![
                         Span::styled(" Family:  ", Style::default().fg(theme.text_dim)),
@@ -489,7 +525,10 @@ impl VisualPickerModal {
                     ]));
                     detail_lines.push(Line::from(vec![
                         Span::styled(" Best Fit:", Style::default().fg(theme.text_dim)),
-                        Span::styled(format!(" {}", m.tile_fit().badge()), Style::default().fg(theme.success)),
+                        Span::styled(
+                            format!(" {}", m.tile_fit().badge()),
+                            Style::default().fg(theme.success),
+                        ),
                     ]));
                     detail_lines.push(Line::from(""));
                     detail_lines.push(Line::from(Span::styled(
@@ -537,16 +576,23 @@ impl VisualPickerModal {
                     } else {
                         theme.text
                     };
-                    let style = Style::default()
-                        .fg(fg)
-                        .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() });
+                    let style = Style::default().fg(fg).add_modifier(if is_sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    });
                     list_lines.push(Line::from(vec![
                         Span::styled(if is_sel { "> " } else { "  " }, style),
                         Span::styled(format!("{}{}", display, " ".repeat(pad)), style),
                         Span::styled(format!(" {}", badge), Style::default().fg(theme.text_dim)),
                     ]));
                     self.hitboxes.item_rows.push((
-                        Rect::new(list_inner.x, list_inner.y + row_i as u16, list_inner.width, 1),
+                        Rect::new(
+                            list_inner.x,
+                            list_inner.y + row_i as u16,
+                            list_inner.width,
+                            1,
+                        ),
                         idx,
                     ));
                 }
@@ -555,7 +601,9 @@ impl VisualPickerModal {
                     let sc = ALL_SHOWCASES[self.selected_idx];
                     detail_lines.push(Line::from(Span::styled(
                         format!(" {}", sc.label()),
-                        Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(theme.success)
+                            .add_modifier(Modifier::BOLD),
                     )));
                     detail_lines.push(Line::from(""));
                     detail_lines.push(Line::from(Span::styled(
@@ -572,7 +620,9 @@ impl VisualPickerModal {
                     if let Some(ly) = ALL_LAYOUTS.get(li) {
                         detail_lines.push(Line::from(Span::styled(
                             format!(" {}", ly.label()),
-                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
                         )));
                         detail_lines.push(Line::from(""));
                         detail_lines.push(Line::from(Span::styled(
@@ -609,7 +659,9 @@ impl VisualPickerModal {
                 Span::raw(" "),
                 Span::styled(
                     apply_lbl,
-                    Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
                 Span::styled(cancel_lbl, Style::default().fg(theme.text_dim)),

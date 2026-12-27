@@ -50,7 +50,8 @@ impl App {
             };
             let w = pill.chars().count() as u16;
             if tx + w < area.x + area.width.saturating_sub(1) {
-                self.header_mode_hitboxes.push((Rect::new(tx, area.y, w, 1), mode));
+                self.header_mode_hitboxes
+                    .push((Rect::new(tx, area.y, w, 1), mode));
                 let style = if active {
                     Style::default()
                         .fg(self.theme.accent)
@@ -139,17 +140,23 @@ impl App {
         let (dsp_text, dsp_style) = if bypass {
             (
                 "[Bypass]".to_string(),
-                Style::default().fg(self.theme.warning).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(self.theme.warning)
+                    .add_modifier(Modifier::BOLD),
             )
         } else if clipping {
             (
                 "[Clipping!]".to_string(),
-                Style::default().fg(self.theme.error).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(self.theme.error)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
             (
                 "[Clean]".to_string(),
-                Style::default().fg(self.theme.success).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(self.theme.success)
+                    .add_modifier(Modifier::BOLD),
             )
         };
         let dsp_w = dsp_text.chars().count() as u16;
@@ -162,9 +169,19 @@ impl App {
             Span::raw(" "),
             Span::styled(sound_text, sound_style),
             Span::styled(sep, Style::default().fg(self.theme.text_dim)),
-            Span::styled(dac_text, Style::default().fg(self.theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                dac_text,
+                Style::default()
+                    .fg(self.theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(sep, Style::default().fg(self.theme.text_dim)),
-            Span::styled(theme_text, Style::default().fg(self.theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                theme_text,
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(sep, Style::default().fg(self.theme.text_dim)),
             Span::styled(dsp_text, dsp_style),
         ];
@@ -272,7 +289,6 @@ impl App {
         f.render_widget(Paragraph::new(Line::from(spans)), inner);
     }
 
-
     pub(super) fn render_bottom_bar(&mut self, f: &mut ratatui::Frame, area: Rect) {
         self.keybinds_btn_rect = Rect::default();
 
@@ -292,7 +308,9 @@ impl App {
             WorkstationMode::Downloader if self.status_time.elapsed() > Duration::from_secs(6) => {
                 self.downloader.status_message.as_str()
             }
-            WorkstationMode::StreamingHub if self.status_time.elapsed() > Duration::from_secs(6) => {
+            WorkstationMode::StreamingHub
+                if self.status_time.elapsed() > Duration::from_secs(6) =>
+            {
                 self.streaming_hub.status_message.as_str()
             }
             _ => self.status_message.as_str(),
@@ -308,19 +326,17 @@ impl App {
             let status_budget = avail_left.saturating_sub(hint.len() + 1);
             format!(" {}{}", truncate_text(status_src, status_budget), hint)
         } else {
-            format!(" {}", truncate_text(status_src, avail_left.saturating_sub(1)))
+            format!(
+                " {}",
+                truncate_text(status_src, avail_left.saturating_sub(1))
+            )
         };
 
         let left_chars = full_left.chars().count();
         let gap = total_w.saturating_sub(left_chars + kb_w as usize + 1);
 
         if area.width > kb_w + 1 {
-            self.keybinds_btn_rect = Rect::new(
-                area.x + area.width - kb_w - 1,
-                area.y,
-                kb_w,
-                1,
-            );
+            self.keybinds_btn_rect = Rect::new(area.x + area.width - kb_w - 1, area.y, kb_w, 1);
         }
 
         let line = Line::from(vec![
@@ -337,7 +353,6 @@ impl App {
 
         f.render_widget(Paragraph::new(line), area);
     }
-
 }
 
 pub(super) fn truncate_text(s: &str, max_chars: usize) -> String {
@@ -352,7 +367,6 @@ pub(super) fn truncate_text(s: &str, max_chars: usize) -> String {
         "…".to_string()
     }
 }
-
 
 pub(super) fn friendly_device_name(raw: &str) -> String {
     let trimmed = raw.trim();

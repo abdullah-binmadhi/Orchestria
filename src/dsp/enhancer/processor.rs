@@ -5,11 +5,226 @@ use super::gear::{
     GearTonalBalance, SpeakerCalibrationTarget, SpeakerPlacement,
 };
 use super::presets::MasteringPreset;
-use crate::dsp::biquad::{BiquadFilter, BiquadFilterType, FastSosFilter};
+use crate::dsp::biquad::{BiquadFilter, BiquadFilterType, FastSosFilter, PreparedMiniSosBank};
+
+/// Precomputed off-thread enhancer parameter & coefficient bank (zero heap allocations, `Copy`).
+/// Prepared on the UI/control thread and applied directly on the audio thread with zero
+/// allocations, zero frees, and zero trigonometric filter recalculations.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreparedEnhancerBank {
+    pub params: EnhancerParams,
+    pub sample_rate: f32,
+    pub boundary: PreparedMiniSosBank,
+    pub mono_bass_side: PreparedMiniSosBank,
+    pub air: PreparedMiniSosBank,
+    pub punch: PreparedMiniSosBank,
+    pub tape_bump: PreparedMiniSosBank,
+    pub pultec_low: PreparedMiniSosBank,
+    pub pultec_air: PreparedMiniSosBank,
+    pub deharsh_band: PreparedMiniSosBank,
+    pub deesser_band: PreparedMiniSosBank,
+    pub crossfeed: PreparedMiniSosBank,
+    pub radar_hpf: PreparedMiniSosBank,
+    pub radar_presence: PreparedMiniSosBank,
+    pub radar_air: PreparedMiniSosBank,
+}
+
+impl PreparedEnhancerBank {
+    /// Computes all enhancer filter coefficients off-thread for `(params, sample_rate)`.
+    pub fn build(params: EnhancerParams, sample_rate: f32) -> Self {
+        let sr = if sample_rate > 0.0 {
+            sample_rate
+        } else {
+            48000.0
+        };
+
+        let mut b_buf = [
+            BiquadFilter::new(BiquadFilterType::HighPass, 18.0, 0.0, 0.707, sr),
+            BiquadFilter::new(BiquadFilterType::LowPass, 21000.0, 0.0, 0.707, sr),
+        ];
+        let mut b_len = 0usize;
+        if params.subsonic_filter {
+            let freq = if params.subsonic_freq > 1.0 {
+                params.subsonic_freq
+            } else {
+                18.0
+            };
+            b_buf[b_len] = BiquadFilter::new(BiquadFilterType::HighPass, freq, 0.0, 0.707, sr);
+            b_len += 1;
+        }
+        if params.ultrasonic_filter && sr >= 88200.0 {
+            b_buf[b_len] = BiquadFilter::new(BiquadFilterType::LowPass, 21000.0, 0.0, 0.707, sr);
+            b_len += 1;
+        }
+        let boundary = PreparedMiniSosBank::from_slice(&b_buf[..b_len]);
+
+        let mono_bass_side = if params.mono_bass {
+            PreparedMiniSosBank::from_one(BiquadFilter::new(
+                BiquadFilterType::HighPass,
+                params.mono_bass_freq.clamp(40.0, 300.0),
+                0.0,
+                0.707,
+                sr,
+            ))
+        } else {
+            PreparedMiniSosBank::empty()
+        };
+
+        let air = if params.air_clarity_db > 0.01 {
+            PreparedMiniSosBank::from_one(BiquadFilter::new(
+                BiquadFilterType::HighShelf,
+                12000.0,
+                params.air_clarity_db,
+                0.707,
+                sr,
+            ))
+        } else {
+            PreparedMiniSosBank::empty()
+        };
+
+        let punch = if params.bass_punch_db > 0.01 {
+            PreparedMiniSosBank::from_one(BiquadFilter::new(
+                BiquadFilterType::Peaking,
+                45.0,
+                params.bass_punch_db,
+                1.414,
+                sr,
+            ))
+        } else {
+            PreparedMiniSosBank::empty()
+        };
+
+        let tape_bump = if params.tape_emulation {
+            PreparedMiniSosBank::from_one(BiquadFilter::new(
+                BiquadFilterType::Peaking,
+                50.0,
+                (params.tape_drive * 1.5).clamp(0.5, 4.0),
+                1.2,
+                sr,
+            ))
+        } else {
+            PreparedMiniSosBank::empty()
+        };
+
+        let (pultec_low, pultec_air) = if params.pultec_enabled {
+            let low = if params.pultec_low_boost > 0.01 {
+                PreparedMiniSosBank::from_one(BiquadFilter::new(
+                    BiquadFilterType::Peaking,
+                    60.0,
+                    params.pultec_low_boost,
+                    1.0,
+                    sr,
+                ))
+            } else {
+                PreparedMiniSosBank::empty()
+            };
+            let air_p = if params.pultec_air_boost > 0.01 {
+                PreparedMiniSosBank::from_one(BiquadFilter::new(
+                    BiquadFilterType::HighShelf,
+                    params.pultec_air_freq.clamp(8000.0, 22000.0),
+                    params.pultec_air_boost,
+                    0.707,
+                    sr,
+                ))
+            } else {
+                PreparedMiniSosBank::empty()
+            };
+            (low, air_p)
+        } else {
+            (PreparedMiniSosBank::empty(), PreparedMiniSosBank::empty())
+        };
+
+        let deharsh_band = if params.deharsh_enabled {
+            PreparedMiniSosBank::from_one(BiquadFilter::new(
+                BiquadFilterType::BandPass,
+                params.deharsh_freq.clamp(2000.0, 9000.0),
+                0.0,
+                2.5,
+                sr,
+            ))
+        } else {
+            PreparedMiniSosBank::empty()
+        };
+
+        let deesser_band = if params.deesser_enabled {
+            PreparedMiniSosBank::from_one(BiquadFilter::new(
+                BiquadFilterType::BandPass,
+                params.deesser_freq,
+                0.0,
+                2.0,
+                sr,
+            ))
+        } else {
+            PreparedMiniSosBank::empty()
+        };
+
+        let crossfeed = if params.crossfeed != CrossfeedMode::Off {
+            PreparedMiniSosBank::from_one(BiquadFilter::new(
+                BiquadFilterType::LowPass,
+                700.0,
+                0.0,
+                0.707,
+                sr,
+            ))
+        } else {
+            PreparedMiniSosBank::empty()
+        };
+
+        let (radar_hpf, radar_presence, radar_air) = if params.radar_eq {
+            (
+                PreparedMiniSosBank::from_one(BiquadFilter::new(
+                    BiquadFilterType::HighPass,
+                    45.0,
+                    0.0,
+                    0.707,
+                    sr,
+                )),
+                PreparedMiniSosBank::from_one(BiquadFilter::new(
+                    BiquadFilterType::Peaking,
+                    2400.0,
+                    1.8,
+                    2.0,
+                    sr,
+                )),
+                PreparedMiniSosBank::from_one(BiquadFilter::new(
+                    BiquadFilterType::HighShelf,
+                    10000.0,
+                    0.0,
+                    0.707,
+                    sr,
+                )),
+            )
+        } else {
+            (
+                PreparedMiniSosBank::empty(),
+                PreparedMiniSosBank::empty(),
+                PreparedMiniSosBank::empty(),
+            )
+        };
+
+        Self {
+            params,
+            sample_rate: sr,
+            boundary,
+            mono_bass_side,
+            air,
+            punch,
+            tape_bump,
+            pultec_low,
+            pultec_air,
+            deharsh_band,
+            deesser_band,
+            crossfeed,
+            radar_hpf,
+            radar_presence,
+            radar_air,
+        }
+    }
+}
 
 /// Lightweight, copyable configuration snapshot for sending enhancer updates
 /// from the UI thread to the audio-thread-owned `AudiophileEnhancer` without locking.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnhancerParams {
     pub enabled: bool,
     pub spatial_width: f32,
@@ -181,10 +396,92 @@ impl AudiophileEnhancer {
             transient_slow_env: [0.0, 0.0],
             comp_opto_env: 0.0,
             comp_vca_env: 0.0,
-            scratch: Vec::with_capacity(2048),
+            scratch: vec![[0.0f32; 2]; 2048],
         };
         enh.rebuild_filters();
         enh
+    }
+
+    /// Prepares an off-thread `PreparedEnhancerBank` containing all precomputed biquad
+    /// coefficients so the audio callback applies updates with zero allocations and zero trig.
+    pub fn prepare_bank(&self) -> PreparedEnhancerBank {
+        PreparedEnhancerBank::build(self.snapshot_params(), self.sample_rate)
+    }
+
+    /// Real-time safe update: applies precomputed coefficients and scalar parameters with
+    /// zero heap allocations, zero frees, and zero trigonometric calculations.
+    #[inline]
+    pub fn apply_prepared(&mut self, bank: &PreparedEnhancerBank) {
+        let p = &bank.params;
+        let same_params = self.snapshot_params() == *p;
+        let same_rate = (self.sample_rate - bank.sample_rate).abs() <= 1.0;
+        if same_params && same_rate {
+            return;
+        }
+        self.sample_rate = bank.sample_rate;
+        self.enabled = p.enabled;
+        self.spatial_width = p.spatial_width;
+        self.tube_warmth = p.tube_warmth;
+        self.air_clarity_db = p.air_clarity_db;
+        self.bass_punch_db = p.bass_punch_db;
+        self.mono_bass = p.mono_bass;
+        self.mono_bass_freq = p.mono_bass_freq;
+        self.loudness_contour = p.loudness_contour;
+        self.crossfeed = p.crossfeed;
+        self.subsonic_filter = p.subsonic_filter;
+        self.subsonic_freq = p.subsonic_freq;
+        self.ultrasonic_filter = p.ultrasonic_filter;
+        self.deesser_enabled = p.deesser_enabled;
+        self.deesser_amount = p.deesser_amount;
+        self.deesser_freq = p.deesser_freq;
+        self.tape_emulation = p.tape_emulation;
+        self.tape_drive = p.tape_drive;
+        self.transient_shaper = p.transient_shaper;
+        self.transient_attack_db = p.transient_attack_db;
+        self.transient_sustain_db = p.transient_sustain_db;
+        self.ms_matrix_enabled = p.ms_matrix_enabled;
+        self.mid_gain_db = p.mid_gain_db;
+        self.side_gain_db = p.side_gain_db;
+        self.side_air_db = p.side_air_db;
+        self.deharsh_enabled = p.deharsh_enabled;
+        self.deharsh_amount = p.deharsh_amount;
+        self.deharsh_freq = p.deharsh_freq;
+        self.comp_enabled = p.comp_enabled;
+        self.comp_opto_drive = p.comp_opto_drive;
+        self.comp_vca_drive = p.comp_vca_drive;
+        self.pultec_enabled = p.pultec_enabled;
+        self.pultec_low_boost = p.pultec_low_boost;
+        self.pultec_air_boost = p.pultec_air_boost;
+        self.pultec_air_freq = p.pultec_air_freq;
+        self.game_mode = p.game_mode;
+        self.radar_eq = p.radar_eq;
+        self.spike_shield = p.spike_shield;
+
+        self.boundary_filter
+            .apply_prepared_coeffs(bank.boundary.as_slice());
+        self.mono_bass_side_filter
+            .apply_prepared_coeffs(bank.mono_bass_side.as_slice());
+        self.air_filter.apply_prepared_coeffs(bank.air.as_slice());
+        self.punch_filter
+            .apply_prepared_coeffs(bank.punch.as_slice());
+        self.tape_bump_filter
+            .apply_prepared_coeffs(bank.tape_bump.as_slice());
+        self.pultec_low_filter
+            .apply_prepared_coeffs(bank.pultec_low.as_slice());
+        self.pultec_air_filter
+            .apply_prepared_coeffs(bank.pultec_air.as_slice());
+        self.deharsh_band_filter
+            .apply_prepared_coeffs(bank.deharsh_band.as_slice());
+        self.deesser_band_filter
+            .apply_prepared_coeffs(bank.deesser_band.as_slice());
+        self.crossfeed_filter
+            .apply_prepared_coeffs(bank.crossfeed.as_slice());
+        self.radar_hpf_filter
+            .apply_prepared_coeffs(bank.radar_hpf.as_slice());
+        self.radar_presence_filter
+            .apply_prepared_coeffs(bank.radar_presence.as_slice());
+        self.radar_air_filter
+            .apply_prepared_coeffs(bank.radar_air.as_slice());
     }
 
     pub fn set_sample_rate(&mut self, sample_rate: f32) {
@@ -382,7 +679,9 @@ impl AudiophileEnhancer {
                 self.mono_bass = false;
 
                 // 5. Enclosure and boundary adaptations
-                if gear.enclosure == GearEnclosure::PortedRear && gear.speaker_placement == SpeakerPlacement::NearWallCorner {
+                if gear.enclosure == GearEnclosure::PortedRear
+                    && gear.speaker_placement == SpeakerPlacement::NearWallCorner
+                {
                     self.bass_punch_db = (self.bass_punch_db - 1.0).max(0.0);
                 }
                 if gear.speaker_placement == SpeakerPlacement::DeskSurface {
@@ -523,195 +822,32 @@ impl AudiophileEnhancer {
     }
 
     pub fn rebuild_filters(&mut self) {
-        // Boundary Guard Filters (Subsonic HPF + 21 kHz Ultrasonic LPF)
-        let mut b_filters = Vec::new();
-        if self.subsonic_filter {
-            let freq = if self.subsonic_freq > 1.0 { self.subsonic_freq } else { 18.0 };
-            b_filters.push(BiquadFilter::new(
-                BiquadFilterType::HighPass,
-                freq,
-                0.0,
-                0.707,
-                self.sample_rate,
-            ));
-        }
-        if self.ultrasonic_filter && self.sample_rate >= 88200.0 {
-            // At 44.1kHz/48kHz, an analog-modeled biquad LPF at 21kHz causes bilinear transform
-            // frequency warping and phase delay down into the audible 10kHz-18kHz spectrum.
-            // Only engage when sample rate >= 88.2kHz where 21kHz is safely below Nyquist.
-            b_filters.push(BiquadFilter::new(
-                BiquadFilterType::LowPass,
-                21000.0,
-                0.0,
-                0.707,
-                self.sample_rate,
-            ));
-        }
-        self.boundary_filter.update_filters(&b_filters);
-
-        // Sub-Bass Mono High-Pass Filter on Side channel
-        if self.mono_bass {
-            let m_filters = vec![BiquadFilter::new(
-                BiquadFilterType::HighPass,
-                self.mono_bass_freq.clamp(40.0, 300.0),
-                0.0,
-                0.707,
-                self.sample_rate,
-            )];
-            self.mono_bass_side_filter.update_filters(&m_filters);
-        } else {
-            self.mono_bass_side_filter.update_filters(&[]);
-        }
-
-        // Aural Air (12 kHz High-Shelf)
-        if self.air_clarity_db > 0.01 {
-            let air = vec![BiquadFilter::new(
-                BiquadFilterType::HighShelf,
-                12000.0,
-                self.air_clarity_db,
-                0.707,
-                self.sample_rate,
-            )];
-            self.air_filter.update_filters(&air);
-        } else {
-            self.air_filter.update_filters(&[]);
-        }
-
-        // Sub-Bass Punch (45 Hz Peaking)
-        if self.bass_punch_db > 0.01 {
-            let punch = vec![BiquadFilter::new(
-                BiquadFilterType::Peaking,
-                45.0,
-                self.bass_punch_db,
-                1.414,
-                self.sample_rate,
-            )];
-            self.punch_filter.update_filters(&punch);
-        } else {
-            self.punch_filter.update_filters(&[]);
-        }
-
-        // 1/2-Inch Master Tape 50 Hz Head Bump
-        if self.tape_emulation {
-            let tape_bump = vec![BiquadFilter::new(
-                BiquadFilterType::Peaking,
-                50.0,
-                (self.tape_drive * 1.5).clamp(0.5, 4.0),
-                1.2,
-                self.sample_rate,
-            )];
-            self.tape_bump_filter.update_filters(&tape_bump);
-        } else {
-            self.tape_bump_filter.update_filters(&[]);
-        }
-
-        // Pultec Low-End & Air Shelves
-        if self.pultec_enabled {
-            if self.pultec_low_boost > 0.01 {
-                let low = vec![BiquadFilter::new(
-                    BiquadFilterType::Peaking,
-                    60.0,
-                    self.pultec_low_boost,
-                    1.0,
-                    self.sample_rate,
-                )];
-                self.pultec_low_filter.update_filters(&low);
-            } else {
-                self.pultec_low_filter.update_filters(&[]);
-            }
-
-            if self.pultec_air_boost > 0.01 {
-                let air = vec![BiquadFilter::new(
-                    BiquadFilterType::HighShelf,
-                    self.pultec_air_freq.clamp(8000.0, 22000.0),
-                    self.pultec_air_boost,
-                    0.707,
-                    self.sample_rate,
-                )];
-                self.pultec_air_filter.update_filters(&air);
-            } else {
-                self.pultec_air_filter.update_filters(&[]);
-            }
-        } else {
-            self.pultec_low_filter.update_filters(&[]);
-            self.pultec_air_filter.update_filters(&[]);
-        }
-
-        // Dynamic Resonance Suppressor (De-Harshing Bandpass)
-        if self.deharsh_enabled {
-            let deharsh = vec![BiquadFilter::new(
-                BiquadFilterType::BandPass,
-                self.deharsh_freq.clamp(2000.0, 9000.0),
-                0.0,
-                2.5,
-                self.sample_rate,
-            )];
-            self.deharsh_band_filter.update_filters(&deharsh);
-        } else {
-            self.deharsh_band_filter.update_filters(&[]);
-        }
-
-        // De-Esser detection bandpass
-        if self.deesser_enabled {
-            let deess = vec![BiquadFilter::new(
-                BiquadFilterType::BandPass,
-                self.deesser_freq,
-                0.0,
-                2.0,
-                self.sample_rate,
-            )];
-            self.deesser_band_filter.update_filters(&deess);
-        } else {
-            self.deesser_band_filter.update_filters(&[]);
-        }
-
-        // Meier / Bauer Crossfeed shadow filter (700 Hz Low-Pass)
-        if self.crossfeed != CrossfeedMode::Off {
-            let xfeed = vec![BiquadFilter::new(
-                BiquadFilterType::LowPass,
-                700.0,
-                0.0,
-                0.707,
-                self.sample_rate,
-            )];
-            self.crossfeed_filter.update_filters(&xfeed);
-        } else {
-            self.crossfeed_filter.update_filters(&[]);
-        }
-
-        // Footstep & Ability Radar Filters (Esports Gaming Mode)
-        if self.radar_eq {
-            let hpf = vec![BiquadFilter::new(
-                BiquadFilterType::HighPass,
-                45.0,
-                0.0,
-                0.707,
-                self.sample_rate,
-            )];
-            self.radar_hpf_filter.update_filters(&hpf);
-
-            let pres = vec![BiquadFilter::new(
-                BiquadFilterType::Peaking,
-                2400.0,
-                1.8,
-                2.0,
-                self.sample_rate,
-            )];
-            self.radar_presence_filter.update_filters(&pres);
-
-            let air = vec![BiquadFilter::new(
-                BiquadFilterType::HighShelf,
-                10000.0,
-                0.0,
-                0.707,
-                self.sample_rate,
-            )];
-            self.radar_air_filter.update_filters(&air);
-        } else {
-            self.radar_hpf_filter.update_filters(&[]);
-            self.radar_presence_filter.update_filters(&[]);
-            self.radar_air_filter.update_filters(&[]);
-        }
+        let bank = PreparedEnhancerBank::build(self.snapshot_params(), self.sample_rate);
+        self.boundary_filter
+            .apply_prepared_coeffs(bank.boundary.as_slice());
+        self.mono_bass_side_filter
+            .apply_prepared_coeffs(bank.mono_bass_side.as_slice());
+        self.air_filter.apply_prepared_coeffs(bank.air.as_slice());
+        self.punch_filter
+            .apply_prepared_coeffs(bank.punch.as_slice());
+        self.tape_bump_filter
+            .apply_prepared_coeffs(bank.tape_bump.as_slice());
+        self.pultec_low_filter
+            .apply_prepared_coeffs(bank.pultec_low.as_slice());
+        self.pultec_air_filter
+            .apply_prepared_coeffs(bank.pultec_air.as_slice());
+        self.deharsh_band_filter
+            .apply_prepared_coeffs(bank.deharsh_band.as_slice());
+        self.deesser_band_filter
+            .apply_prepared_coeffs(bank.deesser_band.as_slice());
+        self.crossfeed_filter
+            .apply_prepared_coeffs(bank.crossfeed.as_slice());
+        self.radar_hpf_filter
+            .apply_prepared_coeffs(bank.radar_hpf.as_slice());
+        self.radar_presence_filter
+            .apply_prepared_coeffs(bank.radar_presence.as_slice());
+        self.radar_air_filter
+            .apply_prepared_coeffs(bank.radar_air.as_slice());
     }
 
     /// Process stereo buffer in-place through studio enhancer modules.
@@ -726,15 +862,19 @@ impl AudiophileEnhancer {
 
         // 2. Sub-Bass Mono Consolidation (Elliptical Mono Maker)
         if self.mono_bass {
-            self.scratch.resize(buffer.len(), [0.0f32; 2]);
+            let n = buffer.len();
+            if self.scratch.len() < n {
+                self.scratch.resize(n, [0.0f32; 2]);
+            }
+            let sc = &mut self.scratch[..n];
             for (i, frame) in buffer.iter().enumerate() {
                 let s = (frame[0] - frame[1]) * 0.5;
-                self.scratch[i] = [s, s];
+                sc[i] = [s, s];
             }
-            self.mono_bass_side_filter.process(&mut self.scratch);
+            self.mono_bass_side_filter.process(sc);
             for (i, frame) in buffer.iter_mut().enumerate() {
                 let m = (frame[0] + frame[1]) * 0.5;
-                let s = self.scratch[i][0];
+                let s = sc[i][0];
                 frame[0] = m + s;
                 frame[1] = m - s;
             }
@@ -743,8 +883,16 @@ impl AudiophileEnhancer {
         // 3. Mid/Side Spatial Tilt & 3D Soundstage Width
         let w = self.spatial_width;
         let ms_active = self.ms_matrix_enabled;
-        let mid_mult = if ms_active { 10.0f32.powf(self.mid_gain_db / 20.0) } else { 1.0 };
-        let side_mult = if ms_active { 10.0f32.powf(self.side_gain_db / 20.0) * w } else { w };
+        let mid_mult = if ms_active {
+            10.0f32.powf(self.mid_gain_db / 20.0)
+        } else {
+            1.0
+        };
+        let side_mult = if ms_active {
+            10.0f32.powf(self.side_gain_db / 20.0) * w
+        } else {
+            w
+        };
         if (mid_mult - 1.0).abs() > 1e-4 || (side_mult - 1.0).abs() > 1e-4 {
             for frame in buffer.iter_mut() {
                 let mid = (frame[0] + frame[1]) * 0.5 * mid_mult;
@@ -761,12 +909,16 @@ impl AudiophileEnhancer {
                 CrossfeedMode::Standard => 0.28,
                 CrossfeedMode::Off => 0.0,
             };
-            self.scratch.clear();
-            self.scratch.extend_from_slice(buffer);
-            self.crossfeed_filter.process(&mut self.scratch);
+            let n = buffer.len();
+            if self.scratch.len() < n {
+                self.scratch.resize(n, [0.0f32; 2]);
+            }
+            let sc = &mut self.scratch[..n];
+            sc.copy_from_slice(buffer);
+            self.crossfeed_filter.process(sc);
             for (i, frame) in buffer.iter_mut().enumerate() {
-                let cross_l = self.scratch[i][0] * feed_level;
-                let cross_r = self.scratch[i][1] * feed_level;
+                let cross_l = sc[i][0] * feed_level;
+                let cross_r = sc[i][1] * feed_level;
                 frame[0] += cross_r;
                 frame[1] += cross_l;
             }
@@ -818,7 +970,9 @@ impl AudiophileEnhancer {
         }
 
         // 8. Transient Attack & Punch Shaper
-        if self.transient_shaper && (self.transient_attack_db.abs() > 0.05 || self.transient_sustain_db.abs() > 0.05) {
+        if self.transient_shaper
+            && (self.transient_attack_db.abs() > 0.05 || self.transient_sustain_db.abs() > 0.05)
+        {
             let fast_coeff = 1.0 - (-1.0 / (self.sample_rate * 0.003)).exp();
             let slow_coeff = 1.0 - (-1.0 / (self.sample_rate * 0.040)).exp();
             let atk_scale = self.transient_attack_db / 6.0;
@@ -830,7 +984,9 @@ impl AudiophileEnhancer {
                     self.transient_fast_env[ch] += (mag - self.transient_fast_env[ch]) * fast_coeff;
                     self.transient_slow_env[ch] += (mag - self.transient_slow_env[ch]) * slow_coeff;
                     let delta = self.transient_fast_env[ch] - self.transient_slow_env[ch];
-                    let trans_gain = (1.0 + delta * atk_scale + self.transient_slow_env[ch] * sus_scale).clamp(0.2, 2.5);
+                    let trans_gain =
+                        (1.0 + delta * atk_scale + self.transient_slow_env[ch] * sus_scale)
+                            .clamp(0.2, 2.5);
                     frame[ch] *= trans_gain;
                 }
             }
@@ -838,16 +994,20 @@ impl AudiophileEnhancer {
 
         // 9. Dynamic Resonance De-Harshing
         if self.deharsh_enabled {
-            self.scratch.clear();
-            self.scratch.extend_from_slice(buffer);
-            self.deharsh_band_filter.process(&mut self.scratch);
+            let n = buffer.len();
+            if self.scratch.len() < n {
+                self.scratch.resize(n, [0.0f32; 2]);
+            }
+            let sc = &mut self.scratch[..n];
+            sc.copy_from_slice(buffer);
+            self.deharsh_band_filter.process(sc);
             let attack = 1.0 - (-1.0 / (self.sample_rate * 0.002)).exp();
             let release = 1.0 - (-1.0 / (self.sample_rate * 0.040)).exp();
             let threshold = 0.22;
             let mut max_gr = 0.0f32;
 
             for (i, frame) in buffer.iter_mut().enumerate() {
-                let det_level = self.scratch[i][0].abs().max(self.scratch[i][1].abs());
+                let det_level = sc[i][0].abs().max(sc[i][1].abs());
                 if det_level > self.deharsh_env {
                     self.deharsh_env += (det_level - self.deharsh_env) * attack;
                 } else {
@@ -872,16 +1032,20 @@ impl AudiophileEnhancer {
 
         // 10. Dynamic De-Esser (5.0k - 8.5k Hz Sibilance Limiter)
         if self.deesser_enabled {
-            self.scratch.clear();
-            self.scratch.extend_from_slice(buffer);
-            self.deesser_band_filter.process(&mut self.scratch);
+            let n = buffer.len();
+            if self.scratch.len() < n {
+                self.scratch.resize(n, [0.0f32; 2]);
+            }
+            let sc = &mut self.scratch[..n];
+            sc.copy_from_slice(buffer);
+            self.deesser_band_filter.process(sc);
             let attack = 1.0 - (-1.0 / (self.sample_rate * 0.002)).exp();
             let release = 1.0 - (-1.0 / (self.sample_rate * 0.050)).exp();
             let threshold = 0.25;
 
             let mut max_gr = 0.0f32;
             for (i, frame) in buffer.iter_mut().enumerate() {
-                let det_level = self.scratch[i][0].abs().max(self.scratch[i][1].abs());
+                let det_level = sc[i][0].abs().max(sc[i][1].abs());
                 if det_level > self.deesser_env {
                     self.deesser_env += (det_level - self.deesser_env) * attack;
                 } else {
@@ -932,13 +1096,15 @@ impl AudiophileEnhancer {
                     1.0 - ((self.comp_opto_env - threshold) * self.comp_opto_drive * 0.6)
                 } else {
                     1.0
-                }.clamp(0.4, 1.0);
+                }
+                .clamp(0.4, 1.0);
 
                 let vca_gr = if self.comp_vca_env > threshold {
                     1.0 - ((self.comp_vca_env - threshold) * self.comp_vca_drive * 0.9)
                 } else {
                     1.0
-                }.clamp(0.4, 1.0);
+                }
+                .clamp(0.4, 1.0);
 
                 let total_gr = (opto_gr * vca_gr).clamp(0.3, 1.0);
                 frame[0] *= total_gr;

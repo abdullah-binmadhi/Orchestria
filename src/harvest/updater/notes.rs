@@ -1,6 +1,9 @@
 /// Curated, jargon-free release highlights for the current Orchestria build.
 /// Also read by `.github/workflows/release.yml` to publish clean GitHub Release notes.
 pub const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] v1.5.0 — Onboarding Choice, Source Transparency & Evidence-Based Checks: First-run setup now lets you choose App-Only Playback ([1]) or System-Wide Tuning ([2]) with your active output, helper status, an RMS level-matched EQ comparison ([C]), one-key route restore ([O]), and collapsible Expert controls ([E]). Stream separates playlist origin from the yt-dlp playback source with an [A] alternative-match picker, and quality checks report confidence and supporting evidence backed by a 24-fixture validation report.",
+    "[IMPROVED] Playback, Data Integrity & Audio Accuracy: Fixed end-of-track audio tails, locked queue entries and prefetches to stable track IDs so sorting or re-selection never mixes tracks, replaced file-size guessing with real media header probing, added ratio-dependent anti-aliasing resampling (>116 dB stopband rejection in reference tests), upgraded loudness to continuous ITU-R BS.1770-5 / EBU R128, made the spectrum block-size independent, and added an 8x oversampled true-peak limiter alongside low-latency sample-peak mode.",
+    "[IMPROVED] Real-Time Engine, Qualification & Reliability: Moved decoding, FFT visualization, and coefficient preparation off the audio callback (zero allocations/frees across 80,000 release callbacks), isolated updates with full staging cleanup and rollback verification, added randomized nightly stress tests (fixing a malformed-AutoEQ NaN bug), separated queue/updater/UI/routing boundaries with architecture guards, and aligned docs and CLI help around: 'Tune your headphones across apps. Play and organize your music from the terminal.'",
     "[FIXED] v1.3.6 keeps audio connected when another copy of Orchestria opens. Browser audio can now connect even when the handshake arrives in pieces, and invalid samples are silenced without muting the other channel.",
     "[FIXED] Interrupted updates now check where the download resumes and keep unfinished files out of the installer. Update extraction also handles special characters in folder names.",
     "[IMPROVED] MusicBrainz imports keep tracks with unreadable release dates. The feed command now explains invalid file arguments before starting the audio engine.",
@@ -207,35 +210,62 @@ fn translate_single_note_line(raw_line: &str) -> Option<String> {
             badge
         ));
     }
-    if (s_lower.contains("input_capture") || s_lower.contains("x key") || s_lower.contains("airpods") || s_lower.contains("cycle_engine") || s_lower.contains("audio engine"))
-        && (s_lower.contains("restore") || s_lower.contains("output") || s_lower.contains("switch") || s_lower.contains("toggle") || s_lower.contains("dac"))
+    if (s_lower.contains("input_capture")
+        || s_lower.contains("x key")
+        || s_lower.contains("airpods")
+        || s_lower.contains("cycle_engine")
+        || s_lower.contains("audio engine"))
+        && (s_lower.contains("restore")
+            || s_lower.contains("output")
+            || s_lower.contains("switch")
+            || s_lower.contains("toggle")
+            || s_lower.contains("dac"))
     {
         return Some(format!(
             "{} Switching between the Orchestria Sound Engine and your external DAC or headphones now works smoothly in both directions.",
             badge
         ));
     }
-    if s_lower.contains("sync") || s_lower.contains("underrun") || s_lower.contains("latency") || s_lower.contains("xrun") {
+    if s_lower.contains("sync")
+        || s_lower.contains("underrun")
+        || s_lower.contains("latency")
+        || s_lower.contains("xrun")
+    {
         return Some(format!(
             "{} Smoother sound latency presets with zero popping or clipping when switching audio engines.",
             badge
         ));
     }
-    if (s_lower.contains("hotplug") || s_lower.contains("hot-plug") || s_lower.contains("dac") || s_lower.contains("rescan"))
-        && (s_lower.contains("output") || s_lower.contains("switch") || s_lower.contains("detect") || s_lower.contains("recover") || s_lower.contains("unplug"))
+    if (s_lower.contains("hotplug")
+        || s_lower.contains("hot-plug")
+        || s_lower.contains("dac")
+        || s_lower.contains("rescan"))
+        && (s_lower.contains("output")
+            || s_lower.contains("switch")
+            || s_lower.contains("detect")
+            || s_lower.contains("recover")
+            || s_lower.contains("unplug"))
     {
         return Some(format!(
             "{} Plugging in headphones or a USB DAC now switches automatically with no app restart needed.",
             badge
         ));
     }
-    if s_lower.contains("routing") && (s_lower.contains("redesign") || s_lower.contains("layout") || s_lower.contains("audition") || s_lower.contains("chart")) {
+    if s_lower.contains("routing")
+        && (s_lower.contains("redesign")
+            || s_lower.contains("layout")
+            || s_lower.contains("audition")
+            || s_lower.contains("chart"))
+    {
         return Some(format!(
             "{} Upgraded the Audio Routing screen with live sound charts, connected device list, and instant DAC switching.",
             badge
         ));
     }
-    if s_lower.contains("wasapi") || s_lower.contains("ipolicyconfig") || (s_lower.contains("windows") && s_lower.contains("eq")) {
+    if s_lower.contains("wasapi")
+        || s_lower.contains("ipolicyconfig")
+        || (s_lower.contains("windows") && s_lower.contains("eq"))
+    {
         return Some(format!(
             "{} Smoother system-wide sound setup and automatic speaker routing on Windows.",
             badge
@@ -311,13 +341,12 @@ fn strip_conventional_prefix(line: &str) -> String {
     if let Some((head, tail)) = line.split_once(':') {
         let h = head.trim().to_ascii_lowercase();
         let known = [
-            "feat", "fix", "perf", "refactor", "ui", "audio", "dsp", "harvest", "driver",
-            "update", "updater", "improve",
+            "feat", "fix", "perf", "refactor", "ui", "audio", "dsp", "harvest", "driver", "update",
+            "updater", "improve",
         ];
-        if known
-            .iter()
-            .any(|k| h == *k || h.starts_with(&format!("{}(", k)) || h.starts_with(&format!("{}!", k)))
-        {
+        if known.iter().any(|k| {
+            h == *k || h.starts_with(&format!("{}(", k)) || h.starts_with(&format!("{}!", k))
+        }) {
             return tail.trim().to_string();
         }
     }

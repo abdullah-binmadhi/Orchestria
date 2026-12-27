@@ -283,7 +283,9 @@ pub fn inspect_audio_track(
         .unwrap_or("Unknown Track");
     let cleaned = clean_title(stem);
     let mut title = cleaned.title;
-    let mut artist = cleaned.artist.unwrap_or_else(|| "Unknown Artist".to_string());
+    let mut artist = cleaned
+        .artist
+        .unwrap_or_else(|| "Unknown Artist".to_string());
     let mut album: Option<String> = None;
     let mut sample_rate: Option<u32> = None;
     let mut bit_depth: Option<u8> = None;
@@ -525,7 +527,9 @@ impl LibraryState {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if is_audio_file(&p) {
-                    self.origin_map.entry(p.clone()).or_insert(TrackOrigin::Downloaded);
+                    self.origin_map
+                        .entry(p.clone())
+                        .or_insert(TrackOrigin::Downloaded);
                     self.added_map.entry(p).or_insert(epoch);
                 }
             }
@@ -614,7 +618,8 @@ impl LibraryState {
             self.list_state.select(None);
             return;
         }
-        let next = (self.selected_row as isize + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
+        let next =
+            (self.selected_row as isize + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
         self.selected_row = next;
         self.list_state.select(Some(next));
         self.pending_delete_path = None;
@@ -673,8 +678,7 @@ impl LibraryState {
             if !path.exists() {
                 return Err("File no longer exists on disk.".to_string());
             }
-            std::fs::remove_file(path)
-                .map_err(|e| format!("Failed to delete file: {}", e))?;
+            std::fs::remove_file(path).map_err(|e| format!("Failed to delete file: {}", e))?;
             self.origin_map.remove(path);
             self.added_map.remove(path);
             self.persist_index();

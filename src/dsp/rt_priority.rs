@@ -118,13 +118,28 @@ fn promote_windows() {
         unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
 
     let dll_name: [u16; 9] = [
-        b'a' as u16, b'v' as u16, b'r' as u16, b't' as u16, b'.' as u16,
-        b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        b'a' as u16,
+        b'v' as u16,
+        b'r' as u16,
+        b't' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
     ];
     let proc_name: &[u8] = b"AvSetMmThreadCharacteristicsW\0";
     let task_name: [u16; 10] = [
-        b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16,
-        b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
+        b'P' as u16,
+        b'r' as u16,
+        b'o' as u16,
+        b' ' as u16,
+        b'A' as u16,
+        b'u' as u16,
+        b'd' as u16,
+        b'i' as u16,
+        b'o' as u16,
+        0,
     ];
 
     let mut task_index: u32 = 0;

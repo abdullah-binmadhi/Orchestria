@@ -121,7 +121,9 @@ impl AcquisitionPolicy {
     pub fn description(&self) -> &'static str {
         match self {
             AcquisitionPolicy::LosslessOnly => "Finds authentic FLAC/WAV files on Soulseek.",
-            AcquisitionPolicy::Fallback => "Tries Soulseek lossless first; falls back to web download if not found.",
+            AcquisitionPolicy::Fallback => {
+                "Tries Soulseek lossless first; falls back to web download if not found."
+            }
             AcquisitionPolicy::StandardMp3 => "Downloads fast web audio (MP3/AAC/Opus).",
         }
     }
@@ -131,7 +133,10 @@ impl AcquisitionPolicy {
 pub enum JobPhase {
     Queued,
     Downloading,
-    AwaitingSelection(Vec<NicotineCandidate>, Vec<crate::harvest::slskd::SlskdFileResult>),
+    AwaitingSelection(
+        Vec<NicotineCandidate>,
+        Vec<crate::harvest::slskd::SlskdFileResult>,
+    ),
     AwaitingQueryOverride(String),
     Auditing,
     Completed,
@@ -384,7 +389,10 @@ pub const FREQ_LABELS: [&str; 10] = [
     "31Hz", "63Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz",
 ];
 
-pub(super) fn find_file_recursive(dir: &std::path::Path, target_leaf: &str) -> Option<std::path::PathBuf> {
+pub(super) fn find_file_recursive(
+    dir: &std::path::Path,
+    target_leaf: &str,
+) -> Option<std::path::PathBuf> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -408,7 +416,10 @@ pub(super) fn find_file_recursive(dir: &std::path::Path, target_leaf: &str) -> O
 pub fn safe_truncate(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     if chars.len() > max_chars {
-        let prefix: String = chars.into_iter().take(max_chars.saturating_sub(3)).collect();
+        let prefix: String = chars
+            .into_iter()
+            .take(max_chars.saturating_sub(3))
+            .collect();
         format!("{}...", prefix)
     } else {
         s.to_string()
@@ -469,13 +480,13 @@ pub fn friendly_quality_full(
             Color::Green,
         ),
         AuthenticityBadge::ProbedFake(_) => (
-            "⚠ Fake Upscale".to_string(),
-            "Upscaled from a low-quality file".to_string(),
+            "⚠ Possible Fake".to_string(),
+            "High-confidence brickwall cutoff detected".to_string(),
             Color::Red,
         ),
-        AuthenticityBadge::SuspectTranscode(_) => (
-            "⚠ Check Quality".to_string(),
-            "Suspicious — click Check Quality first".to_string(),
+        AuthenticityBadge::SuspectTranscode(reason) => (
+            "⚠ Check Evidence".to_string(),
+            reason.clone(),
             Color::LightRed,
         ),
         AuthenticityBadge::GenuineHiRes(b, khz) => (
@@ -534,7 +545,10 @@ pub fn friendly_eta_compact(eta_raw: &str) -> String {
 /// and redundant album/artist prefixes so song titles are immediately readable.
 pub fn clean_album_track_title(filename: &str, album_dir: &str) -> String {
     let normalized = filename.replace('\\', "/");
-    let leaf = normalized.rsplit_once('/').map(|(_, l)| l).unwrap_or(&normalized);
+    let leaf = normalized
+        .rsplit_once('/')
+        .map(|(_, l)| l)
+        .unwrap_or(&normalized);
 
     // Strip common audio extensions (char-boundary safe against Unicode case folding)
     let mut stem = leaf.to_string();
@@ -599,7 +613,11 @@ pub fn clean_album_track_title(filename: &str, album_dir: &str) -> String {
             .collect()
     };
     let dir_norm = norm_alnum(album_dir);
-    let parts: Vec<&str> = s.split(" - ").map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = s
+        .split(" - ")
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
 
     let candidate = if parts.len() >= 3 {
         // e.g. "Artist - Album - Song Title" -> "Song Title"
@@ -608,7 +626,9 @@ pub fn clean_album_track_title(filename: &str, album_dir: &str) -> String {
         let left_norm = norm_alnum(parts[0]);
         let right = parts[1];
         // Strip leading "Artist - " or "Album - " when album_dir already shows context or looks like "Artist - Track"
-        if !right.is_empty() && (!left_norm.is_empty() && (dir_norm.contains(&left_norm) || parts[0].len() >= 3)) {
+        if !right.is_empty()
+            && (!left_norm.is_empty() && (dir_norm.contains(&left_norm) || parts[0].len() >= 3))
+        {
             right.to_string()
         } else {
             s.to_string()
@@ -720,11 +740,14 @@ pub enum DeepSearchUpdate {
 
 /// Builds up to `count` distinct, smartly varied Soulseek swarm queries so deeper scans
 /// uncover alternate tags, full albums, 24-bit Hi-Res masters, and WAV rips.
-pub fn build_deep_swarm_queries(artist: &str, title: &str, album: &str, count: usize) -> Vec<String> {
+pub fn build_deep_swarm_queries(
+    artist: &str,
+    title: &str,
+    album: &str,
+    count: usize,
+) -> Vec<String> {
     let target_n = count.clamp(1, 8);
-    let clean_piece = |s: &str| -> String {
-        s.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
+    let clean_piece = |s: &str| -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") };
     let a = clean_piece(artist);
     let t = clean_piece(title);
     let al = clean_piece(album);
@@ -935,7 +958,13 @@ impl AlbumReleaseCluster {
         }
         let clean_combined: String = combined
             .chars()
-            .map(|ch| if ch.is_alphanumeric() || ch.is_whitespace() { ch } else { ' ' })
+            .map(|ch| {
+                if ch.is_alphanumeric() || ch.is_whitespace() {
+                    ch
+                } else {
+                    ' '
+                }
+            })
             .collect();
 
         let clean_artist = target_artist.trim().to_lowercase();
@@ -944,10 +973,12 @@ impl AlbumReleaseCluster {
         let mut artist_matched = false;
         if !clean_artist.is_empty() {
             let artist_tokens: Vec<&str> = clean_artist.split_whitespace().collect();
-            if !artist_tokens.is_empty() && artist_tokens.iter().all(|tok| {
-                let tok_clean: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
-                clean_combined.contains(&tok_clean) || combined.contains(tok)
-            }) {
+            if !artist_tokens.is_empty()
+                && artist_tokens.iter().all(|tok| {
+                    let tok_clean: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
+                    clean_combined.contains(&tok_clean) || combined.contains(tok)
+                })
+            {
                 artist_matched = true;
                 score += 40_000;
             }
@@ -956,10 +987,12 @@ impl AlbumReleaseCluster {
         let mut title_matched = false;
         if !clean_title.is_empty() {
             let title_tokens: Vec<&str> = clean_title.split_whitespace().collect();
-            if !title_tokens.is_empty() && title_tokens.iter().all(|tok| {
-                let tok_clean: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
-                clean_combined.contains(&tok_clean) || combined.contains(tok)
-            }) {
+            if !title_tokens.is_empty()
+                && title_tokens.iter().all(|tok| {
+                    let tok_clean: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
+                    clean_combined.contains(&tok_clean) || combined.contains(tok)
+                })
+            {
                 title_matched = true;
                 score += 60_000;
             }

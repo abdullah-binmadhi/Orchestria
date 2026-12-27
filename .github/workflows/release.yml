@@ -108,6 +108,21 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Compress-Archive -Path "target/${{ matrix.target }}/release/orchestria.exe", "scripts/install.ps1", "README.md", "LICENSE" -DestinationPath "dist/${{ matrix.artifact_name }}"
 
+      - name: Verify packaged archive payload & native smoke run
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST_ARCH="$(uname -m)"
+          SMOKE_ARGS=()
+          case "${{ matrix.target }}" in
+            aarch64-*) [[ "$HOST_ARCH" == "arm64" || "$HOST_ARCH" == "aarch64" ]] && SMOKE_ARGS=(--smoke-run) ;;
+            x86_64-*)  [[ "$HOST_ARCH" == "x86_64" || "$HOST_ARCH" == "AMD64" ]] && SMOKE_ARGS=(--smoke-run) ;;
+          esac
+          if [[ "${#SMOKE_ARGS[@]}" -eq 0 ]]; then
+            echo "Notice: cross-arch target ${{ matrix.target }} on host ${HOST_ARCH}; skipping runtime --version smoke run."
+          fi
+          bash scripts/verify_release_manifest.sh --archive "dist/${{ matrix.artifact_name }}" "${SMOKE_ARGS[@]}"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -255,6 +270,17 @@ jobs:
           else
             echo "Notice: MINISIGN_SECRET_KEY not set; publishing verified SHA256SUMS."
           fi
+
+      - name: Verify release manifest & all 5 packaged builds
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          VERIFY_ARGS=()
+          if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
+            VERIFY_ARGS+=(--require-minisig)
+          fi
+          bash scripts/verify_release_manifest.sh release_artifacts "${VERIFY_ARGS[@]}"
 
       - name: Create or update GitHub release
         uses: softprops/action-gh-release@v2

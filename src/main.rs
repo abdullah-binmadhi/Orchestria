@@ -8,6 +8,8 @@ use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
 use orchestria::{driver, dsp, harvest, ui};
 
 const USAGE: &str = "\
+Orchestria — Tune your headphones across apps. Play and organize your music from the terminal.
+
 Usage:
   orchestria                              start the TUI
   orchestria doctor [--fix] [--brief]     diagnose installation, PATH, audio & media helpers
@@ -104,21 +106,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
-        Command::Rollback => {
-            match harvest::updater::apply_rollback() {
-                Ok(path) => {
-                    println!(
-                        "Restored previous Orchestria binary at {}. Launch `orchestria` to start.",
-                        path.display()
-                    );
-                    return Ok(());
-                }
-                Err(e) => {
-                    eprintln!("orchestria rollback failed: {}", e);
-                    std::process::exit(1);
-                }
+        Command::Rollback => match harvest::updater::run_rollback_cli() {
+            Ok(path) => {
+                println!(
+                    "Restored previous Orchestria binary at {}. Launch `orchestria` to start.",
+                    path.display()
+                );
+                return Ok(());
             }
-        }
+            Err(e) => {
+                eprintln!("orchestria rollback failed: {}", e);
+                std::process::exit(1);
+            }
+        },
         Command::Driver(rest) => return driver::run_driver_cli(&rest),
         Command::Feed(rest) => return dsp::transport::run_feed_cli(&rest),
         Command::Stream(Some(url)) => return dsp::transport::run_stream_cli(&url),
@@ -154,19 +154,43 @@ mod tests {
 
     #[test]
     fn no_mic_flag_still_starts_the_tui() {
-        assert_eq!(parse_command(&args(&["orchestria", "--no-mic"])), Command::Tui);
+        assert_eq!(
+            parse_command(&args(&["orchestria", "--no-mic"])),
+            Command::Tui
+        );
     }
 
     #[test]
     fn help_and_version_are_recognised() {
-        assert_eq!(parse_command(&args(&["orchestria", "--help"])), Command::Help);
+        assert_eq!(
+            parse_command(&args(&["orchestria", "--help"])),
+            Command::Help
+        );
         assert_eq!(parse_command(&args(&["orchestria", "-h"])), Command::Help);
-        assert_eq!(parse_command(&args(&["orchestria", "--version"])), Command::Version);
-        assert_eq!(parse_command(&args(&["orchestria", "-V"])), Command::Version);
-        assert_eq!(parse_command(&args(&["orchestria", "update"])), Command::Update);
-        assert_eq!(parse_command(&args(&["orchestria", "--update"])), Command::Update);
-        assert_eq!(parse_command(&args(&["orchestria", "--rollback"])), Command::Rollback);
-        assert_eq!(parse_command(&args(&["orchestria", "rollback"])), Command::Rollback);
+        assert_eq!(
+            parse_command(&args(&["orchestria", "--version"])),
+            Command::Version
+        );
+        assert_eq!(
+            parse_command(&args(&["orchestria", "-V"])),
+            Command::Version
+        );
+        assert_eq!(
+            parse_command(&args(&["orchestria", "update"])),
+            Command::Update
+        );
+        assert_eq!(
+            parse_command(&args(&["orchestria", "--update"])),
+            Command::Update
+        );
+        assert_eq!(
+            parse_command(&args(&["orchestria", "--rollback"])),
+            Command::Rollback
+        );
+        assert_eq!(
+            parse_command(&args(&["orchestria", "rollback"])),
+            Command::Rollback
+        );
     }
 
     #[test]
@@ -199,6 +223,9 @@ mod tests {
             parse_command(&args(&["orchestria", "stream", "https://example.com/x"])),
             Command::Stream(Some("https://example.com/x".to_string()))
         );
-        assert_eq!(parse_command(&args(&["orchestria", "stream"])), Command::Stream(None));
+        assert_eq!(
+            parse_command(&args(&["orchestria", "stream"])),
+            Command::Stream(None)
+        );
     }
 }

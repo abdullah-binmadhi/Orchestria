@@ -13,7 +13,11 @@ impl LibrarySyncEngine {
     /// Detects the user's active Zen Browser profile on macOS or Windows.
     pub fn detect_zen_browser_profiles() -> Option<PathBuf> {
         let base_dir = if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join("Library").join("Application Support").join("zen").join("Profiles")
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("zen")
+                .join("Profiles")
         } else if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("zen").join("Profiles")
         } else {
@@ -56,7 +60,8 @@ impl LibrarySyncEngine {
 
         // 2. Google Chrome
         let chrome_exists = if let Some(ref home) = home_path {
-            home.join("Library/Application Support/Google/Chrome").exists()
+            home.join("Library/Application Support/Google/Chrome")
+                .exists()
                 || home.join(".config/google-chrome").exists()
         } else if let Some(ref local) = local_path {
             local.join("Google/Chrome/User Data").exists()
@@ -69,7 +74,8 @@ impl LibrarySyncEngine {
 
         // 3. Brave Browser
         let brave_exists = if let Some(ref home) = home_path {
-            home.join("Library/Application Support/BraveSoftware/Brave-Browser").exists()
+            home.join("Library/Application Support/BraveSoftware/Brave-Browser")
+                .exists()
                 || home.join(".config/BraveSoftware/Brave-Browser").exists()
         } else if let Some(ref local) = local_path {
             local.join("BraveSoftware/Brave-Browser/User Data").exists()
@@ -82,7 +88,8 @@ impl LibrarySyncEngine {
 
         // 4. Mozilla Firefox
         let firefox_exists = if let Some(ref home) = home_path {
-            home.join("Library/Application Support/Firefox/Profiles").exists()
+            home.join("Library/Application Support/Firefox/Profiles")
+                .exists()
                 || home.join(".mozilla/firefox").exists()
         } else if let Some(ref appdata) = appdata_path {
             appdata.join("Mozilla/Firefox/Profiles").exists()
@@ -105,7 +112,8 @@ impl LibrarySyncEngine {
 
         // 6. Microsoft Edge
         let edge_exists = if let Some(ref home) = home_path {
-            home.join("Library/Application Support/Microsoft Edge").exists()
+            home.join("Library/Application Support/Microsoft Edge")
+                .exists()
                 || home.join(".config/microsoft-edge").exists()
         } else if let Some(ref local) = local_path {
             local.join("Microsoft/Edge/User Data").exists()
@@ -118,8 +126,11 @@ impl LibrarySyncEngine {
 
         // 7. Opera / Opera GX
         let opera_exists = if let Some(ref home) = home_path {
-            home.join("Library/Application Support/com.operasoftware.Opera").exists()
-                || home.join("Library/Application Support/com.operasoftware.OperaGX").exists()
+            home.join("Library/Application Support/com.operasoftware.Opera")
+                .exists()
+                || home
+                    .join("Library/Application Support/com.operasoftware.OperaGX")
+                    .exists()
                 || PathBuf::from("/Applications/Opera.app").exists()
                 || PathBuf::from("/Applications/Opera GX.app").exists()
                 || home.join(".config/opera").exists()
@@ -128,8 +139,7 @@ impl LibrarySyncEngine {
             appdata.join("Opera Software/Opera Stable").exists()
                 || appdata.join("Opera Software/Opera GX Stable").exists()
         } else if let Some(ref local) = local_path {
-            local.join("Programs/Opera").exists()
-                || local.join("Programs/Opera GX").exists()
+            local.join("Programs/Opera").exists() || local.join("Programs/Opera GX").exists()
         } else {
             false
         };
@@ -152,7 +162,10 @@ impl LibrarySyncEngine {
                 let snap_path = std::env::temp_dir().join("orchestria_zen_spotify_snap.sqlite");
                 if fs::copy(&cookies_db, &snap_path).is_ok() {
                     let query = "SELECT value FROM moz_cookies WHERE name='sp_dc' AND host LIKE '%spotify%' LIMIT 1;";
-                    if let Ok(output) = Command::new("sqlite3").args([snap_path.to_str().unwrap_or(""), query]).output() {
+                    if let Ok(output) = Command::new("sqlite3")
+                        .args([snap_path.to_str().unwrap_or(""), query])
+                        .output()
+                    {
                         let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
                         let _ = fs::remove_file(&snap_path);
                         if !val.is_empty() {
@@ -169,13 +182,21 @@ impl LibrarySyncEngine {
     /// Extracts the active Spotify username from Zen Browser localStorage if available.
     pub fn detect_zen_spotify_username() -> Option<String> {
         if let Some(profile_dir) = Self::detect_zen_browser_profiles() {
-            let ls_dir = profile_dir.join("storage").join("default").join("https+++open.spotify.com").join("ls");
+            let ls_dir = profile_dir
+                .join("storage")
+                .join("default")
+                .join("https+++open.spotify.com")
+                .join("ls");
             let data_sqlite = ls_dir.join("data.sqlite");
             if data_sqlite.exists() {
                 let snap_path = std::env::temp_dir().join("orchestria_zen_spotify_ls_snap.sqlite");
                 if fs::copy(&data_sqlite, &snap_path).is_ok() {
-                    let query = "SELECT key FROM data WHERE key LIKE '%:ylx-active-filter-ids%' LIMIT 1;";
-                    if let Ok(output) = Command::new("sqlite3").args([snap_path.to_str().unwrap_or(""), query]).output() {
+                    let query =
+                        "SELECT key FROM data WHERE key LIKE '%:ylx-active-filter-ids%' LIMIT 1;";
+                    if let Ok(output) = Command::new("sqlite3")
+                        .args([snap_path.to_str().unwrap_or(""), query])
+                        .output()
+                    {
                         let key_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
                         let _ = fs::remove_file(&snap_path);
                         if let Some((user, _)) = key_str.split_once(':') {
@@ -209,7 +230,10 @@ impl LibrarySyncEngine {
     /// Asynchronously auto-detects all installed streaming sources and accounts, emitting real-time progress events.
     pub fn auto_detect_all_sources_async(tx: std::sync::mpsc::Sender<LibrarySyncProgress>) {
         // 1. Apple Music (macOS native Music.app or local library)
-        let _ = tx.send(LibrarySyncProgress::ServiceStarted(StreamingService::AppleMusic, "Scanning Music.app library...".to_string()));
+        let _ = tx.send(LibrarySyncProgress::ServiceStarted(
+            StreamingService::AppleMusic,
+            "Scanning Music.app library...".to_string(),
+        ));
         let mut apple_total = 0;
         if let Ok(apple_cols) = Self::scan_apple_music("") {
             apple_total = apple_cols.len();
@@ -228,7 +252,9 @@ impl LibrarySyncEngine {
                     apple_total += 1;
                     let col = DiscoveredCollection {
                         id: format!("linkbank_apple_{}", entry.id),
-                        title: if !entry.curator.trim().is_empty() && entry.curator != "Shared Collection" {
+                        title: if !entry.curator.trim().is_empty()
+                            && entry.curator != "Shared Collection"
+                        {
                             format!("[{}] {}", entry.curator.trim(), entry.title)
                         } else {
                             entry.title.clone()
@@ -242,7 +268,10 @@ impl LibrarySyncEngine {
                 }
             }
         }
-        let _ = tx.send(LibrarySyncProgress::ServiceCompleted(StreamingService::AppleMusic, apple_total));
+        let _ = tx.send(LibrarySyncProgress::ServiceCompleted(
+            StreamingService::AppleMusic,
+            apple_total,
+        ));
         let yt_browser = if !cfg.youtube_browser.is_empty() {
             cfg.youtube_browser.clone()
         } else if Self::detect_zen_browser_profiles().is_some() {
@@ -252,11 +281,19 @@ impl LibrarySyncEngine {
         };
 
         // 2. YouTube Music (Using configured or auto-detected browser session and handle discovery)
-        let _ = tx.send(LibrarySyncProgress::ServiceStarted(StreamingService::YouTubeMusic, format!("Syncing YouTube Music playlists ({})...", yt_browser)));
+        let _ = tx.send(LibrarySyncProgress::ServiceStarted(
+            StreamingService::YouTubeMusic,
+            format!("Syncing YouTube Music playlists ({})...", yt_browser),
+        ));
         let yt_sources = Self::scan_youtube_music_feed(&yt_browser, Some(&cfg.youtube_profile));
         let mut yt_total = yt_sources.len();
         for (idx, col) in yt_sources.into_iter().enumerate() {
-            let _ = tx.send(LibrarySyncProgress::ServiceProgress(StreamingService::YouTubeMusic, idx + 1, yt_total, col.title.clone()));
+            let _ = tx.send(LibrarySyncProgress::ServiceProgress(
+                StreamingService::YouTubeMusic,
+                idx + 1,
+                yt_total,
+                col.title.clone(),
+            ));
             let _ = tx.send(LibrarySyncProgress::CollectionDiscovered(col));
         }
 
@@ -268,7 +305,9 @@ impl LibrarySyncEngine {
                     yt_total += 1;
                     let col = DiscoveredCollection {
                         id: format!("linkbank_yt_{}", entry.id),
-                        title: if !entry.curator.trim().is_empty() && entry.curator != "Shared Collection" {
+                        title: if !entry.curator.trim().is_empty()
+                            && entry.curator != "Shared Collection"
+                        {
                             format!("[{}] {}", entry.curator.trim(), entry.title)
                         } else {
                             entry.title.clone()
@@ -282,10 +321,16 @@ impl LibrarySyncEngine {
                 }
             }
         }
-        let _ = tx.send(LibrarySyncProgress::ServiceCompleted(StreamingService::YouTubeMusic, yt_total));
+        let _ = tx.send(LibrarySyncProgress::ServiceCompleted(
+            StreamingService::YouTubeMusic,
+            yt_total,
+        ));
 
         // 3. Spotify: Saved Sources, Universal Link Bank & Zen Browser / Desktop Detection
-        let _ = tx.send(LibrarySyncProgress::ServiceStarted(StreamingService::Spotify, "Scanning configured Spotify playlists & sessions...".to_string()));
+        let _ = tx.send(LibrarySyncProgress::ServiceStarted(
+            StreamingService::Spotify,
+            "Scanning configured Spotify playlists & sessions...".to_string(),
+        ));
         let mut sp_total = 0;
         let mut seen_spotify_urls = HashSet::new();
 
@@ -297,7 +342,9 @@ impl LibrarySyncEngine {
                     seen_spotify_urls.insert(trimmed.to_string());
                     if let Ok(spotify_cols) = Self::scan_spotify(trimmed) {
                         for mut col in spotify_cols {
-                            if !entry.curator.trim().is_empty() && entry.curator != "Shared Collection" {
+                            if !entry.curator.trim().is_empty()
+                                && entry.curator != "Shared Collection"
+                            {
                                 col.title = format!("[{}] {}", entry.curator.trim(), col.title);
                             }
                             sp_total += 1;
@@ -321,7 +368,9 @@ impl LibrarySyncEngine {
                 }
             }
         }
-        if !cfg.spotify_profile.trim().is_empty() && !seen_spotify_urls.contains(cfg.spotify_profile.trim()) {
+        if !cfg.spotify_profile.trim().is_empty()
+            && !seen_spotify_urls.contains(cfg.spotify_profile.trim())
+        {
             let trimmed = cfg.spotify_profile.trim();
             seen_spotify_urls.insert(trimmed.to_string());
             if let Ok(spotify_cols) = Self::scan_spotify(trimmed) {
@@ -356,9 +405,14 @@ impl LibrarySyncEngine {
                 }
             }
         }
-        let _ = tx.send(LibrarySyncProgress::ServiceCompleted(StreamingService::Spotify, sp_total));
+        let _ = tx.send(LibrarySyncProgress::ServiceCompleted(
+            StreamingService::Spotify,
+            sp_total,
+        ));
 
-        let _ = tx.send(LibrarySyncProgress::Done("Auto-detection complete. All streaming libraries synced.".to_string()));
+        let _ = tx.send(LibrarySyncProgress::Done(
+            "Auto-detection complete. All streaming libraries synced.".to_string(),
+        ));
     }
 
     /// Fast, zero-app load of all user-saved playlists from LinkBankStore (no local app or browser cookies required).
@@ -379,7 +433,8 @@ impl LibrarySyncEngine {
                 StreamingService::LocalM3u => "linkbank_m3u",
                 StreamingService::Unknown => "linkbank_other",
             };
-            let title = if !entry.curator.trim().is_empty() && entry.curator != "Shared Collection" {
+            let title = if !entry.curator.trim().is_empty() && entry.curator != "Shared Collection"
+            {
                 format!("{} · {}", entry.title, entry.curator.trim())
             } else {
                 entry.title.clone()
@@ -406,7 +461,8 @@ impl LibrarySyncEngine {
         let total = collections.len();
         if total == 0 {
             let _ = tx.send(LibrarySyncProgress::Done(
-                "No saved playlists yet. Paste any Spotify, Apple Music, or YouTube link above!".to_string(),
+                "No saved playlists yet. Paste any Spotify, Apple Music, or YouTube link above!"
+                    .to_string(),
             ));
             return;
         }
@@ -442,7 +498,10 @@ impl LibrarySyncEngine {
                         .into_iter()
                         .enumerate()
                         .map(|(t_idx, t)| DiscoveredTrackItem {
-                            id: t.source_url.clone().unwrap_or_else(|| format!("{}_{}", col.id, t_idx)),
+                            id: t
+                                .source_url
+                                .clone()
+                                .unwrap_or_else(|| format!("{}_{}", col.id, t_idx)),
                             title: t.title,
                             artist: t.artist,
                             album: t.album,
@@ -460,7 +519,10 @@ impl LibrarySyncEngine {
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(LibrarySyncProgress::Error(format!("{}: {}", col.title, err)));
+                    let _ = tx.send(LibrarySyncProgress::Error(format!(
+                        "{}: {}",
+                        col.title, err
+                    )));
                 }
             }
         }
@@ -481,14 +543,21 @@ impl LibrarySyncEngine {
             || trimmed.contains("list=LL")
             || trimmed.contains("feed/playlists");
 
-        if (trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("spotify:"))
+        if (trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.starts_with("spotify:"))
             && !is_private_yt
         {
             let parser = PlaylistParser::new();
             let url_clone = trimmed.to_string();
             let parsed_res = std::thread::spawn(move || {
-                match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(rt) => rt.block_on(async move { parser.parse_url_or_path(&url_clone).await }),
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        rt.block_on(async move { parser.parse_url_or_path(&url_clone).await })
+                    }
                     Err(e) => Err(format!("Runtime build error: {}", e)),
                 }
             })
@@ -514,14 +583,19 @@ impl LibrarySyncEngine {
 
         let tracks = Self::fetch_tracks_for_collection(collection, browser)?;
         if tracks.is_empty() {
-            return Err("No tracks found. Make sure the playlist is Public or Unlisted.".to_string());
+            return Err(
+                "No tracks found. Make sure the playlist is Public or Unlisted.".to_string(),
+            );
         }
         Ok((collection.title.clone(), tracks))
     }
 
     /// Discovers all user music playlists from YouTube while filtering out video/tutorial playlists.
     /// Also queries the user's public handle or channel playlists if provided.
-    pub fn scan_youtube_music_feed(browser: &str, user_profile: Option<&str>) -> Vec<DiscoveredCollection> {
+    pub fn scan_youtube_music_feed(
+        browser: &str,
+        user_profile: Option<&str>,
+    ) -> Vec<DiscoveredCollection> {
         let mut collections: Vec<DiscoveredCollection> = Vec::new();
 
         // 1. Discover user channel / handle playlists if specified
@@ -533,10 +607,22 @@ impl LibrarySyncEngine {
                 } else if trimmed.starts_with('@') {
                     format!("https://www.youtube.com/{}/playlists", trimmed)
                 } else if trimmed.contains("/@") {
-                    let handle = trimmed.split("/@").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+                    let handle = trimmed
+                        .split("/@")
+                        .nth(1)
+                        .unwrap_or("")
+                        .split('/')
+                        .next()
+                        .unwrap_or("");
                     format!("https://www.youtube.com/@{}/playlists", handle)
                 } else if trimmed.contains("/channel/") {
-                    let id = trimmed.split("/channel/").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+                    let id = trimmed
+                        .split("/channel/")
+                        .nth(1)
+                        .unwrap_or("")
+                        .split('/')
+                        .next()
+                        .unwrap_or("");
                     format!("https://www.youtube.com/channel/{}/playlists", id)
                 } else {
                     trimmed.to_string()
@@ -546,7 +632,10 @@ impl LibrarySyncEngine {
                 cmd.args(["--flat-playlist", "-J", "--no-warnings"]);
                 if browser == "zen" {
                     if let Some(zen_profile) = Self::detect_zen_browser_profiles() {
-                        cmd.args(["--cookies-from-browser", &format!("firefox:{}", zen_profile.to_string_lossy())]);
+                        cmd.args([
+                            "--cookies-from-browser",
+                            &format!("firefox:{}", zen_profile.to_string_lossy()),
+                        ]);
                     }
                 } else if !browser.is_empty() && browser != "none" {
                     cmd.args(["--cookies-from-browser", browser]);
@@ -555,16 +644,45 @@ impl LibrarySyncEngine {
 
                 if let Ok(output) = cmd.output() {
                     if output.status.success() {
-                        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                        if let Ok(json) =
+                            serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                        {
                             if let Some(entries) = json.get("entries").and_then(|e| e.as_array()) {
                                 for (idx, entry) in entries.iter().enumerate() {
-                                    let title = entry.get("title").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
-                                    let url = entry.get("url").and_then(|u| u.as_str()).unwrap_or("").trim().to_string();
-                                    let id = entry.get("id").and_then(|i| i.as_str()).unwrap_or("").trim().to_string();
-                                    if !title.is_empty() && !url.is_empty() && !collections.iter().any(|c| c.url == url) {
-                                        let count = entry.get("playlist_count").or_else(|| entry.get("n_entries")).and_then(|c| c.as_u64()).unwrap_or(25) as usize;
+                                    let title = entry
+                                        .get("title")
+                                        .and_then(|t| t.as_str())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    let url = entry
+                                        .get("url")
+                                        .and_then(|u| u.as_str())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    let id = entry
+                                        .get("id")
+                                        .and_then(|i| i.as_str())
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_string();
+                                    if !title.is_empty()
+                                        && !url.is_empty()
+                                        && !collections.iter().any(|c| c.url == url)
+                                    {
+                                        let count = entry
+                                            .get("playlist_count")
+                                            .or_else(|| entry.get("n_entries"))
+                                            .and_then(|c| c.as_u64())
+                                            .unwrap_or(25)
+                                            as usize;
                                         collections.push(DiscoveredCollection {
-                                            id: if !id.is_empty() { format!("yt_user_{}", id) } else { format!("yt_user_{}", idx) },
+                                            id: if !id.is_empty() {
+                                                format!("yt_user_{}", id)
+                                            } else {
+                                                format!("yt_user_{}", idx)
+                                            },
                                             title: format!("YT: {}", title),
                                             service: StreamingService::YouTubeMusic,
                                             track_count: count,
@@ -582,19 +700,21 @@ impl LibrarySyncEngine {
 
         // 3. Query user feed/playlists with cookies to extract custom music playlists
         let mut cmd = crate::harvest::yt_dlp::build_ytdlp_command();
-        cmd.args([
-            "--flat-playlist",
-            "-J",
-            "--no-warnings",
-        ]);
+        cmd.args(["--flat-playlist", "-J", "--no-warnings"]);
         if browser == "zen" {
             if let Some(zen_profile) = Self::detect_zen_browser_profiles() {
-                cmd.args(["--cookies-from-browser", &format!("firefox:{}", zen_profile.to_string_lossy())]);
+                cmd.args([
+                    "--cookies-from-browser",
+                    &format!("firefox:{}", zen_profile.to_string_lossy()),
+                ]);
             }
         } else if !browser.is_empty() && browser != "none" {
             cmd.args(["--cookies-from-browser", browser]);
         } else if let Some(zen_profile) = Self::detect_zen_browser_profiles() {
-            cmd.args(["--cookies-from-browser", &format!("firefox:{}", zen_profile.to_string_lossy())]);
+            cmd.args([
+                "--cookies-from-browser",
+                &format!("firefox:{}", zen_profile.to_string_lossy()),
+            ]);
         }
         cmd.arg("https://www.youtube.com/feed/playlists");
 
@@ -603,11 +723,31 @@ impl LibrarySyncEngine {
                 if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                     if let Some(entries) = json.get("entries").and_then(|e| e.as_array()) {
                         for (idx, entry) in entries.iter().enumerate() {
-                            let title = entry.get("title").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
-                            let url = entry.get("url").and_then(|u| u.as_str()).unwrap_or("").trim().to_string();
-                            let id = entry.get("id").and_then(|i| i.as_str()).unwrap_or("").trim().to_string();
+                            let title = entry
+                                .get("title")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let url = entry
+                                .get("url")
+                                .and_then(|u| u.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let id = entry
+                                .get("id")
+                                .and_then(|i| i.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
 
-                            if title.is_empty() || url.is_empty() || id == "LL" || id == "WL" || id == "LM" {
+                            if title.is_empty()
+                                || url.is_empty()
+                                || id == "LL"
+                                || id == "WL"
+                                || id == "LM"
+                            {
                                 continue; // Skip generic Liked Videos, Watch Later, or duplicate LM
                             }
 
@@ -642,14 +782,19 @@ impl LibrarySyncEngine {
                                 url
                             };
 
-                            let count = entry.get("playlist_count")
+                            let count = entry
+                                .get("playlist_count")
                                 .or_else(|| entry.get("n_entries"))
                                 .and_then(|c| c.as_u64())
                                 .unwrap_or(25) as usize;
 
                             if !collections.iter().any(|c| c.url == valid_url) {
                                 collections.push(DiscoveredCollection {
-                                    id: if !id.is_empty() { format!("yt_pl_{}", id) } else { format!("yt_pl_{}", idx) },
+                                    id: if !id.is_empty() {
+                                        format!("yt_pl_{}", id)
+                                    } else {
+                                        format!("yt_pl_{}", idx)
+                                    },
                                     title: format!("YT Music: {}", title),
                                     service: StreamingService::YouTubeMusic,
                                     track_count: count,
@@ -669,7 +814,11 @@ impl LibrarySyncEngine {
     /// Detects logged-in Spotify username from local desktop configuration.
     pub fn detect_spotify_desktop_user() -> Option<String> {
         let prefs_path = if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join("Library").join("Application Support").join("Spotify").join("prefs")
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Spotify")
+                .join("prefs")
         } else if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("Spotify").join("prefs")
         } else {
@@ -680,7 +829,10 @@ impl LibrarySyncEngine {
             if let Ok(content) = fs::read_to_string(prefs_path) {
                 for line in content.lines() {
                     if line.starts_with("autologin.username=") {
-                        let user = line.trim_start_matches("autologin.username=").trim_matches('\"').trim();
+                        let user = line
+                            .trim_start_matches("autologin.username=")
+                            .trim_matches('\"')
+                            .trim();
                         if !user.is_empty() {
                             return Some(user.to_string());
                         }
@@ -726,7 +878,11 @@ impl LibrarySyncEngine {
             if trimmed.contains("music.apple.com") || trimmed.contains("itunes.apple.com") {
                 collections.push(DiscoveredCollection {
                     id: format!("apple_{}", collections.len() + 1),
-                    title: if trimmed.contains("/profile/") { "Apple Music Profile Library".to_string() } else { "Apple Music Shared Collection".to_string() },
+                    title: if trimmed.contains("/profile/") {
+                        "Apple Music Profile Library".to_string()
+                    } else {
+                        "Apple Music Shared Collection".to_string()
+                    },
                     service: StreamingService::AppleMusic,
                     track_count: 50,
                     url: trimmed.to_string(),
@@ -772,7 +928,10 @@ impl LibrarySyncEngine {
                             }
                             let mut parts = trimmed_item.split(":::");
                             let name = parts.next().unwrap_or("").trim();
-                            let count = parts.next().and_then(|c| c.trim().parse::<usize>().ok()).unwrap_or(25);
+                            let count = parts
+                                .next()
+                                .and_then(|c| c.trim().parse::<usize>().ok())
+                                .unwrap_or(25);
 
                             if !name.is_empty() {
                                 collections.push(DiscoveredCollection {
@@ -794,7 +953,10 @@ impl LibrarySyncEngine {
         #[cfg(target_os = "windows")]
         {
             if let Ok(profile) = std::env::var("USERPROFILE") {
-                let xml_path = PathBuf::from(profile).join("Music").join("iTunes").join("iTunes Music Library.xml");
+                let xml_path = PathBuf::from(profile)
+                    .join("Music")
+                    .join("iTunes")
+                    .join("iTunes Music Library.xml");
                 if xml_path.exists() {
                     collections.push(DiscoveredCollection {
                         id: "apple_win_itunes".to_string(),
@@ -827,8 +989,19 @@ impl LibrarySyncEngine {
                 format!("Spotify: {}", trimmed)
             };
 
-            let slug: String = trimmed.chars().filter(|c| c.is_alphanumeric()).take(24).collect();
-            let id = format!("spotify_{}", if slug.is_empty() { "default".to_string() } else { slug });
+            let slug: String = trimmed
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .take(24)
+                .collect();
+            let id = format!(
+                "spotify_{}",
+                if slug.is_empty() {
+                    "default".to_string()
+                } else {
+                    slug
+                }
+            );
 
             collections.push(DiscoveredCollection {
                 id,
@@ -844,7 +1017,10 @@ impl LibrarySyncEngine {
     }
 
     /// Scans YouTube Music using browser session cookies or channel link.
-    pub fn scan_youtube_music(browser: &str, channel_or_url: &str) -> Result<Vec<DiscoveredCollection>, String> {
+    pub fn scan_youtube_music(
+        browser: &str,
+        channel_or_url: &str,
+    ) -> Result<Vec<DiscoveredCollection>, String> {
         let mut collections = Vec::new();
 
         // 1. Fetch real playlists from YouTube Music feed and user profile
@@ -854,7 +1030,10 @@ impl LibrarySyncEngine {
         } else {
             collections.push(DiscoveredCollection {
                 id: "yt_liked".to_string(),
-                title: format!("YouTube Music: Liked Music (LM) [{}]", browser.to_uppercase()),
+                title: format!(
+                    "YouTube Music: Liked Music (LM) [{}]",
+                    browser.to_uppercase()
+                ),
                 service: StreamingService::YouTubeMusic,
                 track_count: 50,
                 url: "https://music.youtube.com/playlist?list=LM".to_string(),
@@ -865,11 +1044,26 @@ impl LibrarySyncEngine {
         // 2. Channel or custom playlist if specified and not already in collections
         let trimmed = channel_or_url.trim();
         if !trimmed.is_empty() && !collections.iter().any(|c| c.url == trimmed) {
-            let slug: String = trimmed.chars().filter(|c| c.is_alphanumeric()).take(24).collect();
-            let id = format!("yt_custom_{}", if slug.is_empty() { "default".to_string() } else { slug });
+            let slug: String = trimmed
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .take(24)
+                .collect();
+            let id = format!(
+                "yt_custom_{}",
+                if slug.is_empty() {
+                    "default".to_string()
+                } else {
+                    slug
+                }
+            );
             collections.push(DiscoveredCollection {
                 id,
-                title: if trimmed.contains("list=") { "YouTube Custom Playlist".to_string() } else { "YouTube Channel / Playlists".to_string() },
+                title: if trimmed.contains("list=") {
+                    "YouTube Custom Playlist".to_string()
+                } else {
+                    "YouTube Channel / Playlists".to_string()
+                },
                 service: StreamingService::YouTubeMusic,
                 track_count: 50,
                 url: trimmed.to_string(),
@@ -881,7 +1075,10 @@ impl LibrarySyncEngine {
     }
 
     /// Ingests tracks from a collection URL or local library into parsed tracks.
-    pub fn fetch_tracks_for_collection(collection: &DiscoveredCollection, browser: &str) -> Result<Vec<ParsedTrack>, String> {
+    pub fn fetch_tracks_for_collection(
+        collection: &DiscoveredCollection,
+        browser: &str,
+    ) -> Result<Vec<ParsedTrack>, String> {
         // 1. Local Apple Music (macOS Music.app IPC)
         #[cfg(target_os = "macos")]
         if collection.url.starts_with("local://music.app/") {
@@ -890,65 +1087,72 @@ impl LibrarySyncEngine {
                     "tell application \"Music\"\nset out to \"\"\nrepeat with t in tracks of playlist \"{}\"\nset art to \"\"\ntry\nset art to (artist of t)\nend try\nif art is \"\" or art is \"missing value\" or art is \"msng\" then\ntry\nset art to (album artist of t)\nend try\nend if\nset nm to \"\"\ntry\nset nm to (name of t)\nend try\nset alb to \"\"\ntry\nset alb to (album of t)\nend try\nset dur to 0\ntry\nset dur to (duration of t as integer)\nend try\nset out to out & nm & \"\\t\" & art & \"\\t\" & alb & \"\\t\" & dur & \"\\n\"\nend repeat\nreturn out\nend tell",
                     playlist_name.replace('\"', "\\\"")
                 );
-                if let Ok(output) = Command::new("osascript").args(["-e", &script]).output() {
-                    if output.status.success() {
-                        let text = String::from_utf8_lossy(&output.stdout);
-                        let mut tracks = Vec::new();
-                        for line in text.lines() {
-                            let parts: Vec<&str> = line.split('\t').collect();
-                            if !parts.is_empty() && !parts[0].trim().is_empty() {
-                                let raw_title = parts[0].trim();
-                                let raw_artist = if parts.len() > 1 && !parts[1].trim().is_empty() && parts[1].trim() != "msng" && parts[1].trim() != "missing value" {
-                                    parts[1].trim()
-                                } else {
-                                    ""
-                                };
-                                let cleaned_meta = clean_title(raw_title);
-                                let (artist, title) = if !raw_artist.is_empty() && !raw_artist.eq_ignore_ascii_case("various artists") {
-                                    (raw_artist.to_string(), cleaned_meta.title)
-                                } else if let Some(ref a) = cleaned_meta.artist {
-                                    (a.clone(), cleaned_meta.title)
-                                } else if !raw_artist.is_empty() {
-                                    (raw_artist.to_string(), cleaned_meta.title)
-                                } else {
-                                    ("Unknown Artist".to_string(), cleaned_meta.title)
-                                };
+            if let Ok(output) = Command::new("osascript").args(["-e", &script]).output() {
+                if output.status.success() {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    let mut tracks = Vec::new();
+                    for line in text.lines() {
+                        let parts: Vec<&str> = line.split('\t').collect();
+                        if !parts.is_empty() && !parts[0].trim().is_empty() {
+                            let raw_title = parts[0].trim();
+                            let raw_artist = if parts.len() > 1
+                                && !parts[1].trim().is_empty()
+                                && parts[1].trim() != "msng"
+                                && parts[1].trim() != "missing value"
+                            {
+                                parts[1].trim()
+                            } else {
+                                ""
+                            };
+                            let cleaned_meta = clean_title(raw_title);
+                            let (artist, title) = if !raw_artist.is_empty()
+                                && !raw_artist.eq_ignore_ascii_case("various artists")
+                            {
+                                (raw_artist.to_string(), cleaned_meta.title)
+                            } else if let Some(ref a) = cleaned_meta.artist {
+                                (a.clone(), cleaned_meta.title)
+                            } else if !raw_artist.is_empty() {
+                                (raw_artist.to_string(), cleaned_meta.title)
+                            } else {
+                                ("Unknown Artist".to_string(), cleaned_meta.title)
+                            };
 
-                                let album = if parts.len() > 2 && !parts[2].trim().is_empty() {
-                                    parts[2].trim().to_string()
-                                } else {
-                                    playlist_name.to_string()
-                                };
-                                let dur = if parts.len() > 3 {
-                                    parts[3].trim().parse::<u64>().ok()
-                                } else {
-                                    None
-                                };
-                                tracks.push(ParsedTrack {
-                                    artist,
-                                    title,
-                                    album,
-                                    duration_secs: dur,
-                                    isrc: None,
-                                    track_number: None,
-                                    cover_art_url: None,
-                                    source_url: None,
-                                });
-                            }
+                            let album = if parts.len() > 2 && !parts[2].trim().is_empty() {
+                                parts[2].trim().to_string()
+                            } else {
+                                playlist_name.to_string()
+                            };
+                            let dur = if parts.len() > 3 {
+                                parts[3].trim().parse::<u64>().ok()
+                            } else {
+                                None
+                            };
+                            tracks.push(ParsedTrack {
+                                artist,
+                                title,
+                                album,
+                                duration_secs: dur,
+                                isrc: None,
+                                track_number: None,
+                                cover_art_url: None,
+                                source_url: None,
+                            });
                         }
-                        if !tracks.is_empty() {
-                            return Ok(tracks);
-                        }
+                    }
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
                     }
                 }
             }
+        }
 
         // 2. Web URLs (Spotify, Apple Music, YouTube / YouTube Music — Zero-App Web Scraper FIRST)
         if collection.url.starts_with("http://")
             || collection.url.starts_with("https://")
             || collection.url.starts_with("spotify:")
         {
-            let is_youtube = collection.url.contains("youtube.com") || collection.url.contains("youtu.be");
+            let is_youtube =
+                collection.url.contains("youtube.com") || collection.url.contains("youtu.be");
             let is_private_yt_feed = collection.url.contains("list=LM")
                 || collection.url.contains("list=LL")
                 || collection.url.contains("feed/playlists");
@@ -957,16 +1161,20 @@ impl LibrarySyncEngine {
             if !is_private_yt_feed {
                 let parser = PlaylistParser::new();
                 let url_clone = collection.url.clone();
-                let parsed_res = std::thread::spawn(move || {
-                    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                        Ok(rt) => rt.block_on(async move {
-                            parser.parse_url_or_path(&url_clone).await
-                        }),
+                let parsed_res =
+                    std::thread::spawn(move || match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => {
+                            rt.block_on(async move { parser.parse_url_or_path(&url_clone).await })
+                        }
                         Err(e) => Err(format!("Runtime build error: {}", e)),
-                    }
-                })
-                .join()
-                .unwrap_or_else(|_| Err("Background playlist parser thread panicked".to_string()));
+                    })
+                    .join()
+                    .unwrap_or_else(|_| {
+                        Err("Background playlist parser thread panicked".to_string())
+                    });
 
                 if let Ok(pl) = parsed_res {
                     if !pl.tracks.is_empty() {
@@ -986,21 +1194,23 @@ impl LibrarySyncEngine {
             // Direct yt-dlp flat playlist extraction: anonymous first for public playlists, cookies only for private feeds or fallback
             let execute_ytdlp = |with_cookies: bool| -> Result<std::process::Output, String> {
                 let mut cmd = crate::harvest::yt_dlp::build_ytdlp_command();
-                cmd.args([
-                    "--flat-playlist",
-                    "-J",
-                    "--no-warnings",
-                ]);
+                cmd.args(["--flat-playlist", "-J", "--no-warnings"]);
 
                 if with_cookies {
                     if browser == "zen" {
                         if let Some(zen_profile) = Self::detect_zen_browser_profiles() {
-                            cmd.args(["--cookies-from-browser", &format!("firefox:{}", zen_profile.to_string_lossy())]);
+                            cmd.args([
+                                "--cookies-from-browser",
+                                &format!("firefox:{}", zen_profile.to_string_lossy()),
+                            ]);
                         }
                     } else if !browser.is_empty() && browser != "none" {
                         cmd.args(["--cookies-from-browser", browser]);
                     } else if let Some(zen_profile) = Self::detect_zen_browser_profiles() {
-                        cmd.args(["--cookies-from-browser", &format!("firefox:{}", zen_profile.to_string_lossy())]);
+                        cmd.args([
+                            "--cookies-from-browser",
+                            &format!("firefox:{}", zen_profile.to_string_lossy()),
+                        ]);
                     }
                 }
                 cmd.arg(&target_url);
@@ -1008,7 +1218,12 @@ impl LibrarySyncEngine {
             };
 
             let mut output = execute_ytdlp(is_private_yt_feed);
-            if output.is_err() || output.as_ref().map(|o| !o.status.success()).unwrap_or(false) {
+            if output.is_err()
+                || output
+                    .as_ref()
+                    .map(|o| !o.status.success())
+                    .unwrap_or(false)
+            {
                 if let Ok(retry_out) = execute_ytdlp(!is_private_yt_feed) {
                     if retry_out.status.success() {
                         output = Ok(retry_out);
@@ -1022,27 +1237,46 @@ impl LibrarySyncEngine {
                         if let Some(entries) = json.get("entries").and_then(|e| e.as_array()) {
                             let mut tracks = Vec::new();
                             for entry in entries {
-                                let raw_track = entry.get("track").and_then(|t| t.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
-                                let raw_artist = entry.get("artist")
+                                let raw_track = entry
+                                    .get("track")
+                                    .and_then(|t| t.as_str())
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty());
+                                let raw_artist = entry
+                                    .get("artist")
                                     .or_else(|| entry.get("creator"))
                                     .or_else(|| entry.get("track_artist"))
                                     .or_else(|| entry.get("album_artist"))
                                     .and_then(|a| a.as_str())
                                     .map(|s| s.trim())
-                                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("various artists"));
-                                let raw_title = entry.get("title").and_then(|t| t.as_str()).unwrap_or("Unknown").trim();
+                                    .filter(|s| {
+                                        !s.is_empty() && !s.eq_ignore_ascii_case("various artists")
+                                    });
+                                let raw_title = entry
+                                    .get("title")
+                                    .and_then(|t| t.as_str())
+                                    .unwrap_or("Unknown")
+                                    .trim();
                                 let cleaned_meta = clean_title(raw_title);
 
                                 let (artist, title) = if let Some(a) = raw_artist {
-                                    let t = raw_track.map(|s| s.to_string()).unwrap_or_else(|| cleaned_meta.title.clone());
+                                    let t = raw_track
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| cleaned_meta.title.clone());
                                     (a.to_string(), t)
                                 } else if let Some(ref a) = cleaned_meta.artist {
                                     (a.clone(), cleaned_meta.title)
                                 } else {
-                                    let up = entry.get("uploader").or_else(|| entry.get("channel"))
+                                    let up = entry
+                                        .get("uploader")
+                                        .or_else(|| entry.get("channel"))
                                         .and_then(|u| u.as_str())
                                         .map(|s| s.trim().trim_end_matches(" - Topic").trim())
-                                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("various artists") && !s.eq_ignore_ascii_case("unknown"));
+                                        .filter(|s| {
+                                            !s.is_empty()
+                                                && !s.eq_ignore_ascii_case("various artists")
+                                                && !s.eq_ignore_ascii_case("unknown")
+                                        });
                                     let a = up.unwrap_or("Unknown Artist").to_string();
                                     (a, cleaned_meta.title)
                                 };
@@ -1055,15 +1289,21 @@ impl LibrarySyncEngine {
                                 }
 
                                 let vid_id = entry.get("id").and_then(|i| i.as_str());
-                                let vid_url = entry.get("url").and_then(|u| u.as_str()).map(|u| {
-                                    if u.starts_with("http://") || u.starts_with("https://") {
-                                        u.to_string()
-                                    } else {
-                                        format!("https://www.youtube.com/watch?v={}", u)
-                                    }
-                                }).or_else(|| {
-                                    vid_id.map(|id| format!("https://www.youtube.com/watch?v={}", id))
-                                });
+                                let vid_url = entry
+                                    .get("url")
+                                    .and_then(|u| u.as_str())
+                                    .map(|u| {
+                                        if u.starts_with("http://") || u.starts_with("https://") {
+                                            u.to_string()
+                                        } else {
+                                            format!("https://www.youtube.com/watch?v={}", u)
+                                        }
+                                    })
+                                    .or_else(|| {
+                                        vid_id.map(|id| {
+                                            format!("https://www.youtube.com/watch?v={}", id)
+                                        })
+                                    });
 
                                 tracks.push(ParsedTrack {
                                     artist,
@@ -1090,16 +1330,24 @@ impl LibrarySyncEngine {
 
     /// Fetches and formats individual tracks as selectable items for the 2-pane drill-down UI,
     /// preserving the true scraped playlist title in `library_name` and persisting metadata to LinkBankStore.
-    pub fn fetch_track_items_for_collection(collection: &DiscoveredCollection, browser: &str) -> Vec<DiscoveredTrackItem> {
+    pub fn fetch_track_items_for_collection(
+        collection: &DiscoveredCollection,
+        browser: &str,
+    ) -> Vec<DiscoveredTrackItem> {
         let mut items = Vec::new();
-        if let Ok((resolved_title, tracks)) = Self::scrape_collection_with_metadata(collection, browser) {
+        if let Ok((resolved_title, tracks)) =
+            Self::scrape_collection_with_metadata(collection, browser)
+        {
             let count = tracks.len();
             if count > 0 {
                 let mut bank = crate::harvest::link_bank::LinkBankStore::load();
                 bank.update_metadata(&collection.url, &resolved_title, count);
             }
             for (idx, t) in tracks.into_iter().enumerate() {
-                let track_id = t.source_url.clone().unwrap_or_else(|| format!("{}_{}", collection.id, idx));
+                let track_id = t
+                    .source_url
+                    .clone()
+                    .unwrap_or_else(|| format!("{}_{}", collection.id, idx));
                 items.push(DiscoveredTrackItem {
                     id: track_id,
                     title: t.title,

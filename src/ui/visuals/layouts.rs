@@ -52,11 +52,21 @@ impl DashboardLayout {
 
     pub fn description(&self) -> &'static str {
         match self {
-            DashboardLayout::StudioStage => "Wide hero showcase on the left with 3 stacked art tiles on the right.",
-            DashboardLayout::CinemaSplit => "Panoramic concert stage on top with 2 balanced widescreen tiles below.",
-            DashboardLayout::TriptychFocus => "Tall left and right ribbons framing a wide centerpiece stage.",
-            DashboardLayout::MasterConsole => "Panoramic horizon hero above 4 compact monitoring and art tiles.",
-            DashboardLayout::HeroPlusThree => "Full-width top hero with 3 side-by-side panels underneath.",
+            DashboardLayout::StudioStage => {
+                "Wide hero showcase on the left with 3 stacked art tiles on the right."
+            }
+            DashboardLayout::CinemaSplit => {
+                "Panoramic concert stage on top with 2 balanced widescreen tiles below."
+            }
+            DashboardLayout::TriptychFocus => {
+                "Tall left and right ribbons framing a wide centerpiece stage."
+            }
+            DashboardLayout::MasterConsole => {
+                "Panoramic horizon hero above 4 compact monitoring and art tiles."
+            }
+            DashboardLayout::HeroPlusThree => {
+                "Full-width top hero with 3 side-by-side panels underneath."
+            }
             DashboardLayout::Quad2x2 => "Four equal square-friendly tiles for symmetric galleries.",
             DashboardLayout::SideBySide => "Two tall side-by-side panels.",
             DashboardLayout::Stacked => "Two wide stacked widescreen panels.",
@@ -71,7 +81,9 @@ impl DashboardLayout {
             DashboardLayout::FullSingle => 1,
             DashboardLayout::SideBySide | DashboardLayout::Stacked => 2,
             DashboardLayout::CinemaSplit | DashboardLayout::TriptychFocus => 3,
-            DashboardLayout::StudioStage | DashboardLayout::HeroPlusThree | DashboardLayout::Quad2x2 => 4,
+            DashboardLayout::StudioStage
+            | DashboardLayout::HeroPlusThree
+            | DashboardLayout::Quad2x2 => 4,
             DashboardLayout::MasterConsole => 5,
             DashboardLayout::SixGrid3x2 => 6,
             DashboardLayout::EightGrid4x2 => 8,
@@ -274,10 +286,18 @@ impl VisualShowcase {
     pub fn vibe(self) -> &'static str {
         match self {
             VisualShowcase::NeonStage => "Balanced showcase with maximum color & motion on launch.",
-            VisualShowcase::SynthwaveCinema => "Widescreen retro-futuristic sunset, mirror spectrum & eclipse.",
-            VisualShowcase::KaleidoscopeGallery => "Hypnotic 4-tile symmetry: mandala, tunnel, plasma & ripples.",
-            VisualShowcase::AuroraTriptych => "Flowing vertical silk & prism rain framing a wide aurora.",
-            VisualShowcase::MasterConsole => "3D prism horizon paired with crisp monitoring & eclipse.",
+            VisualShowcase::SynthwaveCinema => {
+                "Widescreen retro-futuristic sunset, mirror spectrum & eclipse."
+            }
+            VisualShowcase::KaleidoscopeGallery => {
+                "Hypnotic 4-tile symmetry: mandala, tunnel, plasma & ripples."
+            }
+            VisualShowcase::AuroraTriptych => {
+                "Flowing vertical silk & prism rain framing a wide aurora."
+            }
+            VisualShowcase::MasterConsole => {
+                "3D prism horizon paired with crisp monitoring & eclipse."
+            }
             VisualShowcase::AudiophileStudio => "Unclipped precision meters with zero dead space.",
         }
     }

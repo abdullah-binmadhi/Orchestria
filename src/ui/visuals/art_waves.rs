@@ -57,7 +57,10 @@ impl VisualsDashboard {
                 if row == mid_y {
                     let glow = brighten_rgb(base_col, 0.35 + self.beat_pulse * 0.35);
                     let ch = if is_gap { "─" } else { "━" };
-                    spans.push(Span::styled(ch, Style::default().fg(glow).add_modifier(Modifier::BOLD)));
+                    spans.push(Span::styled(
+                        ch,
+                        Style::default().fg(glow).add_modifier(Modifier::BOLD),
+                    ));
                     continue;
                 }
 
@@ -69,7 +72,11 @@ impl VisualsDashboard {
                 let val = agc[bar_idx].clamp(0.0, 1.0);
                 let peak = self.agc_norm_db(self.peak_hold_32[bar_idx]);
                 // Subtle breathing floor motion during quiet passages so tile stays alive
-                let idle_breath = 0.05 + 0.04 * ((self.anim_phase * 1.8) as f32 + bar_idx as f32 * 0.45).sin().abs();
+                let idle_breath = 0.05
+                    + 0.04
+                        * ((self.anim_phase * 1.8) as f32 + bar_idx as f32 * 0.45)
+                            .sin()
+                            .abs();
                 let eff = val.max(idle_breath);
 
                 if row < mid_y {
@@ -155,7 +162,11 @@ impl VisualsDashboard {
             let sy = ((hash >> 12) as usize) % h;
             let twinkle = ((t * 2.2 + i as f32 * 1.7).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
             if twinkle > 0.25 {
-                let ch = if twinkle > 0.85 && high > 0.25 { '✧' } else { '·' };
+                let ch = if twinkle > 0.85 && high > 0.25 {
+                    '✧'
+                } else {
+                    '·'
+                };
                 let c = if twinkle > 0.78 {
                     Color::Rgb(224, 242, 254)
                 } else {
@@ -229,7 +240,10 @@ impl VisualsDashboard {
                     if grid_prio[y][x] >= 5 {
                         let (gch, gc) = grid_chars[y][x];
                         if gch == '▓' {
-                            spans.push(Span::styled(gch.to_string(), Style::default().fg(gc.unwrap_or(bc))));
+                            spans.push(Span::styled(
+                                gch.to_string(),
+                                Style::default().fg(gc.unwrap_or(bc)),
+                            ));
                             continue;
                         }
                     }
@@ -329,11 +343,11 @@ impl VisualsDashboard {
         let mut horizon_px = vec![ph as isize; pw];
 
         const RIDGE_STOPS: &[(u8, u8, u8)] = &[
-            (255, 0, 127),   // Hot pink (front)
-            (0, 240, 255),   // Neon cyan
-            (168, 85, 247),  // Ultraviolet
-            (99, 102, 241),  // Indigo
-            (56, 189, 248),  // Soft aqua (back)
+            (255, 0, 127),  // Hot pink (front)
+            (0, 240, 255),  // Neon cyan
+            (168, 85, 247), // Ultraviolet
+            (99, 102, 241), // Indigo
+            (56, 189, 248), // Soft aqua (back)
         ];
 
         for r in 0..num_ridges {
@@ -384,7 +398,12 @@ impl VisualsDashboard {
                         let hi = prev.max(py);
                         for yy in lo..=hi {
                             if yy < horizon_px[px] {
-                                canvas.set_prio(px as isize, yy, bright_color, (num_ridges - r) as u8);
+                                canvas.set_prio(
+                                    px as isize,
+                                    yy,
+                                    bright_color,
+                                    (num_ridges - r) as u8,
+                                );
                             }
                         }
                     }
@@ -444,7 +463,11 @@ impl VisualsDashboard {
                     } else {
                         '▒'
                     };
-                    let c = if bead { brighten_rgb(color, 0.65) } else { color };
+                    let c = if bead {
+                        brighten_rgb(color, 0.65)
+                    } else {
+                        color
+                    };
                     grid[y][ix] = (ch, Some(c));
                     if ix > 0 && grid[y][ix - 1].1.is_none() {
                         grid[y][ix - 1] = ('░', Some(color));
@@ -471,7 +494,11 @@ impl VisualsDashboard {
                     let iy = sy.round().clamp(0.0, (h - 1) as f32) as usize;
                     let bead = (x + strand * 3 + (t * 5.0) as usize) % 9 == 0;
                     let ch = if bead { '◉' } else { '▓' };
-                    let c = if bead { brighten_rgb(color, 0.65) } else { color };
+                    let c = if bead {
+                        brighten_rgb(color, 0.65)
+                    } else {
+                        color
+                    };
                     grid[iy][x] = (ch, Some(c));
                     if iy > 0 && grid[iy - 1][x].1.is_none() {
                         grid[iy - 1][x] = ('░', Some(color));

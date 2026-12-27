@@ -21,7 +21,10 @@ pub fn user_driver_cache_dir() -> PathBuf {
         return PathBuf::from(appdata).join("Orchestria");
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local").join("share").join("orchestria");
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("orchestria");
     }
     std::env::temp_dir().join("orchestria")
 }
@@ -52,7 +55,12 @@ pub fn locate_driver_source(exe_dir: &Path, cwd: &Path) -> Option<DriverSource> 
             if let Some(canon_dir) = canon_exe.parent() {
                 bundle_candidates.push(canon_dir.join("OrchestriaAudio.driver"));
                 if let Some(prefix) = canon_dir.parent() {
-                    bundle_candidates.push(prefix.join("share").join("orchestria").join("OrchestriaAudio.driver"));
+                    bundle_candidates.push(
+                        prefix
+                            .join("share")
+                            .join("orchestria")
+                            .join("OrchestriaAudio.driver"),
+                    );
                     bundle_candidates.push(prefix.join("libexec").join("OrchestriaAudio.driver"));
                     bundle_candidates.push(prefix.join("OrchestriaAudio.driver"));
                 }
@@ -63,12 +71,22 @@ pub fn locate_driver_source(exe_dir: &Path, cwd: &Path) -> Option<DriverSource> 
     if let Ok(canon_dir) = std::fs::canonicalize(exe_dir) {
         bundle_candidates.push(canon_dir.join("OrchestriaAudio.driver"));
         if let Some(prefix) = canon_dir.parent() {
-            bundle_candidates.push(prefix.join("share").join("orchestria").join("OrchestriaAudio.driver"));
+            bundle_candidates.push(
+                prefix
+                    .join("share")
+                    .join("orchestria")
+                    .join("OrchestriaAudio.driver"),
+            );
             bundle_candidates.push(prefix.join("libexec").join("OrchestriaAudio.driver"));
             bundle_candidates.push(prefix.join("OrchestriaAudio.driver"));
         }
     } else if let Some(prefix) = exe_dir.parent() {
-        bundle_candidates.push(prefix.join("share").join("orchestria").join("OrchestriaAudio.driver"));
+        bundle_candidates.push(
+            prefix
+                .join("share")
+                .join("orchestria")
+                .join("OrchestriaAudio.driver"),
+        );
         bundle_candidates.push(prefix.join("libexec").join("OrchestriaAudio.driver"));
     }
 
@@ -138,7 +156,10 @@ mod tests {
     fn homebrew_pkgshare_bundle_is_found_from_bin_dir() {
         let root = scratch_dir("brew");
         let bin_dir = root.join("bin");
-        let pkgshare = root.join("share").join("orchestria").join("OrchestriaAudio.driver");
+        let pkgshare = root
+            .join("share")
+            .join("orchestria")
+            .join("OrchestriaAudio.driver");
         std::fs::create_dir_all(&bin_dir).expect("create bin dir");
         std::fs::create_dir_all(&pkgshare).expect("create pkgshare bundle");
 
@@ -177,7 +198,10 @@ mod tests {
             "<plist><dict><key>CFBundleVersion</key><string>2</string></dict></plist>",
         )
         .expect("write plist");
-        assert_eq!(read_bundle_version(&root.join("OrchestriaAudio.driver")), Some(2));
+        assert_eq!(
+            read_bundle_version(&root.join("OrchestriaAudio.driver")),
+            Some(2)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -51,9 +51,18 @@ impl DownloaderState {
         };
         for (tab, label) in subtabs {
             let active = self.active_tab == tab;
-            let text = if compact { label.to_string() } else { format!(" {} ", label) };
+            let text = if compact {
+                label.to_string()
+            } else {
+                format!(" {} ", label)
+            };
             let w = text.chars().count() as u16;
-            let rect = Rect::new(lx, bar_area.y, w.min(bar_area.x + bar_area.width - lx.min(bar_area.x + bar_area.width)), 1);
+            let rect = Rect::new(
+                lx,
+                bar_area.y,
+                w.min(bar_area.x + bar_area.width - lx.min(bar_area.x + bar_area.width)),
+                1,
+            );
             match tab {
                 DownloaderTab::Queue => self.hitboxes.tab_queue = rect,
                 DownloaderTab::Library => self.hitboxes.tab_library = rect,
@@ -78,7 +87,10 @@ impl DownloaderState {
         let is_soulseek_online = SoulseekOrchestrator::global().is_online();
         let (slsk_label, slsk_color) = if is_soulseek_online {
             if let Some(ref u) = self.active_soulseek_user {
-                (format!(" [ ● Soulseek: @{} ] ", safe_truncate(u, 14)), theme.success)
+                (
+                    format!(" [ ● Soulseek: @{} ] ", safe_truncate(u, 14)),
+                    theme.success,
+                )
             } else {
                 (" [ ● Soulseek: Online ] ".to_string(), theme.success)
             }
@@ -181,104 +193,143 @@ impl DownloaderState {
         if self.queue.jobs.is_empty() {
             let empty_text = vec![
                 Line::from(""),
-                Line::from(vec![
-                    Span::styled("   No downloads yet.", Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-                ]),
+                Line::from(vec![Span::styled(
+                    "   No downloads yet.",
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                )]),
                 Line::from(vec![
                     Span::styled("   Click ", Style::default().fg(theme.text_dim)),
-                    Span::styled("[ + Search & Download (S) ]", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        "[ + Search & Download (S) ]",
+                        Style::default()
+                            .fg(theme.secondary)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(" above, press ", Style::default().fg(theme.text_dim)),
-                    Span::styled("S", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                    Span::styled(", or paste any music link to begin.", Style::default().fg(theme.text_dim)),
+                    Span::styled(
+                        "S",
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        ", or paste any music link to begin.",
+                        Style::default().fg(theme.text_dim),
+                    ),
                 ]),
-                Line::from(vec![
-                    Span::styled("   Right-click anywhere for quick actions.", Style::default().fg(theme.text_dim)),
-                ]),
+                Line::from(vec![Span::styled(
+                    "   Right-click anywhere for quick actions.",
+                    Style::default().fg(theme.text_dim),
+                )]),
             ];
             f.render_widget(Paragraph::new(empty_text), table_inner);
         } else {
             let mut item_heights: Vec<u16> = Vec::with_capacity(self.queue.jobs.len());
-            let items: Vec<ListItem> = self.queue.jobs.iter().enumerate().map(|(i, j)| {
-                let is_sel = i == self.queue.selected_idx;
-                let phase_color = match j.phase {
-                    JobPhase::Completed => theme.success,
-                    JobPhase::Failed(_) => theme.error,
-                    JobPhase::Downloading | JobPhase::Auditing => theme.accent,
-                    _ => theme.text_dim,
-                };
+            let items: Vec<ListItem> = self
+                .queue
+                .jobs
+                .iter()
+                .enumerate()
+                .map(|(i, j)| {
+                    let is_sel = i == self.queue.selected_idx;
+                    let phase_color = match j.phase {
+                        JobPhase::Completed => theme.success,
+                        JobPhase::Failed(_) => theme.error,
+                        JobPhase::Downloading | JobPhase::Auditing => theme.accent,
+                        _ => theme.text_dim,
+                    };
 
-                let prefix = if is_sel { "> " } else { "  " };
-                let avail_w = table_inner.width as usize;
-                let (bar_width, title_col_w) = if avail_w < 95 {
-                    (10, avail_w.saturating_sub(74).clamp(14, 30))
-                } else if avail_w < 120 {
-                    (14, avail_w.saturating_sub(78).clamp(20, 36))
-                } else {
-                    (16, avail_w.saturating_sub(82).clamp(24, 48))
-                };
-                let filled = ((j.progress / 100.0) * bar_width as f32) as usize;
-                let bar = format!("[{}{}]", "=".repeat(filled.min(bar_width)), " ".repeat(bar_width.saturating_sub(filled)));
+                    let prefix = if is_sel { "> " } else { "  " };
+                    let avail_w = table_inner.width as usize;
+                    let (bar_width, title_col_w) = if avail_w < 95 {
+                        (10, avail_w.saturating_sub(74).clamp(14, 30))
+                    } else if avail_w < 120 {
+                        (14, avail_w.saturating_sub(78).clamp(20, 36))
+                    } else {
+                        (16, avail_w.saturating_sub(82).clamp(24, 48))
+                    };
+                    let filled = ((j.progress / 100.0) * bar_width as f32) as usize;
+                    let bar = format!(
+                        "[{}{}]",
+                        "=".repeat(filled.min(bar_width)),
+                        " ".repeat(bar_width.saturating_sub(filled))
+                    );
 
-                let disp_chars: Vec<char> = j.display_name.chars().collect();
-                let display_title = if disp_chars.len() <= title_col_w {
-                    format!("{:<w$}", j.display_name, w = title_col_w)
-                } else {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    let tape_content = format!("{}    ***    ", j.display_name);
-                    let chars: Vec<char> = tape_content.chars().collect();
-                    let tape_len = chars.len();
-                    let step = (now_ms / 200) as usize;
-                    let offset = step % tape_len;
-                    let mut window = String::with_capacity(title_col_w);
-                    for k in 0..title_col_w {
-                        window.push(chars[(offset + k) % tape_len]);
+                    let disp_chars: Vec<char> = j.display_name.chars().collect();
+                    let display_title = if disp_chars.len() <= title_col_w {
+                        format!("{:<w$}", j.display_name, w = title_col_w)
+                    } else {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let tape_content = format!("{}    ***    ", j.display_name);
+                        let chars: Vec<char> = tape_content.chars().collect();
+                        let tape_len = chars.len();
+                        let step = (now_ms / 200) as usize;
+                        let offset = step % tape_len;
+                        let mut window = String::with_capacity(title_col_w);
+                        for k in 0..title_col_w {
+                            window.push(chars[(offset + k) % tape_len]);
+                        }
+                        window
+                    };
+
+                    let main_line = format!(
+                        "{}#{:<2} {} {:<12} {:<14} {:>4.0}% {} {:<10} {}",
+                        prefix,
+                        j.id,
+                        display_title,
+                        j.quality.label(),
+                        j.phase.short_label(),
+                        j.progress,
+                        bar,
+                        j.speed,
+                        j.eta
+                    );
+
+                    let mut item_lines = vec![Line::from(main_line)];
+
+                    if let JobPhase::Failed(ref err) = j.phase {
+                        let avail_w = (table_inner.width as usize).saturating_sub(12).max(35);
+                        let err_chunks = wrap_text_to_chunks(err, avail_w);
+                        for (c_idx, chk) in err_chunks.iter().enumerate() {
+                            let pfx = if c_idx == 0 {
+                                "      └─ Error: "
+                            } else {
+                                "                "
+                            };
+                            item_lines.push(Line::from(vec![
+                                Span::styled(
+                                    pfx,
+                                    Style::default()
+                                        .fg(theme.error)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(chk.clone(), Style::default().fg(theme.error)),
+                            ]));
+                        }
                     }
-                    window
-                };
 
-                let main_line = format!(
-                    "{}#{:<2} {} {:<12} {:<14} {:>4.0}% {} {:<10} {}",
-                    prefix,
-                    j.id,
-                    display_title,
-                    j.quality.label(),
-                    j.phase.short_label(),
-                    j.progress,
-                    bar,
-                    j.speed,
-                    j.eta
-                );
+                    item_heights.push(item_lines.len() as u16);
 
-                let mut item_lines = vec![Line::from(main_line)];
+                    let style = if is_sel {
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(phase_color)
+                    };
 
-                if let JobPhase::Failed(ref err) = j.phase {
-                    let avail_w = (table_inner.width as usize).saturating_sub(12).max(35);
-                    let err_chunks = wrap_text_to_chunks(err, avail_w);
-                    for (c_idx, chk) in err_chunks.iter().enumerate() {
-                        let pfx = if c_idx == 0 { "      └─ Error: " } else { "                " };
-                        item_lines.push(Line::from(vec![
-                            Span::styled(pfx, Style::default().fg(theme.error).add_modifier(Modifier::BOLD)),
-                            Span::styled(chk.clone(), Style::default().fg(theme.error)),
-                        ]));
-                    }
-                }
+                    ListItem::new(item_lines).style(style)
+                })
+                .collect();
 
-                item_heights.push(item_lines.len() as u16);
-
-                let style = if is_sel {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(phase_color)
-                };
-
-                ListItem::new(item_lines).style(style)
-            }).collect();
-
-            let list = List::new(items)
-                .highlight_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
+            let list = List::new(items).highlight_style(
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            );
             f.render_stateful_widget(list, table_inner, &mut self.queue.list_state);
 
             // Record exact visible row rectangles for left-click & right-click hit-testing
@@ -290,15 +341,21 @@ impl DownloaderState {
                     break;
                 }
                 let clipped_h = (*h).min(max_y.saturating_sub(cur_y));
-                self.hitboxes
-                    .queue_row_rects
-                    .push((Rect::new(table_inner.x, cur_y, table_inner.width, clipped_h), idx));
+                self.hitboxes.queue_row_rects.push((
+                    Rect::new(table_inner.x, cur_y, table_inner.width, clipped_h),
+                    idx,
+                ));
                 cur_y = cur_y.saturating_add(*h);
             }
         }
 
         // 2. Plain-English Audio Quality Check Pane
-        let is_failed = self.queue.jobs.get(self.queue.selected_idx).map(|j| matches!(j.phase, JobPhase::Failed(_))).unwrap_or(false);
+        let is_failed = self
+            .queue
+            .jobs
+            .get(self.queue.selected_idx)
+            .map(|j| matches!(j.phase, JobPhase::Failed(_)))
+            .unwrap_or(false);
         let (audit_title, audit_border_color) = if is_failed {
             (" Download Issue ", theme.error)
         } else {
@@ -316,42 +373,65 @@ impl DownloaderState {
         let audit_lines = if let Some(job) = self.queue.jobs.get(self.queue.selected_idx) {
             match &job.phase {
                 JobPhase::Failed(err) => {
-                    let mut lines = vec![
-                        Line::from(vec![
-                            Span::styled(format!(" Track: {} · {} · ", job.display_name, job.quality.label()), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-                            Span::styled("Failed", Style::default().fg(theme.error).add_modifier(Modifier::BOLD)),
-                        ]),
-                    ];
+                    let mut lines = vec![Line::from(vec![
+                        Span::styled(
+                            format!(" Track: {} · {} · ", job.display_name, job.quality.label()),
+                            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            "Failed",
+                            Style::default()
+                                .fg(theme.error)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ])];
                     let avail_w = (audit_inner.width as usize).saturating_sub(14).max(35);
                     let err_chunks = wrap_text_to_chunks(err, avail_w);
                     for (idx, chk) in err_chunks.iter().take(2).enumerate() {
                         let pfx = if idx == 0 { " Reason: " } else { "         " };
                         lines.push(Line::from(vec![
-                            Span::styled(pfx, Style::default().fg(theme.error).add_modifier(Modifier::BOLD)),
+                            Span::styled(
+                                pfx,
+                                Style::default()
+                                    .fg(theme.error)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
                             Span::styled(chk.clone(), Style::default().fg(theme.text)),
                         ]));
                     }
                     lines
                 }
                 _ => {
-                    let verdict = job.spectral_verdict.as_deref().unwrap_or("Waiting for download to finish...");
+                    let verdict = job
+                        .spectral_verdict
+                        .as_deref()
+                        .unwrap_or("Waiting for download to finish...");
                     vec![
-                        Line::from(vec![
-                            Span::styled(format!(" Selected: {}  ({})", job.display_name, job.quality.label()), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-                        ]),
+                        Line::from(vec![Span::styled(
+                            format!(" Selected: {}  ({})", job.display_name, job.quality.label()),
+                            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                        )]),
                         Line::from(vec![
                             Span::styled(" Result:   ", Style::default().fg(theme.text_dim)),
-                            Span::styled(verdict, Style::default().fg(if verdict.contains("TRUE") || verdict.contains("Authentic") { theme.success } else { theme.warning })),
+                            Span::styled(
+                                verdict,
+                                Style::default().fg(
+                                    if verdict.contains("TRUE") || verdict.contains("Authentic") {
+                                        theme.success
+                                    } else {
+                                        theme.warning
+                                    },
+                                ),
+                            ),
                         ]),
                     ]
                 }
             }
         } else {
-            vec![
-                Line::from(vec![
-                    Span::styled(" Select a track in the queue to check its audio quality and tags.", Style::default().fg(theme.text_dim)),
-                ]),
-            ]
+            vec![Line::from(vec![Span::styled(
+                " Select a track in the queue to check its audio quality and tags.",
+                Style::default().fg(theme.text_dim),
+            )])]
         };
 
         f.render_widget(Paragraph::new(audit_lines), audit_inner);
@@ -371,31 +451,82 @@ impl DownloaderState {
         self.render_mini_transport_bar(f, chunks[0], theme, true);
 
         // 1. Status Bar
-        let bypass_str = if self.eq.bypass { "[BYPASSED (FLAT)]" } else { "[ACTIVE]" };
-        let bypass_color = if self.eq.bypass { theme.warning } else { theme.success };
-        let hpf_str = if self.eq.hpf_30hz { "ON (Sub-bass Cut)" } else { "OFF" };
-        let air_str = if self.eq.air_boost { "ON (+3dB @ 16kHz)" } else { "OFF" };
+        let bypass_str = if self.eq.bypass {
+            "[BYPASSED (FLAT)]"
+        } else {
+            "[ACTIVE]"
+        };
+        let bypass_color = if self.eq.bypass {
+            theme.warning
+        } else {
+            theme.success
+        };
+        let hpf_str = if self.eq.hpf_30hz {
+            "ON (Sub-bass Cut)"
+        } else {
+            "OFF"
+        };
+        let air_str = if self.eq.air_boost {
+            "ON (+3dB @ 16kHz)"
+        } else {
+            "OFF"
+        };
 
         let dac_flavor = crate::dsp::volume_storage::load_dac_flavor_setting();
 
         let status_spans = vec![
-            Span::styled(" MASTER EQ STATUS: ", Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-            Span::styled(bypass_str, Style::default().fg(bypass_color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " MASTER EQ STATUS: ",
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                bypass_str,
+                Style::default()
+                    .fg(bypass_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("   |   "),
             Span::styled("DAC: ", Style::default().fg(theme.text_dim)),
-            Span::styled(format!("[{}]", dac_flavor.short_label()), Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("[{}]", dac_flavor.short_label()),
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("   |   "),
             Span::styled("30Hz HPF: ", Style::default().fg(theme.text_dim)),
-            Span::styled(hpf_str, Style::default().fg(if self.eq.hpf_30hz { theme.accent } else { theme.text_dim })),
+            Span::styled(
+                hpf_str,
+                Style::default().fg(if self.eq.hpf_30hz {
+                    theme.accent
+                } else {
+                    theme.text_dim
+                }),
+            ),
             Span::raw("   |   "),
             Span::styled("Air Boost: ", Style::default().fg(theme.text_dim)),
-            Span::styled(air_str, Style::default().fg(if self.eq.air_boost { theme.accent } else { theme.text_dim })),
+            Span::styled(
+                air_str,
+                Style::default().fg(if self.eq.air_boost {
+                    theme.accent
+                } else {
+                    theme.text_dim
+                }),
+            ),
             Span::raw("   |   "),
-            Span::styled(format!("Focus Band: {}", FREQ_LABELS[self.eq.selected_band]), Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("Focus Band: {}", FREQ_LABELS[self.eq.selected_band]),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ];
 
-        let p_status = Paragraph::new(Line::from(status_spans))
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(theme.primary)));
+        let p_status = Paragraph::new(Line::from(status_spans)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.primary)),
+        );
         let st_y = chunks[1].y + 1;
         let st_x = chunks[1].x + 1;
         let bypass_x = st_x + " MASTER EQ STATUS: ".chars().count() as u16;
@@ -433,11 +564,7 @@ impl DownloaderState {
             let gain = self.eq.band_gains[i];
             let label = FREQ_LABELS[i];
 
-            let border_color = if is_sel {
-                theme.accent
-            } else {
-                theme.border
-            };
+            let border_color = if is_sel { theme.accent } else { theme.border };
 
             let gain_str = if gain > 0.0 {
                 format!("+{:>4.1}dB", gain)
@@ -460,7 +587,7 @@ impl DownloaderState {
             // Rail graphic calculation (-12dB to +12dB => 25 discrete steps)
             let height = cols[i].height.saturating_sub(4) as usize;
             let mut rail_lines = Vec::new();
-            
+
             // Generate visual slider track
             let norm_gain = ((gain + 12.0) / 24.0).clamp(0.0, 1.0);
             let knob_pos = if height > 0 {
@@ -479,7 +606,9 @@ impl DownloaderState {
                 };
 
                 let style = if row == knob_pos {
-                    Style::default().fg(if is_sel { theme.accent } else { theme.primary }).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(if is_sel { theme.accent } else { theme.primary })
+                        .add_modifier(Modifier::BOLD)
                 } else if row == height / 2 {
                     Style::default().fg(theme.border)
                 } else {
@@ -505,13 +634,16 @@ impl DownloaderState {
                 ])
                 .split(col_inner);
 
-            let p_gain = Paragraph::new(gain_str)
-                .alignment(Alignment::Center)
-                .style(Style::default().fg(gain_color).add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }));
+            let p_gain = Paragraph::new(gain_str).alignment(Alignment::Center).style(
+                Style::default().fg(gain_color).add_modifier(if is_sel {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+            );
             f.render_widget(p_gain, col_chunks[0]);
 
-            let p_rail = Paragraph::new(rail_lines)
-                .alignment(Alignment::Center);
+            let p_rail = Paragraph::new(rail_lines).alignment(Alignment::Center);
             f.render_widget(p_rail, col_chunks[1]);
         }
     }
@@ -556,13 +688,27 @@ impl DownloaderState {
         let is_playing = self.player.is_playing();
 
         let state_span = if is_playing {
-            Span::styled(" [PLAYING] ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD))
+            Span::styled(
+                " [PLAYING] ",
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else {
-            Span::styled(" [PAUSED]  ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD))
+            Span::styled(
+                " [PAUSED]  ",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            )
         };
 
         let cur_str = format!("{:02}:{:02}", (cur_sec as u64) / 60, (cur_sec as u64) % 60);
-        let total_str = format!("{:02}:{:02}", (total_sec as u64) / 60, (total_sec as u64) % 60);
+        let total_str = format!(
+            "{:02}:{:02}",
+            (total_sec as u64) / 60,
+            (total_sec as u64) % 60
+        );
         let ratio = if total_sec > 0.0 {
             (cur_sec / total_sec).clamp(0.0, 1.0)
         } else {
@@ -575,34 +721,63 @@ impl DownloaderState {
 
         let vol = self.player.volume_pct();
         let vol_gauge = if vol == 0 {
-            Span::styled(" [VOL: MUTED] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+            Span::styled(
+                " [VOL: MUTED] ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else {
-            Span::styled(format!(" [VOL: {:3}%] ", vol), Style::default().fg(theme.primary).add_modifier(Modifier::BOLD))
+            Span::styled(
+                format!(" [VOL: {:3}%] ", vol),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            )
         };
 
         let header_lines = vec![
             Line::from(vec![
                 state_span,
                 vol_gauge,
-                Span::styled(format!("Track: {} ", track_title), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("| Format: {}{}", format_label, album_nav_hint), Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    format!("Track: {} ", track_title),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("| Format: {}{}", format_label, album_nav_hint),
+                    Style::default().fg(theme.text_dim),
+                ),
             ]),
             Line::from(vec![
                 Span::styled(" Position: ", Style::default().fg(theme.text_dim)),
-                Span::styled(format!("{}/{} ", cur_str, total_str), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{}/{} ", cur_str, total_str),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled("[", Style::default().fg(theme.border)),
                 Span::styled("█".repeat(filled), Style::default().fg(theme.primary)),
                 Span::styled("░".repeat(empty), Style::default().fg(theme.text_dim)),
-                Span::styled(format!("] {:.1}%", ratio * 100.0), Style::default().fg(theme.text)),
+                Span::styled(
+                    format!("] {:.1}%", ratio * 100.0),
+                    Style::default().fg(theme.text),
+                ),
             ]),
         ];
-        let p_header = Paragraph::new(header_lines)
-            .block(Block::default().title(" PLAYBACK STATUS & AUDITION TIMELINE ").borders(Borders::ALL).border_style(Style::default().fg(theme.border)));
+        let p_header = Paragraph::new(header_lines).block(
+            Block::default()
+                .title(" PLAYBACK STATUS & AUDITION TIMELINE ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.border)),
+        );
         let ph_x = chunks[0].x + 1;
         let ph_y = chunks[0].y + 1;
         self.hitboxes.player_state_btn = Rect::new(ph_x, ph_y, 11, 1);
         self.hitboxes.player_vol_btn = Rect::new(ph_x + 11, ph_y, 14, 1);
-        let seek_prefix_w = (" Position: ".chars().count() + cur_str.len() + 1 + total_str.len() + 2) as u16;
+        let seek_prefix_w =
+            (" Position: ".chars().count() + cur_str.len() + 1 + total_str.len() + 2) as u16;
         self.hitboxes.player_seek_bar = Rect::new(
             ph_x + seek_prefix_w,
             ph_y + 1,
@@ -636,7 +811,9 @@ impl DownloaderState {
                 let prev_thresh = ((row - 1) as f32) / (spec_height as f32);
 
                 let cell_style = if row_thresh > 0.8 {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD)
                 } else if row_thresh > 0.4 {
                     Style::default().fg(theme.primary)
                 } else {
@@ -646,12 +823,16 @@ impl DownloaderState {
                 if norm >= row_thresh {
                     spans.push(Span::styled("█".repeat(bar_w), cell_style));
                 } else if norm > prev_thresh {
-                    let sub = ((norm - prev_thresh) / (row_thresh - prev_thresh) * 7.0).round() as usize;
+                    let sub =
+                        ((norm - prev_thresh) / (row_thresh - prev_thresh) * 7.0).round() as usize;
                     let blocks = [' ', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
                     let ch = blocks[sub.min(7)];
                     spans.push(Span::styled(ch.to_string().repeat(bar_w), cell_style));
                 } else {
-                    spans.push(Span::styled("·".repeat(bar_w), Style::default().fg(theme.border)));
+                    spans.push(Span::styled(
+                        "·".repeat(bar_w),
+                        Style::default().fg(theme.border),
+                    ));
                 }
                 spans.push(Span::raw(" "));
             }
@@ -696,12 +877,17 @@ impl DownloaderState {
             }
         }
         let axis_labels: String = axis_chars.into_iter().collect();
-        spec_lines.push(Line::from(vec![
-            Span::styled(axis_labels, Style::default().fg(theme.text_dim)),
-        ]));
+        spec_lines.push(Line::from(vec![Span::styled(
+            axis_labels,
+            Style::default().fg(theme.text_dim),
+        )]));
 
-        let p_spec = Paragraph::new(spec_lines)
-            .block(Block::default().title(" LIVE 32-BAND FFT FREQUENCY SPECTRUM ANALYZER ").borders(Borders::ALL).border_style(Style::default().fg(theme.secondary)));
+        let p_spec = Paragraph::new(spec_lines).block(
+            Block::default()
+                .title(" LIVE 32-BAND FFT FREQUENCY SPECTRUM ANALYZER ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme.secondary)),
+        );
         f.render_widget(p_spec, chunks[1]);
 
         // 3. Composite EQ Frequency Curve
@@ -731,20 +917,61 @@ impl DownloaderState {
             } else {
                 theme.primary
             };
-            curve_spans.push(Span::styled(format!("{}:{} ", label, dot), Style::default().fg(color)));
+            curve_spans.push(Span::styled(
+                format!("{}:{} ", label, dot),
+                Style::default().fg(color),
+            ));
         }
 
         let filter_status = Line::from(vec![
             Span::styled("  HPF 30Hz: ", Style::default().fg(theme.text_dim)),
-            Span::styled(if self.eq.hpf_30hz { "[18dB/oct Sub Cut ACTIVE]" } else { "[Bypassed]" }, Style::default().fg(if self.eq.hpf_30hz { theme.primary } else { theme.text_dim })),
+            Span::styled(
+                if self.eq.hpf_30hz {
+                    "[18dB/oct Sub Cut ACTIVE]"
+                } else {
+                    "[Bypassed]"
+                },
+                Style::default().fg(if self.eq.hpf_30hz {
+                    theme.primary
+                } else {
+                    theme.text_dim
+                }),
+            ),
             Span::styled("  |  Air Boost: ", Style::default().fg(theme.text_dim)),
-            Span::styled(if self.eq.air_boost { "[+3.0dB @ 16kHz ACTIVE]" } else { "[Bypassed]" }, Style::default().fg(if self.eq.air_boost { theme.accent } else { theme.text_dim })),
+            Span::styled(
+                if self.eq.air_boost {
+                    "[+3.0dB @ 16kHz ACTIVE]"
+                } else {
+                    "[Bypassed]"
+                },
+                Style::default().fg(if self.eq.air_boost {
+                    theme.accent
+                } else {
+                    theme.text_dim
+                }),
+            ),
             Span::styled("  |  EQ Status: ", Style::default().fg(theme.text_dim)),
-            Span::styled(if self.eq.bypass { "[BYPASSED (Flat)]" } else { "[ACTIVE AUDITION]" }, Style::default().fg(if self.eq.bypass { theme.warning } else { theme.success })),
+            Span::styled(
+                if self.eq.bypass {
+                    "[BYPASSED (Flat)]"
+                } else {
+                    "[ACTIVE AUDITION]"
+                },
+                Style::default().fg(if self.eq.bypass {
+                    theme.warning
+                } else {
+                    theme.success
+                }),
+            ),
         ]);
 
-        let p_curve = Paragraph::new(vec![Line::from(curve_spans), filter_status])
-            .block(Block::default().title(" EQ Curve & Filters ").borders(Borders::ALL).border_type(BorderType::Rounded).border_style(Style::default().fg(theme.border)));
+        let p_curve = Paragraph::new(vec![Line::from(curve_spans), filter_status]).block(
+            Block::default()
+                .title(" EQ Curve & Filters ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.border)),
+        );
         f.render_widget(p_curve, chunks[2]);
     }
 }

@@ -180,10 +180,7 @@ impl LinuxOutputStream {
         })
     }
 
-    fn open_with_timeout<F>(
-        timeout: std::time::Duration,
-        build_and_play: F,
-    ) -> Result<Self, String>
+    fn open_with_timeout<F>(timeout: std::time::Duration, build_and_play: F) -> Result<Self, String>
     where
         F: FnOnce() -> Result<Stream, String> + Send + 'static,
     {
@@ -218,7 +215,10 @@ impl LinuxOutputStream {
             }
             Err(_) => {
                 drop(stop_tx);
-                Err("Audio output open timed out (PipeWire/ALSA backend did not respond in 1.5s)".to_string())
+                Err(
+                    "Audio output open timed out (PipeWire/ALSA backend did not respond in 1.5s)"
+                        .to_string(),
+                )
             }
         }
     }
@@ -322,8 +322,10 @@ impl LinuxCaptureHandle {
                                     continue;
                                 }
                                 carry[carry_len..8].copy_from_slice(&byte_buf[..need]);
-                                let l = f32::from_le_bytes([carry[0], carry[1], carry[2], carry[3]]);
-                                let r = f32::from_le_bytes([carry[4], carry[5], carry[6], carry[7]]);
+                                let l =
+                                    f32::from_le_bytes([carry[0], carry[1], carry[2], carry[3]]);
+                                let r =
+                                    f32::from_le_bytes([carry[4], carry[5], carry[6], carry[7]]);
                                 frames[0] = [l, r];
                                 total_frames = 1;
                                 offset = need;
@@ -349,7 +351,8 @@ impl LinuxCaptureHandle {
                             }
 
                             if total_frames > 0 {
-                                captured_frames_total.fetch_add(total_frames as u64, Ordering::Relaxed);
+                                captured_frames_total
+                                    .fetch_add(total_frames as u64, Ordering::Relaxed);
                                 if let Ok(mut w) = writer.lock() {
                                     w.write(&frames[..total_frames]);
                                 }
@@ -498,18 +501,15 @@ where
             )?,
         }
     } else {
-        LinuxOutputStream::open_with_timeout(
-            std::time::Duration::from_millis(1500),
-            move || {
-                open_cpal_output_stream(
-                    &out_dev,
-                    &mut local_config,
-                    requested_hw_frames,
-                    needs_rebuild_out,
-                    make_pcm_cb,
-                )
-            },
-        )?
+        LinuxOutputStream::open_with_timeout(std::time::Duration::from_millis(1500), move || {
+            open_cpal_output_stream(
+                &out_dev,
+                &mut local_config,
+                requested_hw_frames,
+                needs_rebuild_out,
+                make_pcm_cb,
+            )
+        })?
     };
     streamer.platform.linux_output = Some(linux_out);
     Ok(())
@@ -538,9 +538,8 @@ pub(crate) fn activate_capture(
             if mod_id.is_some() {
                 streamer.platform.linux_null_sink_module = mod_id;
             }
-            let _ = crate::driver::linux::set_default_sink(
-                crate::driver::linux::ORCHESTRIA_LINUX_SINK,
-            );
+            let _ =
+                crate::driver::linux::set_default_sink(crate::driver::linux::ORCHESTRIA_LINUX_SINK);
         }
         Err(e) => return Err(e),
     }
@@ -652,9 +651,8 @@ fn reconcile_active_linux_sink(streamer: &mut AudioStreamer) {
                 .map(crate::driver::linux::is_virtual_linux_sink)
                 .unwrap_or(false)
         {
-            let _ = crate::driver::linux::set_default_sink(
-                crate::driver::linux::ORCHESTRIA_LINUX_SINK,
-            );
+            let _ =
+                crate::driver::linux::set_default_sink(crate::driver::linux::ORCHESTRIA_LINUX_SINK);
             crate::driver::linux::move_user_sink_inputs(
                 std::process::id(),
                 crate::driver::linux::ORCHESTRIA_LINUX_SINK,
@@ -707,7 +705,8 @@ pub(crate) fn silence_audio_stderr() {
         ) {
         }
 
-        type ErrorHandlerFn = extern "C" fn(*const c_char, c_int, *const c_char, c_int, *const c_char);
+        type ErrorHandlerFn =
+            extern "C" fn(*const c_char, c_int, *const c_char, c_int, *const c_char);
         type LogHandlerFn = extern "C" fn(
             c_int,
             c_int,

@@ -75,23 +75,23 @@ fn write_cell(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, ch: char, style
     }
 }
 
-fn build_ruler_row(
-    width: usize,
-    r0: f32,
-    r1: f32,
-    dur_s: f32,
-    zoom: f32,
-) -> (Vec<char>, usize) {
+fn build_ruler_row(width: usize, r0: f32, r1: f32, dur_s: f32, zoom: f32) -> (Vec<char>, usize) {
     let span_secs = ((r1 - r0) * dur_s).max(0.0);
     let show_tenths = span_secs < 30.0;
     let vp_badge = if zoom > 1.01 && width >= 50 {
         let slots = 7usize;
         let start_s = (r0 * slots as f32).floor() as usize;
-        let end_s = ((r1 * slots as f32).ceil() as usize).max(start_s + 1).min(slots);
+        let end_s = ((r1 * slots as f32).ceil() as usize)
+            .max(start_s + 1)
+            .min(slots);
         let mut bar = String::with_capacity(slots + 3);
         bar.push('[');
         for i in 0..slots {
-            bar.push(if i >= start_s && i < end_s { '▓' } else { '━' });
+            bar.push(if i >= start_s && i < end_s {
+                '▓'
+            } else {
+                '━'
+            });
         }
         bar.push(']');
         bar
@@ -227,7 +227,11 @@ fn render_waveform_canvas(
                         let cell_top = (mid_f - r as f32).max(0.0);
                         let span = (cell_top - cell_bot).max(1e-4);
                         if peak_h >= cell_top {
-                            let col = if rms_h >= cell_top - 0.15 { rms_col } else { peak_col };
+                            let col = if rms_h >= cell_top - 0.15 {
+                                rms_col
+                            } else {
+                                peak_col
+                            };
                             ('█', col, in_sel)
                         } else if peak_h > cell_bot {
                             let frac = ((peak_h - cell_bot) / span).clamp(0.0, 1.0);
@@ -242,7 +246,11 @@ fn render_waveform_canvas(
                         let cell_top = (r as f32 - mid_f).max(0.0);
                         let cell_bot = ((r as f32 + 1.0) - mid_f).max(0.0);
                         if peak_h >= cell_bot {
-                            let col = if rms_h >= cell_bot - 0.15 { rms_col } else { peak_col };
+                            let col = if rms_h >= cell_bot - 0.15 {
+                                rms_col
+                            } else {
+                                peak_col
+                            };
                             ('█', col, in_sel)
                         } else if peak_h > cell_top {
                             let frac = (peak_h - cell_top) / (cell_bot - cell_top).max(1e-4);
@@ -317,7 +325,14 @@ fn render_waveform_canvas(
                     let lo = i as f32 / top_rows.max(1) as f32;
                     let hi = (i + 1) as f32 / top_rows.max(1) as f32;
                     let (ch, col) = if b.peak_l >= hi {
-                        ('█', if b.rms_l >= hi - 0.05 { l_rms_col } else { l_peak_col })
+                        (
+                            '█',
+                            if b.rms_l >= hi - 0.05 {
+                                l_rms_col
+                            } else {
+                                l_peak_col
+                            },
+                        )
                     } else if b.peak_l > lo {
                         let frac = ((b.peak_l - lo) / (hi - lo)).clamp(0.0, 1.0);
                         (up_blocks[(frac * 7.0).round() as usize], l_peak_col)
@@ -349,7 +364,14 @@ fn render_waveform_canvas(
                     let lo = i as f32 / bot_rows.max(1) as f32;
                     let hi = (i + 1) as f32 / bot_rows.max(1) as f32;
                     let (ch, col) = if b.peak_r >= hi {
-                        ('█', if b.rms_r >= hi - 0.05 { r_rms_col } else { r_peak_col })
+                        (
+                            '█',
+                            if b.rms_r >= hi - 0.05 {
+                                r_rms_col
+                            } else {
+                                r_peak_col
+                            },
+                        )
                     } else if b.peak_r > lo {
                         let frac = ((b.peak_r - lo) / (hi - lo)).clamp(0.0, 1.0);
                         (if frac >= 0.7 { '█' } else { '▀' }, r_peak_col)
@@ -404,7 +426,11 @@ fn render_waveform_canvas(
                 let cy = mid_py.round() as isize;
                 for dy in -p_off..=p_off {
                     let prio = if dy.abs() <= r_off { 2 } else { 1 };
-                    let col = if dy.abs() <= r_off { inner_col } else { outer_col };
+                    let col = if dy.abs() <= r_off {
+                        inner_col
+                    } else {
+                        outer_col
+                    };
                     canvas.set_prio(px as isize, cy + dy, col, prio);
                 }
                 if p_off == 0 {
@@ -465,7 +491,14 @@ fn render_waveform_canvas(
                         let cell_bot = (mid_f - (r as f32 + 1.0)).max(0.0);
                         let cell_top = (mid_f - r as f32).max(0.0);
                         if peak_h >= cell_top {
-                            ('█', if rms_h >= cell_top - 0.12 { rms_col } else { peak_col })
+                            (
+                                '█',
+                                if rms_h >= cell_top - 0.12 {
+                                    rms_col
+                                } else {
+                                    peak_col
+                                },
+                            )
                         } else if peak_h > cell_bot {
                             let frac = ((peak_h - cell_bot) / (cell_top - cell_bot).max(1e-4))
                                 .clamp(0.0, 1.0);
@@ -477,7 +510,14 @@ fn render_waveform_canvas(
                         let cell_top = (r as f32 - mid_f).max(0.0);
                         let cell_bot = ((r as f32 + 1.0) - mid_f).max(0.0);
                         if peak_h >= cell_bot {
-                            ('█', if rms_h >= cell_bot - 0.12 { rms_col } else { peak_col })
+                            (
+                                '█',
+                                if rms_h >= cell_bot - 0.12 {
+                                    rms_col
+                                } else {
+                                    peak_col
+                                },
+                            )
                         } else if peak_h > cell_top {
                             let frac = (peak_h - cell_top) / (cell_bot - cell_top).max(1e-4);
                             (if frac >= 0.7 { '█' } else { '▀' }, peak_col)
@@ -546,7 +586,14 @@ fn render_waveform_canvas(
                     let lo = i as f32;
                     let hi = (i + 1) as f32;
                     let (ch, col) = if bar_h >= hi {
-                        ('█', if rms_h >= hi - 0.15 { rms_col } else { main_col })
+                        (
+                            '█',
+                            if rms_h >= hi - 0.15 {
+                                rms_col
+                            } else {
+                                main_col
+                            },
+                        )
                     } else if bar_h > lo {
                         (
                             up_blocks[((bar_h - lo) * 7.0).round().clamp(0.0, 7.0) as usize],
@@ -559,7 +606,13 @@ fn render_waveform_canvas(
                     };
                     if ch != ' ' {
                         for bc in c..end_c {
-                            write_cell(buf, draw_area.x + bc as u16, y, ch, Style::default().fg(col));
+                            write_cell(
+                                buf,
+                                draw_area.x + bc as u16,
+                                y,
+                                ch,
+                                Style::default().fg(col),
+                            );
                         }
                     }
                 }
@@ -580,7 +633,13 @@ fn render_waveform_canvas(
                         };
                         if ch != ' ' {
                             for bc in c..end_c {
-                                write_cell(buf, draw_area.x + bc as u16, y, ch, Style::default().fg(refl_col));
+                                write_cell(
+                                    buf,
+                                    draw_area.x + bc as u16,
+                                    y,
+                                    ch,
+                                    Style::default().fg(refl_col),
+                                );
                             }
                         }
                     }
@@ -657,18 +716,32 @@ fn render_waveform_canvas(
     }
 
     // Selection vertical gate lines [A] / [B]
-    let gate_style = Style::default().fg(theme.accent).add_modifier(Modifier::BOLD);
+    let gate_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
     if let Some(a_col) = ov.marker_a {
         if a_col < width {
             for r in 0..wf_rows {
-                write_cell(buf, draw_area.x + a_col as u16, draw_area.y + r as u16, '┃', gate_style);
+                write_cell(
+                    buf,
+                    draw_area.x + a_col as u16,
+                    draw_area.y + r as u16,
+                    '┃',
+                    gate_style,
+                );
             }
         }
     }
     if let Some(b_col) = ov.marker_b {
         if b_col < width {
             for r in 0..wf_rows {
-                write_cell(buf, draw_area.x + b_col as u16, draw_area.y + r as u16, '┃', gate_style);
+                write_cell(
+                    buf,
+                    draw_area.x + b_col as u16,
+                    draw_area.y + r as u16,
+                    '┃',
+                    gate_style,
+                );
             }
         }
     }
@@ -676,9 +749,17 @@ fn render_waveform_canvas(
     // Full-height playhead column
     if let Some(pc) = ov.play_col {
         if pc < width {
-            let ph_style = Style::default().fg(theme.warning).add_modifier(Modifier::BOLD);
+            let ph_style = Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD);
             for r in 0..wf_rows {
-                write_cell(buf, draw_area.x + pc as u16, draw_area.y + r as u16, '│', ph_style);
+                write_cell(
+                    buf,
+                    draw_area.x + pc as u16,
+                    draw_area.y + r as u16,
+                    '│',
+                    ph_style,
+                );
             }
         }
     }
@@ -701,7 +782,11 @@ impl DownloaderState {
             .split(area);
 
         // 1. Header Bar
-        let mod_badge = if self.editor.is_modified { " (Modified*)" } else { "" };
+        let mod_badge = if self.editor.is_modified {
+            " (Modified*)"
+        } else {
+            ""
+        };
         let header_title = format!(
             " AUDIO EDITOR: {}{} · {} Stereo · Edits: {} ",
             safe_truncate(&self.editor.track_title, 34),
@@ -726,8 +811,16 @@ impl DownloaderState {
         let (cur_frame, player_total_frames) = self.player.position_frame();
         let dur_s = self.editor.duration_secs();
         let shown_total = if dur_s > 0.0 { dur_s } else { total_s };
-        let play_state = if self.player.is_playing() { "[▶ PLAYING]" } else { "[❚❚ PAUSED]" };
-        let play_color = if self.player.is_playing() { theme.success } else { theme.warning };
+        let play_state = if self.player.is_playing() {
+            "[▶ PLAYING]"
+        } else {
+            "[❚❚ PAUSED]"
+        };
+        let play_color = if self.player.is_playing() {
+            theme.success
+        } else {
+            theme.warning
+        };
         let in_str = self
             .editor
             .in_point
@@ -743,13 +836,29 @@ impl DownloaderState {
             .selected_range()
             .map(|(s, e)| format_timecode(self.editor.frame_to_secs(e - s)))
             .unwrap_or_else(|| "Full".to_string());
-        let loop_str = if self.editor.loop_preview { "ON" } else { "OFF" };
+        let loop_str = if self.editor.loop_preview {
+            "ON"
+        } else {
+            "OFF"
+        };
 
         let undo_lbl = format!("[Undo:{}]", self.editor.undo_stack.len());
         let redo_lbl = format!("[Redo:{}]", self.editor.redo_stack.len());
         let h_line = Line::from(vec![
-            Span::styled(format!(" {} ", play_state), Style::default().fg(play_color).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" {} / {}  ", format_timecode(cur_s), format_timecode(shown_total)), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" {} ", play_state),
+                Style::default().fg(play_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " {} / {}  ",
+                    format_timecode(cur_s),
+                    format_timecode(shown_total)
+                ),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled("│ A:", Style::default().fg(theme.text_dim)),
             Span::styled(format!("{} ", in_str), Style::default().fg(theme.primary)),
             Span::styled("B:", Style::default().fg(theme.text_dim)),
@@ -757,15 +866,44 @@ impl DownloaderState {
             Span::styled("Sel:", Style::default().fg(theme.text_dim)),
             Span::styled(format!("{} ", sel_str), Style::default().fg(theme.text)),
             Span::styled("Loop:", Style::default().fg(theme.text_dim)),
-            Span::styled(format!("[{}]  ", loop_str), Style::default().fg(if self.editor.loop_preview { theme.success } else { theme.text_dim }).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{} ", undo_lbl), Style::default().fg(if self.editor.undo_stack.is_empty() { theme.text_dim } else { theme.secondary })),
-            Span::styled(redo_lbl.clone(), Style::default().fg(if self.editor.redo_stack.is_empty() { theme.text_dim } else { theme.secondary })),
+            Span::styled(
+                format!("[{}]  ", loop_str),
+                Style::default()
+                    .fg(if self.editor.loop_preview {
+                        theme.success
+                    } else {
+                        theme.text_dim
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} ", undo_lbl),
+                Style::default().fg(if self.editor.undo_stack.is_empty() {
+                    theme.text_dim
+                } else {
+                    theme.secondary
+                }),
+            ),
+            Span::styled(
+                redo_lbl.clone(),
+                Style::default().fg(if self.editor.redo_stack.is_empty() {
+                    theme.text_dim
+                } else {
+                    theme.secondary
+                }),
+            ),
         ]);
         f.render_widget(Paragraph::new(h_line), h_inner);
 
         // Undo/Redo exact hitboxes matching cumulative span widths
         let prefix_chars = format!(" {} ", play_state).chars().count()
-            + format!(" {} / {}  ", format_timecode(cur_s), format_timecode(shown_total)).chars().count()
+            + format!(
+                " {} / {}  ",
+                format_timecode(cur_s),
+                format_timecode(shown_total)
+            )
+            .chars()
+            .count()
             + "│ A:".chars().count()
             + format!("{} ", in_str).chars().count()
             + "B:".chars().count()
@@ -786,12 +924,20 @@ impl DownloaderState {
         let style_pill = format!(" [ Style: {} (V) ] ", style.short_label());
         let pill_w = style_pill.chars().count() as u16;
         let wf_title = if chunks[1].width >= 76 {
-            format!(" WAVEFORM TIMELINE · Zoom: {:.1}x · [+/-] Zoom · [</>] Pan ", self.editor.zoom)
+            format!(
+                " WAVEFORM TIMELINE · Zoom: {:.1}x · [+/-] Zoom · [</>] Pan ",
+                self.editor.zoom
+            )
         } else {
             format!(" WAVEFORM ({:.1}x) ", self.editor.zoom)
         };
         let wf_block = Block::default()
-            .title(Span::styled(wf_title, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)))
+            .title(Span::styled(
+                wf_title,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.border));
@@ -831,10 +977,26 @@ impl DownloaderState {
                 )),
                 Line::from(vec![
                     Span::styled("   Go to ", Style::default().fg(theme.text_dim)),
-                    Span::styled("[2] Library", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                    Span::styled(", select a song, and press ", Style::default().fg(theme.text_dim)),
-                    Span::styled("[C]", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
-                    Span::styled(" (or right-click → Send to Audio Editor).", Style::default().fg(theme.text_dim)),
+                    Span::styled(
+                        "[2] Library",
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        ", select a song, and press ",
+                        Style::default().fg(theme.text_dim),
+                    ),
+                    Span::styled(
+                        "[C]",
+                        Style::default()
+                            .fg(theme.secondary)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        " (or right-click → Send to Audio Editor).",
+                        Style::default().fg(theme.text_dim),
+                    ),
                 ]),
             ];
             f.render_widget(Paragraph::new(empty), wf_inner);
@@ -880,7 +1042,8 @@ impl DownloaderState {
                     Some(
                         (((ratio - r0) / span_ratio) * width.saturating_sub(1) as f32)
                             .round()
-                            .clamp(0.0, width.saturating_sub(1) as f32) as usize,
+                            .clamp(0.0, width.saturating_sub(1) as f32)
+                            as usize,
                     )
                 } else {
                     None
@@ -893,8 +1056,11 @@ impl DownloaderState {
                 self.editor.selected_range().map(|(s, e)| {
                     let sr0 = s as f32 / total_frames as f32;
                     let er0 = e as f32 / total_frames as f32;
-                    let c0 = (((sr0 - r0) / span_ratio) * width.saturating_sub(1) as f32).floor() as isize;
-                    let c1 = (((er0 - r0) / span_ratio) * width.saturating_sub(1) as f32).ceil() as isize + 1;
+                    let c0 = (((sr0 - r0) / span_ratio) * width.saturating_sub(1) as f32).floor()
+                        as isize;
+                    let c1 = (((er0 - r0) / span_ratio) * width.saturating_sub(1) as f32).ceil()
+                        as isize
+                        + 1;
                     (c0, c1)
                 })
             } else {
@@ -926,7 +1092,9 @@ impl DownloaderState {
                         draw_x + pc as u16,
                         wf_inner.y,
                         '▼',
-                        Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::BOLD),
                     );
                 }
             }
@@ -1041,7 +1209,9 @@ impl DownloaderState {
                 for (c, ch) in marker_chars.into_iter().enumerate() {
                     if ch != ' ' {
                         let st = if ch == 'A' || ch == 'B' {
-                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(theme.accent)
                         };
@@ -1083,14 +1253,16 @@ impl DownloaderState {
         // 3. Bottom Dual Panel: Edit Operations | Merge Sequence
         let bottom = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(46),
-                Constraint::Percentage(54),
-            ])
+            .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
             .split(chunks[2]);
 
         let ops_block = Block::default()
-            .title(Span::styled(" Edit Operations ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)))
+            .title(Span::styled(
+                " Edit Operations ",
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.border));
@@ -1100,24 +1272,60 @@ impl DownloaderState {
         let loop_bake_lbl = format!("[O] Loop {}x", self.editor.loop_repeat_count);
         let ops_lines = vec![
             Line::from(vec![
-                Span::styled(" [A] Set In-Point    ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
-                Span::styled("[B] Set Out-Point", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " [A] Set In-Point    ",
+                    Style::default()
+                        .fg(theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "[B] Set Out-Point",
+                    Style::default()
+                        .fg(theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
-                Span::styled(" [T] Trim (Keep)     ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-                Span::styled("[D] Cut Out (Del)", Style::default().fg(theme.error).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " [T] Trim (Keep)     ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "[D] Cut Out (Del)",
+                    Style::default()
+                        .fg(theme.error)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
-                Span::styled(" [L] Loop A-B        ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("{}  ([P] xN)", loop_bake_lbl), Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " [L] Loop A-B        ",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}  ([P] xN)", loop_bake_lbl),
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
-                Span::styled(format!(" [F] Fade {:.1}s      ", self.editor.fade_secs), Style::default().fg(theme.text)),
+                Span::styled(
+                    format!(" [F] Fade {:.1}s      ", self.editor.fade_secs),
+                    Style::default().fg(theme.text),
+                ),
                 Span::styled("[N] Normalize -1dB", Style::default().fg(theme.text)),
             ]),
-            Line::from(vec![
-                Span::styled(" [X] Export Edited Track (+ Optional EQ)", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
-            ]),
+            Line::from(vec![Span::styled(
+                " [X] Export Edited Track (+ Optional EQ)",
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            )]),
         ];
         f.render_widget(Paragraph::new(ops_lines), ops_inner);
 
@@ -1127,12 +1335,17 @@ impl DownloaderState {
             self.hitboxes.editor_btn_in = Rect::new(ops_inner.x, ops_inner.y, half_w, 1);
             self.hitboxes.editor_btn_out = Rect::new(ops_inner.x + half_w, ops_inner.y, half_w, 1);
             self.hitboxes.editor_btn_trim = Rect::new(ops_inner.x, ops_inner.y + 1, half_w, 1);
-            self.hitboxes.editor_btn_cut = Rect::new(ops_inner.x + half_w, ops_inner.y + 1, half_w, 1);
-            self.hitboxes.editor_btn_loop_preview = Rect::new(ops_inner.x, ops_inner.y + 2, half_w, 1);
-            self.hitboxes.editor_btn_loop_bake = Rect::new(ops_inner.x + half_w, ops_inner.y + 2, half_w, 1);
+            self.hitboxes.editor_btn_cut =
+                Rect::new(ops_inner.x + half_w, ops_inner.y + 1, half_w, 1);
+            self.hitboxes.editor_btn_loop_preview =
+                Rect::new(ops_inner.x, ops_inner.y + 2, half_w, 1);
+            self.hitboxes.editor_btn_loop_bake =
+                Rect::new(ops_inner.x + half_w, ops_inner.y + 2, half_w, 1);
             self.hitboxes.editor_btn_fade = Rect::new(ops_inner.x, ops_inner.y + 3, half_w, 1);
-            self.hitboxes.editor_btn_norm = Rect::new(ops_inner.x + half_w, ops_inner.y + 3, half_w, 1);
-            self.hitboxes.editor_btn_export = Rect::new(ops_inner.x, ops_inner.y + 4, ops_inner.width, 1);
+            self.hitboxes.editor_btn_norm =
+                Rect::new(ops_inner.x + half_w, ops_inner.y + 3, half_w, 1);
+            self.hitboxes.editor_btn_export =
+                Rect::new(ops_inner.x, ops_inner.y + 4, ops_inner.width, 1);
         }
 
         // Merge Sequence Panel
@@ -1143,7 +1356,12 @@ impl DownloaderState {
             trans_label
         );
         let merge_block = Block::default()
-            .title(Span::styled(merge_title, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)))
+            .title(Span::styled(
+                merge_title,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(theme.border));
@@ -1173,17 +1391,32 @@ impl DownloaderState {
             for (i, entry) in self.editor.merge_queue.iter().take(max_rows).enumerate() {
                 let is_sel = i == self.editor.merge_selected_idx;
                 let pfx = if is_sel { "▸ " } else { "  " };
-                let dur = format!("{:02}:{:02}", (entry.duration_secs as u64) / 60, (entry.duration_secs as u64) % 60);
+                let dur = format!(
+                    "{:02}:{:02}",
+                    (entry.duration_secs as u64) / 60,
+                    (entry.duration_secs as u64) % 60
+                );
                 let title_w = row_w.saturating_sub(14).max(8);
-                let text = format!("{}{}. {:<w$} {}", pfx, i + 1, safe_truncate(&entry.title, title_w), dur, w = title_w);
+                let text = format!(
+                    "{}{}. {:<w$} {}",
+                    pfx,
+                    i + 1,
+                    safe_truncate(&entry.title, title_w),
+                    dur,
+                    w = title_w
+                );
                 let style = if is_sel {
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text)
                 };
                 merge_lines.push(Line::from(Span::styled(text, style)));
                 let ry = merge_inner.y + i as u16;
-                self.hitboxes.editor_merge_rows.push((Rect::new(merge_inner.x, ry, merge_inner.width, 1), i));
+                self.hitboxes
+                    .editor_merge_rows
+                    .push((Rect::new(merge_inner.x, ry, merge_inner.width, 1), i));
             }
             let est = self.editor.estimated_merge_duration();
             let est_str = format!("{:02}:{:02}", (est as u64) / 60, (est as u64) % 60);
@@ -1193,7 +1426,9 @@ impl DownloaderState {
             )));
             merge_lines.push(Line::from(Span::styled(
                 " [M] Bake Merge · [G] Transition · [Del] Remove",
-                Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
             )));
             if merge_inner.height >= 2 {
                 self.hitboxes.editor_btn_merge = Rect::new(
@@ -1238,7 +1473,9 @@ impl DownloaderState {
         let focus = self.export_modal.focused_field;
         let hl = |idx: usize| -> Style {
             if focus == idx {
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(theme.text)
             }
@@ -1253,7 +1490,15 @@ impl DownloaderState {
         let mut lines = vec![
             Line::from(vec![
                 Span::styled(" Source:   ", Style::default().fg(theme.text_dim)),
-                Span::styled(safe_truncate(&self.export_modal.source_label, mw.saturating_sub(16) as usize), Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    safe_truncate(
+                        &self.export_modal.source_label,
+                        mw.saturating_sub(16) as usize,
+                    ),
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(""),
             Line::from(vec![
@@ -1262,7 +1507,14 @@ impl DownloaderState {
                     if is_batch {
                         "(batch keeps track names)".to_string()
                     } else {
-                        format!("[ {}{} ]", safe_truncate(&self.export_modal.filename, mw.saturating_sub(24) as usize), if focus == 0 { "_" } else { "" })
+                        format!(
+                            "[ {}{} ]",
+                            safe_truncate(
+                                &self.export_modal.filename,
+                                mw.saturating_sub(24) as usize
+                            ),
+                            if focus == 0 { "_" } else { "" }
+                        )
                     },
                     hl(0),
                 ),
@@ -1273,24 +1525,44 @@ impl DownloaderState {
             ]),
             Line::from(vec![
                 Span::styled(" Format:   ", hl(2)),
-                Span::styled(format!("[ {}   ◀/▶ ]", self.export_modal.format.label()), hl(2)),
+                Span::styled(
+                    format!("[ {}   ◀/▶ ]", self.export_modal.format.label()),
+                    hl(2),
+                ),
             ]),
             Line::from(""),
-            Line::from(Span::styled(" Processing Pipeline:", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD))),
             Line::from(Span::styled(
-                format!("  {} Bake Active 10-Band EQ Lab Curve (+ HPF / Air Boost)", chk(self.export_modal.apply_eq)),
+                " Processing Pipeline:",
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "  {} Bake Active 10-Band EQ Lab Curve (+ HPF / Air Boost)",
+                    chk(self.export_modal.apply_eq)
+                ),
                 hl(3),
             )),
             Line::from(Span::styled(
-                format!("  {} Lossless Spectral Restoration (for lossy MP3 sources)", chk(self.export_modal.apply_restoration)),
+                format!(
+                    "  {} Lossless Spectral Restoration (for lossy MP3 sources)",
+                    chk(self.export_modal.apply_restoration)
+                ),
                 hl(4),
             )),
             Line::from(Span::styled(
-                format!("  {} True-Peak Brickwall Limiter (-1.0 dBFS anti-clipping)", chk(self.export_modal.apply_limiter)),
+                format!(
+                    "  {} Sample-Peak Brickwall Limiter (-1.0 dBFS anti-clipping)",
+                    chk(self.export_modal.apply_limiter)
+                ),
                 hl(5),
             )),
             Line::from(Span::styled(
-                format!("  {} Preserve Metadata Tags & Cover Art", chk(self.export_modal.preserve_tags)),
+                format!(
+                    "  {} Preserve Metadata Tags & Cover Art",
+                    chk(self.export_modal.preserve_tags)
+                ),
                 hl(6),
             )),
             Line::from(""),
@@ -1298,26 +1570,41 @@ impl DownloaderState {
 
         if self.export_modal.is_exporting {
             lines.push(Line::from(Span::styled(
-                format!(" ⏳ {}", if self.export_modal.progress_msg.is_empty() { "Exporting audio..." } else { &self.export_modal.progress_msg }),
-                Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
+                format!(
+                    " ⏳ {}",
+                    if self.export_modal.progress_msg.is_empty() {
+                        "Exporting audio..."
+                    } else {
+                        &self.export_modal.progress_msg
+                    }
+                ),
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
             )));
         } else {
             let btn_row = Line::from(vec![
                 Span::styled(
                     " [ Export Now (Enter) ] ",
                     if focus == 7 {
-                        Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(theme.success)
+                            .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(theme.primary)
+                            .add_modifier(Modifier::BOLD)
                     },
                 ),
                 Span::raw("      "),
                 Span::styled(" [ Cancel (Esc) ] ", Style::default().fg(theme.text_dim)),
             ]);
             lines.push(btn_row);
-            let btn_y = inner.y + (lines.len().saturating_sub(1) as u16).min(inner.height.saturating_sub(1));
+            let btn_y = inner.y
+                + (lines.len().saturating_sub(1) as u16).min(inner.height.saturating_sub(1));
             let cx = inner.x + inner.width / 2;
-            self.hitboxes.export_confirm_btn = Rect::new(inner.x, btn_y, cx.saturating_sub(inner.x), 1);
+            self.hitboxes.export_confirm_btn =
+                Rect::new(inner.x, btn_y, cx.saturating_sub(inner.x), 1);
             self.hitboxes.export_cancel_btn = Rect::new(cx, btn_y, inner.x + inner.width - cx, 1);
         }
 

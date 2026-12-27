@@ -2,10 +2,10 @@
 
 use std::borrow::Cow;
 
+use crate::autoeq::parse_parametric_eq;
 use crate::autoeq::storage::{
     download_raw_preset, save_mastering_preset_to_disk, save_preset_to_disk, OrchestriaPreset,
 };
-use crate::autoeq::parse_parametric_eq;
 use crate::dsp::biquad::{BiquadFilter, BiquadFilterType};
 use crate::dsp::enhancer::MasteringPreset;
 use crate::dsp::streamer::SyncMode;
@@ -23,7 +23,9 @@ impl App {
             return;
         }
         let detected = self.streamer.hardware_chip_profile().transducer;
-        if let Some(matching_gear) = crate::autoeq::storage::load_gear_for_transducer(detected, false) {
+        if let Some(matching_gear) =
+            crate::autoeq::storage::load_gear_for_transducer(detected, false)
+        {
             self.gear_profile = matching_gear;
             self.apply_mastering_preset_index(self.active_mastering_preset_idx);
             self.sync_dsp_telemetry();
@@ -135,7 +137,10 @@ impl App {
         }
         self.streamer.publish_pipeline_params();
         self.sync_dsp_telemetry();
-        self.set_status(&format!("Audiophile Preset Applied: {} (10-Band EQ & Gear Modulated)", preset.name));
+        self.set_status(&format!(
+            "Audiophile Preset Applied: {} (10-Band EQ & Gear Modulated)",
+            preset.name
+        ));
     }
 
     pub fn cycle_mastering_preset(&mut self, forward: bool) {
@@ -155,20 +160,45 @@ impl App {
     /// Immediately synchronizes active preset name, recipe parameters, target curve, and gear model
     /// into StreamingHub's universal DSP telemetry panel.
     pub fn sync_dsp_telemetry(&mut self) {
-        let (active_preset_name, target_curve, filter_count, preamp_db) = if let Some(preset) = self.mastering_presets.get(self.active_mastering_preset_idx) {
-            let clean_name = preset.name.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ').trim();
-            let active_filters = preset.eq_10_band.iter().filter(|&&g| g.abs() > 0.01).count().max(10);
-            let target = if !preset.target.is_empty() {
-                preset.target.to_string()
+        let (active_preset_name, target_curve, filter_count, preamp_db) =
+            if let Some(preset) = self.mastering_presets.get(self.active_mastering_preset_idx) {
+                let clean_name = preset
+                    .name
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ')
+                    .trim();
+                let active_filters = preset
+                    .eq_10_band
+                    .iter()
+                    .filter(|&&g| g.abs() > 0.01)
+                    .count()
+                    .max(10);
+                let target = if !preset.target.is_empty() {
+                    preset.target.to_string()
+                } else {
+                    format!(
+                        "{:?} Target [{:?}]",
+                        self.gear_profile.tonal_balance, self.gear_profile.form_factor
+                    )
+                };
+                (clean_name.to_string(), target, active_filters, 0.0)
+            } else if let Some(prof) = self.profiles.get(self.selected_profile_idx) {
+                (
+                    prof.name.clone(),
+                    format!(
+                        "{:?} Target [{:?}]",
+                        self.gear_profile.tonal_balance, self.gear_profile.form_factor
+                    ),
+                    prof.filters.len(),
+                    prof.preamp_db,
+                )
             } else {
-                format!("{:?} Target [{:?}]", self.gear_profile.tonal_balance, self.gear_profile.form_factor)
+                (
+                    "Flat Studio Reference".to_string(),
+                    "Harman Target Curve".to_string(),
+                    0,
+                    0.0,
+                )
             };
-            (clean_name.to_string(), target, active_filters, 0.0)
-        } else if let Some(prof) = self.profiles.get(self.selected_profile_idx) {
-            (prof.name.clone(), format!("{:?} Target [{:?}]", self.gear_profile.tonal_balance, self.gear_profile.form_factor), prof.filters.len(), prof.preamp_db)
-        } else {
-            ("Flat Studio Reference".to_string(), "Harman Target Curve".to_string(), 0, 0.0)
-        };
 
         let (warmth, width, ceiling, pipe_preamp, is_bypassed, active_effects_summary) =
             if let Ok(pipe) = self.streamer.pipeline.lock() {
@@ -181,10 +211,14 @@ impl App {
                 } else if pipe.enhancer.crossfeed != crate::dsp::enhancer::CrossfeedMode::Off {
                     traits.push("Headphone Blend");
                 }
-                if pipe.enhancer.bass_punch_db > 0.2 || (pipe.enhancer.pultec_enabled && pipe.enhancer.pultec_low_boost > 0.2) {
+                if pipe.enhancer.bass_punch_db > 0.2
+                    || (pipe.enhancer.pultec_enabled && pipe.enhancer.pultec_low_boost > 0.2)
+                {
                     traits.push("Deep Bass");
                 }
-                if pipe.enhancer.air_clarity_db > 0.2 || (pipe.enhancer.pultec_enabled && pipe.enhancer.pultec_air_boost > 0.2) {
+                if pipe.enhancer.air_clarity_db > 0.2
+                    || (pipe.enhancer.pultec_enabled && pipe.enhancer.pultec_air_boost > 0.2)
+                {
                     traits.push("Crisp Air");
                 }
                 if pipe.enhancer.game_mode {
@@ -211,7 +245,11 @@ impl App {
                 (0.0, 1.0, -0.2, 0.0, false, "Clean Direct".to_string())
             };
 
-        let effective_preamp = if preamp_db.abs() > 0.01 { preamp_db } else { pipe_preamp };
+        let effective_preamp = if preamp_db.abs() > 0.01 {
+            preamp_db
+        } else {
+            pipe_preamp
+        };
 
         self.streaming_hub.dsp_telemetry = crate::ui::streaming_hub::DspTelemetryInfo {
             active_preset_name,
@@ -221,7 +259,11 @@ impl App {
             spatial_width: width,
             limiter_ceiling_db: ceiling,
             filter_count,
-            active_gear_model: if self.gear_profile.name.is_empty() { "Universal Reference Gear".to_string() } else { self.gear_profile.name.clone() },
+            active_gear_model: if self.gear_profile.name.is_empty() {
+                "Universal Reference Gear".to_string()
+            } else {
+                self.gear_profile.name.clone()
+            },
             is_bypassed,
             active_effects_summary,
         };
@@ -293,8 +335,18 @@ impl App {
         if let Ok(mut pipe) = self.streamer.pipeline.lock() {
             pipe.crossfader.update_filters(&filters, sr);
             if !self.downloader.eq.bypass {
-                let max_boost = self.downloader.eq.band_gains.iter().copied().fold(0.0f32, f32::max);
-                let air_boost = if self.downloader.eq.air_boost { 3.0 } else { 0.0 };
+                let max_boost = self
+                    .downloader
+                    .eq
+                    .band_gains
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max);
+                let air_boost = if self.downloader.eq.air_boost {
+                    3.0
+                } else {
+                    0.0
+                };
                 let total_boost = max_boost.max(air_boost);
                 if total_boost > 0.1 {
                     pipe.preamp_db = -total_boost;
@@ -369,7 +421,8 @@ impl App {
         let profile = preset.to_profile(sr);
         self.profiles.push(profile.clone());
         self.selected_profile_idx = self.profiles.len() - 1;
-        self.profile_list_state.select(Some(self.selected_profile_idx));
+        self.profile_list_state
+            .select(Some(self.selected_profile_idx));
 
         if let Ok(mut pipe) = self.streamer.pipeline.lock() {
             pipe.preamp_db = profile.preamp_db;
@@ -435,7 +488,11 @@ impl App {
         let res_mastering = save_mastering_preset_to_disk(&new_mastering);
         let res_preset = save_preset_to_disk(&preset);
 
-        if let Some(pos) = self.mastering_presets.iter().position(|p| p.name == new_mastering.name) {
+        if let Some(pos) = self
+            .mastering_presets
+            .iter()
+            .position(|p| p.name == new_mastering.name)
+        {
             self.mastering_presets[pos] = new_mastering;
             self.selected_mastering_preset_idx = pos;
             self.active_mastering_preset_idx = pos;
@@ -448,13 +505,25 @@ impl App {
 
         match (res_mastering, res_preset) {
             (Ok(_), Ok(_)) => {
-                self.set_status(&format!("Saved preset '{}' into PRESET LIBRARY ({} total presets)", name, self.mastering_presets.len()));
+                self.set_status(&format!(
+                    "Saved preset '{}' into PRESET LIBRARY ({} total presets)",
+                    name,
+                    self.mastering_presets.len()
+                ));
             }
             (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
-                self.set_status(&format!("Saved preset '{}' into PRESET LIBRARY ({}) (Disk note: {})", name, self.mastering_presets.len(), e));
+                self.set_status(&format!(
+                    "Saved preset '{}' into PRESET LIBRARY ({}) (Disk note: {})",
+                    name,
+                    self.mastering_presets.len(),
+                    e
+                ));
             }
             (Err(e1), Err(e2)) => {
-                self.set_status(&format!("Saved preset '{}' in session only (Disk errors: {}, {})", name, e1, e2));
+                self.set_status(&format!(
+                    "Saved preset '{}' in session only (Disk errors: {}, {})",
+                    name, e1, e2
+                ));
             }
         }
     }
@@ -492,7 +561,11 @@ impl App {
         let _ = save_preset_to_disk(&preset);
         let new_mastering = preset.to_mastering_preset();
         let _ = save_mastering_preset_to_disk(&new_mastering);
-        if let Some(pos) = self.mastering_presets.iter().position(|p| p.name == new_mastering.name) {
+        if let Some(pos) = self
+            .mastering_presets
+            .iter()
+            .position(|p| p.name == new_mastering.name)
+        {
             self.mastering_presets[pos] = new_mastering;
             self.selected_mastering_preset_idx = pos;
             self.active_mastering_preset_idx = pos;
@@ -505,7 +578,8 @@ impl App {
 
         self.profiles.push(profile.clone());
         self.selected_profile_idx = self.profiles.len() - 1;
-        self.profile_list_state.select(Some(self.selected_profile_idx));
+        self.profile_list_state
+            .select(Some(self.selected_profile_idx));
 
         if let Ok(mut pipe) = self.streamer.pipeline.lock() {
             pipe.preamp_db = profile.preamp_db;
@@ -513,12 +587,19 @@ impl App {
         }
         self.streamer.publish_pipeline_params();
 
-        self.set_status(&format!("Imported Squiglink preset: '{}' ({} filters)", name, profile.filters.len()));
+        self.set_status(&format!(
+            "Imported Squiglink preset: '{}' ({} filters)",
+            name,
+            profile.filters.len()
+        ));
     }
 
     /// Download and parse parametric preset from a remote URL.
     pub async fn download_preset_from_url(&mut self, name: &str, url: &str) {
-        if let PresetModalState::DownloadUrl { ref mut is_loading, .. } = self.preset_modal {
+        if let PresetModalState::DownloadUrl {
+            ref mut is_loading, ..
+        } = self.preset_modal
+        {
             *is_loading = true;
         }
         self.set_status(&format!("Fetching preset '{}' from {}...", name, url));
@@ -529,7 +610,12 @@ impl App {
                 self.set_status(&format!("Downloaded & applied preset '{}'!", name));
             }
             Err(e) => {
-                if let PresetModalState::DownloadUrl { ref mut status_msg, ref mut is_loading, .. } = self.preset_modal {
+                if let PresetModalState::DownloadUrl {
+                    ref mut status_msg,
+                    ref mut is_loading,
+                    ..
+                } = self.preset_modal
+                {
                     *status_msg = Some(format!("Error: {}", e));
                     *is_loading = false;
                 } else {
@@ -538,5 +624,4 @@ impl App {
             }
         }
     }
-
 }

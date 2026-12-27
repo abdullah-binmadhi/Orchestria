@@ -276,8 +276,7 @@ pub fn loop_region(
     }
 
     let sr = sample_rate.max(8000.0);
-    let xf = ((sr * crossfade_ms.max(0.0) / 1000.0).round() as usize)
-        .min(segment.len() / 2);
+    let xf = ((sr * crossfade_ms.max(0.0) / 1000.0).round() as usize).min(segment.len() / 2);
 
     let out_cap = segment.len() * repeats - xf * (repeats - 1);
     let mut out = Vec::with_capacity(out_cap);
@@ -380,7 +379,11 @@ pub fn apply_fades(
     let fo = ((sr * fade_out_secs.max(0.0)).round() as usize).min(n);
 
     for (i, frame) in samples.iter_mut().take(fi).enumerate() {
-        let t = if fi <= 1 { 1.0 } else { i as f32 / (fi - 1) as f32 };
+        let t = if fi <= 1 {
+            1.0
+        } else {
+            i as f32 / (fi - 1) as f32
+        };
         let g = 0.5 * (1.0 - (std::f32::consts::PI * t).cos());
         frame[0] = sanitize_sample(frame[0] * g);
         frame[1] = sanitize_sample(frame[1] * g);
@@ -627,11 +630,7 @@ pub fn apply_processing_chain(buffer: &mut [[f32; 2]], sample_rate: f32, config:
         let mut restorer = LosslessRestorer::new(sr);
         restorer.process_stereo_buffer(buffer, &gains, hpf, air);
     } else if config.apply_eq {
-        let max_band_boost = config
-            .eq_gains
-            .iter()
-            .copied()
-            .fold(0.0f32, f32::max);
+        let max_band_boost = config.eq_gains.iter().copied().fold(0.0f32, f32::max);
         let air_boost_db = if config.air_boost { 3.0 } else { 0.0 };
         let headroom_db = max_band_boost.max(air_boost_db);
         if headroom_db > 0.1 {
@@ -661,13 +660,7 @@ pub fn apply_processing_chain(buffer: &mut [[f32; 2]], sample_rate: f32, config:
                 } else {
                     BiquadFilterType::Peaking
                 };
-                filters.push(BiquadFilter::new(
-                    ft,
-                    ISO_10_BAND_FREQS[i],
-                    gain,
-                    1.414,
-                    sr,
-                ));
+                filters.push(BiquadFilter::new(ft, ISO_10_BAND_FREQS[i], gain, 1.414, sr));
             }
         }
         if config.air_boost {
@@ -694,8 +687,8 @@ pub fn apply_processing_chain(buffer: &mut [[f32; 2]], sample_rate: f32, config:
 
     if config.apply_limiter && !config.apply_restoration {
         let mut limiter = BrickwallLimiter::new(sr);
-        limiter.threshold = 10.0f32.powf(-1.0 / 20.0); // -1.0 dBFS true-peak margin
-        limiter.process(buffer);
+        limiter.threshold = 10.0f32.powf(-1.0 / 20.0); // -1.0 dBTP true-peak ceiling
+        limiter.process_offline_compensated(buffer);
     }
 }
 
@@ -726,18 +719,19 @@ pub fn export_processed_audio(
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
-        "-nostdin",
-        "-v", "error",
-        "-y",
-        "-f", "f32le",
-        "-ar", &sr_str,
-        "-ac", "2",
-        "-i", "pipe:0",
+        "-nostdin", "-v", "error", "-y", "-f", "f32le", "-ar", &sr_str, "-ac", "2", "-i", "pipe:0",
     ]);
 
     match config.format {
         ExportFormat::Flac24 => {
-            cmd.args(["-c:a", "flac", "-sample_fmt", "s32", "-compression_level", "8"]);
+            cmd.args([
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s32",
+                "-compression_level",
+                "8",
+            ]);
         }
         ExportFormat::Wav24 => {
             cmd.args(["-c:a", "pcm_s24le"]);
@@ -900,15 +894,15 @@ mod tests {
         let gapless = merge_buffers(&[a.clone(), b.clone()], MergeTransition::Gapless, sr);
         assert_eq!(gapless.len(), 900);
 
-        let silence = merge_buffers(&[a.clone(), b.clone()], MergeTransition::SilenceGap(0.5), sr);
+        let silence = merge_buffers(
+            &[a.clone(), b.clone()],
+            MergeTransition::SilenceGap(0.5),
+            sr,
+        );
         assert_eq!(silence.len(), 1400);
         assert_eq!(silence[600], [0.0, 0.0]);
 
-        let xfade = merge_buffers(
-            &[a, b],
-            MergeTransition::EqualPowerCrossfade(0.2),
-            sr,
-        );
+        let xfade = merge_buffers(&[a, b], MergeTransition::EqualPowerCrossfade(0.2), sr);
         assert_eq!(xfade.len(), 700);
         assert!(xfade.iter().all(|f| f[0].is_finite()));
         assert!(merge_buffers(&[], MergeTransition::Gapless, sr).is_empty());
@@ -923,9 +917,17 @@ mod tests {
         assert!((buf[500][0] - 0.25).abs() < 1e-4);
 
         normalize_peak(&mut buf, -1.0);
-        let peak = buf.iter().map(|f| f[0].abs().max(f[1].abs())).fold(0.0f32, f32::max);
+        let peak = buf
+            .iter()
+            .map(|f| f[0].abs().max(f[1].abs()))
+            .fold(0.0f32, f32::max);
         let target = 10.0f32.powf(-1.0 / 20.0);
-        assert!((peak - target).abs() < 0.01, "Expected peak ~{}, got {}", target, peak);
+        assert!(
+            (peak - target).abs() < 0.01,
+            "Expected peak ~{}, got {}",
+            target,
+            peak
+        );
 
         // Silent buffer stays silent without NaN
         let mut silent = vec![[0.0, 0.0]; 100];
@@ -1010,7 +1012,14 @@ mod tests {
         };
         apply_processing_chain(&mut buf, sr, &cfg);
         assert!(buf.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
-        let peak = buf.iter().map(|f| f[0].abs().max(f[1].abs())).fold(0.0f32, f32::max);
-        assert!(peak <= 1.0, "Limiter must prevent digital clipping: peak={}", peak);
+        let peak = buf
+            .iter()
+            .map(|f| f[0].abs().max(f[1].abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            peak <= 1.0,
+            "Limiter must prevent digital clipping: peak={}",
+            peak
+        );
     }
 }

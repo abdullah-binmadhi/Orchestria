@@ -49,7 +49,9 @@ impl DownloaderState {
         };
 
         self.queue.jobs.push(job);
-        self.queue.list_state.select(Some(self.queue.jobs.len().saturating_sub(1)));
+        self.queue
+            .list_state
+            .select(Some(self.queue.jobs.len().saturating_sub(1)));
         let url = text.to_string();
         let format = self.selected_quality.to_audio_format();
         let policy = self.selected_policy;
@@ -85,7 +87,10 @@ impl DownloaderState {
                                 10.0,
                                 format!("Found {} tracks", total),
                                 "Queued".into(),
-                                Some(format!("Album: {} by {}", album_info.title, album_info.artist)),
+                                Some(format!(
+                                    "Album: {} by {}",
+                                    album_info.title, album_info.artist
+                                )),
                             ))
                             .await;
 
@@ -131,7 +136,10 @@ impl DownloaderState {
                                 id,
                                 JobPhase::Completed,
                                 100.0,
-                                format!("Saved to ~/Music/{}/{}", album_info.artist, album_info.title),
+                                format!(
+                                    "Saved to ~/Music/{}/{}",
+                                    album_info.artist, album_info.title
+                                ),
                                 "00:00".into(),
                                 Some(format!("Complete: {} tracks", total)),
                             ))
@@ -165,7 +173,10 @@ impl DownloaderState {
             let _ = std::fs::create_dir_all(&music_dir);
 
             // Check acquisition policy: hunt Soulseek swarm if LosslessOnly or Fallback
-            if matches!(policy, AcquisitionPolicy::LosslessOnly | AcquisitionPolicy::Fallback) {
+            if matches!(
+                policy,
+                AcquisitionPolicy::LosslessOnly | AcquisitionPolicy::Fallback
+            ) {
                 let _ = tx
                     .send((
                         id,
@@ -178,16 +189,28 @@ impl DownloaderState {
                     .await;
 
                 // Pre-resolve YouTube title if a web URL was passed, or use direct text query from Smart Omnibox
-                let search_query_title = if url.starts_with("http://") || url.starts_with("https://") {
-                    fetch_video_title(&url).await.unwrap_or_else(|_| display_for_tag.clone())
-                } else {
-                    url.clone()
-                };
+                let search_query_title =
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        fetch_video_title(&url)
+                            .await
+                            .unwrap_or_else(|_| display_for_tag.clone())
+                    } else {
+                        url.clone()
+                    };
 
                 let cleaned_meta = clean_title(&search_query_title);
-                let mb_meta = lookup_metadata(cleaned_meta.artist.as_deref(), &cleaned_meta.title).await.ok();
-                let artist = mb_meta.as_ref().map(|m| m.artist.clone()).or(cleaned_meta.artist).unwrap_or_else(|| "Unknown".to_string());
-                let title = mb_meta.as_ref().map(|m| m.title.clone()).unwrap_or(cleaned_meta.title);
+                let mb_meta = lookup_metadata(cleaned_meta.artist.as_deref(), &cleaned_meta.title)
+                    .await
+                    .ok();
+                let artist = mb_meta
+                    .as_ref()
+                    .map(|m| m.artist.clone())
+                    .or(cleaned_meta.artist)
+                    .unwrap_or_else(|| "Unknown".to_string());
+                let title = mb_meta
+                    .as_ref()
+                    .map(|m| m.title.clone())
+                    .unwrap_or(cleaned_meta.title);
                 let resolved_title = format!("{} - {}", artist, title);
                 let _ = tx
                     .send((
@@ -289,21 +312,26 @@ impl DownloaderState {
                 let specific_query = query.clone();
                 let broad_title_query = title.trim().to_string();
                 let search_id_1 = slsk.start_search(&specific_query).await;
-                let search_id_2 = if broad_title_query.len() >= 3 && broad_title_query.to_lowercase() != specific_query.to_lowercase() {
+                let search_id_2 = if broad_title_query.len() >= 3
+                    && broad_title_query.to_lowercase() != specific_query.to_lowercase()
+                {
                     slsk.start_search(&broad_title_query).await.ok()
                 } else {
                     None
                 };
-                let search_id_3 = if let Some(ref alb) = mb_meta.as_ref().and_then(|m| m.album.as_ref()) {
-                    let album_q = format!("{} {}", artist, alb).trim().to_string();
-                    if album_q.to_lowercase() != specific_query.to_lowercase() && album_q.to_lowercase() != broad_title_query.to_lowercase() {
-                        slsk.start_search(&album_q).await.ok()
+                let search_id_3 =
+                    if let Some(ref alb) = mb_meta.as_ref().and_then(|m| m.album.as_ref()) {
+                        let album_q = format!("{} {}", artist, alb).trim().to_string();
+                        if album_q.to_lowercase() != specific_query.to_lowercase()
+                            && album_q.to_lowercase() != broad_title_query.to_lowercase()
+                        {
+                            slsk.start_search(&album_q).await.ok()
+                        } else {
+                            None
+                        }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
+                    };
 
                 match search_id_1 {
                     Ok(search_id) => {
@@ -332,12 +360,17 @@ impl DownloaderState {
 
                             // Deduplicate results by (username, filename)
                             let mut seen = std::collections::HashSet::new();
-                            current_results.retain(|r| seen.insert((r.username.clone(), r.filename.clone())));
+                            current_results
+                                .retain(|r| seen.insert((r.username.clone(), r.filename.clone())));
                             results = current_results;
 
-                            let lossless_count = results.iter().filter(|r| {
-                                r.filename.to_lowercase().ends_with(".flac") || r.filename.to_lowercase().ends_with(".wav")
-                            }).count();
+                            let lossless_count = results
+                                .iter()
+                                .filter(|r| {
+                                    r.filename.to_lowercase().ends_with(".flac")
+                                        || r.filename.to_lowercase().ends_with(".wav")
+                                })
+                                .count();
 
                             if lossless_count == last_count && lossless_count > 0 {
                                 plateau_ticks += 1;
@@ -358,7 +391,9 @@ impl DownloaderState {
                                 .await;
 
                             // Early break: if target seeds reached, or if at least 1 seed found and count has plateaued for 2 consecutive ticks after attempt 5
-                            if (lossless_count >= target_seeds) || (attempt >= 5 && lossless_count >= 1 && plateau_ticks >= 2) {
+                            if (lossless_count >= target_seeds)
+                                || (attempt >= 5 && lossless_count >= 1 && plateau_ticks >= 2)
+                            {
                                 break;
                             }
                         }
@@ -393,12 +428,20 @@ impl DownloaderState {
                         for c in &mut candidates {
                             c.score = score_candidate(c);
                         }
-                        candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+                        candidates.sort_by(|a, b| {
+                            b.score
+                                .partial_cmp(&a.score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
 
                         if policy == AcquisitionPolicy::LosslessOnly {
                             let lossless: Vec<NicotineCandidate> = candidates
                                 .iter()
-                                .filter(|c| c.is_flac() || c.filename.to_lowercase().ends_with(".flac") || c.filename.to_lowercase().ends_with(".wav"))
+                                .filter(|c| {
+                                    c.is_flac()
+                                        || c.filename.to_lowercase().ends_with(".flac")
+                                        || c.filename.to_lowercase().ends_with(".wav")
+                                })
                                 .cloned()
                                 .collect();
 
@@ -409,7 +452,10 @@ impl DownloaderState {
                                     25.0,
                                     "Select Quality".into(),
                                     "--:--".into(),
-                                    Some("Soulseek swarm scan finished. Evaluating seed target...".into()),
+                                    Some(
+                                        "Soulseek swarm scan finished. Evaluating seed target..."
+                                            .into(),
+                                    ),
                                 ))
                                 .await;
                             return;
@@ -418,7 +464,13 @@ impl DownloaderState {
                         if policy == AcquisitionPolicy::Fallback {
                             if let Some(best) = candidates.first() {
                                 if best.is_flac() || best.score >= 40.0 {
-                                    let _ = slsk.queue_download(&best.username, &best.filename, best.size_bytes).await;
+                                    let _ = slsk
+                                        .queue_download(
+                                            &best.username,
+                                            &best.filename,
+                                            best.size_bytes,
+                                        )
+                                        .await;
                                     let _ = tx
                                         .send((
                                             id,
@@ -520,7 +572,8 @@ impl DownloaderState {
                     };
 
                     let mut release_mbid_opt = None;
-                    if let Ok(mb) = lookup_metadata(cleaned.artist.as_deref(), &cleaned.title).await {
+                    if let Ok(mb) = lookup_metadata(cleaned.artist.as_deref(), &cleaned.title).await
+                    {
                         tag_info.title = Some(mb.title);
                         tag_info.artist = Some(mb.artist);
                         tag_info.album = mb.album;
@@ -530,7 +583,11 @@ impl DownloaderState {
                     }
 
                     let resolved_track_title = if let Some(ref art) = tag_info.artist {
-                        format!("{} - {}", art, tag_info.title.as_deref().unwrap_or(&cleaned.title))
+                        format!(
+                            "{} - {}",
+                            art,
+                            tag_info.title.as_deref().unwrap_or(&cleaned.title)
+                        )
                     } else {
                         cleaned.title.clone()
                     };
@@ -559,12 +616,10 @@ impl DownloaderState {
                         let album_ref = tag_info.album.as_deref();
 
                         if let Ok(lyrics_data) = resolve_and_save_lyrics(
-                            artist_ref,
-                            title_ref,
-                            album_ref,
-                            None,
-                            &path_str,
-                        ).await {
+                            artist_ref, title_ref, album_ref, None, &path_str,
+                        )
+                        .await
+                        {
                             tag_info.lyrics = lyrics_data.plain_lyrics;
                         }
                     }
@@ -578,7 +633,18 @@ impl DownloaderState {
                     } else {
                         // Extract attached thumbnail to companion .jpg so Finder shows the artwork
                         let _ = tokio::process::Command::new("ffmpeg")
-                            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", &path_str, "-an", "-vcodec", "copy"])
+                            .args([
+                                "-nostdin",
+                                "-hide_banner",
+                                "-loglevel",
+                                "error",
+                                "-y",
+                                "-i",
+                                &path_str,
+                                "-an",
+                                "-vcodec",
+                                "copy",
+                            ])
                             .arg(&companion_art_path)
                             .stdin(std::process::Stdio::null())
                             .output()
@@ -633,11 +699,15 @@ impl DownloaderState {
 
     pub fn trigger_enhancement(&mut self) {
         if self.queue.jobs.is_empty() {
-            self.status_message = "No jobs in queue to enhance. Download an audio track first.".to_string();
+            self.status_message =
+                "No jobs in queue to enhance. Download an audio track first.".to_string();
             return;
         }
 
-        let job_idx = self.queue.selected_idx.min(self.queue.jobs.len().saturating_sub(1));
+        let job_idx = self
+            .queue
+            .selected_idx
+            .min(self.queue.jobs.len().saturating_sub(1));
         let job = &mut self.queue.jobs[job_idx];
         let job_id = job.id;
         let gains = self.eq.band_gains;
@@ -645,7 +715,10 @@ impl DownloaderState {
         let air = self.eq.air_boost;
         let tx = self.tx.clone();
 
-        self.status_message = format!("Enhancing track #{}: Reconstructing air band & applying EQ...", job_id);
+        self.status_message = format!(
+            "Enhancing track #{}: Reconstructing air band & applying EQ...",
+            job_id
+        );
 
         tokio::spawn(async move {
             let _ = tx
@@ -681,8 +754,14 @@ impl DownloaderState {
                                     if let Ok(track_entries) = std::fs::read_dir(&sub_path) {
                                         for track in track_entries.flatten() {
                                             let track_path = track.path();
-                                            let ext = track_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                                            if matches!(ext, "mp3" | "m4a" | "aac" | "opus" | "flac" | "wav") {
+                                            let ext = track_path
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .unwrap_or("");
+                                            if matches!(
+                                                ext,
+                                                "mp3" | "m4a" | "aac" | "opus" | "flac" | "wav"
+                                            ) {
                                                 matched_file = Some(track_path);
                                                 break;
                                             }
@@ -696,10 +775,15 @@ impl DownloaderState {
             }
 
             if let Some(src_path) = matched_file {
-                let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
+                let stem = src_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("track");
                 let out_path = src_path.with_file_name(format!("{}_lossless_restored.flac", stem));
 
-                match crate::dsp::restoration::enhance_audio_file(&src_path, &out_path, &gains, hpf, air) {
+                match crate::dsp::restoration::enhance_audio_file(
+                    &src_path, &out_path, &gains, hpf, air,
+                ) {
                     Ok(saved) => {
                         let _ = tx
                             .send((
@@ -733,7 +817,9 @@ impl DownloaderState {
                         100.0,
                         "Ready".into(),
                         "Done".into(),
-                        Some("Enhancement DSP profile active and ready for incoming tracks.".into()),
+                        Some(
+                            "Enhancement DSP profile active and ready for incoming tracks.".into(),
+                        ),
                     ))
                     .await;
             }
@@ -747,7 +833,8 @@ impl DownloaderState {
         let album = self.adv_search.album.trim().to_string();
 
         let has_structured = !artist.is_empty() || !track.is_empty() || !album.is_empty();
-        let use_link = !link_query.is_empty() && (!has_structured || self.adv_search.focused_field == 0);
+        let use_link =
+            !link_query.is_empty() && (!has_structured || self.adv_search.focused_field == 0);
 
         if use_link {
             self.selected_policy = self.adv_search.target_engine;
@@ -811,5 +898,4 @@ impl DownloaderState {
             self.status_message = "Enter a link or song/artist name before searching.".to_string();
         }
     }
-
 }

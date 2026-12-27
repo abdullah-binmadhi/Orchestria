@@ -171,7 +171,9 @@ impl SoulseekBackend for SlskdBackend {
         self.online.load(Ordering::SeqCst)
     }
 
-    fn check_server_health<'a>(&'a self) -> BoxFuture<'a, Result<SlskdServerStatus, SoulseekError>> {
+    fn check_server_health<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<SlskdServerStatus, SoulseekError>> {
         let client = self.current_client();
         Box::pin(async move {
             let status = client.check_server_health().await.map_err(Self::map_err)?;
@@ -237,12 +239,7 @@ impl SoulseekBackend for SlskdBackend {
         let client = self.current_client();
         let u = username.to_string();
         let f = filename.to_string();
-        Box::pin(async move {
-            client
-                .cancel_download(&u, &f)
-                .await
-                .map_err(Self::map_err)
-        })
+        Box::pin(async move { client.cancel_download(&u, &f).await.map_err(Self::map_err) })
     }
 
     fn get_active_transfers<'a>(

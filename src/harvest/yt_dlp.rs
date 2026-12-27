@@ -199,7 +199,11 @@ pub fn get_yt_dlp_bin() -> Result<String, String> {
         return Ok(path.to_string_lossy().to_string());
     }
 
-    let binary_name = if cfg!(target_os = "windows") { "yt-dlp.exe" } else { "yt-dlp" };
+    let binary_name = if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
 
     let mut probe = std::process::Command::new(binary_name);
     probe.arg("--version");
@@ -224,7 +228,10 @@ pub fn get_yt_dlp_bin() -> Result<String, String> {
     }
 
     if let Ok(home) = std::env::var("HOME") {
-        let user_bin = std::path::PathBuf::from(home).join(".local").join("bin").join("yt-dlp");
+        let user_bin = std::path::PathBuf::from(home)
+            .join(".local")
+            .join("bin")
+            .join("yt-dlp");
         if user_bin.exists() {
             return Ok(user_bin.to_string_lossy().to_string());
         }
@@ -349,7 +356,12 @@ pub fn get_album_track_path<P: AsRef<Path>>(
         .as_ref()
         .join(clean_artist)
         .join(clean_album)
-        .join(format!("{:02} - {}.{}", track_num, clean_title, format.as_str()))
+        .join(format!(
+            "{:02} - {}.{}",
+            track_num,
+            clean_title,
+            format.as_str()
+        ))
 }
 
 /// Expands a YouTube Music album or playlist into individual track metadata using yt-dlp.
@@ -570,15 +582,26 @@ mod tests {
 
     #[test]
     fn test_is_playlist_or_album() {
-        assert!(is_playlist_or_album("https://music.youtube.com/playlist?list=OLAK5uy_foo"));
-        assert!(is_playlist_or_album("https://www.youtube.com/playlist?list=PL123456789"));
-        assert!(is_playlist_or_album("https://music.youtube.com/browse/VLOLAK5uy_bar"));
-        assert!(!is_playlist_or_album("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(is_playlist_or_album(
+            "https://music.youtube.com/playlist?list=OLAK5uy_foo"
+        ));
+        assert!(is_playlist_or_album(
+            "https://www.youtube.com/playlist?list=PL123456789"
+        ));
+        assert!(is_playlist_or_album(
+            "https://music.youtube.com/browse/VLOLAK5uy_bar"
+        ));
+        assert!(!is_playlist_or_album(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        ));
     }
 
     #[test]
     fn test_sanitize_filename() {
-        assert_eq!(sanitize_filename("Radiohead: OK Computer / 1997?"), "Radiohead OK Computer  1997");
+        assert_eq!(
+            sanitize_filename("Radiohead: OK Computer / 1997?"),
+            "Radiohead OK Computer  1997"
+        );
         assert_eq!(sanitize_filename(""), "Untitled");
     }
 
@@ -619,11 +642,25 @@ mod tests {
         let cmd = build_ytdlp_command();
         let envs: std::collections::HashMap<_, _> = cmd
             .get_envs()
-            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
             .collect();
-        assert_eq!(envs.get("TMPDIR").map(String::as_str), Some(tmp_dir.to_string_lossy().as_ref()));
-        assert_eq!(envs.get("TEMP").map(String::as_str), Some(tmp_dir.to_string_lossy().as_ref()));
-        assert_eq!(envs.get("TMP").map(String::as_str), Some(tmp_dir.to_string_lossy().as_ref()));
+        assert_eq!(
+            envs.get("TMPDIR").map(String::as_str),
+            Some(tmp_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("TEMP").map(String::as_str),
+            Some(tmp_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            envs.get("TMP").map(String::as_str),
+            Some(tmp_dir.to_string_lossy().as_ref())
+        );
 
         // Verify sweeper removes matching _MEI* dirs older than max_age=0 while keeping unrelated entries
         let unique = format!(

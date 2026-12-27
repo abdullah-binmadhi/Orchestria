@@ -1,8 +1,8 @@
 //! YouTube Title Cleaning & Artist-Track Parsing Engine for Orchestria.
 //! Normalizes noisy titles by removing tags like "[Official Video]", "(Audio)", "[HD]", etc.
 
-use std::sync::LazyLock;
 use regex::Regex;
+use std::sync::LazyLock;
 
 static BRACKETED_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[\(\[\{]\s*(?:official\s+(?:music\s+)?video|official\s+audio|official\s+lyric\s+video|lyric\s+video|lyrics|audio|visualizer|mv|pv|hd|1080p|4k|hq|remastered|explicit|clean|prod\.[^\]\)]*|feat\.[^\]\)]*|ft\.[^\]\)]*)\s*[\)\]\}]").expect("valid regex")
@@ -12,9 +12,8 @@ static UNBRACKETED_NOISE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\s*(?:\||//)\s*(?:official\s+(?:music\s+)?video|music\s+video|audio|lyrics?|visualizer).*$|\s+(?:feat\.|ft\.|featuring|prod\.|produced\s+by)\s+.*$").expect("valid regex")
 });
 
-static EXTRA_SPACES_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\s+").expect("valid regex")
-});
+static EXTRA_SPACES_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s+").expect("valid regex"));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanedTrackMeta {
@@ -28,10 +27,14 @@ pub fn clean_title(raw: &str) -> CleanedTrackMeta {
     let without_noise = BRACKETED_NOISE_RE.replace_all(raw, " ").to_string();
 
     // 2. Strip unbracketed trailing features or video markers
-    let without_trailing = UNBRACKETED_NOISE_RE.replace_all(&without_noise, " ").to_string();
+    let without_trailing = UNBRACKETED_NOISE_RE
+        .replace_all(&without_noise, " ")
+        .to_string();
 
     // 3. Normalize whitespace
-    let normalized = EXTRA_SPACES_RE.replace_all(without_trailing.trim(), " ").to_string();
+    let normalized = EXTRA_SPACES_RE
+        .replace_all(without_trailing.trim(), " ")
+        .to_string();
 
     // 4. Try splitting by common artist-title delimiters: " - ", " – ", " — ", " : "
     let delimiters = [" - ", " – ", " — ", " : "];
@@ -40,7 +43,10 @@ pub fn clean_title(raw: &str) -> CleanedTrackMeta {
             let artist = left.trim();
             let mut title = right.trim().to_string();
             // Further clean title of unbracketed noise if present
-            title = UNBRACKETED_NOISE_RE.replace_all(&title, "").trim().to_string();
+            title = UNBRACKETED_NOISE_RE
+                .replace_all(&title, "")
+                .trim()
+                .to_string();
             if !artist.is_empty() && !title.is_empty() {
                 return CleanedTrackMeta {
                     artist: Some(artist.to_string()),

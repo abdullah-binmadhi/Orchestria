@@ -1,5 +1,50 @@
 //! Shared enums, health labels, and device scoring helpers for the audio streamer.
 
+/// Explicit audio source arbitration priority enforced on every output callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioSourcePriority {
+    /// Priority 1: Local in-app `TrackPlayer` (streaming ring or whole-buffer editor preview).
+    LocalTrackPlayer,
+    /// Priority 2: System-wide capture / IPC ring (`ServoReader`) when local player is inactive.
+    SystemCaptureRing,
+    /// Priority 3: Clean digital silence when neither player nor capture is active.
+    Silence,
+}
+
+/// Active negotiated stream format recorded when opening the physical output device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NegotiatedFormat {
+    pub output_sample_rate: u32,
+    pub input_sample_rate: u32,
+    pub channels: u16,
+    pub requested_buffer_frames: Option<u32>,
+    pub active_buffer_frames: usize,
+    pub fell_back_to_default_buffer: bool,
+}
+
+/// Lifecycle state of the external IPC socket/TCP listeners (`IpcAudioServer`).
+/// Local playback remains available even when listeners are `Failed`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum IpcListenerStatus {
+    #[default]
+    Stopped,
+    Running,
+    Failed(String),
+}
+
+impl IpcListenerStatus {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Self::Running | Self::Stopped)
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        match self {
+            Self::Failed(msg) => Some(msg.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// Plain-English live sound engine health state shown in the top bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioHealthState {
@@ -258,11 +303,30 @@ pub enum TestToneMode {
 }
 
 impl TestToneMode {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            TestToneMode::AcousticHarmonics => 0,
+            TestToneMode::PinkNoise => 1,
+            TestToneMode::Sine1k => 2,
+            TestToneMode::FrequencySweep => 3,
+        }
+    }
+
+    pub fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => TestToneMode::AcousticHarmonics,
+            1 => TestToneMode::PinkNoise,
+            2 => TestToneMode::Sine1k,
+            3 => TestToneMode::FrequencySweep,
+            _ => TestToneMode::AcousticHarmonics,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             TestToneMode::AcousticHarmonics => "Acoustic Harmonics (Chords)",
             TestToneMode::PinkNoise => "Calibrated Pink Noise",
-            TestToneMode::Sine1k => "1.0 kHz Reference Sine",
+            TestToneMode::Sine1k => "1.0 kHz Reference Sine (-7.96 dBFS)",
             TestToneMode::FrequencySweep => "20Hz-20kHz Log Sweep",
         }
     }
@@ -271,8 +335,8 @@ impl TestToneMode {
         match self {
             TestToneMode::AcousticHarmonics => "Multi-octave harmonic chord (55Hz-12kHz) for real-time EQ auditioning",
             TestToneMode::PinkNoise => "Gardner -3dB/oct pink noise for acoustic response calibration",
-            TestToneMode::Sine1k => "1,000 Hz 0.0dBFS calibrated sine wave for level & phase matching",
-            TestToneMode::FrequencySweep => "20Hz - 20kHz logarithmic acoustic sweep for resonant peak detection",
+            TestToneMode::Sine1k => "1,000 Hz -7.96 dBFS (0.4 amplitude before processing) reference sine for level & phase matching",
+            TestToneMode::FrequencySweep => "20Hz - 20kHz continuous-phase logarithmic sweep (-9.12 dBFS) for resonant peak detection",
         }
     }
 
@@ -288,7 +352,12 @@ impl TestToneMode {
 
 pub(super) fn score_output_device_name(name: &str) -> u8 {
     let n = name.trim().to_lowercase();
-    if n.contains("ibasso") || n.contains("dac") || n.contains("fiio") || n.contains("chord") || n.contains("schiit") {
+    if n.contains("ibasso")
+        || n.contains("dac")
+        || n.contains("fiio")
+        || n.contains("chord")
+        || n.contains("schiit")
+    {
         0
     } else if cfg!(target_os = "linux") && n == "pipewire" {
         1

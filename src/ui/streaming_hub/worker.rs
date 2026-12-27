@@ -1,4 +1,7 @@
-use super::{LoopMode, StreamItemStatus, StreamQueueItem, StreamingHubState};
+use super::{
+    next_queue_entry_id, LoopMode, StreamItemStatus, StreamOperationKind, StreamQueueItem,
+    StreamWorkerEvent, StreamingHubState,
+};
 use crate::harvest::library_sync::{LibrarySyncEngine, TrackSortMode};
 use crate::harvest::playlist_parser::{PlaylistParser, StreamingService};
 use crate::harvest::stream_resolver::{AudioQualityTier, StreamResolver};
@@ -17,17 +20,20 @@ impl StreamingHubState {
                     format!("{} - {}", t.artist, t.title)
                 };
                 StreamQueueItem {
+                    entry_id: next_queue_entry_id(),
                     title: t.title,
                     artist: t.artist,
                     album: t.album,
                     duration_secs: t.duration_secs,
-                    quality_tier: AudioQualityTier::CloudOpus160,
+                    quality_tier: AudioQualityTier::Unknown,
+                    media_info: None,
                     service: t.service,
                     source_query: query,
                     status: StreamItemStatus::Queued,
                     audio_file_path: None,
                     library_name: t.library_name,
                     added_order: t.added_order,
+                    active_op_id: None,
                 }
             })
             .collect()
@@ -44,7 +50,11 @@ impl StreamingHubState {
             if let Some(ref p) = self.player {
                 p.pause();
             }
+            self.queue_generation = self.queue_generation.wrapping_add(1);
+            self.active_play_op_id = None;
+            self.shuffle_history.clear();
             self.queue = organized;
+            self.ensure_unique_entry_ids();
             self.currently_playing_idx = None;
             self.selected_idx = 0;
             self.apply_sort_mode(sort_mode);
@@ -64,18 +74,27 @@ impl StreamingHubState {
 
         if deduplicate {
             self.deduplicate_queue();
-            let mut existing_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+            let mut existing_keys: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
             for item in &self.queue {
                 let key = (
-                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
-                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.artist)
+                        .title
+                        .to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.title)
+                        .title
+                        .to_lowercase(),
                 );
                 existing_keys.insert(key);
             }
             for item in organized {
                 let key = (
-                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
-                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.artist)
+                        .title
+                        .to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.title)
+                        .title
+                        .to_lowercase(),
                 );
                 if existing_keys.contains(&key) {
                     skipped_duplicates += 1;
@@ -123,10 +142,8 @@ impl StreamingHubState {
                 crate::harvest::library_sync::PlaylistPasteMode::PreviewFirst => {
                     // Middle Ground Default (Option B + 1-click Play): save, open preview modal, scrape in background!
                     self.account_modal.open_and_scrape_url(&trimmed);
-                    self.status_message = format!(
-                        "Scraping {} playlist for preview...",
-                        service.label()
-                    );
+                    self.status_message =
+                        format!("Scraping {} playlist for preview...", service.label());
                 }
                 crate::harvest::library_sync::PlaylistPasteMode::AutoPlay => {
                     // Option A on demand: scrape asynchronously straight into Play Queue without auto-saving.
@@ -138,12 +155,16 @@ impl StreamingHubState {
                     let url_clone = trimmed.clone();
                     thread::spawn(move || {
                         let parser = PlaylistParser::new();
-                        let res = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                            Ok(rt) => rt.block_on(async move {
-                                parser.parse_url_or_path(&url_clone).await
-                            }),
-                            Err(e) => Err(format!("Runtime build error: {}", e)),
-                        };
+                        let res =
+                            match tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                            {
+                                Ok(rt) => rt.block_on(async move {
+                                    parser.parse_url_or_path(&url_clone).await
+                                }),
+                                Err(e) => Err(format!("Runtime build error: {}", e)),
+                            };
                         match res {
                             Ok(pl) if !pl.tracks.is_empty() => {
                                 let mut bank = crate::harvest::link_bank::LinkBankStore::load();
@@ -174,17 +195,20 @@ impl StreamingHubState {
 
         let next_order = self.queue.iter().map(|q| q.added_order).max().unwrap_or(0) + 1;
         self.queue.push(StreamQueueItem {
+            entry_id: next_queue_entry_id(),
             title: title.clone(),
             artist: artist.clone(),
             album: "Single Stream".to_string(),
             duration_secs: None,
-            quality_tier: AudioQualityTier::CloudOpus160,
+            quality_tier: AudioQualityTier::Unknown,
+            media_info: None,
             service,
             source_query: query.to_string(),
             status: StreamItemStatus::Queued,
             audio_file_path: None,
             library_name: "Manual Search".to_string(),
             added_order: next_order,
+            active_op_id: None,
         });
 
         let new_idx = self.queue.len() - 1;
@@ -207,12 +231,20 @@ impl StreamingHubState {
                 return Some(0);
             }
             use std::time::{SystemTime, UNIX_EPOCH};
-            let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos() as usize;
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos() as usize;
             let mut candidates: Vec<usize> = (0..total)
-                .filter(|&i| Some(i) != self.currently_playing_idx && !self.shuffle_history.contains(&i))
+                .filter(|&i| {
+                    Some(i) != self.currently_playing_idx
+                        && !self.shuffle_history.contains(&self.queue[i].entry_id)
+                })
                 .collect();
             if candidates.is_empty() {
-                candidates = (0..total).filter(|&i| Some(i) != self.currently_playing_idx).collect();
+                candidates = (0..total)
+                    .filter(|&i| Some(i) != self.currently_playing_idx)
+                    .collect();
             }
             if !candidates.is_empty() {
                 let chosen = candidates[seed % candidates.len()];
@@ -240,26 +272,45 @@ impl StreamingHubState {
         if self.queue.is_empty() {
             return;
         }
+        self.ensure_unique_entry_ids();
         if let Some(next_idx) = self.compute_next_index() {
             if next_idx < self.queue.len() {
-                let (artist, title, query, existing_path) = {
+                let (entry_id, artist, title, query, existing_path, has_pending_op, is_resolving) = {
                     let item = &self.queue[next_idx];
-                    (item.artist.clone(), item.title.clone(), item.source_query.clone(), item.audio_file_path.clone())
+                    (
+                        item.entry_id,
+                        item.artist.clone(),
+                        item.title.clone(),
+                        item.source_query.clone(),
+                        item.audio_file_path.clone(),
+                        item.active_op_id.is_some(),
+                        item.status == StreamItemStatus::Resolving,
+                    )
                 };
 
-                // If already cached on disk, skip background fetch
-                if existing_path.as_ref().map(|p| p.exists()).unwrap_or(false)
+                // Skip if an operation is already in flight for this entry or audio is cached on disk
+                if has_pending_op
+                    || is_resolving
+                    || existing_path.as_ref().map(|p| p.exists()).unwrap_or(false)
                     || StreamResolver::find_cached_audio_file(&query, &artist, &title).is_some()
                 {
                     return;
                 }
 
+                let op_id = self.allocate_operation_id();
+                let queue_gen = self.queue_generation;
+                self.queue[next_idx].active_op_id = Some(op_id);
+
                 let tx = self.stream_tx.clone();
-                // req_id = 0 signifies background prefetch without interrupting active playback
                 thread::spawn(move || {
-                    if let Ok((file_path, tier, fmt_label)) = StreamResolver::resolve_and_fetch_audio(&query, &artist, &title) {
-                        let _ = tx.send(Ok((0, next_idx, file_path, tier, fmt_label)));
-                    }
+                    let outcome = StreamResolver::resolve_and_fetch_audio(&query, &artist, &title);
+                    let _ = tx.send(StreamWorkerEvent {
+                        operation_id: op_id,
+                        queue_generation: queue_gen,
+                        entry_id,
+                        kind: StreamOperationKind::Prefetch,
+                        outcome,
+                    });
                 });
             }
         }
@@ -269,13 +320,15 @@ impl StreamingHubState {
         if idx >= self.queue.len() {
             return;
         }
+        self.ensure_unique_entry_ids();
 
         // 1. Immediately silence old audio and flush sample buffers so track change is instant and silent
         if let Some(ref p) = self.player {
             p.clear();
         }
 
-        // 2. Update status of previous track
+        // 2. Cancel any prior active play operation and update status of previous track
+        self.active_play_op_id = None;
         if let Some(prev) = self.currently_playing_idx {
             if prev != idx {
                 if let Some(item) = self.queue.get_mut(prev) {
@@ -284,6 +337,8 @@ impl StreamingHubState {
                     } else if item.status == StreamItemStatus::Resolving {
                         item.status = StreamItemStatus::Queued;
                     }
+                    // Invalidate any stale in-flight operation for the superseded track
+                    item.active_op_id = None;
                 }
             }
         }
@@ -293,57 +348,97 @@ impl StreamingHubState {
         self.selected_idx = idx;
         self.queue_list_state.select(Some(idx));
 
-        let (artist, title, query, existing_path) = {
+        let (entry_id, artist, title, query, existing_path) = {
             let item = &self.queue[idx];
-            (item.artist.clone(), item.title.clone(), item.source_query.clone(), item.audio_file_path.clone())
+            (
+                item.entry_id,
+                item.artist.clone(),
+                item.title.clone(),
+                item.source_query.clone(),
+                item.audio_file_path.clone(),
+            )
         };
 
-        // Instant Cache Fast-Path: Check if audio is already present on disk in temporary directory
-        let cached_hit = existing_path.filter(|p| p.exists()).map(|p| {
-            let tier = self.queue[idx].quality_tier;
-            (p, tier, format!("{} (Instant Cache)", tier.label()))
-        }).or_else(|| {
-            StreamResolver::find_cached_audio_file(&query, &artist, &title).map(|(p, tier, label)| {
+        // Instant Cache Fast-Path: Check if audio is already present on disk
+        let cached_hit = existing_path
+            .filter(|p| p.exists())
+            .and_then(|p| {
+                let props = self.queue[idx]
+                    .media_info
+                    .clone()
+                    .or_else(|| crate::harvest::stream_resolver::probe_media(&p));
+                let (tier, label) = match props {
+                    Some(ref m) => (m.quality_tier(), m.format_label()),
+                    None => (AudioQualityTier::Unknown, "Unknown".to_string()),
+                };
                 if let Some(item) = self.queue.get_mut(idx) {
-                    item.audio_file_path = Some(p.clone());
+                    item.media_info = props.clone();
                     item.quality_tier = tier;
                 }
-                (p, tier, label)
+                Some((p, tier, label))
             })
-        });
+            .or_else(|| {
+                StreamResolver::find_cached_audio_file(&query, &artist, &title).map(
+                    |(p, props, tier, label)| {
+                        if let Some(item) = self.queue.get_mut(idx) {
+                            item.audio_file_path = Some(p.clone());
+                            item.media_info = Some(props);
+                            item.quality_tier = tier;
+                        }
+                        (p, tier, label)
+                    },
+                )
+            });
 
         if let Some((path, _, fmt_label)) = cached_hit {
+            let (playback_source, matched_recording) =
+                crate::harvest::stream_resolver::describe_playback_source(&query, &path, true);
+            self.match_metadata
+                .entry(entry_id)
+                .or_insert_with(|| super::StreamMatchMeta {
+                    playback_source,
+                    matched_recording,
+                    from_cache: true,
+                });
             if let Some(ref p) = self.player {
                 if p.load_file(&path).is_ok() {
                     p.play();
                     if let Some(item) = self.queue.get_mut(idx) {
                         item.status = StreamItemStatus::Playing;
+                        item.active_op_id = None;
                     }
-                    self.status_message = format!("Instant Playback: {} - {} [{} | Active DSP]", artist, title, fmt_label);
+                    self.status_message = format!(
+                        "Instant Playback: {} - {} [{} | Active DSP]",
+                        artist, title, fmt_label
+                    );
                     self.prefetch_next_track();
                     return;
                 }
             }
         }
 
+        let op_id = self.allocate_operation_id();
+        let queue_gen = self.queue_generation;
+        self.active_play_op_id = Some(op_id);
         if let Some(item) = self.queue.get_mut(idx) {
             item.status = StreamItemStatus::Resolving;
+            item.active_op_id = Some(op_id);
         }
-        self.status_message = format!("Resolving cloud audio stream for '{} - {}'...", artist, title);
+        self.status_message = format!(
+            "Resolving cloud audio stream for '{} - {}'...",
+            artist, title
+        );
 
-        self.stream_request_id += 1;
-        let req_id = self.stream_request_id;
         let tx = self.stream_tx.clone();
-
         thread::spawn(move || {
-            match StreamResolver::resolve_and_fetch_audio(&query, &artist, &title) {
-                Ok((file_path, tier, fmt_label)) => {
-                    let _ = tx.send(Ok((req_id, idx, file_path, tier, fmt_label)));
-                }
-                Err(err) => {
-                    let _ = tx.send(Err((req_id, idx, err)));
-                }
-            }
+            let outcome = StreamResolver::resolve_and_fetch_audio(&query, &artist, &title);
+            let _ = tx.send(StreamWorkerEvent {
+                operation_id: op_id,
+                queue_generation: queue_gen,
+                entry_id,
+                kind: StreamOperationKind::Play,
+                outcome,
+            });
         });
     }
 
@@ -351,12 +446,15 @@ impl StreamingHubState {
         if self.queue.is_empty() {
             return;
         }
+        self.ensure_unique_entry_ids();
         if let Some(next_idx) = self.compute_next_index() {
             if self.shuffle {
                 if let Some(curr) = self.currently_playing_idx {
-                    self.shuffle_history.push(curr);
-                    if self.shuffle_history.len() > self.queue.len() {
-                        self.shuffle_history.remove(0);
+                    if let Some(item) = self.queue.get(curr) {
+                        self.shuffle_history.push(item.entry_id);
+                        if self.shuffle_history.len() > self.queue.len() {
+                            self.shuffle_history.remove(0);
+                        }
                     }
                 }
             }
@@ -368,7 +466,8 @@ impl StreamingHubState {
             self.queue_list_state.select(Some(0));
             self.play_track_at_index(0);
         } else {
-            self.status_message = "Reached end of streaming queue. [R] Loop or [Z] Shuffle to replay.".to_string();
+            self.status_message =
+                "Reached end of streaming queue. [R] Loop or [Z] Shuffle to replay.".to_string();
         }
     }
 
@@ -376,12 +475,15 @@ impl StreamingHubState {
         if self.queue.is_empty() {
             return;
         }
-        if self.shuffle && !self.shuffle_history.is_empty() {
-            let prev_idx = self.shuffle_history.pop().unwrap_or(0);
-            self.selected_idx = prev_idx;
-            self.queue_list_state.select(Some(prev_idx));
-            self.play_track_at_index(prev_idx);
-            return;
+        if self.shuffle {
+            while let Some(prev_id) = self.shuffle_history.pop() {
+                if let Some(prev_idx) = self.find_index_by_entry_id(prev_id) {
+                    self.selected_idx = prev_idx;
+                    self.queue_list_state.select(Some(prev_idx));
+                    self.play_track_at_index(prev_idx);
+                    return;
+                }
+            }
         }
         let prev_idx = match self.currently_playing_idx {
             Some(curr) if curr > 0 => curr - 1,
@@ -398,6 +500,24 @@ impl StreamingHubState {
         }
         if let Some(action) = self.saved_playlists_modal.poll_background_sync_action() {
             self.apply_saved_playlists_action(action);
+        }
+
+        // Drain non-blocking alternative recording search results
+        while let Ok((entry_id, res)) = self.alt_match_rx.try_recv() {
+            if entry_id != self.match_picker_entry_id {
+                continue;
+            }
+            self.match_picker_loading = false;
+            match res {
+                Ok(candidates) => {
+                    self.match_picker_candidates = candidates;
+                    self.match_picker_selected = 0;
+                    self.match_picker_error = None;
+                }
+                Err(err) => {
+                    self.match_picker_error = Some(err);
+                }
+            }
         }
 
         // Drain non-blocking Auto-Play playlist scrape results
@@ -421,17 +541,20 @@ impl StreamingHubState {
                             format!("{} - {}", t.artist, t.title)
                         };
                         self.queue.push(StreamQueueItem {
+                            entry_id: next_queue_entry_id(),
                             title: t.title,
                             artist: t.artist,
                             album: t.album,
                             duration_secs: t.duration_secs.map(|d| d as u32),
-                            quality_tier: AudioQualityTier::CloudOpus160,
+                            quality_tier: AudioQualityTier::Unknown,
+                            media_info: None,
                             service,
                             source_query: track_query,
                             status: StreamItemStatus::Queued,
                             audio_file_path: None,
                             library_name: pl_name.clone(),
                             added_order: base_order + 1 + idx as u64,
+                            active_op_id: None,
                         });
                     }
                     self.account_modal.link_bank_modal.store.reload();
@@ -465,52 +588,83 @@ impl StreamingHubState {
             }
         }
 
-        while let Ok(result) = self.stream_rx.try_recv() {
-            match result {
-                Ok((req_id, idx, path, tier, fmt_label)) => {
-                    if let Some(item) = self.queue.get_mut(idx) {
-                        item.audio_file_path = Some(path.clone());
-                        item.quality_tier = tier;
-                        if item.status == StreamItemStatus::Resolving && req_id != self.stream_request_id {
-                            item.status = StreamItemStatus::Queued;
-                        }
-                    }
-                    // Only load and start playback if this response matches the active request
-                    if req_id != 0 && req_id == self.stream_request_id {
+        while let Ok(ev) = self.stream_rx.try_recv() {
+            // Reject any event belonging to an invalidated queue generation (e.g. after clear/refill).
+            if ev.queue_generation != self.queue_generation {
+                continue;
+            }
+            // Resolve target by stable entry_id — never by raw Vec index.
+            let Some(idx) = self.find_index_by_entry_id(ev.entry_id) else {
+                continue;
+            };
+            // Verify the operation generation still matches this entry's authorized in-flight op.
+            if self.queue[idx].active_op_id != Some(ev.operation_id) {
+                continue;
+            }
+            // Play operations must also match the active playback request generation.
+            if ev.kind == StreamOperationKind::Play
+                && self.active_play_op_id != Some(ev.operation_id)
+            {
+                continue;
+            }
+
+            // Consume the operation token before mutating item state.
+            self.queue[idx].active_op_id = None;
+            if ev.kind == StreamOperationKind::Play {
+                self.active_play_op_id = None;
+            }
+
+            match ev.outcome {
+                Ok((path, media_props, tier, fmt_label)) => {
+                    let query_for_meta = self.queue[idx].source_query.clone();
+                    self.queue[idx].audio_file_path = Some(path.clone());
+                    self.queue[idx].media_info = Some(media_props);
+                    self.queue[idx].quality_tier = tier;
+                    let (playback_source, matched_recording) =
+                        crate::harvest::stream_resolver::describe_playback_source(
+                            &query_for_meta,
+                            &path,
+                            false,
+                        );
+                    self.match_metadata
+                        .entry(ev.entry_id)
+                        .and_modify(|m| {
+                            m.playback_source = playback_source.clone();
+                            m.from_cache = false;
+                        })
+                        .or_insert(super::StreamMatchMeta {
+                            playback_source,
+                            matched_recording,
+                            from_cache: false,
+                        });
+
+                    // Prefetch results cache path/format only and must NEVER initiate playback.
+                    if ev.kind == StreamOperationKind::Play {
                         if let Some(ref p) = self.player {
                             match p.load_file(&path) {
                                 Ok(_) => {
                                     p.play();
                                     self.currently_playing_idx = Some(idx);
-                                    if let Some(item) = self.queue.get_mut(idx) {
-                                        item.status = StreamItemStatus::Playing;
-                                        self.status_message = format!("Now Streaming: {} - {} [{} | DSP Rack Active]", item.artist, item.title, fmt_label);
-                                    }
+                                    self.queue[idx].status = StreamItemStatus::Playing;
+                                    self.status_message = format!(
+                                        "Now Streaming: {} - {} [{} | DSP Rack Active]",
+                                        self.queue[idx].artist, self.queue[idx].title, fmt_label
+                                    );
                                     self.prefetch_next_track();
                                 }
                                 Err(err) => {
-                                    if let Some(item) = self.queue.get_mut(idx) {
-                                        item.status = StreamItemStatus::Failed(err.clone());
-                                    }
+                                    self.queue[idx].status = StreamItemStatus::Failed(err.clone());
                                     self.status_message = format!("Playback error: {}", err);
-                                    // Remove corrupt file so retry works
                                     let _ = std::fs::remove_file(&path);
                                 }
                             }
                         }
                     }
                 }
-                Err((req_id, idx, err)) => {
-                    if let Some(item) = self.queue.get_mut(idx) {
-                        if item.status == StreamItemStatus::Resolving {
-                            item.status = if req_id == self.stream_request_id {
-                                StreamItemStatus::Failed(err.clone())
-                            } else {
-                                StreamItemStatus::Queued
-                            };
-                        }
-                    }
-                    if req_id == self.stream_request_id {
+                Err(err) => {
+                    // Only active Play failures update item status / banner; prefetch errors are silent.
+                    if ev.kind == StreamOperationKind::Play {
+                        self.queue[idx].status = StreamItemStatus::Failed(err.clone());
                         self.status_message = format!("Stream resolution failed: {}", err);
                     }
                 }
@@ -525,13 +679,19 @@ impl StreamingHubState {
                         // Rewind directly in memory with zero network delay and replay
                         p.restart();
                         if let Some(item) = self.queue.get(curr) {
-                            self.status_message = format!("Looping Track: {} - {} [Single Repeat Active]", item.artist, item.title);
+                            self.status_message = format!(
+                                "Looping Track: {} - {} [Single Repeat Active]",
+                                item.artist, item.title
+                            );
                         }
                     } else {
                         if let Some(item) = self.queue.get_mut(curr) {
                             item.status = StreamItemStatus::Completed;
                         }
-                        if self.shuffle || curr + 1 < self.queue.len() || self.loop_mode == LoopMode::All {
+                        if self.shuffle
+                            || curr + 1 < self.queue.len()
+                            || self.loop_mode == LoopMode::All
+                        {
                             self.play_next();
                         } else {
                             p.stop();
@@ -541,5 +701,85 @@ impl StreamingHubState {
                 }
             }
         }
+    }
+
+    /// Opens the Playback Source & Alternative Matches modal for the playing (or selected) track.
+    pub fn open_match_picker(&mut self) {
+        if self.queue.is_empty() {
+            self.status_message = "No track in queue to inspect or switch match.".to_string();
+            return;
+        }
+        self.ensure_unique_entry_ids();
+        let target_idx = self
+            .currently_playing_idx
+            .unwrap_or(self.selected_idx)
+            .min(self.queue.len() - 1);
+        let entry_id = self.queue[target_idx].entry_id;
+        let artist = self.queue[target_idx].artist.clone();
+        let title = self.queue[target_idx].title.clone();
+        self.match_picker_open = true;
+        self.match_picker_entry_id = entry_id;
+        self.match_picker_candidates.clear();
+        self.match_picker_selected = 0;
+        self.match_picker_error = None;
+        self.match_picker_loading = !cfg!(test);
+        if !cfg!(test) {
+            let tx = self.alt_match_tx.clone();
+            thread::spawn(move || {
+                let res = StreamResolver::search_alternative_matches(&artist, &title, 6);
+                let _ = tx.send((entry_id, res));
+            });
+        }
+    }
+
+    /// Switches a queue entry to an explicitly selected alternate recording URL and re-resolves it.
+    pub fn select_alternate_match(
+        &mut self,
+        candidate: crate::harvest::stream_resolver::StreamMatchCandidate,
+    ) {
+        let Some(idx) = self.find_index_by_entry_id(self.match_picker_entry_id) else {
+            self.match_picker_open = false;
+            return;
+        };
+        let entry_id = self.queue[idx].entry_id;
+        let artist = self.queue[idx].artist.clone();
+        let title = self.queue[idx].title.clone();
+        self.queue[idx].source_query = candidate.url.clone();
+        self.queue[idx].audio_file_path = None;
+        self.queue[idx].media_info = None;
+        self.queue[idx].quality_tier = AudioQualityTier::Unknown;
+        self.match_metadata.insert(
+            entry_id,
+            super::StreamMatchMeta {
+                playback_source: candidate.source_label.clone(),
+                matched_recording: format!("{} — {}", candidate.title, candidate.uploader),
+                from_cache: false,
+            },
+        );
+        self.match_picker_open = false;
+
+        if let Some(ref p) = self.player {
+            p.clear();
+        }
+        let op_id = self.allocate_operation_id();
+        let queue_gen = self.queue_generation;
+        self.currently_playing_idx = Some(idx);
+        self.active_play_op_id = Some(op_id);
+        self.queue[idx].status = StreamItemStatus::Resolving;
+        self.queue[idx].active_op_id = Some(op_id);
+        self.status_message = format!("Switching playback match to '{}'...", candidate.title);
+
+        let url = candidate.url;
+        let tx = self.stream_tx.clone();
+        thread::spawn(move || {
+            let outcome = StreamResolver::resolve_and_fetch_direct_url(&url, &artist, &title);
+            let _ = tx.send(StreamWorkerEvent {
+                operation_id: op_id,
+                queue_generation: queue_gen,
+                entry_id,
+                kind: StreamOperationKind::Play,
+                outcome,
+            });
+        });
     }
 }

@@ -1,5 +1,8 @@
 # 11 — Enhanced Development Prompt (copy-paste)
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 > **How to use:** paste everything below the line into a coding assistant. If the assistant
 > has access to this repository, it must read the referenced docs before each build step —
 > the prompt is a self-contained condensation of them, but the docs are normative on

@@ -1,5 +1,8 @@
 # 03 — The 5-Phase Pipeline (detailed spec)
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 Normative details for each phase. Worker/queue topology: `docs/02-architecture.md` §5.
 Timeouts referenced below are registered in `docs/09-resilience-testing.md` §4.
 

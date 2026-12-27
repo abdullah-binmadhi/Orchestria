@@ -1,4 +1,6 @@
 use super::*;
+use crate::harvest::stream_resolver::{AudioQualityTier, MediaProperties};
+use std::path::PathBuf;
 use crate::harvest::library_sync::DiscoveredTrackItem;
 use crate::ui::account_modal::AccountModalAction;
 use crossterm::event::KeyCode;
@@ -43,7 +45,11 @@ fn test_remove_track_from_queue() {
 
     // Capital 'D' (Shift+D for DAC cycling) must NOT remove tracks or stop playback
     state.handle_key(KeyCode::Char('D'));
-    assert_eq!(state.queue.len(), 1, "Capital 'D' must not remove tracks from queue");
+    assert_eq!(
+        state.queue.len(),
+        1,
+        "Capital 'D' must not remove tracks from queue"
+    );
     assert_eq!(state.queue[0].title, "Song 2");
 }
 
@@ -68,13 +74,19 @@ fn test_account_sync_modal_toggle_and_paste() {
     // Set focused field to Spotify input
     state.account_modal.focused_field = 0;
     state.paste("https://open.spotify.com/user/audiophile_master");
-    assert_eq!(state.account_modal.spotify_input, "https://open.spotify.com/user/audiophile_master");
+    assert_eq!(
+        state.account_modal.spotify_input,
+        "https://open.spotify.com/user/audiophile_master"
+    );
 
     // Tab to Apple Music field (field 1)
     state.handle_key(KeyCode::Tab);
     assert_eq!(state.account_modal.focused_field, 1);
     state.paste("https://music.apple.com/profile/sound_engineer");
-    assert_eq!(state.account_modal.apple_input, "https://music.apple.com/profile/sound_engineer");
+    assert_eq!(
+        state.account_modal.apple_input,
+        "https://music.apple.com/profile/sound_engineer"
+    );
 
     // Press Esc to close
     state.handle_key(KeyCode::Esc);
@@ -96,6 +108,7 @@ fn test_library_sync_deduplication_and_organization() {
             audio_file_path: None,
             library_name: "Discovery Album".to_string(),
             added_order: 1,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "One More Time".to_string(),
@@ -109,6 +122,7 @@ fn test_library_sync_deduplication_and_organization() {
             audio_file_path: None,
             library_name: "Discovery Album".to_string(),
             added_order: 2,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Blinding Lights [Remastered]".to_string(),
@@ -122,6 +136,7 @@ fn test_library_sync_deduplication_and_organization() {
             audio_file_path: None,
             library_name: "After Hours Album".to_string(),
             added_order: 3,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Around the World".to_string(),
@@ -135,10 +150,12 @@ fn test_library_sync_deduplication_and_organization() {
             audio_file_path: None,
             library_name: "Homework Album".to_string(),
             added_order: 4,
+            ..Default::default()
         },
     ];
 
-    let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(tracks, true, TrackSortMode::ArtistAZ);
+    let organized =
+        LibrarySyncEngine::deduplicate_and_organize_tracks(tracks, true, TrackSortMode::ArtistAZ);
     // Duplicate "One More Time" should be merged, leaving 3 unique tracks
     assert_eq!(organized.len(), 3);
 
@@ -200,9 +217,11 @@ fn test_account_modal_import_into_queue() {
                     audio_file_path: None,
                     library_name: t.library_name,
                     added_order: t.added_order,
+                    ..Default::default()
                 });
             }
-            let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, dedup, sort);
+            let organized =
+                LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, dedup, sort);
             for item in organized {
                 state.queue.push(item);
             }
@@ -232,6 +251,7 @@ fn test_streaming_queue_sort_hotkey_cycles_and_tracks_indices() {
         audio_file_path: None,
         library_name: "Test".to_string(),
         added_order: 1,
+        ..Default::default()
     });
     state.queue.push(StreamQueueItem {
         title: "Song A".to_string(),
@@ -245,6 +265,7 @@ fn test_streaming_queue_sort_hotkey_cycles_and_tracks_indices() {
         audio_file_path: None,
         library_name: "Test".to_string(),
         added_order: 2,
+        ..Default::default()
     });
 
     state.currently_playing_idx = Some(0); // Playing Zebra
@@ -284,7 +305,8 @@ fn test_streaming_queue_sort_hotkey_cycles_and_tracks_indices() {
 
 #[test]
 fn test_streaming_queue_dynamic_truncation() {
-    let long_title = "Wrath of The Gods \"Suite\" | Epic Battle Music | BEST Anime Track Ever Recorded";
+    let long_title =
+        "Wrath of The Gods \"Suite\" | Epic Battle Music | BEST Anime Track Ever Recorded";
     let truncated = truncate_display_str(long_title, 20);
     assert!(truncated.chars().count() <= 20);
     assert!(truncated.ends_with('…'));
@@ -308,6 +330,7 @@ fn test_instant_playback_switching_and_stale_rejection() {
         audio_file_path: None,
         library_name: "Test".to_string(),
         added_order: 1,
+        ..Default::default()
     });
     state.queue.push(StreamQueueItem {
         title: "Track 2".to_string(),
@@ -321,6 +344,7 @@ fn test_instant_playback_switching_and_stale_rejection() {
         audio_file_path: None,
         library_name: "Test".to_string(),
         added_order: 2,
+        ..Default::default()
     });
 
     // Trigger play on track 0
@@ -339,13 +363,26 @@ fn test_instant_playback_switching_and_stale_rejection() {
     assert_eq!(req_2, 2);
 
     // Stale worker response for req_1 (track 0) arrives
-    let _ = state.stream_tx.send(Ok((req_1, 0, PathBuf::from("/tmp/fake_track0.opus"), AudioQualityTier::CloudOpus160, "Opus 160k".to_string())));
+    let track0_id = state.queue[0].entry_id;
+    let _ = state.stream_tx.send(StreamWorkerEvent {
+        operation_id: req_1,
+        queue_generation: state.queue_generation,
+        entry_id: track0_id,
+        kind: StreamOperationKind::Play,
+        outcome: Ok((
+            PathBuf::from("/tmp/fake_track0.opus"),
+            MediaProperties::default(),
+            AudioQualityTier::CloudOpus160,
+            "Opus 160 kbps · 48 kHz".to_string(),
+        )),
+    });
 
     state.poll_stream_worker();
 
-    // Stale worker should not have switched currently_playing_idx back to 0
+    // Stale worker should not have switched currently_playing_idx back to 0 or mutated track 0
     assert_eq!(state.currently_playing_idx, Some(1));
     assert_eq!(state.queue[1].status, StreamItemStatus::Resolving);
+    assert!(state.queue[0].audio_file_path.is_none());
 }
 
 #[test]
@@ -366,6 +403,7 @@ fn test_autoplay_queue_advancement() {
         audio_file_path: None,
         library_name: "Test".to_string(),
         added_order: 1,
+        ..Default::default()
     });
     state.queue.push(StreamQueueItem {
         title: "Second".to_string(),
@@ -379,6 +417,7 @@ fn test_autoplay_queue_advancement() {
         audio_file_path: None,
         library_name: "Test".to_string(),
         added_order: 2,
+        ..Default::default()
     });
 
     state.currently_playing_idx = Some(0);
@@ -411,6 +450,7 @@ fn test_multi_song_jumping_and_direct_numeric_jump() {
             audio_file_path: None,
             library_name: "Test".to_string(),
             added_order: i as u64,
+            ..Default::default()
         });
     }
 
@@ -488,6 +528,7 @@ fn test_loop_mode_cycling_and_single_track_rewind() {
         audio_file_path: None,
         library_name: "Test".to_string(),
         added_order: 1,
+        ..Default::default()
     });
     state.queue.push(StreamQueueItem {
         title: "Track 2".to_string(),
@@ -501,6 +542,7 @@ fn test_loop_mode_cycling_and_single_track_rewind() {
         audio_file_path: None,
         library_name: "Test".to_string(),
         added_order: 2,
+        ..Default::default()
     });
 
     // Set to Single loop
@@ -545,6 +587,7 @@ fn test_shuffle_mode_toggle_and_navigation() {
             audio_file_path: None,
             library_name: "Test".to_string(),
             added_order: i as u64,
+            ..Default::default()
         });
     }
 
@@ -579,6 +622,7 @@ fn test_multi_library_last_added_and_oldest_added_unification() {
             audio_file_path: None,
             library_name: "Spotify Favorites".to_string(),
             added_order: 100_000,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Track B (Newest Spotify)".to_string(),
@@ -592,6 +636,7 @@ fn test_multi_library_last_added_and_oldest_added_unification() {
             audio_file_path: None,
             library_name: "Spotify Favorites".to_string(),
             added_order: 1_000_000,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Track C (Oldest YouTube)".to_string(),
@@ -605,6 +650,7 @@ fn test_multi_library_last_added_and_oldest_added_unification() {
             audio_file_path: None,
             library_name: "YT Favorites".to_string(),
             added_order: 200_000,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Track D (Newest YouTube)".to_string(),
@@ -618,6 +664,7 @@ fn test_multi_library_last_added_and_oldest_added_unification() {
             audio_file_path: None,
             library_name: "YT Favorites".to_string(),
             added_order: 950_000,
+            ..Default::default()
         },
     ];
 
@@ -653,6 +700,7 @@ fn test_platform_dividers_sorting_order_and_key_selection() {
             audio_file_path: None,
             library_name: "YT Liked".to_string(),
             added_order: 1,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Apple Song 1".to_string(),
@@ -666,6 +714,7 @@ fn test_platform_dividers_sorting_order_and_key_selection() {
             audio_file_path: None,
             library_name: "Apple Mix".to_string(),
             added_order: 1,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Spotify Song 1".to_string(),
@@ -679,6 +728,7 @@ fn test_platform_dividers_sorting_order_and_key_selection() {
             audio_file_path: None,
             library_name: "Spotify Top".to_string(),
             added_order: 1,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Spotify Song 2".to_string(),
@@ -692,6 +742,7 @@ fn test_platform_dividers_sorting_order_and_key_selection() {
             audio_file_path: None,
             library_name: "Spotify Top".to_string(),
             added_order: 2,
+            ..Default::default()
         },
     ];
 
@@ -734,6 +785,7 @@ fn test_platform_dividers_priority_customization() {
             audio_file_path: None,
             library_name: "YT Liked".to_string(),
             added_order: 1,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Apple Song 1".to_string(),
@@ -747,6 +799,7 @@ fn test_platform_dividers_priority_customization() {
             audio_file_path: None,
             library_name: "Apple Mix".to_string(),
             added_order: 1,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Spotify Song 1".to_string(),
@@ -760,6 +813,7 @@ fn test_platform_dividers_priority_customization() {
             audio_file_path: None,
             library_name: "Spotify Top".to_string(),
             added_order: 1,
+            ..Default::default()
         },
     ];
 
@@ -769,7 +823,10 @@ fn test_platform_dividers_priority_customization() {
     state.handle_key(KeyCode::Char('-'));
     assert!(!state.sort_modal_open);
     assert_eq!(state.sort_mode, TrackSortMode::PlatformDividers);
-    assert_eq!(state.divider_platform_priority, DividerPlatformPriority::YouTubeFirst);
+    assert_eq!(
+        state.divider_platform_priority,
+        DividerPlatformPriority::YouTubeFirst
+    );
     assert_eq!(state.queue[0].service, StreamingService::YouTubeMusic);
     assert_eq!(state.queue[1].service, StreamingService::Spotify);
     assert_eq!(state.queue[2].service, StreamingService::AppleMusic);
@@ -779,7 +836,10 @@ fn test_platform_dividers_priority_customization() {
     assert!(state.sort_modal_open);
     state.handle_key(KeyCode::Char('0'));
     assert!(!state.sort_modal_open);
-    assert_eq!(state.divider_platform_priority, DividerPlatformPriority::AppleMusicFirst);
+    assert_eq!(
+        state.divider_platform_priority,
+        DividerPlatformPriority::AppleMusicFirst
+    );
     assert_eq!(state.queue[0].service, StreamingService::AppleMusic);
     assert_eq!(state.queue[1].service, StreamingService::Spotify);
     assert_eq!(state.queue[2].service, StreamingService::YouTubeMusic);
@@ -788,9 +848,15 @@ fn test_platform_dividers_priority_customization() {
     state.handle_key(KeyCode::Char('o'));
     assert!(state.sort_modal_open);
     state.handle_key(KeyCode::Char('p')); // AppleMusicFirst -> YouTubeFirst
-    assert_eq!(state.divider_platform_priority, DividerPlatformPriority::YouTubeFirst);
+    assert_eq!(
+        state.divider_platform_priority,
+        DividerPlatformPriority::YouTubeFirst
+    );
     state.handle_key(KeyCode::Char('p')); // YouTubeFirst -> SpotifyFirst
-    assert_eq!(state.divider_platform_priority, DividerPlatformPriority::SpotifyFirst);
+    assert_eq!(
+        state.divider_platform_priority,
+        DividerPlatformPriority::SpotifyFirst
+    );
     state.handle_key(KeyCode::Esc);
     assert_eq!(state.queue[0].service, StreamingService::Spotify);
 }
@@ -812,6 +878,7 @@ fn test_platform_dividers_sub_sort_customization() {
             audio_file_path: None,
             library_name: "Spotify Main".to_string(),
             added_order: 1,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Track A".to_string(),
@@ -825,6 +892,7 @@ fn test_platform_dividers_sub_sort_customization() {
             audio_file_path: None,
             library_name: "Spotify Main".to_string(),
             added_order: 2,
+            ..Default::default()
         },
     ];
 
@@ -861,7 +929,8 @@ fn test_queue_line_width_zero_gap_boundary_guarantee() {
         let sep_w = 3;
         let dur_w = 6;
 
-        let line_len = cursor_w + idx_w + title_w + sep_w + artist_w + sep_w + dur_w + sep_w + status_w;
+        let line_len =
+            cursor_w + idx_w + title_w + sep_w + artist_w + sep_w + dur_w + sep_w + status_w;
         assert!(
             line_len <= total_w,
             "Line width {} exceeds total_w {} at overhead 21",
@@ -904,6 +973,7 @@ fn test_queue_import_deduplicates_against_existing_queue() {
         audio_file_path: None,
         library_name: "Favorites".to_string(),
         added_order: 1,
+        ..Default::default()
     });
 
     assert_eq!(state.queue.len(), 1);
@@ -936,7 +1006,8 @@ fn test_queue_import_deduplicates_against_existing_queue() {
     ];
 
     // Simulate user action: import with deduplicate = true
-    let action = AccountModalAction::ImportTracks(incoming_tracks, true, TrackSortMode::LatestAdded);
+    let action =
+        AccountModalAction::ImportTracks(incoming_tracks, true, TrackSortMode::LatestAdded);
     state.account_modal.is_open = true;
     // Directly process action in handle_key flow
     if let AccountModalAction::ImportTracks(tracks, deduplicate, sort_mode) = action {
@@ -954,24 +1025,34 @@ fn test_queue_import_deduplicates_against_existing_queue() {
                 audio_file_path: None,
                 library_name: t.library_name,
                 added_order: t.added_order,
+                ..Default::default()
             });
         }
-        let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
+        let organized =
+            LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
 
         if deduplicate {
             state.deduplicate_queue();
             let mut existing_keys = std::collections::HashSet::new();
             for item in &state.queue {
                 let key = (
-                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
-                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.artist)
+                        .title
+                        .to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.title)
+                        .title
+                        .to_lowercase(),
                 );
                 existing_keys.insert(key);
             }
             for item in organized {
                 let key = (
-                    crate::harvest::title_cleaner::clean_title(&item.artist).title.to_lowercase(),
-                    crate::harvest::title_cleaner::clean_title(&item.title).title.to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.artist)
+                        .title
+                        .to_lowercase(),
+                    crate::harvest::title_cleaner::clean_title(&item.title)
+                        .title
+                        .to_lowercase(),
                 );
                 if !existing_keys.contains(&key) {
                     existing_keys.insert(key);
@@ -1006,6 +1087,7 @@ fn test_deduplicate_queue_in_place_collapses_duplicates() {
             audio_file_path: None,
             library_name: "Spotify Top".to_string(),
             added_order: 1,
+            ..Default::default()
         });
         state.queue.push(StreamQueueItem {
             title: "Lose It".to_string(),
@@ -1019,6 +1101,7 @@ fn test_deduplicate_queue_in_place_collapses_duplicates() {
             audio_file_path: None,
             library_name: "Spotify Top".to_string(),
             added_order: 2,
+            ..Default::default()
         });
     }
 
@@ -1034,26 +1117,71 @@ fn test_sort_modal_layout_fits_within_popup_bounds() {
     let max_inner_w = 78; // popup_w (80) - 2 for borders
 
     let modes = [
-        (TrackSortMode::LatestAdded, "[1] Latest Added", "Original playlist ingestion order"),
-        (TrackSortMode::OldestAdded, "[2] Oldest Added", "Reverse chronological order"),
-        (TrackSortMode::TitleAZ, "[3] Title (A - Z)", "Alphabetical by track title"),
-        (TrackSortMode::TitleZA, "[4] Title (Z - A)", "Reverse alphabetical by track title"),
-        (TrackSortMode::ArtistAZ, "[5] Artist (A - Z)", "Organized by artist, album & title"),
-        (TrackSortMode::ArtistZA, "[6] Artist (Z - A)", "Reverse alphabetical by artist"),
-        (TrackSortMode::DurationShortest, "[7] Duration (Shortest)", "Shortest tracks first"),
-        (TrackSortMode::DurationLongest, "[8] Duration (Longest)", "Longest tracks first"),
-        (TrackSortMode::PlatformDividers, "[9] Platform Dividers", "Segmented by Platform & Library"),
+        (
+            TrackSortMode::LatestAdded,
+            "[1] Latest Added",
+            "Original playlist ingestion order",
+        ),
+        (
+            TrackSortMode::OldestAdded,
+            "[2] Oldest Added",
+            "Reverse chronological order",
+        ),
+        (
+            TrackSortMode::TitleAZ,
+            "[3] Title (A - Z)",
+            "Alphabetical by track title",
+        ),
+        (
+            TrackSortMode::TitleZA,
+            "[4] Title (Z - A)",
+            "Reverse alphabetical by track title",
+        ),
+        (
+            TrackSortMode::ArtistAZ,
+            "[5] Artist (A - Z)",
+            "Organized by artist, album & title",
+        ),
+        (
+            TrackSortMode::ArtistZA,
+            "[6] Artist (Z - A)",
+            "Reverse alphabetical by artist",
+        ),
+        (
+            TrackSortMode::DurationShortest,
+            "[7] Duration (Shortest)",
+            "Shortest tracks first",
+        ),
+        (
+            TrackSortMode::DurationLongest,
+            "[8] Duration (Longest)",
+            "Longest tracks first",
+        ),
+        (
+            TrackSortMode::PlatformDividers,
+            "[9] Platform Dividers",
+            "Segmented by Platform & Library",
+        ),
     ];
 
     // 1. Verify all mode lines with active badge fit inside max_inner_w
     for (_mode, label, desc) in modes {
         let line = format!("> {:<23} - {} [*ACTIVE*]", label, desc);
         let w = unicode_display_width(&line);
-        assert!(w <= max_inner_w, "Mode line '{}' width {} exceeds max_inner_w {}", line, w, max_inner_w);
+        assert!(
+            w <= max_inner_w,
+            "Mode line '{}' width {} exceeds max_inner_w {}",
+            line,
+            w,
+            max_inner_w
+        );
     }
 
     // 2. Verify platform priority customization line
-    let lead_line = format!(" [P] Lead Platform : {}", state.divider_platform_priority.label());
+    let lead_line = format!(
+        " [P] Lead Platform : {}",
+        state.divider_platform_priority.label()
+    );
     assert!(unicode_display_width(&lead_line) <= max_inner_w);
 
     // 3. Verify sub-sort customization line
@@ -1061,7 +1189,10 @@ fn test_sort_modal_layout_fits_within_popup_bounds() {
     assert!(unicode_display_width(&sub_line) <= max_inner_w);
 
     // 4. Verify platform color coding lines
-    let color_line = format!(" [C] Platform Colors:  {} ", state.platform_color_mode.label());
+    let color_line = format!(
+        " [C] Platform Colors:  {} ",
+        state.platform_color_mode.label()
+    );
     assert!(unicode_display_width(&color_line) <= max_inner_w);
     let cycle_line = "     Cycle [C]     : [None] -> [Option B: Accent] -> [Option A: Full Row]";
     assert!(unicode_display_width(cycle_line) <= max_inner_w);
@@ -1098,13 +1229,29 @@ fn test_platform_color_mode_cycling_and_hotkey() {
 fn test_track_index_padding_guarantees_space_for_large_queues() {
     // Test index string formatting for various queue sizes
     for total_len in [50usize, 500, 1088, 5000] {
-        let idx_w: usize = if total_len >= 1000 { 6 } else if total_len >= 100 { 5 } else { 4 };
+        let idx_w: usize = if total_len >= 1000 {
+            6
+        } else if total_len >= 100 {
+            5
+        } else {
+            4
+        };
         for idx in [0, 8, 98, 196, 999, 1087] {
             if idx < total_len {
                 let disp_idx = format!("#{:>width$} ", idx + 1, width = idx_w.saturating_sub(2));
                 // Must always end with a space so it never concatenates into song title
-                assert!(disp_idx.ends_with(' '), "disp_idx '{}' must end with a space", disp_idx);
-                assert_eq!(disp_idx.len(), idx_w, "disp_idx '{}' len must equal idx_w {}", disp_idx, idx_w);
+                assert!(
+                    disp_idx.ends_with(' '),
+                    "disp_idx '{}' must end with a space",
+                    disp_idx
+                );
+                assert_eq!(
+                    disp_idx.len(),
+                    idx_w,
+                    "disp_idx '{}' len must equal idx_w {}",
+                    disp_idx,
+                    idx_w
+                );
             }
         }
     }
@@ -1130,6 +1277,7 @@ fn test_v1_2_1_space_play_resolves_instead_of_fake_playing() {
         quality_tier: AudioQualityTier::CloudOpus160,
         status: StreamItemStatus::Failed("Stream error".to_string()),
         audio_file_path: None,
+        ..Default::default()
     });
     state.queue.push(StreamQueueItem {
         title: "Track Two".to_string(),
@@ -1143,6 +1291,7 @@ fn test_v1_2_1_space_play_resolves_instead_of_fake_playing() {
         quality_tier: AudioQualityTier::CloudOpus160,
         status: StreamItemStatus::Queued,
         audio_file_path: None,
+        ..Default::default()
     });
     state.currently_playing_idx = Some(0);
     state.selected_idx = 0;
@@ -1150,11 +1299,390 @@ fn test_v1_2_1_space_play_resolves_instead_of_fake_playing() {
     // Pressing Space on a Failed / unloaded track must NOT flip to Playing with empty buffer;
     // it should initiate resolution.
     state.handle_key(KeyCode::Char(' '));
-    assert!(!player.is_playing(), "Empty player must remain paused during resolution");
+    assert!(
+        !player.is_playing(),
+        "Empty player must remain paused during resolution"
+    );
     assert_eq!(state.queue[0].status, StreamItemStatus::Resolving);
 
     // Switching to Track Two while Track One is Resolving resets Track One back to Queued (not Paused).
     state.play_track_at_index(1);
     assert_eq!(state.queue[0].status, StreamItemStatus::Queued);
     assert_eq!(state.queue[1].status, StreamItemStatus::Resolving);
+}
+
+#[test]
+fn test_delayed_prefetch_for_zulu_survives_alphabetical_sort_without_corrupting_alpha() {
+    let mut state = StreamingHubState::new_clean();
+    let player = Arc::new(TrackPlayer::new(48000.0));
+    state.player = Some(Arc::clone(&player));
+
+    state.queue = vec![
+        StreamQueueItem {
+            title: "Zulu".to_string(),
+            artist: "Artist Z".to_string(),
+            source_query: "Artist Z - Zulu".to_string(),
+            added_order: 1,
+            ..Default::default()
+        },
+        StreamQueueItem {
+            title: "Alpha".to_string(),
+            artist: "Artist A".to_string(),
+            source_query: "Artist A - Alpha".to_string(),
+            added_order: 2,
+            ..Default::default()
+        },
+    ];
+    state.ensure_unique_entry_ids();
+    let zulu_id = state.queue[0].entry_id;
+    let alpha_id = state.queue[1].entry_id;
+    assert_ne!(zulu_id, alpha_id);
+
+    // Begin a controlled prefetch for Zulu (currently at index 0)
+    let prefetch_op = state.allocate_operation_id();
+    let queue_gen = state.queue_generation;
+    state.queue[0].active_op_id = Some(prefetch_op);
+
+    // Sort alphabetically -> [Alpha (0), Zulu (1)]
+    state.apply_sort_mode(TrackSortMode::TitleAZ);
+    assert_eq!(state.queue[0].title, "Alpha");
+    assert_eq!(state.queue[1].title, "Zulu");
+    assert_eq!(state.queue[0].entry_id, alpha_id);
+    assert_eq!(state.queue[1].entry_id, zulu_id);
+
+    // Deliver the delayed prefetch result for Zulu
+    let zulu_path = PathBuf::from("/tmp/orchestria_test_zulu.flac");
+    let zulu_media = MediaProperties {
+        codec: Some("FLAC".to_string()),
+        container: Some("FLAC".to_string()),
+        sample_rate_hz: Some(96000),
+        bit_depth: Some(24),
+        is_lossless: Some(true),
+        ..Default::default()
+    };
+    let _ = state.stream_tx.send(StreamWorkerEvent {
+        operation_id: prefetch_op,
+        queue_generation: queue_gen,
+        entry_id: zulu_id,
+        kind: StreamOperationKind::Prefetch,
+        outcome: Ok((
+            zulu_path.clone(),
+            zulu_media.clone(),
+            AudioQualityTier::HiResFlac24,
+            zulu_media.format_label(),
+        )),
+    });
+    state.poll_stream_worker();
+
+    // ONLY Zulu receives the path and quality tier; Alpha stays completely untouched
+    assert!(
+        state.queue[0].audio_file_path.is_none(),
+        "Alpha must NOT receive Zulu's prefetched path"
+    );
+    assert_eq!(state.queue[0].quality_tier, AudioQualityTier::Unknown);
+    assert!(state.queue[0].media_info.is_none());
+    assert_eq!(state.queue[1].audio_file_path.as_ref(), Some(&zulu_path));
+    assert_eq!(state.queue[1].quality_tier, AudioQualityTier::HiResFlac24);
+    assert_eq!(state.queue[1].media_info.as_ref(), Some(&zulu_media));
+
+    // Prefetch must NEVER initiate playback
+    assert_eq!(state.currently_playing_idx, None);
+    assert!(!player.is_playing());
+    assert_eq!(state.queue[1].status, StreamItemStatus::Queued);
+}
+
+#[test]
+fn test_duplicate_entries_independent_ids_and_deduplication_isolation() {
+    let mut state = StreamingHubState::new_clean();
+    state.queue = vec![
+        StreamQueueItem {
+            title: "Repeat Song".to_string(),
+            artist: "Same Artist".to_string(),
+            source_query: "Same Artist - Repeat Song".to_string(),
+            added_order: 1,
+            ..Default::default()
+        },
+        StreamQueueItem {
+            title: "Repeat Song".to_string(),
+            artist: "Same Artist".to_string(),
+            source_query: "Same Artist - Repeat Song".to_string(),
+            added_order: 2,
+            ..Default::default()
+        },
+    ];
+    state.ensure_unique_entry_ids();
+    let id1 = state.queue[0].entry_id;
+    let id2 = state.queue[1].entry_id;
+    assert_ne!(
+        id1, id2,
+        "Duplicate entries must have independent identities"
+    );
+
+    // Start controlled prefetch on duplicate #2
+    let op_dup2 = state.allocate_operation_id();
+    let queue_gen = state.queue_generation;
+    state.queue[1].active_op_id = Some(op_dup2);
+    state.currently_playing_idx = Some(0);
+    state.selected_idx = 0;
+
+    // Deduplicate removes duplicate #2, keeping duplicate #1
+    let removed = state.deduplicate_queue();
+    assert_eq!(removed, 1);
+    assert_eq!(state.queue.len(), 1);
+    assert_eq!(state.queue[0].entry_id, id1);
+    assert_eq!(state.currently_playing_idx, Some(0));
+
+    // Delayed result for removed duplicate #2 arrives -> must NOT mutate duplicate #1
+    let _ = state.stream_tx.send(StreamWorkerEvent {
+        operation_id: op_dup2,
+        queue_generation: queue_gen,
+        entry_id: id2,
+        kind: StreamOperationKind::Prefetch,
+        outcome: Ok((
+            PathBuf::from("/tmp/dup2.flac"),
+            MediaProperties::default(),
+            AudioQualityTier::HiResFlac24,
+            "FLAC".to_string(),
+        )),
+    });
+    state.poll_stream_worker();
+
+    assert!(state.queue[0].audio_file_path.is_none());
+    assert_eq!(state.queue[0].quality_tier, AudioQualityTier::Unknown);
+}
+
+#[test]
+fn test_deletion_and_clear_refill_reject_stale_download_events() {
+    let mut state = StreamingHubState::new_clean();
+    state.queue = vec![
+        StreamQueueItem {
+            title: "First".to_string(),
+            artist: "Band 1".to_string(),
+            added_order: 1,
+            ..Default::default()
+        },
+        StreamQueueItem {
+            title: "Second".to_string(),
+            artist: "Band 2".to_string(),
+            added_order: 2,
+            ..Default::default()
+        },
+    ];
+    state.ensure_unique_entry_ids();
+    let first_id = state.queue[0].entry_id;
+    let op_first = state.allocate_operation_id();
+    let gen_before_clear = state.queue_generation;
+    state.queue[0].active_op_id = Some(op_first);
+    state.queue[0].status = StreamItemStatus::Resolving;
+    state.currently_playing_idx = Some(0);
+    state.active_play_op_id = Some(op_first);
+
+    // 1. Delete First while its download is in flight
+    state.selected_idx = 0;
+    state.handle_key(KeyCode::Char('d'));
+    assert_eq!(state.queue.len(), 1);
+    assert_eq!(state.queue[0].title, "Second");
+    assert_eq!(state.currently_playing_idx, None);
+    assert_eq!(state.active_play_op_id, None);
+
+    // Late result for deleted First arrives -> Second is untouched
+    let _ = state.stream_tx.send(StreamWorkerEvent {
+        operation_id: op_first,
+        queue_generation: gen_before_clear,
+        entry_id: first_id,
+        kind: StreamOperationKind::Play,
+        outcome: Ok((
+            PathBuf::from("/tmp/first.flac"),
+            MediaProperties::default(),
+            AudioQualityTier::HiResFlac24,
+            "FLAC".to_string(),
+        )),
+    });
+    state.poll_stream_worker();
+    assert!(state.queue[0].audio_file_path.is_none());
+    assert_eq!(state.queue[0].status, StreamItemStatus::Queued);
+
+    // 2. Clear and refill queue -> old queue_generation events rejected even if entry_id matched
+    let second_id = state.queue[0].entry_id;
+    let op_second = state.allocate_operation_id();
+    state.queue[0].active_op_id = Some(op_second);
+    let gen_old = state.queue_generation;
+
+    state.handle_key(KeyCode::Char('c'));
+    assert!(state.queue.is_empty());
+    assert_ne!(state.queue_generation, gen_old);
+
+    state.queue.push(StreamQueueItem {
+        entry_id: second_id, // even hypothetically reusing an ID must be rejected by queue_generation!
+        title: "Refilled".to_string(),
+        artist: "Band 3".to_string(),
+        active_op_id: Some(op_second),
+        ..Default::default()
+    });
+    let _ = state.stream_tx.send(StreamWorkerEvent {
+        operation_id: op_second,
+        queue_generation: gen_old,
+        entry_id: second_id,
+        kind: StreamOperationKind::Prefetch,
+        outcome: Ok((
+            PathBuf::from("/tmp/stale_second.flac"),
+            MediaProperties::default(),
+            AudioQualityTier::HiResFlac24,
+            "FLAC".to_string(),
+        )),
+    });
+    state.poll_stream_worker();
+    assert!(
+        state.queue[0].audio_file_path.is_none(),
+        "Event from prior queue_generation must be ignored after clear & refill"
+    );
+}
+
+#[test]
+fn test_rapid_a_b_a_selection_and_late_errors_controlled_delivery() {
+    let mut state = StreamingHubState::new_clean();
+    state.queue = vec![
+        StreamQueueItem {
+            title: "Track A".to_string(),
+            artist: "Artist A".to_string(),
+            added_order: 1,
+            ..Default::default()
+        },
+        StreamQueueItem {
+            title: "Track B".to_string(),
+            artist: "Artist B".to_string(),
+            added_order: 2,
+            ..Default::default()
+        },
+    ];
+    state.ensure_unique_entry_ids();
+    let id_a = state.queue[0].entry_id;
+    let id_b = state.queue[1].entry_id;
+    let qgen = state.queue_generation;
+
+    // Controlled simulation of rapid A -> B -> A without spawning network threads
+    // 1. Select A (op 1)
+    let op_a1 = state.allocate_operation_id();
+    state.currently_playing_idx = Some(0);
+    state.active_play_op_id = Some(op_a1);
+    state.queue[0].status = StreamItemStatus::Resolving;
+    state.queue[0].active_op_id = Some(op_a1);
+
+    // 2. Switch to B (op 2)
+    state.queue[0].status = StreamItemStatus::Queued;
+    state.queue[0].active_op_id = None;
+    let op_b = state.allocate_operation_id();
+    state.currently_playing_idx = Some(1);
+    state.active_play_op_id = Some(op_b);
+    state.queue[1].status = StreamItemStatus::Resolving;
+    state.queue[1].active_op_id = Some(op_b);
+
+    // 3. Switch back to A (op 3)
+    state.queue[1].status = StreamItemStatus::Queued;
+    state.queue[1].active_op_id = None;
+    let op_a2 = state.allocate_operation_id();
+    state.currently_playing_idx = Some(0);
+    state.active_play_op_id = Some(op_a2);
+    state.queue[0].status = StreamItemStatus::Resolving;
+    state.queue[0].active_op_id = Some(op_a2);
+    state.status_message = "Resolving Track A (op 3)...".to_string();
+
+    // Deliver late ERROR from A's cancelled op 1 -> A must stay Resolving (NOT Failed!)
+    let _ = state.stream_tx.send(StreamWorkerEvent {
+        operation_id: op_a1,
+        queue_generation: qgen,
+        entry_id: id_a,
+        kind: StreamOperationKind::Play,
+        outcome: Err("stale network timeout for A1".to_string()),
+    });
+    // Deliver late OK from B's cancelled op 2 -> B must NOT be mutated or start playing!
+    let _ = state.stream_tx.send(StreamWorkerEvent {
+        operation_id: op_b,
+        queue_generation: qgen,
+        entry_id: id_b,
+        kind: StreamOperationKind::Play,
+        outcome: Ok((
+            PathBuf::from("/tmp/track_b.flac"),
+            MediaProperties::default(),
+            AudioQualityTier::CdFlac16,
+            "FLAC".to_string(),
+        )),
+    });
+    // Deliver late ERROR from B's cancelled op 2 -> B stays Queued, banner untouched
+    let _ = state.stream_tx.send(StreamWorkerEvent {
+        operation_id: op_b,
+        queue_generation: qgen,
+        entry_id: id_b,
+        kind: StreamOperationKind::Play,
+        outcome: Err("stale error for B".to_string()),
+    });
+
+    state.poll_stream_worker();
+
+    assert_eq!(state.currently_playing_idx, Some(0));
+    assert_eq!(state.active_play_op_id, Some(op_a2));
+    assert_eq!(state.queue[0].status, StreamItemStatus::Resolving);
+    assert!(state.queue[0].audio_file_path.is_none());
+    assert_eq!(state.queue[1].status, StreamItemStatus::Queued);
+    assert!(state.queue[1].audio_file_path.is_none());
+    assert_eq!(state.status_message, "Resolving Track A (op 3)...");
+
+    // Finally deliver the current op_a2 result -> Track A receives its path and format cleanly
+    let path_a = PathBuf::from("/tmp/track_a_fresh.flac");
+    let _ = state.stream_tx.send(StreamWorkerEvent {
+        operation_id: op_a2,
+        queue_generation: qgen,
+        entry_id: id_a,
+        kind: StreamOperationKind::Play,
+        outcome: Ok((
+            path_a.clone(),
+            MediaProperties::default(),
+            AudioQualityTier::HiResFlac24,
+            "24-BIT FLAC".to_string(),
+        )),
+    });
+    state.poll_stream_worker();
+
+    assert_eq!(state.queue[0].audio_file_path.as_ref(), Some(&path_a));
+    assert_eq!(state.queue[0].quality_tier, AudioQualityTier::HiResFlac24);
+    assert_eq!(state.active_play_op_id, None);
+}
+
+#[test]
+fn match_picker_distinguishes_origin_from_playback_source_and_switches_match() {
+    use crate::harvest::stream_resolver::StreamMatchCandidate;
+
+    let mut state = StreamingHubState::new_clean();
+    state.enqueue_plain_query("Daft Punk - One More Time", StreamingService::Spotify);
+    let entry_id = state.queue[0].entry_id;
+    state.queue[0].library_name = "Discover Weekly".to_string();
+
+    // Open match picker with `[A]`
+    state.handle_key(KeyCode::Char('a'));
+    assert!(state.match_picker_open);
+    assert!(state.is_capturing_input());
+    assert_eq!(state.match_picker_entry_id, entry_id);
+
+    // Deliver alternate candidates over the worker channel
+    let cand = StreamMatchCandidate {
+        id: "alt123".to_string(),
+        title: "One More Time (Album Version)".to_string(),
+        uploader: "Daft Punk - Topic".to_string(),
+        duration_secs: Some(320),
+        url: "https://www.youtube.com/watch?v=alt123".to_string(),
+        source_label: "YouTube Audio (yt-dlp)".to_string(),
+    };
+    let _ = state.alt_match_tx.send((entry_id, Ok(vec![cand.clone()])));
+    state.poll_stream_worker();
+    assert_eq!(state.match_picker_candidates.len(), 1);
+    assert!(!state.match_picker_loading);
+
+    // Select the alternate recording with Enter
+    state.handle_key(KeyCode::Enter);
+    assert!(!state.match_picker_open);
+    assert_eq!(state.queue[0].service, StreamingService::Spotify);
+    assert_eq!(state.queue[0].source_query, cand.url);
+    let meta = state.match_metadata.get(&entry_id).expect("match metadata");
+    assert_eq!(meta.playback_source, "YouTube Audio (yt-dlp)");
+    assert!(meta.matched_recording.contains("Album Version"));
 }

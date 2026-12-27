@@ -47,15 +47,21 @@ impl DownloaderState {
                 KeyCode::Char(' ') if self.adv_search.focused_field == 4 => {
                     self.adv_search.target_engine = self.adv_search.target_engine.next();
                 }
-                KeyCode::Backspace => {
-                    match self.adv_search.focused_field {
-                        0 => { self.input_text.pop(); }
-                        1 => { self.adv_search.artist.pop(); }
-                        2 => { self.adv_search.track.pop(); }
-                        3 => { self.adv_search.album.pop(); }
-                        _ => {}
+                KeyCode::Backspace => match self.adv_search.focused_field {
+                    0 => {
+                        self.input_text.pop();
                     }
-                }
+                    1 => {
+                        self.adv_search.artist.pop();
+                    }
+                    2 => {
+                        self.adv_search.track.pop();
+                    }
+                    3 => {
+                        self.adv_search.album.pop();
+                    }
+                    _ => {}
+                },
                 KeyCode::Char(c) if self.adv_search.focused_field < 4 => {
                     match self.adv_search.focused_field {
                         0 => self.input_text.push(c),
@@ -100,11 +106,13 @@ impl DownloaderState {
 
             match code {
                 KeyCode::Left | KeyCode::Down | KeyCode::Char('[') => {
-                    self.seed_expansion.duration_secs = self.seed_expansion.duration_secs.saturating_sub(5).max(10);
+                    self.seed_expansion.duration_secs =
+                        self.seed_expansion.duration_secs.saturating_sub(5).max(10);
                     self.seed_expansion.time_input = self.seed_expansion.duration_secs.to_string();
                 }
                 KeyCode::Right | KeyCode::Up | KeyCode::Char(']') => {
-                    self.seed_expansion.duration_secs = (self.seed_expansion.duration_secs + 5).min(300);
+                    self.seed_expansion.duration_secs =
+                        (self.seed_expansion.duration_secs + 5).min(300);
                     self.seed_expansion.time_input = self.seed_expansion.duration_secs.to_string();
                 }
                 KeyCode::Char('t') | KeyCode::Char('T') => {
@@ -135,10 +143,14 @@ impl DownloaderState {
                         } else {
                             raw_query
                         };
-                        self.status_message = format!("Expanding Soulseek search target to {} seeds ({}s) for '{}'...", target, duration, query);
+                        self.status_message = format!(
+                            "Expanding Soulseek search target to {} seeds ({}s) for '{}'...",
+                            target, duration, query
+                        );
                         self.rehunt_soulseek(id, query);
                     } else {
-                        self.status_message = format!("Expanded seed target to {} ({}s).", target, duration);
+                        self.status_message =
+                            format!("Expanded seed target to {} ({}s).", target, duration);
                     }
                 }
                 KeyCode::Char('u') | KeyCode::Char('U') | KeyCode::Enter => {
@@ -146,8 +158,10 @@ impl DownloaderState {
                         self.stop_deep_swarm_search();
                         self.picker.show_swarm_dropdown = false;
                         self.seed_expansion.is_open = false;
-                        self.picker.candidates = std::mem::take(&mut self.seed_expansion.candidates);
-                        self.picker.all_peer_files = std::mem::take(&mut self.seed_expansion.all_files);
+                        self.picker.candidates =
+                            std::mem::take(&mut self.seed_expansion.candidates);
+                        self.picker.all_peer_files =
+                            std::mem::take(&mut self.seed_expansion.all_files);
                         self.picker.selected_idx = 0;
                         self.picker.list_state.select(Some(0));
                         self.picker.pending_job_id = self.seed_expansion.job_id;
@@ -169,13 +183,15 @@ impl DownloaderState {
                     self.seed_expansion.is_open = false;
                     if let Some(id) = self.seed_expansion.job_id {
                         if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
-                            j.phase = JobPhase::Failed("Soulseek search aborted by user.".to_string());
+                            j.phase =
+                                JobPhase::Failed("Soulseek search aborted by user.".to_string());
                         }
                     }
                     self.seed_expansion.candidates.clear();
                     self.seed_expansion.all_files.clear();
                     self.seed_expansion.job_id = None;
-                    self.status_message = "[SEARCH CANCELLED: Seed expansion aborted by user.]".to_string();
+                    self.status_message =
+                        "[SEARCH CANCELLED: Seed expansion aborted by user.]".to_string();
                 }
                 _ => {}
             }
@@ -197,7 +213,9 @@ impl DownloaderState {
                     self.show_query_override_modal = false;
                     if let Some(id) = self.query_override_job_id {
                         if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
-                            j.phase = JobPhase::Failed("No lossless seeds found. Web fallback disabled.".into());
+                            j.phase = JobPhase::Failed(
+                                "No lossless seeds found. Web fallback disabled.".into(),
+                            );
                         }
                     }
                     self.status_message = "Cancelled Soulseek search query override.".to_string();
@@ -225,7 +243,11 @@ impl DownloaderState {
                         self.picker.show_swarm_dropdown = false;
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        let prev = if cur_idx == 0 { presets.len() - 1 } else { cur_idx - 1 };
+                        let prev = if cur_idx == 0 {
+                            presets.len() - 1
+                        } else {
+                            cur_idx - 1
+                        };
                         self.picker.deep_search_swarm_count = presets[prev].count();
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
@@ -236,7 +258,8 @@ impl DownloaderState {
                         self.picker.show_swarm_dropdown = false;
                         self.status_message = format!(
                             "Swarm depth set to {} — click [ + Search More ] to scan deeper.",
-                            SwarmDepthPreset::from_count(self.picker.deep_search_swarm_count).short_label()
+                            SwarmDepthPreset::from_count(self.picker.deep_search_swarm_count)
+                                .short_label()
                         );
                     }
                     _ => {}
@@ -250,33 +273,31 @@ impl DownloaderState {
                         self.status_message = "Closed Manual Entry modal.".to_string();
                     }
                     KeyCode::Tab | KeyCode::Down => {
-                        self.picker.manual_entry_focused_field = (self.picker.manual_entry_focused_field + 1) % 3;
+                        self.picker.manual_entry_focused_field =
+                            (self.picker.manual_entry_focused_field + 1) % 3;
                     }
                     KeyCode::BackTab | KeyCode::Up => {
-                        self.picker.manual_entry_focused_field = (self.picker.manual_entry_focused_field + 2) % 3;
+                        self.picker.manual_entry_focused_field =
+                            (self.picker.manual_entry_focused_field + 2) % 3;
                     }
-                    KeyCode::Backspace => {
-                        match self.picker.manual_entry_focused_field {
-                            0 => {
-                                self.picker.manual_entry_artist.pop();
-                            }
-                            1 => {
-                                self.picker.manual_entry_album.pop();
-                            }
-                            2 => {
-                                self.picker.manual_entry_track.pop();
-                            }
-                            _ => {}
+                    KeyCode::Backspace => match self.picker.manual_entry_focused_field {
+                        0 => {
+                            self.picker.manual_entry_artist.pop();
                         }
-                    }
-                    KeyCode::Char(c) => {
-                        match self.picker.manual_entry_focused_field {
-                            0 => self.picker.manual_entry_artist.push(c),
-                            1 => self.picker.manual_entry_album.push(c),
-                            2 => self.picker.manual_entry_track.push(c),
-                            _ => {}
+                        1 => {
+                            self.picker.manual_entry_album.pop();
                         }
-                    }
+                        2 => {
+                            self.picker.manual_entry_track.pop();
+                        }
+                        _ => {}
+                    },
+                    KeyCode::Char(c) => match self.picker.manual_entry_focused_field {
+                        0 => self.picker.manual_entry_artist.push(c),
+                        1 => self.picker.manual_entry_album.push(c),
+                        2 => self.picker.manual_entry_track.push(c),
+                        _ => {}
+                    },
                     KeyCode::F(1) => {
                         // Filter current in-memory candidates with entered tokens
                         let mut tokens = Vec::new();
@@ -294,7 +315,8 @@ impl DownloaderState {
                         self.picker.selected_idx = 0;
                         self.picker.list_state.select(Some(0));
                         self.picker.show_manual_entry_modal = false;
-                        self.status_message = format!("Filtered current results by '{}'", self.picker.filter_text);
+                        self.status_message =
+                            format!("Filtered current results by '{}'", self.picker.filter_text);
                     }
                     KeyCode::Enter => {
                         // Re-hunt Soulseek swarm with constructed query
@@ -348,25 +370,34 @@ impl DownloaderState {
                     KeyCode::Up => {
                         if self.picker.selected_idx > 0 {
                             self.picker.selected_idx -= 1;
-                            self.picker.list_state.select(Some(self.picker.selected_idx));
+                            self.picker
+                                .list_state
+                                .select(Some(self.picker.selected_idx));
                         }
                     }
                     KeyCode::Down => {
                         let count = self.filtered_lossless_indices().len();
                         if self.picker.selected_idx + 1 < count {
                             self.picker.selected_idx += 1;
-                            self.picker.list_state.select(Some(self.picker.selected_idx));
+                            self.picker
+                                .list_state
+                                .select(Some(self.picker.selected_idx));
                         }
                     }
                     KeyCode::PageUp => {
                         self.picker.selected_idx = self.picker.selected_idx.saturating_sub(15);
-                        self.picker.list_state.select(Some(self.picker.selected_idx));
+                        self.picker
+                            .list_state
+                            .select(Some(self.picker.selected_idx));
                     }
                     KeyCode::PageDown => {
                         let count = self.filtered_lossless_indices().len();
                         if count > 0 {
-                            self.picker.selected_idx = (self.picker.selected_idx + 15).min(count - 1);
-                            self.picker.list_state.select(Some(self.picker.selected_idx));
+                            self.picker.selected_idx =
+                                (self.picker.selected_idx + 15).min(count - 1);
+                            self.picker
+                                .list_state
+                                .select(Some(self.picker.selected_idx));
                         }
                     }
                     KeyCode::Home => {
@@ -377,7 +408,9 @@ impl DownloaderState {
                         let count = self.filtered_lossless_indices().len();
                         if count > 0 {
                             self.picker.selected_idx = count.saturating_sub(1);
-                            self.picker.list_state.select(Some(self.picker.selected_idx));
+                            self.picker
+                                .list_state
+                                .select(Some(self.picker.selected_idx));
                         }
                     }
                     KeyCode::Tab => {
@@ -399,26 +432,34 @@ impl DownloaderState {
                     self.picker.bypass_fake_warning = false;
                     if self.picker.selected_idx > 0 {
                         self.picker.selected_idx -= 1;
-                        self.picker.list_state.select(Some(self.picker.selected_idx));
+                        self.picker
+                            .list_state
+                            .select(Some(self.picker.selected_idx));
                     }
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.picker.bypass_fake_warning = false;
                     if self.picker.selected_idx + 1 < count {
                         self.picker.selected_idx += 1;
-                        self.picker.list_state.select(Some(self.picker.selected_idx));
+                        self.picker
+                            .list_state
+                            .select(Some(self.picker.selected_idx));
                     }
                 }
                 KeyCode::PageUp => {
                     self.picker.bypass_fake_warning = false;
                     self.picker.selected_idx = self.picker.selected_idx.saturating_sub(15);
-                    self.picker.list_state.select(Some(self.picker.selected_idx));
+                    self.picker
+                        .list_state
+                        .select(Some(self.picker.selected_idx));
                 }
                 KeyCode::PageDown => {
                     self.picker.bypass_fake_warning = false;
                     if count > 0 {
                         self.picker.selected_idx = (self.picker.selected_idx + 15).min(count - 1);
-                        self.picker.list_state.select(Some(self.picker.selected_idx));
+                        self.picker
+                            .list_state
+                            .select(Some(self.picker.selected_idx));
                     }
                 }
                 KeyCode::Home => {
@@ -430,7 +471,9 @@ impl DownloaderState {
                     self.picker.bypass_fake_warning = false;
                     if count > 0 {
                         self.picker.selected_idx = count.saturating_sub(1);
-                        self.picker.list_state.select(Some(self.picker.selected_idx));
+                        self.picker
+                            .list_state
+                            .select(Some(self.picker.selected_idx));
                     }
                 }
                 KeyCode::Char('/') => {
@@ -451,7 +494,10 @@ impl DownloaderState {
                     self.picker.selected_idx = 0;
                     self.picker.list_state.select(Some(0));
                     self.picker.bypass_fake_warning = false;
-                    self.status_message = format!("Switched sort mode to: {}", self.picker.album_sort_mode.label());
+                    self.status_message = format!(
+                        "Switched sort mode to: {}",
+                        self.picker.album_sort_mode.label()
+                    );
                 }
                 KeyCode::Char('v') | KeyCode::Char('V') => {
                     self.probe_selected_candidate_authenticity();
@@ -498,7 +544,9 @@ impl DownloaderState {
                     self.trigger_soulseek_reconnect();
                     return;
                 }
-                KeyCode::Char('s') | KeyCode::Char('S') if self.active_tab == DownloaderTab::Queue => {
+                KeyCode::Char('s') | KeyCode::Char('S')
+                    if self.active_tab == DownloaderTab::Queue =>
+                {
                     self.open_search_modal();
                     return;
                 }
@@ -517,7 +565,8 @@ impl DownloaderState {
                 }
                 KeyCode::Char('3') | KeyCode::F(3) => {
                     self.active_tab = DownloaderTab::Eq;
-                    self.status_message = "View: EQ Lab (Press [Space] to audition, [X] to export)".to_string();
+                    self.status_message =
+                        "View: EQ Lab (Press [Space] to audition, [X] to export)".to_string();
                     return;
                 }
                 KeyCode::Char('4') | KeyCode::F(4) => {
@@ -629,7 +678,10 @@ impl DownloaderState {
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
                 self.download_lyrics = !self.download_lyrics;
-                self.status_message = format!("Save Lyrics: {}", if self.download_lyrics { "ON" } else { "OFF" });
+                self.status_message = format!(
+                    "Save Lyrics: {}",
+                    if self.download_lyrics { "ON" } else { "OFF" }
+                );
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.scroll_queue(-1);
@@ -675,15 +727,36 @@ impl DownloaderState {
             }
             KeyCode::Char('h') | KeyCode::Char('H') => {
                 self.eq.hpf_30hz = !self.eq.hpf_30hz;
-                self.status_message = format!("30Hz High-Pass Filter: {}", if self.eq.hpf_30hz { "ENABLED" } else { "DISABLED" });
+                self.status_message = format!(
+                    "30Hz High-Pass Filter: {}",
+                    if self.eq.hpf_30hz {
+                        "ENABLED"
+                    } else {
+                        "DISABLED"
+                    }
+                );
             }
             KeyCode::Char('a') | KeyCode::Char('A') => {
                 self.eq.air_boost = !self.eq.air_boost;
-                self.status_message = format!("Air Boost (+3dB @ 16kHz): {}", if self.eq.air_boost { "ENABLED" } else { "DISABLED" });
+                self.status_message = format!(
+                    "Air Boost (+3dB @ 16kHz): {}",
+                    if self.eq.air_boost {
+                        "ENABLED"
+                    } else {
+                        "DISABLED"
+                    }
+                );
             }
             KeyCode::Char('b') | KeyCode::Char('B') => {
                 self.eq.bypass = !self.eq.bypass;
-                self.status_message = format!("10-Band EQ Bypass: {}", if self.eq.bypass { "BYPASSED (Flat)" } else { "ACTIVE" });
+                self.status_message = format!(
+                    "10-Band EQ Bypass: {}",
+                    if self.eq.bypass {
+                        "BYPASSED (Flat)"
+                    } else {
+                        "ACTIVE"
+                    }
+                );
             }
             KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Char('s') | KeyCode::Char('S') => {
                 self.trigger_enhancement();
@@ -738,7 +811,8 @@ impl DownloaderState {
             KeyCode::Down | KeyCode::Char('j') => self.library.scroll(1),
             KeyCode::Char('/') => {
                 self.library.is_filtering = true;
-                self.status_message = "Library Filter: type to search, Enter to apply, Esc to clear.".to_string();
+                self.status_message =
+                    "Library Filter: type to search, Enter to apply, Esc to clear.".to_string();
             }
             KeyCode::Esc => {
                 self.library.cancel_pending_delete();
@@ -780,9 +854,12 @@ impl DownloaderState {
             KeyCode::Char('p') | KeyCode::Char('P') => {
                 if let Some(row) = self.library.selected_row_item() {
                     let path_opt = match row {
-                        super::library::LibraryRow::AlbumHeader(ai) => {
-                            self.library.albums.get(ai).and_then(|a| a.tracks.first()).map(|t| t.path.clone())
-                        }
+                        super::library::LibraryRow::AlbumHeader(ai) => self
+                            .library
+                            .albums
+                            .get(ai)
+                            .and_then(|a| a.tracks.first())
+                            .map(|t| t.path.clone()),
                         _ => self.library.selected_track_path(),
                     };
                     if let Some(p) = path_opt {
@@ -794,7 +871,13 @@ impl DownloaderState {
                 if let Some(p) = self.library.selected_track_path() {
                     self.send_path_to_eq_lab(&p);
                 } else if let Some(ai) = self.library.selected_album_idx() {
-                    if let Some(first) = self.library.albums.get(ai).and_then(|a| a.tracks.first()).map(|t| t.path.clone()) {
+                    if let Some(first) = self
+                        .library
+                        .albums
+                        .get(ai)
+                        .and_then(|a| a.tracks.first())
+                        .map(|t| t.path.clone())
+                    {
                         self.send_path_to_eq_lab(&first);
                     }
                 }
@@ -818,7 +901,8 @@ impl DownloaderState {
                         Ok(Some(msg)) => self.status_message = msg,
                         Ok(None) => {
                             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("track");
-                            self.status_message = format!("Press [Del] again to permanently delete '{}'.", name);
+                            self.status_message =
+                                format!("Press [Del] again to permanently delete '{}'.", name);
                         }
                         Err(e) => self.status_message = e,
                     }
@@ -876,24 +960,20 @@ impl DownloaderState {
                     self.status_message = format!("Set Out-Point [B] at {:.2}s.", cur_s);
                 }
             }
-            KeyCode::Char('t') | KeyCode::Char('T') => {
-                match self.editor.apply_trim() {
-                    Ok(msg) => {
-                        self.sync_editor_to_player(false);
-                        self.status_message = msg;
-                    }
-                    Err(e) => self.status_message = e,
+            KeyCode::Char('t') | KeyCode::Char('T') => match self.editor.apply_trim() {
+                Ok(msg) => {
+                    self.sync_editor_to_player(false);
+                    self.status_message = msg;
                 }
-            }
-            KeyCode::Char('d') | KeyCode::Char('D') => {
-                match self.editor.apply_cut() {
-                    Ok(msg) => {
-                        self.sync_editor_to_player(false);
-                        self.status_message = msg;
-                    }
-                    Err(e) => self.status_message = e,
+                Err(e) => self.status_message = e,
+            },
+            KeyCode::Char('d') | KeyCode::Char('D') => match self.editor.apply_cut() {
+                Ok(msg) => {
+                    self.sync_editor_to_player(false);
+                    self.status_message = msg;
                 }
-            }
+                Err(e) => self.status_message = e,
+            },
             KeyCode::Char('l') | KeyCode::Char('L') => {
                 if self.editor.has_buffer() {
                     self.editor.loop_preview = !self.editor.loop_preview;
@@ -902,7 +982,11 @@ impl DownloaderState {
                     }
                     self.status_message = format!(
                         "A-B Loop Preview: {}",
-                        if self.editor.loop_preview { "ON" } else { "OFF" }
+                        if self.editor.loop_preview {
+                            "ON"
+                        } else {
+                            "OFF"
+                        }
                     );
                 }
             }
@@ -910,33 +994,27 @@ impl DownloaderState {
                 let n = self.editor.cycle_loop_repeats();
                 self.status_message = format!("Loop bake repeat count set to {}x.", n);
             }
-            KeyCode::Char('o') | KeyCode::Char('O') => {
-                match self.editor.apply_loop_bake() {
-                    Ok(msg) => {
-                        self.sync_editor_to_player(false);
-                        self.status_message = msg;
-                    }
-                    Err(e) => self.status_message = e,
+            KeyCode::Char('o') | KeyCode::Char('O') => match self.editor.apply_loop_bake() {
+                Ok(msg) => {
+                    self.sync_editor_to_player(false);
+                    self.status_message = msg;
                 }
-            }
-            KeyCode::Char('f') | KeyCode::Char('F') => {
-                match self.editor.apply_fades() {
-                    Ok(msg) => {
-                        self.sync_editor_to_player(false);
-                        self.status_message = msg;
-                    }
-                    Err(e) => self.status_message = e,
+                Err(e) => self.status_message = e,
+            },
+            KeyCode::Char('f') | KeyCode::Char('F') => match self.editor.apply_fades() {
+                Ok(msg) => {
+                    self.sync_editor_to_player(false);
+                    self.status_message = msg;
                 }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') => {
-                match self.editor.apply_normalize() {
-                    Ok(msg) => {
-                        self.sync_editor_to_player(false);
-                        self.status_message = msg;
-                    }
-                    Err(e) => self.status_message = e,
+                Err(e) => self.status_message = e,
+            },
+            KeyCode::Char('n') | KeyCode::Char('N') => match self.editor.apply_normalize() {
+                Ok(msg) => {
+                    self.sync_editor_to_player(false);
+                    self.status_message = msg;
                 }
-            }
+                Err(e) => self.status_message = e,
+            },
             KeyCode::Char('u') | KeyCode::Char('U') => {
                 if self.editor.undo() {
                     self.sync_editor_to_player(false);
@@ -977,15 +1055,14 @@ impl DownloaderState {
             }
             KeyCode::Char('g') | KeyCode::Char('G') => {
                 self.editor.cycle_merge_transition();
-                self.status_message = format!(
-                    "Merge transition: {}",
-                    self.editor.merge_transition.label()
-                );
+                self.status_message =
+                    format!("Merge transition: {}", self.editor.merge_transition.label());
             }
             KeyCode::Char('m') | KeyCode::Char('M') => self.bake_merge_queue(),
             KeyCode::Up | KeyCode::Char('k') => {
                 if !self.editor.merge_queue.is_empty() {
-                    self.editor.merge_selected_idx = self.editor.merge_selected_idx.saturating_sub(1);
+                    self.editor.merge_selected_idx =
+                        self.editor.merge_selected_idx.saturating_sub(1);
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -1085,12 +1162,14 @@ impl DownloaderState {
             KeyCode::Left => {
                 self.player.seek_by(-5.0);
                 let (cur, total) = self.player.position();
-                self.status_message = format!("Audio Player: Seek -5s [{:.0}s / {:.0}s]", cur, total);
+                self.status_message =
+                    format!("Audio Player: Seek -5s [{:.0}s / {:.0}s]", cur, total);
             }
             KeyCode::Right => {
                 self.player.seek_by(5.0);
                 let (cur, total) = self.player.position();
-                self.status_message = format!("Audio Player: Seek +5s [{:.0}s / {:.0}s]", cur, total);
+                self.status_message =
+                    format!("Audio Player: Seek +5s [{:.0}s / {:.0}s]", cur, total);
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.player.restart();
@@ -1134,5 +1213,4 @@ impl DownloaderState {
             _ => {}
         }
     }
-
 }

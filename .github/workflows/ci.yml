@@ -28,11 +28,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install ALSA headers (Linux)
+      - name: Install ALSA headers and FFmpeg (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config
+          sudo apt-get install -y libasound2-dev pkg-config ffmpeg
 
       - name: Start Windows Audio Service
         if: runner.os == 'Windows'
@@ -44,18 +44,148 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Enforce architecture dependency boundaries
+        shell: bash
+        run: bash scripts/check_architecture.sh
+
+      - name: Check formatting status (new/clean modules + baseline note)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLEAN_FILES=(
+            src/queue/mod.rs
+            src/queue/sort.rs
+            src/queue/tests.rs
+            src/driver/interface.rs
+            src/harvest/updater/state_machine.rs
+            src/ui/app/actions.rs
+            src/release_facts.rs
+            tests/architecture_boundaries.rs
+            tests/release_qualification.rs
+            tests/nightly_stress.rs
+          )
+          rustfmt --edition 2021 --check "${CLEAN_FILES[@]}"
+          legacy_diffs="$(cargo fmt --all -- --check 2>&1 | grep -c '^Diff in ' || true)"
+          echo "[FMT BASELINE] Legacy unformatted file count (isolated per docs/CODE_QUALITY_BASELINE.md): ${legacy_diffs}"
+
       - name: Cargo check (all targets)
         run: cargo check --locked --all-targets
 
-      - name: Cargo clippy (correctness & unused checks)
-        run: cargo clippy --locked --all-targets -- -A clippy::all -D clippy::correctness -D unused_variables -D unused_imports
+      - name: Cargo clippy (correctness, suspicious & unused checks)
+        run: cargo clippy --locked --all-targets -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D unused_variables -D unused_imports -D dead_code
 
-      - name: Cargo test
+      - name: Enforce Clippy warning baseline (no new unreviewed warnings)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/check_clippy_baseline.sh
+
+      - name: Cargo test (deterministic suite + reports)
+        shell: bash
         env:
           RUST_BACKTRACE: 1
-        run: cargo test --locked --verbose
+          ORCHESTRIA_ACCURACY_REPORT_DIR: target/accuracy-reports
+          ORCHESTRIA_RT_REPORT_DIR: target/rt-reports
+          ORCHESTRIA_QUALIFICATION_REPORT_DIR: target/qualification-reports
+          ORCHESTRIA_STRESS_REPORT_DIR: target/stress-reports
+          ORCHESTRIA_REQUIRE_FFMPEG: ${{ runner.os == 'Linux' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          cargo test --locked -- --test-threads=1 | tee target/test_output.log
+
+      - name: Summarize passed / failed / ignored / unavailable checks
+        if: always()
+        shell: bash
+        run: |
+          PY="$(command -v python3 || command -v python || true)"
+          if [[ -z "$PY" ]]; then
+            echo "Python unavailable; skipping test summary parser." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          "$PY" - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, re
+
+          passed = failed = ignored = 0
+          if os.path.exists("target/test_output.log"):
+              text = open("target/test_output.log", encoding="utf-8", errors="replace").read()
+              for m in re.finditer(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;", text):
+                  passed += int(m.group(1))
+                  failed += int(m.group(2))
+                  ignored += int(m.group(3))
+
+          unavailable = 0
+          qual_path = "target/qualification-reports/release_qualification_report.json"
+          if os.path.exists(qual_path):
+              data = json.load(open(qual_path, encoding="utf-8"))
+              unavailable = int(data.get("counts", {}).get("unavailable", 0))
+
+          print(f"### Qualification Summary ({os.environ.get('RUNNER_OS', 'unknown')})")
+          print("| Passed | Failed | Ignored | Unavailable |")
+          print("|---:|---:|---:|---:|")
+          print(f"| {passed} | {failed} | {ignored} | {unavailable} |")
+          PY
+
+      - name: Upload audio accuracy, real-time, qualification & stress reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audio-qualification-reports-${{ matrix.os }}
+          path: |
+            target/accuracy-reports/
+            target/rt-reports/
+            target/qualification-reports/
+            target/stress-reports/
+            target/test_output.log
+          if-no-files-found: warn
+
+  coverage:
+    name: coverage (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install ALSA headers and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config ffmpeg
+
+      - name: Setup Rust toolchain with llvm-tools-preview
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Generate per-module line coverage report
+        env:
+          ORCHESTRIA_REQUIRE_COVERAGE: "1"
+          ORCHESTRIA_COVERAGE_REPORT_DIR: target/coverage-reports
+        run: bash scripts/report_coverage.sh
+
+      - name: Publish coverage summary
+        if: always()
+        run: |
+          if [ -f target/coverage-reports/coverage_by_module.md ]; then
+            cat target/coverage-reports/coverage_by_module.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload module coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report-ubuntu-latest
+          path: target/coverage-reports/
+          if-no-files-found: warn

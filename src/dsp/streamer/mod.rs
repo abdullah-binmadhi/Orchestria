@@ -5,7 +5,7 @@
 //! - Windows: Isolated virtual audio endpoint + WASAPI capture & playback (zero echo).
 //! - Linux: User-space PipeWire/PulseAudio null-sink (`Orchestria_Audio.monitor`, zero echo, zero sudo).
 
-mod callback;
+pub mod callback;
 mod health;
 mod platform;
 mod types;
@@ -19,19 +19,24 @@ pub use platform::{
     set_macos_system_output_to_hardware,
 };
 pub use types::{
-    is_external_usb_dac_name, AudioEngineType, AudioHealthState, CaptureBackendKind, SyncMode,
-    TestToneMode,
+    is_external_usb_dac_name, AudioEngineType, AudioHealthState, AudioSourcePriority,
+    CaptureBackendKind, IpcListenerStatus, NegotiatedFormat, SyncMode, TestToneMode,
 };
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Stream, StreamConfig};
 
+use super::analysis_worker::AnalysisWorker;
+use super::callback_metrics::{CallbackMetrics, LockFreeSnapshot};
 use super::servo::{create_servo_ring_buffer, ServoControl, ServoWriter};
 use super::shm_capture::ShmCaptureHandle;
-use super::{AudioPipeline, PipelineParams, TelemetrySnapshot};
+use super::{
+    create_param_slot_channel, AudioPipeline, DiagnosticSnapshot, ParamSlotProducer,
+    TelemetrySnapshot,
+};
 use types::{now_epoch_ms, score_output_device_name};
 
 pub struct AudioStreamer {
@@ -41,12 +46,13 @@ pub struct AudioStreamer {
     pub want_running: Arc<AtomicBool>,
     pub is_paused: Arc<AtomicBool>,
     pub test_tone_active: Arc<AtomicBool>,
-    pub test_tone_mode: Arc<Mutex<TestToneMode>>,
+    pub test_tone_mode: Arc<AtomicU8>,
     pub needs_rebuild: Arc<AtomicBool>,
     pub last_callback_epoch_ms: Arc<AtomicU64>,
     pub dsp_load_per_mille: Arc<AtomicU32>,
     pub active_hw_buffer_frames: Arc<AtomicUsize>,
     pub captured_frames_total: Arc<AtomicU64>,
+    pub rendered_frames_total: Arc<AtomicU64>,
     pub system_volume_bits: Arc<AtomicU32>,
     pub pipeline: Arc<Mutex<AudioPipeline>>,
     pub player: Arc<super::player::TrackPlayer>,
@@ -59,15 +65,19 @@ pub struct AudioStreamer {
     retry_backoff_ms: u64,
     pub saved_physical_output_id: Option<u32>,
     pub ipc_server: Option<Arc<super::transport::IpcAudioServer>>,
+    pub ipc_listener_status: IpcListenerStatus,
+    pub negotiated_format: NegotiatedFormat,
     pub input_capture_enabled: Arc<AtomicBool>,
     pub chip_profile: Arc<Mutex<super::hardware_detect::HardwareChipProfile>>,
     pub(super) input_stream: Option<Stream>,
     pub(super) output_stream: Option<Stream>,
     servo_control: Option<ServoControl>,
     writer_handle: Option<Arc<Mutex<ServoWriter>>>,
-    param_tx: Mutex<Option<rtrb::Producer<PipelineParams>>>,
+    param_tx: Mutex<Option<ParamSlotProducer>>,
     param_sync_dirty: AtomicBool,
-    telemetry_snapshot: Arc<Mutex<TelemetrySnapshot>>,
+    telemetry_snapshot: Arc<LockFreeSnapshot<TelemetrySnapshot>>,
+    callback_metrics: Arc<CallbackMetrics>,
+    analysis_worker: Option<AnalysisWorker>,
     health_state: AudioHealthState,
     pending_health_notice: Option<String>,
     started_at_epoch_ms: u64,
@@ -94,7 +104,8 @@ impl AudioStreamer {
         pipeline.set_dac_flavor(saved_flavor);
         let initial_outputs = Self::available_output_names();
         let default_output = initial_outputs.first().cloned();
-        let initial_chip = super::hardware_detect::HardwareChipProfile::detect(default_output.as_deref());
+        let initial_chip =
+            super::hardware_detect::HardwareChipProfile::detect(default_output.as_deref());
         let now_ms = now_epoch_ms();
         Self {
             sync_mode: crate::dsp::volume_storage::load_sync_mode_setting(),
@@ -103,12 +114,13 @@ impl AudioStreamer {
             want_running: Arc::new(AtomicBool::new(false)),
             is_paused: Arc::new(AtomicBool::new(false)),
             test_tone_active: Arc::new(AtomicBool::new(false)),
-            test_tone_mode: Arc::new(Mutex::new(TestToneMode::AcousticHarmonics)),
+            test_tone_mode: Arc::new(AtomicU8::new(TestToneMode::AcousticHarmonics.to_u8())),
             needs_rebuild: Arc::new(AtomicBool::new(false)),
             last_callback_epoch_ms: Arc::new(AtomicU64::new(0)),
-            dsp_load_per_mille: Arc::new(AtomicU32::new(12)),
+            dsp_load_per_mille: Arc::new(AtomicU32::new(0)),
             active_hw_buffer_frames: Arc::new(AtomicUsize::new(512)),
             captured_frames_total: Arc::new(AtomicU64::new(0)),
+            rendered_frames_total: Arc::new(AtomicU64::new(0)),
             system_volume_bits: {
                 let (_, saved_scalar) = crate::dsp::volume_storage::load_volume_settings();
                 Arc::new(AtomicU32::new(saved_scalar.to_bits()))
@@ -124,6 +136,8 @@ impl AudioStreamer {
             retry_backoff_ms: 2000,
             saved_physical_output_id: None,
             ipc_server: None,
+            ipc_listener_status: IpcListenerStatus::Stopped,
+            negotiated_format: NegotiatedFormat::default(),
             input_capture_enabled: Arc::new(AtomicBool::new(false)),
             chip_profile: Arc::new(Mutex::new(initial_chip)),
             input_stream: None,
@@ -132,7 +146,9 @@ impl AudioStreamer {
             writer_handle: None,
             param_tx: Mutex::new(None),
             param_sync_dirty: AtomicBool::new(false),
-            telemetry_snapshot: Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            telemetry_snapshot: Arc::new(LockFreeSnapshot::new(TelemetrySnapshot::default())),
+            callback_metrics: Arc::new(CallbackMetrics::new()),
+            analysis_worker: None,
             health_state: AudioHealthState::Connecting,
             pending_health_notice: None,
             started_at_epoch_ms: 0,
@@ -152,6 +168,11 @@ impl AudioStreamer {
         self.active_capture_backend
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_test_servo(&mut self, control: ServoControl) {
+        self.servo_control = Some(control);
+    }
+
     pub fn health_state(&self) -> AudioHealthState {
         self.health_state.clone()
     }
@@ -160,19 +181,30 @@ impl AudioStreamer {
         self.pending_health_notice.take()
     }
 
-    /// Snapshots the UI-side `AudioPipeline` configuration and pushes it over a lock-free
-    /// `rtrb` queue to the audio-thread-owned pipeline without blocking live audio.
+    pub fn ipc_listener_status(&self) -> &IpcListenerStatus {
+        &self.ipc_listener_status
+    }
+
+    pub fn negotiated_format(&self) -> NegotiatedFormat {
+        self.negotiated_format
+    }
+
+    /// Prepares all biquad and enhancer filter coefficients OFF-THREAD on the control thread
+    /// and publishes them via a preallocated slot into the lock-free `rtrb` parameter ring,
+    /// reclaiming any retired slots returned by the audio thread.
     pub fn publish_pipeline_params(&self) {
-        let params = match self.pipeline.lock() {
-            Ok(pipe) => pipe.snapshot_params(),
-            Err(_) => {
-                self.param_sync_dirty.store(true, Ordering::Release);
-                return;
-            }
-        };
         if let Ok(mut tx_guard) = self.param_tx.lock() {
             if let Some(tx) = tx_guard.as_mut() {
-                if tx.push(params).is_err() {
+                tx.reclaim();
+                let gen = tx.next_generation();
+                let bank = match self.pipeline.lock() {
+                    Ok(pipe) => pipe.prepare_param_bank(gen),
+                    Err(_) => {
+                        self.param_sync_dirty.store(true, Ordering::Release);
+                        return;
+                    }
+                };
+                if tx.publish(bank).is_err() {
                     self.param_sync_dirty.store(true, Ordering::Release);
                 } else {
                     self.param_sync_dirty.store(false, Ordering::Release);
@@ -183,12 +215,104 @@ impl AudioStreamer {
         }
     }
 
-    /// Returns the latest non-blocking meter snapshot published by the audio thread.
+    /// Reclaims retired parameter slots and retired `TrackPlayer` PCM buffers on the control thread.
+    pub fn reclaim_retired_resources(&self) {
+        if let Ok(mut tx_guard) = self.param_tx.lock() {
+            if let Some(tx) = tx_guard.as_mut() {
+                tx.reclaim();
+            }
+        }
+        self.player.reclaim_retired();
+    }
+
+    /// Returns the latest non-blocking meter snapshot published by the audio thread,
+    /// enriched with the off-thread visualization worker's calibrated 32-band spectrum.
     pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
-        self.telemetry_snapshot
-            .lock()
-            .map(|s| *s)
-            .unwrap_or_default()
+        self.diagnostic_snapshot().audio
+    }
+
+    /// Returns the unified, timestamped diagnostic snapshot for all UI views.
+    pub fn diagnostic_snapshot(&self) -> DiagnosticSnapshot {
+        let mut audio = self.telemetry_snapshot.load();
+        let mut thd_n_percent = None;
+        let mut thd_n_db = None;
+        let mut thd_n_stimulus_active = false;
+        let mut analysis_dropped_blocks = 0u64;
+
+        if let Some(ref worker) = self.analysis_worker {
+            let a_snap = worker.snapshot();
+            analysis_dropped_blocks = worker.dropped_blocks();
+            if a_snap.fft_frames_analyzed > 0 && !audio.is_idle_silent {
+                audio.calibrated_spectrum_32 = a_snap.calibrated_spectrum_32;
+                audio.spectrum_32 = a_snap.spectrum_32;
+            }
+            thd_n_percent = a_snap.thd_n_percent;
+            thd_n_db = a_snap.thd_n_db;
+            thd_n_stimulus_active = a_snap.thd_n_stimulus_active;
+        }
+
+        let (servo_avail, servo_target, servo_cap, drift_ppm, acct, servo_active) =
+            if let Some(ref ctrl) = self.servo_control {
+                let (a, t, d) = ctrl.pll_telemetry();
+                (
+                    a,
+                    t,
+                    ctrl.capacity_frames(),
+                    d,
+                    ctrl.frame_accounting(),
+                    true,
+                )
+            } else {
+                (
+                    0,
+                    self.sync_mode.target_frames(),
+                    0,
+                    0.0,
+                    super::servo::FrameAccountingSnapshot {
+                        rendered_frames: self.rendered_frames_total.load(Ordering::Relaxed),
+                        ..Default::default()
+                    },
+                    false,
+                )
+            };
+
+        let ipc_telem = self
+            .ipc_server
+            .as_ref()
+            .map(|s| s.telemetry())
+            .unwrap_or_default();
+        let cb_snap = self.callback_metrics.snapshot();
+        let latency = self.latency_breakdown();
+
+        DiagnosticSnapshot {
+            audio,
+            thd_n_percent,
+            thd_n_db,
+            thd_n_stimulus_active,
+            servo_available_frames: servo_avail,
+            servo_target_frames: servo_target,
+            servo_capacity_frames: servo_cap,
+            drift_ppm,
+            servo_active,
+            frames_requested: acct.requested_frames,
+            frames_accepted: acct.accepted_frames,
+            frames_dropped: acct.dropped_frames,
+            frames_rendered: self
+                .rendered_frames_total
+                .load(Ordering::Relaxed)
+                .max(acct.rendered_frames),
+            ring_overflow_events: acct.overflow_events,
+            ring_underrun_events: acct.underrun_events,
+            player_starvation_events: self.player.starvation_events(),
+            analysis_dropped_blocks,
+            ipc_listener_ok: self.ipc_listener_status.is_ok(),
+            ipc_active_clients: ipc_telem.active_clients,
+            ipc_sequence_gaps: ipc_telem.sequence_gaps,
+            ipc_rejected_packets: ipc_telem.rejected_packets,
+            callback: cb_snap,
+            latency,
+            timestamp_epoch_ms: audio.timestamp_epoch_ms,
+        }
     }
 
     pub fn set_dac_flavor(&self, flavor: super::enhancer::DacHardwareFlavor) {
@@ -477,7 +601,9 @@ impl AudioStreamer {
                 self.selected_output_name = Some(target.clone());
                 let new_chip = super::hardware_detect::HardwareChipProfile::detect(Some(&target));
                 self.update_chip_profile(new_chip);
-                if self.is_running.load(Ordering::SeqCst) || self.want_running.load(Ordering::SeqCst) {
+                if self.is_running.load(Ordering::SeqCst)
+                    || self.want_running.load(Ordering::SeqCst)
+                {
                     let _ = self.restart();
                 }
                 return (target, true);
@@ -523,7 +649,10 @@ impl AudioStreamer {
         let mut out_dev = None;
 
         // 1. Resolve virtual capture device (microphones strictly forbidden)
-        let in_devs: Vec<Device> = host.input_devices().map(|iter| iter.collect()).unwrap_or_default();
+        let in_devs: Vec<Device> = host
+            .input_devices()
+            .map(|iter| iter.collect())
+            .unwrap_or_default();
         if let Some(ref target) = self.selected_input_name {
             in_dev = in_devs
                 .iter()
@@ -566,13 +695,18 @@ impl AudioStreamer {
         }
 
         // 2. Resolve physical output playback device (NEVER select a virtual loopback as physical output)
-        let out_devs: Vec<Device> = host.output_devices().map(|iter| iter.collect()).unwrap_or_default();
+        let out_devs: Vec<Device> = host
+            .output_devices()
+            .map(|iter| iter.collect())
+            .unwrap_or_default();
         if let Some(ref target) = self.selected_output_name {
             out_dev = out_devs
                 .iter()
                 .find(|d| {
                     d.name()
-                        .map(|n| n == target.as_str() && !crate::driver::is_virtual_audio_device_name(&n))
+                        .map(|n| {
+                            n == target.as_str() && !crate::driver::is_virtual_audio_device_name(&n)
+                        })
                         .unwrap_or(false)
                 })
                 .cloned();
@@ -610,7 +744,8 @@ impl AudioStreamer {
     }
 
     pub fn restart(&mut self) -> Result<(), String> {
-        let keep_wanted = self.want_running.load(Ordering::SeqCst) || self.is_running.load(Ordering::SeqCst);
+        let keep_wanted =
+            self.want_running.load(Ordering::SeqCst) || self.is_running.load(Ordering::SeqCst);
         self.stop_internal();
         if keep_wanted {
             self.want_running.store(true, Ordering::SeqCst);
@@ -626,12 +761,10 @@ impl AudioStreamer {
     }
 
     pub fn cycle_test_tone_mode(&self) -> TestToneMode {
-        if let Ok(mut lock) = self.test_tone_mode.lock() {
-            *lock = lock.next();
-            *lock
-        } else {
-            TestToneMode::AcousticHarmonics
-        }
+        let cur = TestToneMode::from_u8(self.test_tone_mode.load(Ordering::Relaxed));
+        let next = cur.next();
+        self.test_tone_mode.store(next.to_u8(), Ordering::Release);
+        next
     }
 
     pub fn is_test_tone_active(&self) -> bool {
@@ -639,10 +772,7 @@ impl AudioStreamer {
     }
 
     pub fn current_test_tone_mode(&self) -> TestToneMode {
-        self.test_tone_mode
-            .lock()
-            .map(|m| *m)
-            .unwrap_or(TestToneMode::AcousticHarmonics)
+        TestToneMode::from_u8(self.test_tone_mode.load(Ordering::Relaxed))
     }
 
     pub fn toggle_pause(&self) -> bool {
@@ -785,10 +915,7 @@ impl AudioStreamer {
                         "System-wide sound needs setup. Press F12 to finish, or keep listening with App-Only EQ."
                             .to_string(),
                     );
-                    (
-                        false,
-                        format!("System-Wide EQ: [OFF] ({})", reason),
-                    )
+                    (false, format!("System-Wide EQ: [OFF] ({})", reason))
                 }
             }
         } else {
@@ -848,7 +975,8 @@ impl AudioStreamer {
         let safe_vol = volume.clamp(0.0, 1.0);
         let (player_pct, _) = crate::dsp::volume_storage::load_volume_settings();
         crate::dsp::volume_storage::save_volume_settings(player_pct, safe_vol);
-        self.system_volume_bits.store(safe_vol.to_bits(), Ordering::Relaxed);
+        self.system_volume_bits
+            .store(safe_vol.to_bits(), Ordering::Relaxed);
         platform::sync_master_volume(self, safe_vol);
     }
 
@@ -872,7 +1000,10 @@ impl AudioStreamer {
             self.update_chip_profile(detected);
         }
 
-        let dev_name_lower = out_dev.name().map(|n| n.trim().to_lowercase()).unwrap_or_default();
+        let dev_name_lower = out_dev
+            .name()
+            .map(|n| n.trim().to_lowercase())
+            .unwrap_or_default();
         let is_linux_pipewire = cfg!(target_os = "linux")
             && (dev_name_lower == "pipewire"
                 || dev_name_lower == "default"
@@ -882,9 +1013,7 @@ impl AudioStreamer {
             let supports_48k = out_dev
                 .supported_output_configs()
                 .map(|mut it| {
-                    it.any(|r| {
-                        r.min_sample_rate().0 <= 48000 && r.max_sample_rate().0 >= 48000
-                    })
+                    it.any(|r| r.min_sample_rate().0 <= 48000 && r.max_sample_rate().0 >= 48000)
                 })
                 .unwrap_or(false);
             if supports_48k {
@@ -917,12 +1046,16 @@ impl AudioStreamer {
             buffer_size,
         };
 
-        let audio_pipe = if let Ok(mut pipe) = self.pipeline.lock() {
+        let mut audio_pipe = if let Ok(mut pipe) = self.pipeline.lock() {
             pipe.set_sample_rate(sample_rate as f32);
             pipe.clone()
         } else {
             AudioPipeline::new(sample_rate as f32)
         };
+        // Offload 2,048-point visualization FFT off the real-time audio callback to AnalysisWorker.
+        audio_pipe.telemetry.defer_spectrum_fft = true;
+        let initial_bank = audio_pipe.prepare_param_bank(0);
+
         // Keep the in-memory TrackPlayer locked to the active hardware DAC sample rate
         // so song playback speed, duration, and waveform timeline match wall-clock time 1:1.
         self.player.set_target_sample_rate(sample_rate);
@@ -947,20 +1080,45 @@ impl AudioStreamer {
         servo_ctrl.set_user_target_frames(effective_target, initial_max_auto, start_now);
         servo_ctrl.start_grace_window(start_now, 3_500);
         reader.set_resampling_mode(initial_resampler);
-        self.servo_control = Some(servo_ctrl);
+        self.servo_control = Some(servo_ctrl.clone());
 
-        let (param_tx, param_rx) = rtrb::RingBuffer::<PipelineParams>::new(32);
+        let (param_tx, param_rx) = create_param_slot_channel(32, initial_bank);
         if let Ok(mut tx_guard) = self.param_tx.lock() {
             *tx_guard = Some(param_tx);
         }
 
+        if let Some(mut old_worker) = self.analysis_worker.take() {
+            old_worker.stop();
+        }
+        let (analysis_worker, analysis_tx) = AnalysisWorker::spawn(sample_rate, 64);
+        self.analysis_worker = Some(analysis_worker);
+        self.callback_metrics.reset();
+
         if let Some(old_ipc) = self.ipc_server.take() {
             old_ipc.stop();
         }
-        let ipc = Arc::new(super::transport::IpcAudioServer::new(writer));
+        let ipc = Arc::new(super::transport::IpcAudioServer::new_with_config(
+            writer,
+            sample_rate,
+            super::transport::IpcSampleRatePolicy::ConvertToTarget,
+        ));
         let writer_arc = ipc.writer();
         self.writer_handle = Some(writer_arc);
-        let _ = ipc.start();
+        match ipc.start() {
+            Ok(()) => {
+                self.ipc_listener_status = IpcListenerStatus::Running;
+            }
+            Err(err) => {
+                let reason = ipc
+                    .last_start_error()
+                    .unwrap_or_else(|| format!("IPC listener failed to bind: {}", err));
+                self.ipc_listener_status = IpcListenerStatus::Failed(reason.clone());
+                self.pending_health_notice = Some(format!(
+                    "Local playback is ready, but external IPC listener failed to start ({})",
+                    reason
+                ));
+            }
+        }
         self.ipc_server = Some(ipc);
 
         let out_name = out_dev.name().unwrap_or_default();
@@ -972,17 +1130,22 @@ impl AudioStreamer {
             reader_handoff: Arc::new(Mutex::new(Some(reader))),
             pipe_handoff: Arc::new(Mutex::new(Some(audio_pipe))),
             param_rx_handoff: Arc::new(Mutex::new(Some(param_rx))),
+            analysis_tx_handoff: Arc::new(Mutex::new(Some(analysis_tx))),
+            servo_control: Some(servo_ctrl),
             telemetry_out: Arc::clone(&self.telemetry_snapshot),
+            callback_metrics: Arc::clone(&self.callback_metrics),
             test_active: Arc::clone(&self.test_tone_active),
-            test_mode_arc: Arc::clone(&self.test_tone_mode),
+            test_mode_atomic: Arc::clone(&self.test_tone_mode),
             is_paused_out: Arc::clone(&self.is_paused),
             player_arc: Arc::clone(&self.player),
             last_cb_arc: Arc::clone(&self.last_callback_epoch_ms),
             dsp_load_arc: Arc::clone(&self.dsp_load_per_mille),
             hw_buf_arc: Arc::clone(&self.active_hw_buffer_frames),
+            rendered_frames_arc: Arc::clone(&self.rendered_frames_total),
             sys_vol_arc: Arc::clone(&self.system_volume_bits),
             out_is_external_dac,
             callback_sr,
+            promote_rt_thread: !cfg!(test),
         };
         let make_pcm_cb = move || factory.build_cb();
 
@@ -996,6 +1159,16 @@ impl AudioStreamer {
             needs_rebuild_out,
             make_pcm_cb,
         )?;
+
+        self.negotiated_format = NegotiatedFormat {
+            output_sample_rate: sample_rate,
+            input_sample_rate: sample_rate,
+            channels,
+            requested_buffer_frames: requested_hw_frames,
+            active_buffer_frames: self.active_hw_buffer_frames.load(Ordering::Relaxed),
+            fell_back_to_default_buffer: requested_hw_frames.is_some()
+                && matches!(config.buffer_size, cpal::BufferSize::Default),
+        };
 
         self.is_running.store(true, Ordering::SeqCst);
         self.started_at_epoch_ms = now_epoch_ms();
@@ -1038,6 +1211,10 @@ impl AudioStreamer {
         }
         if let Some(ipc) = self.ipc_server.take() {
             ipc.stop();
+        }
+        self.ipc_listener_status = IpcListenerStatus::Stopped;
+        if let Some(mut worker) = self.analysis_worker.take() {
+            worker.stop();
         }
         platform::stop_platform_streams(self);
         if let Some(s) = self.output_stream.take() {

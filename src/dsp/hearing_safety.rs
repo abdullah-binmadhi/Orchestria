@@ -264,12 +264,8 @@ impl HearingSafetyConfig {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("hearing_safety.json");
-            let tmp_path = path.with_file_name(format!(
-                "{}.{}.{}.tmp",
-                file_name,
-                std::process::id(),
-                seq
-            ));
+            let tmp_path =
+                path.with_file_name(format!("{}.{}.{}.tmp", file_name, std::process::id(), seq));
             let write_ok = File::create(&tmp_path)
                 .and_then(|mut f| {
                     f.write_all(json.as_bytes())?;
@@ -356,9 +352,7 @@ pub fn compute_safe_target_volume(
     let reduction_db = (current_spl_db - target_spl).max(1.0);
     let cur_vol = current_vol_scalar.clamp(0.05, 1.0);
     let new_vol_db = os_volume_to_db(cur_vol) - reduction_db;
-    let new_scalar = 10.0_f32
-        .powf(new_vol_db / 60.0)
-        .clamp(0.05, cur_vol);
+    let new_scalar = 10.0_f32.powf(new_vol_db / 60.0).clamp(0.05, cur_vol);
     (new_scalar, reduction_db)
 }
 
@@ -633,16 +627,46 @@ mod tests {
     fn test_estimate_spl_differs_by_gear_drive_profile() {
         let lufs = -12.0;
         let vol = 0.70;
-        let easy = estimate_spl_db(lufs, vol, &DeviceHearingCalibration::new(GearDriveProfile::EasyToDrive)).unwrap();
-        let std_hp = estimate_spl_db(lufs, vol, &DeviceHearingCalibration::new(GearDriveProfile::Standard)).unwrap();
-        let hard = estimate_spl_db(lufs, vol, &DeviceHearingCalibration::new(GearDriveProfile::HardToDrive)).unwrap();
-        let spk = estimate_spl_db(lufs, vol, &DeviceHearingCalibration::new(GearDriveProfile::Speakers)).unwrap();
+        let easy = estimate_spl_db(
+            lufs,
+            vol,
+            &DeviceHearingCalibration::new(GearDriveProfile::EasyToDrive),
+        )
+        .unwrap();
+        let std_hp = estimate_spl_db(
+            lufs,
+            vol,
+            &DeviceHearingCalibration::new(GearDriveProfile::Standard),
+        )
+        .unwrap();
+        let hard = estimate_spl_db(
+            lufs,
+            vol,
+            &DeviceHearingCalibration::new(GearDriveProfile::HardToDrive),
+        )
+        .unwrap();
+        let spk = estimate_spl_db(
+            lufs,
+            vol,
+            &DeviceHearingCalibration::new(GearDriveProfile::Speakers),
+        )
+        .unwrap();
 
         assert!(easy > std_hp);
         assert!(std_hp > hard);
         assert!(hard > spk);
-        assert!(estimate_spl_db(-72.0, vol, &DeviceHearingCalibration::new(GearDriveProfile::Standard)).is_none());
-        assert!(estimate_spl_db(lufs, 0.0, &DeviceHearingCalibration::new(GearDriveProfile::Standard)).is_none());
+        assert!(estimate_spl_db(
+            -72.0,
+            vol,
+            &DeviceHearingCalibration::new(GearDriveProfile::Standard)
+        )
+        .is_none());
+        assert!(estimate_spl_db(
+            lufs,
+            0.0,
+            &DeviceHearingCalibration::new(GearDriveProfile::Standard)
+        )
+        .is_none());
     }
 
     #[test]
@@ -653,26 +677,57 @@ mod tests {
 
         // Loud signal: EasyToDrive (104) + (-10) + 0 = 94 dB > 75 dB
         for i in 0..10 {
-            let notice = tracker.step_with_dt(0.1, t0 + Duration::from_millis(i * 100), -10.0, 1.0, "Moondrop KATO", &gear, true);
+            let notice = tracker.step_with_dt(
+                0.1,
+                t0 + Duration::from_millis(i * 100),
+                -10.0,
+                1.0,
+                "Moondrop KATO",
+                &gear,
+                true,
+            );
             assert!(notice.is_none());
         }
-        assert_eq!(tracker.zone, HearingLevelZone::GettingLoud, "1s spike should not yet escalate to TooLoud");
+        assert_eq!(
+            tracker.zone,
+            HearingLevelZone::GettingLoud,
+            "1s spike should not yet escalate to TooLoud"
+        );
 
         // Sustain past 3.0 seconds
         for i in 10..35 {
-            let _ = tracker.step_with_dt(0.1, t0 + Duration::from_millis(i * 100), -10.0, 1.0, "Moondrop KATO", &gear, true);
+            let _ = tracker.step_with_dt(
+                0.1,
+                t0 + Duration::from_millis(i * 100),
+                -10.0,
+                1.0,
+                "Moondrop KATO",
+                &gear,
+                true,
+            );
         }
         assert_eq!(tracker.zone, HearingLevelZone::TooLoud);
 
         // Sustain past 10.0 seconds -> cross-tab notice fires once
         let mut fired = None;
         for i in 35..110 {
-            if let Some(msg) = tracker.step_with_dt(0.1, t0 + Duration::from_millis(i * 100), -10.0, 1.0, "Moondrop KATO", &gear, true) {
+            if let Some(msg) = tracker.step_with_dt(
+                0.1,
+                t0 + Duration::from_millis(i * 100),
+                -10.0,
+                1.0,
+                "Moondrop KATO",
+                &gear,
+                true,
+            ) {
                 fired = Some(msg);
                 break;
             }
         }
-        assert!(fired.is_some(), "Expected calm cross-tab notice after 10s sustained loud audio");
+        assert!(
+            fired.is_some(),
+            "Expected calm cross-tab notice after 10s sustained loud audio"
+        );
     }
 
     #[test]
@@ -696,7 +751,10 @@ mod tests {
 
         let reloaded = HearingSafetyConfig::load();
         assert_eq!(reloaded.safe_limit_db, 80);
-        assert_eq!(reloaded.devices.get("hd 600").map(|d| d.drive_profile), Some(GearDriveProfile::HardToDrive));
+        assert_eq!(
+            reloaded.devices.get("hd 600").map(|d| d.drive_profile),
+            Some(GearDriveProfile::HardToDrive)
+        );
         assert!(reloaded.devices.contains_key("my iem"));
 
         let _ = fs::remove_file(HearingSafetyConfig::path());

@@ -13,7 +13,10 @@ use std::sync::Arc;
 /// `SHA256SUMS` and its `.minisig` signature, located next to the archive in the same release.
 pub fn checksum_urls(archive_url: &str) -> Option<(String, String)> {
     let (dir, _) = archive_url.rsplit_once('/')?;
-    Some((format!("{dir}/SHA256SUMS"), format!("{dir}/SHA256SUMS.minisig")))
+    Some((
+        format!("{dir}/SHA256SUMS"),
+        format!("{dir}/SHA256SUMS.minisig"),
+    ))
 }
 
 async fn fetch_text(url: &str) -> Result<String, String> {
@@ -176,9 +179,7 @@ pub(super) fn resume_total(range: &str, offset: u64) -> Option<u64> {
     let (span, size) = range.strip_prefix("bytes ")?.split_once('/')?;
     let (start, end) = span.split_once('-')?;
     let size = size.parse::<u64>().ok()?;
-    (start.parse::<u64>().ok()? == offset
-        && offset < size
-        && end.parse::<u64>().ok()? == size - 1)
+    (start.parse::<u64>().ok()? == offset && offset < size && end.parse::<u64>().ok()? == size - 1)
         .then_some(size)
 }
 
@@ -237,7 +238,9 @@ where
 
         let is_partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
         let total_size = if is_partial {
-            let total = res.headers().get(reqwest::header::CONTENT_RANGE)
+            let total = res
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|range| resume_total(range, existing_len));
             if total.is_none() || existing_len == 0 {
@@ -270,6 +273,8 @@ where
             match response.chunk().await {
                 Ok(Some(chunk)) => {
                     if let Err(e) = file.write_all(&chunk) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&part_path);
                         return Err(format!("Failed writing update archive to disk: {}", e));
                     }
                     downloaded += chunk.len() as u64;
@@ -283,7 +288,8 @@ where
                 }
             }
         }
-        file.flush().map_err(|e| format!("Failed to flush update archive: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush update archive: {e}"))?;
         drop(file);
 
         if stream_ok {
@@ -356,10 +362,74 @@ where
 {
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Failed to get current executable path: {}", e))?;
+    apply_self_update_to_target(
+        download_url,
+        &current_exe,
+        &rollback_binary_path(),
+        UPDATE_PUBLIC_KEY,
+        Some(&crate::driver::bundle::user_driver_cache_dir()),
+        progress_cb,
+        cancel_signal,
+    )
+    .await
+}
 
-    let temp_dir = std::env::temp_dir().join(format!("orchestria_update_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&temp_dir);
+/// Target-isolated self-update implementation used by both production [`apply_self_update`]
+/// and deterministic release-qualification tests (against local mock HTTP servers and private
+/// temp directories without touching the live executable or host config).
+pub async fn apply_self_update_to_target<F>(
+    download_url: &str,
+    target_exe: &Path,
+    rollback_dest: &Path,
+    public_key: &str,
+    driver_cache_dir: Option<&Path>,
+    progress_cb: F,
+    cancel_signal: Arc<AtomicBool>,
+) -> Result<PathBuf, String>
+where
+    F: Fn(u64, Option<u64>) + Send + 'static,
+{
+    static UPDATE_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let run_id = UPDATE_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "orchestria_update_{}_{}",
+        std::process::id(),
+        run_id
+    ));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed to create temporary update directory: {}", e))?;
 
+    let result = apply_self_update_inner(
+        download_url,
+        target_exe,
+        rollback_dest,
+        public_key,
+        driver_cache_dir,
+        &temp_dir,
+        progress_cb,
+        cancel_signal,
+    )
+    .await;
+
+    // Always clean up temp staging directory even when an update fails or is cancelled.
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_self_update_inner<F>(
+    download_url: &str,
+    target_exe: &Path,
+    rollback_dest: &Path,
+    public_key: &str,
+    driver_cache_dir: Option<&Path>,
+    temp_dir: &Path,
+    progress_cb: F,
+    cancel_signal: Arc<AtomicBool>,
+) -> Result<PathBuf, String>
+where
+    F: Fn(u64, Option<u64>) + Send + 'static,
+{
     let is_zip = download_url.ends_with(".zip");
     let archive_path = temp_dir.join(if is_zip {
         "update.zip"
@@ -367,7 +437,7 @@ where
         "update.tar.gz"
     });
 
-    // 1. Fetch release SHA256SUMS and verify signature if UPDATE_PUBLIC_KEY is configured.
+    // 1. Fetch release SHA256SUMS and verify signature if `public_key` is configured.
     let archive_name = download_url
         .rsplit('/')
         .next()
@@ -376,9 +446,9 @@ where
     let (sums_url, sig_url) =
         checksum_urls(download_url).ok_or("Update URL is not a release asset URL")?;
     let sums = fetch_text(&sums_url).await?;
-    if !UPDATE_PUBLIC_KEY.trim().is_empty() {
+    if !public_key.trim().is_empty() {
         let signature = fetch_text(&sig_url).await?;
-        integrity::verify_minisign(sums.as_bytes(), &signature, UPDATE_PUBLIC_KEY)?;
+        integrity::verify_minisign(sums.as_bytes(), &signature, public_key)?;
     }
     let expected = integrity::expected_sha256_for(&sums, &archive_name)
         .ok_or_else(|| format!("{} is missing from SHA256SUMS", archive_name))?;
@@ -395,7 +465,8 @@ where
 
     // 3. Unpack archive.
     let extract_dir = temp_dir.join("extracted");
-    let _ = std::fs::create_dir_all(&extract_dir);
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Failed to create extraction directory: {}", e))?;
 
     if is_zip {
         let status = Command::new("tar")
@@ -462,38 +533,38 @@ where
     // 5. Verify native executable magic (Mach-O / ELF / PE MZ) and minimum binary size (>= 1 MB).
     verify_extracted_binary(&new_bin_path)?;
 
-    // 6. Save single-generation rollback backup of current_exe before modifying anything.
-    let _ = save_rollback_backup(&current_exe);
+    // 6. Save single-generation rollback backup of `target_exe` before modifying anything.
+    let _ = save_rollback_backup_to(target_exe, rollback_dest);
 
-    // 7. Perform atomic swap over current_exe (with macOS quarantine strip + ad-hoc codesign).
-    atomic_replace_binary(&new_bin_path, &current_exe)?;
+    // 7. Perform atomic swap over `target_exe` (with macOS quarantine strip + ad-hoc codesign).
+    atomic_replace_binary(&new_bin_path, target_exe)?;
 
-    // 8. Stage updated HAL driver bundle cleanly into ~/.local/share/orchestria/ (matching install.sh)
+    // 8. Stage updated HAL driver bundle cleanly into `driver_cache_dir` (matching install.sh)
     //    instead of cluttering bin/, and remove any legacy sibling copy if writable.
     let extracted_driver = extract_dir.join("OrchestriaAudio.driver");
     if extracted_driver.is_dir() {
-        let cache_dest =
-            crate::driver::bundle::user_driver_cache_dir().join("OrchestriaAudio.driver");
-        let _ = copy_dir_recursive(&extracted_driver, &cache_dest);
-        #[cfg(target_os = "macos")]
-        {
-            let _ = Command::new("xattr")
-                .args(["-dr", "com.apple.quarantine"])
-                .arg(&cache_dest)
-                .output();
-        }
-        if let Some(legacy_sibling) = current_exe.parent().map(|p| p.join("OrchestriaAudio.driver"))
-        {
-            if legacy_sibling.is_dir() && legacy_sibling != cache_dest {
-                let _ = std::fs::remove_dir_all(&legacy_sibling);
+        if let Some(cache_root) = driver_cache_dir {
+            let cache_dest = cache_root.join("OrchestriaAudio.driver");
+            let _ = copy_dir_recursive(&extracted_driver, &cache_dest);
+            #[cfg(target_os = "macos")]
+            {
+                let _ = Command::new("xattr")
+                    .args(["-dr", "com.apple.quarantine"])
+                    .arg(&cache_dest)
+                    .output();
+            }
+            if let Some(legacy_sibling) = target_exe
+                .parent()
+                .map(|p| p.join("OrchestriaAudio.driver"))
+            {
+                if legacy_sibling.is_dir() && legacy_sibling != cache_dest {
+                    let _ = std::fs::remove_dir_all(&legacy_sibling);
+                }
             }
         }
     }
 
-    // 9. Cleanup temp archive.
-    let _ = std::fs::remove_dir_all(&temp_dir);
-
-    Ok(current_exe)
+    Ok(target_exe.to_path_buf())
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -543,8 +614,10 @@ fn atomic_replace_binary(new_binary: &Path, target_exe: &Path) -> Result<(), Str
                 .output();
         }
 
-        std::fs::rename(&temp_target, target_exe)
-            .map_err(|e| format!("Failed to atomically replace executable: {}", e))?;
+        if let Err(e) = std::fs::rename(&temp_target, target_exe) {
+            let _ = std::fs::remove_file(&temp_target);
+            return Err(format!("Failed to atomically replace executable: {}", e));
+        }
 
         Ok(())
     }
@@ -618,7 +691,11 @@ pub fn restart_into_updated_binary() -> Result<(), String> {
             .args(&args)
             .env(AUTO_RELAUNCH_GUARD_ENV, "1")
             .exec();
-        Err(format!("Failed to exec updated binary {}: {}", exe.display(), err))
+        Err(format!(
+            "Failed to exec updated binary {}: {}",
+            exe.display(),
+            err
+        ))
     }
 
     #[cfg(windows)]
@@ -636,27 +713,37 @@ pub fn restart_into_updated_binary() -> Result<(), String> {
     }
 }
 
-/// Runs `orchestria update` / `orchestria --update` directly from the terminal.
+/// Runs `orchestria update` / `orchestria --update` directly from the terminal using
+/// the shared [`super::UpdateStateMachine`].
 pub async fn run_update_cli() -> Result<(), String> {
     let channel = detect_install_channel();
+    let mut machine = super::UpdateStateMachine::new();
+    machine.begin_check();
     println!(
         "Checking GitHub for Orchestria updates (current: {}, channel: {})...",
         current_display_version_label(),
         channel.label()
     );
 
-    let Some(info) = check_latest_release(UPDATE_REPO).await? else {
-        println!("Orchestria is up to date (no published releases found).");
-        return Ok(());
+    let check_tr = machine.on_check_result(check_latest_release(UPDATE_REPO).await);
+    let info = match check_tr.phase {
+        super::UpdatePhase::UpToDate { note, .. } => {
+            println!("{}", note);
+            return Ok(());
+        }
+        super::UpdatePhase::ExternallyManaged { info, hint } => {
+            println!(
+                "\nUpdate available: {}  ->  {}",
+                info.current_display_version(),
+                info.display_version()
+            );
+            println!("{}", hint);
+            return Ok(());
+        }
+        super::UpdatePhase::Available(info) => info,
+        super::UpdatePhase::Failed { message, .. } => return Err(message),
+        _ => return Ok(()),
     };
-
-    if !info.has_update {
-        println!(
-            "Orchestria is already up to date ({}).",
-            info.current_display_version()
-        );
-        return Ok(());
-    }
 
     println!(
         "\nUpdate available: {}  ->  {}",
@@ -669,17 +756,17 @@ pub async fn run_update_cli() -> Result<(), String> {
     }
     println!();
 
-    if info.is_externally_managed() {
-        if let Some(banner) = info.external_upgrade_hint() {
-            println!("{}", banner);
+    let (cancel, _) = match machine.begin_install(info.clone(), false) {
+        Ok(started) => started,
+        Err(rejected) => {
+            println!("{}", rejected.user_message);
+            return Ok(());
         }
-        return Ok(());
-    }
+    };
 
-    let cancel = Arc::new(AtomicBool::new(false));
     let last_pct = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_pct_cb = Arc::clone(&last_pct);
-    let path = apply_self_update_with_info(
+    let install_res = apply_self_update_with_info(
         &info,
         move |downloaded, total| {
             let pct = match total {
@@ -692,7 +779,10 @@ pub async fn run_update_cli() -> Result<(), String> {
                 let mb = downloaded as f64 / (1024.0 * 1024.0);
                 if let Some(t) = total {
                     let tot_mb = t as f64 / (1024.0 * 1024.0);
-                    eprint!("\rDownloading update... {:.1} / {:.1} MB ({}%)   ", mb, tot_mb, pct);
+                    eprint!(
+                        "\rDownloading update... {:.1} / {:.1} MB ({}%)   ",
+                        mb, tot_mb, pct
+                    );
                 } else {
                     eprint!("\rDownloading update... {:.1} MB   ", mb);
                 }
@@ -701,13 +791,33 @@ pub async fn run_update_cli() -> Result<(), String> {
         },
         cancel,
     )
-    .await?;
+    .await
+    .map(Some);
+
     eprintln!();
-    println!(
-        "Orchestria updated to {} at {}!",
-        info.display_version(),
-        path.display()
-    );
-    println!("Launch `orchestria` to start the new version.");
-    Ok(())
+    let final_tr = machine.on_install_result(info, install_res);
+    match final_tr.phase {
+        super::UpdatePhase::ReadyToRestart {
+            info,
+            installed_path,
+        } => {
+            if let Some(path) = installed_path {
+                println!(
+                    "Orchestria updated to {} at {}!",
+                    info.display_version(),
+                    path.display()
+                );
+            } else {
+                println!("Orchestria updated to {}!", info.display_version());
+            }
+            println!("Launch `orchestria` to start the new version.");
+            Ok(())
+        }
+        super::UpdatePhase::Cancelled { message, .. } => {
+            println!("{}", message);
+            Ok(())
+        }
+        super::UpdatePhase::Failed { message, .. } => Err(message),
+        _ => Ok(()),
+    }
 }

@@ -1,5 +1,8 @@
 # 07 — yt-dlp Fallback Lane
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 Specifies `services/ytdlp.py`: subprocess-based extraction for Phase 1 probes (Mode A) and
 the FALLBACK_DOWNLOADING lane. Design principles: **process isolation** (crashes can't take
 down the app), **killability** (cancel = terminate the process), **machine-readable

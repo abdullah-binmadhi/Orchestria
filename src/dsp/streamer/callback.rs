@@ -1,6 +1,15 @@
-//! Lock-free real-time output callback, cpal output opener, and legacy input stream builder.
+//! Lock-free, zero-allocation real-time output callback, cpal output opener, and legacy input stream builder.
+//!
+//! ## Real-Time Callback Invariants
+//! - Zero heap allocations and zero heap frees during rendering.
+//! - Zero blocking locks (and zero `try_lock` calls) on the rendering path.
+//! - Zero disk/network I/O on the rendering path.
+//! - Timing begins at callback entry BEFORE parameter bank application so the complete callback
+//!   duration is recorded into uncapped max, percentile histogram, and deadline-miss counters.
+//! - Source arbitration follows explicit priority: `LocalTrackPlayer` > `SystemCaptureRing` > `Silence`,
+//!   with optional calibrated `TestSignalGenerator` overlay.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -8,79 +17,136 @@ use cpal::{Device, Stream, StreamConfig};
 
 use super::types::{now_epoch_ms, TestToneMode};
 use super::AudioStreamer;
+use crate::dsp::analysis_worker::AnalysisProducer;
+use crate::dsp::callback_metrics::{CallbackMetrics, LockFreeSnapshot};
 use crate::dsp::player::TrackPlayer;
-use crate::dsp::servo::ServoReader;
-use crate::dsp::{AudioPipeline, PipelineParams, TelemetrySnapshot};
+use crate::dsp::servo::{ServoControl, ServoReader};
+use crate::dsp::{AudioPipeline, ParamSlotConsumer, TelemetrySnapshot};
+
+/// Owned audio-thread resources moved into the callback closure BEFORE stream startup so
+/// callback #0..N never lock any handoff mutex. If `open_cpal_output_stream` fails on a
+/// `BufferSize::Fixed` attempt and drops the closure, `Drop` returns the resources to the
+/// factory so the `BufferSize::Default` retry can reclaim them cleanly.
+struct CallbackResources {
+    reader: Option<ServoReader>,
+    pipe: Option<AudioPipeline>,
+    param_rx: Option<ParamSlotConsumer>,
+    analysis_tx: Option<AnalysisProducer>,
+    reader_handoff: Arc<Mutex<Option<ServoReader>>>,
+    pipe_handoff: Arc<Mutex<Option<AudioPipeline>>>,
+    param_rx_handoff: Arc<Mutex<Option<ParamSlotConsumer>>>,
+    analysis_tx_handoff: Arc<Mutex<Option<AnalysisProducer>>>,
+    active: bool,
+}
+
+impl Drop for CallbackResources {
+    fn drop(&mut self) {
+        if !self.active {
+            if let Some(r) = self.reader.take() {
+                if let Ok(mut g) = self.reader_handoff.lock() {
+                    *g = Some(r);
+                }
+            }
+            if let Some(p) = self.pipe.take() {
+                if let Ok(mut g) = self.pipe_handoff.lock() {
+                    *g = Some(p);
+                }
+            }
+            if let Some(rx) = self.param_rx.take() {
+                if let Ok(mut g) = self.param_rx_handoff.lock() {
+                    *g = Some(rx);
+                }
+            }
+            if let Some(atx) = self.analysis_tx.take() {
+                if let Ok(mut g) = self.analysis_tx_handoff.lock() {
+                    *g = Some(atx);
+                }
+            }
+        }
+    }
+}
 
 /// One-time handoff factory that lets output stream setup retry from `BufferSize::Fixed`
-/// to `BufferSize::Default` while keeping the steady-state audio callback completely
-/// lock-free on the reader, DSP pipeline, and parameter ring.
-pub(super) struct OutputCallbackFactory {
+/// to `BufferSize::Default` while keeping EVERY steady-state callback (including callback #0)
+/// completely lock-free, allocation-free, and free-free.
+pub struct OutputCallbackFactory {
     pub reader_handoff: Arc<Mutex<Option<ServoReader>>>,
     pub pipe_handoff: Arc<Mutex<Option<AudioPipeline>>>,
-    pub param_rx_handoff: Arc<Mutex<Option<rtrb::Consumer<PipelineParams>>>>,
-    pub telemetry_out: Arc<Mutex<TelemetrySnapshot>>,
+    pub param_rx_handoff: Arc<Mutex<Option<ParamSlotConsumer>>>,
+    pub analysis_tx_handoff: Arc<Mutex<Option<AnalysisProducer>>>,
+    pub servo_control: Option<ServoControl>,
+    pub telemetry_out: Arc<LockFreeSnapshot<TelemetrySnapshot>>,
+    pub callback_metrics: Arc<CallbackMetrics>,
     pub test_active: Arc<AtomicBool>,
-    pub test_mode_arc: Arc<Mutex<TestToneMode>>,
+    pub test_mode_atomic: Arc<AtomicU8>,
     pub is_paused_out: Arc<AtomicBool>,
     pub player_arc: Arc<TrackPlayer>,
     pub last_cb_arc: Arc<AtomicU64>,
     pub dsp_load_arc: Arc<AtomicU32>,
     pub hw_buf_arc: Arc<AtomicUsize>,
+    pub rendered_frames_arc: Arc<AtomicU64>,
     pub sys_vol_arc: Arc<AtomicU32>,
     pub out_is_external_dac: bool,
     pub callback_sr: f64,
+    pub promote_rt_thread: bool,
 }
 
 impl OutputCallbackFactory {
-    pub(super) fn build_cb(&self) -> impl FnMut(&mut [f32]) + Send + 'static {
-        let reader_handoff = Arc::clone(&self.reader_handoff);
-        let pipe_handoff = Arc::clone(&self.pipe_handoff);
-        let param_rx_handoff = Arc::clone(&self.param_rx_handoff);
+    /// Builds the production real-time output callback closure.
+    /// Moves owned DSP/ring resources out of handoff slots BEFORE returning the closure so
+    /// zero mutex locks occur inside the callback.
+    pub fn build_cb(&self) -> impl FnMut(&mut [f32]) + Send + 'static {
+        let reader = self.reader_handoff.lock().ok().and_then(|mut g| g.take());
+        let pipe = self.pipe_handoff.lock().ok().and_then(|mut g| g.take());
+        let param_rx = self.param_rx_handoff.lock().ok().and_then(|mut g| g.take());
+        let analysis_tx = self
+            .analysis_tx_handoff
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+
+        let mut res = CallbackResources {
+            reader,
+            pipe,
+            param_rx,
+            analysis_tx,
+            reader_handoff: Arc::clone(&self.reader_handoff),
+            pipe_handoff: Arc::clone(&self.pipe_handoff),
+            param_rx_handoff: Arc::clone(&self.param_rx_handoff),
+            analysis_tx_handoff: Arc::clone(&self.analysis_tx_handoff),
+            active: false,
+        };
+
+        let servo_control = self.servo_control.clone();
         let telemetry_out = Arc::clone(&self.telemetry_out);
+        let callback_metrics = Arc::clone(&self.callback_metrics);
         let test_active = Arc::clone(&self.test_active);
-        let test_mode_arc = Arc::clone(&self.test_mode_arc);
+        let test_mode_atomic = Arc::clone(&self.test_mode_atomic);
         let is_paused_out = Arc::clone(&self.is_paused_out);
         let player_arc = Arc::clone(&self.player_arc);
         let last_cb_arc = Arc::clone(&self.last_cb_arc);
         let dsp_load_arc = Arc::clone(&self.dsp_load_arc);
         let hw_buf_arc = Arc::clone(&self.hw_buf_arc);
+        let rendered_frames_arc = Arc::clone(&self.rendered_frames_arc);
         let sys_vol_arc = Arc::clone(&self.sys_vol_arc);
         let out_is_external_dac = self.out_is_external_dac;
         let callback_sr = self.callback_sr;
+        let callback_sr_u32 = callback_sr.round().max(8000.0) as u32;
 
-        let mut local_reader: Option<ServoReader> = None;
-        let mut local_pipe: Option<AudioPipeline> = None;
-        let mut local_param_rx: Option<rtrb::Consumer<PipelineParams>> = None;
         let mut scratch = vec![[0.0f32, 0.0f32]; 2048];
         let mut smoothed_gain = 1.0f32;
-        let mut sample_idx: u64 = 0;
-        let mut b0 = 0.0f32;
-        let mut b1 = 0.0f32;
-        let mut b2 = 0.0f32;
-        let mut seed: u64 = 987654321;
-        let mut rt_promoted = false;
+        let mut test_gen = crate::dsp::test_signals::TestSignalGenerator::new(callback_sr);
+        let mut rt_promoted = !self.promote_rt_thread;
+        let mut monotonic_seq: u64 = 0;
 
         move |data: &mut [f32]| {
+            // Measure the COMPLETE callback starting BEFORE parameter bank application.
+            let cb_t0 = std::time::Instant::now();
+            res.active = true;
+
             if !rt_promoted {
                 crate::dsp::rt_priority::promote_audio_thread_realtime(10.0);
                 rt_promoted = true;
-            }
-
-            if local_reader.is_none() {
-                if let Ok(mut slot) = reader_handoff.lock() {
-                    local_reader = slot.take();
-                }
-            }
-            if local_pipe.is_none() {
-                if let Ok(mut slot) = pipe_handoff.lock() {
-                    local_pipe = slot.take();
-                }
-            }
-            if local_param_rx.is_none() {
-                if let Ok(mut slot) = param_rx_handoff.lock() {
-                    local_param_rx = slot.take();
-                }
             }
 
             let total_frames = data.len() / 2;
@@ -88,24 +154,27 @@ impl OutputCallbackFactory {
                 hw_buf_arc.store(total_frames, Ordering::Relaxed);
             }
 
-            // Drain queued UI parameter snapshots even while paused so rapid edits
-            // never fill the ring or stall on resume.
-            if let (Some(rx), Some(pipe)) = (local_param_rx.as_mut(), local_pipe.as_mut()) {
-                let mut latest = None;
-                while let Ok(p) = rx.pop() {
-                    latest = Some(p);
-                }
-                if let Some(p) = latest {
-                    pipe.apply_params(&p);
+            // 1. Drain off-thread prepared parameter slots (zero alloc, zero free, zero trig;
+            //    superseded slots are pushed back to control thread for reclamation).
+            if let (Some(rx), Some(pipe)) = (res.param_rx.as_mut(), res.pipe.as_mut()) {
+                if let Some(bank) = rx.drain_latest() {
+                    pipe.apply_prepared_bank(bank);
                 }
             }
 
-            if is_paused_out.load(Ordering::SeqCst) {
+            let budget_ns = if total_frames > 0 && callback_sr > 0.0 {
+                ((total_frames as f64 / callback_sr) * 1_000_000_000.0) as u64
+            } else {
+                0
+            };
+
+            if is_paused_out.load(Ordering::Acquire) {
                 data.fill(0.0);
+                let elapsed_ns = cb_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                callback_metrics.record(elapsed_ns, budget_ns);
                 return;
             }
 
-            let cb_t0 = std::time::Instant::now();
             let v = f32::from_bits(sys_vol_arc.load(Ordering::Relaxed)).clamp(0.0, 1.0);
             let target_gain = if v <= 0.001 {
                 0.0f32
@@ -115,8 +184,15 @@ impl OutputCallbackFactory {
                 1.0f32
             };
 
-            // Process in 2,048-frame chunks so callbacks >2,048 frames never leave silent tails
-            // and internal DSP scratch buffers never reallocate.
+            let test_on = test_active.load(Ordering::Acquire);
+            let test_mode = TestToneMode::from_u8(test_mode_atomic.load(Ordering::Relaxed));
+            let now_ms = now_epoch_ms();
+
+            // 2. Process in 2,048-frame bounded chunks following explicit source priority:
+            //    Priority 1: LocalTrackPlayer (streaming ring or lock-free whole-buffer slot)
+            //    Priority 2: SystemCaptureRing (`ServoReader`) when player is inactive
+            //    Priority 3: Digital silence when neither source is active
+            //    Overlay: Calibrated `TestSignalGenerator` when armed
             let mut offset = 0usize;
             while offset < total_frames {
                 let chunk = (total_frames - offset).min(2048);
@@ -129,61 +205,32 @@ impl OutputCallbackFactory {
                 };
 
                 if player_frames == 0 {
-                    if let Some(r) = local_reader.as_mut() {
+                    if let Some(r) = res.reader.as_mut() {
                         r.read(slice);
                     } else {
                         slice.fill([0.0, 0.0]);
                     }
+                } else if player_frames < chunk {
+                    // Zero-fill unwritten EOF tail before test-tone mixing & DSP so stale
+                    // scratch frames are never replayed while DSP filter tails decay cleanly.
+                    slice[player_frames..].fill([0.0, 0.0]);
                 }
 
-                if test_active.load(Ordering::SeqCst) {
-                    let current_mode = test_mode_arc
-                        .try_lock()
-                        .map(|m| *m)
-                        .unwrap_or(TestToneMode::AcousticHarmonics);
-                    let sr = callback_sr as f32;
-
+                if test_on {
                     for frame in slice.iter_mut() {
-                        let t = sample_idx as f32 / sr;
-                        let (sig_l, sig_r) = match current_mode {
-                            TestToneMode::AcousticHarmonics => {
-                                let sub = 0.35 * (2.0 * std::f32::consts::PI * 55.0 * t).sin();
-                                let mid = 0.25 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
-                                let pres = 0.18 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
-                                let air = 0.12 * (2.0 * std::f32::consts::PI * 3520.0 * t).sin();
-                                let sheen = 0.06 * (2.0 * std::f32::consts::PI * 12000.0 * t).sin();
-                                let mono = sub + mid + pres + air + sheen;
-                                (mono * 0.7, (mono + 0.15 * air - 0.15 * pres) * 0.7)
-                            }
-                            TestToneMode::PinkNoise => {
-                                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                                let white = ((seed >> 32) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
-                                b0 = 0.99886 * b0 + white * 0.0555179;
-                                b1 = 0.99332 * b1 + white * 0.0750759;
-                                b2 = 0.96900 * b2 + white * 0.1538520;
-                                let pink = (b0 + b1 + b2 + white * 0.5362) * 0.12;
-                                (pink, pink)
-                            }
-                            TestToneMode::Sine1k => {
-                                let s = 0.4 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
-                                (s, s)
-                            }
-                            TestToneMode::FrequencySweep => {
-                                let sweep_t = (t % 2.0) / 2.0;
-                                let f = 20.0 * (1000.0_f32).powf(sweep_t);
-                                let s = 0.35 * (2.0 * std::f32::consts::PI * f * t).sin();
-                                (s, s)
-                            }
-                        };
-
+                        let [sig_l, sig_r] = test_gen.next_frame(test_mode);
                         frame[0] += sig_l;
                         frame[1] += sig_r;
-                        sample_idx = sample_idx.wrapping_add(1);
                     }
                 }
 
-                if let Some(pipe) = local_pipe.as_mut() {
+                if let Some(pipe) = res.pipe.as_mut() {
                     pipe.process(slice);
+                }
+
+                // Feed off-thread visualization analysis worker without blocking or dropping audio
+                if let Some(atx) = res.analysis_tx.as_mut() {
+                    atx.push_stereo(slice, callback_sr_u32, test_on, test_mode, now_ms);
                 }
 
                 for frame in slice.iter_mut() {
@@ -201,28 +248,39 @@ impl OutputCallbackFactory {
                 offset += chunk;
             }
 
-            if let Some(pipe) = local_pipe.as_ref() {
-                if let Ok(mut snap) = telemetry_out.try_lock() {
-                    *snap = pipe.telemetry.snapshot(pipe.is_idle_silent());
+            if total_frames * 2 < data.len() {
+                data[total_frames * 2] = 0.0;
+            }
+
+            // 3. Account rendered frames & publish timestamped lock-free telemetry snapshot.
+            if total_frames > 0 {
+                let rendered = total_frames as u64;
+                rendered_frames_arc.fetch_add(rendered, Ordering::Relaxed);
+                if let Some(ref ctrl) = servo_control {
+                    ctrl.record_rendered_frames(rendered);
                 }
             }
 
-            let budget_secs = (total_frames.max(1) as f64) / callback_sr;
-            if budget_secs > 0.0 {
-                let used_per_mille = ((cb_t0.elapsed().as_secs_f64() / budget_secs) * 1000.0)
-                    .clamp(2.0, 1000.0) as u32;
-                let prev = dsp_load_arc.load(Ordering::Relaxed);
-                let smoothed = ((prev * 7) + used_per_mille) / 8;
-                dsp_load_arc.store(smoothed.max(1), Ordering::Relaxed);
+            monotonic_seq = monotonic_seq.wrapping_add(1);
+            if let Some(pipe) = res.pipe.as_ref() {
+                let snap =
+                    pipe.telemetry
+                        .snapshot_stamped(pipe.is_idle_silent(), now_ms, monotonic_seq);
+                telemetry_out.publish(snap);
             }
 
-            last_cb_arc.store(now_epoch_ms(), Ordering::SeqCst);
+            // 4. Record complete uncapped callback duration, percentiles, and misses.
+            let elapsed_ns = cb_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            callback_metrics.record(elapsed_ns, budget_ns);
+            dsp_load_arc.store(callback_metrics.load_per_mille().max(1), Ordering::Relaxed);
+            last_cb_arc.store(now_ms, Ordering::Release);
         }
     }
 }
 
 /// Opens a cpal output stream trying the preset's `Fixed` hardware quantum first and
 /// transparently falling back to OS `Default` if the driver rejects fixed buffer sizes.
+/// Returns `(Stream, fell_back_to_default)`.
 pub(super) fn open_cpal_output_stream<F, Cb>(
     out_dev: &Device,
     config: &mut StreamConfig,
@@ -253,12 +311,7 @@ where
             config.buffer_size = cpal::BufferSize::Default;
             let mut cb2 = make_pcm_cb();
             out_dev
-                .build_output_stream(
-                    config,
-                    move |d: &mut [f32], _: &_| cb2(d),
-                    err_cb,
-                    None,
-                )
+                .build_output_stream(config, move |d: &mut [f32], _: &_| cb2(d), err_cb, None)
                 .map_err(|e| format!("Failed to build output stream: {}", e))?
         }
         Err(e) => return Err(format!("Failed to build output stream: {}", e)),
@@ -309,6 +362,7 @@ impl AudioStreamer {
         let is_paused_in = Arc::clone(&self.is_paused);
         let sys_vol_in = Arc::clone(&self.system_volume_bits);
         let captured_counter_in = Arc::clone(&self.captured_frames_total);
+        let servo_ctrl_in = servo_ctrl.clone();
         let in_is_orchestria = in_dev_name.to_lowercase().contains("orchestria");
         let mut rt_promoted_in = false;
         let mut scratch = vec![[0.0f32, 0.0f32]; 2048];
@@ -351,6 +405,8 @@ impl AudioStreamer {
                     captured_counter_in.fetch_add(chunk as u64, Ordering::Relaxed);
                     if let Ok(mut w) = writer_for_in.try_lock() {
                         w.write(&scratch[..chunk]);
+                    } else {
+                        servo_ctrl_in.record_external_drop(chunk as u64, chunk as u64);
                     }
                     offset += chunk;
                 }

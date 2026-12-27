@@ -45,7 +45,7 @@ pub fn set_macos_system_output_to_device_id(target_id: u32) -> Result<(), String
     unsafe {
         let addr_set = AudioObjectPropertyAddress {
             mSelector: 0x734f7574, // 'sOut' (System Alert Output)
-            mScope: 0x676c6f62,     // 'glob'
+            mScope: 0x676c6f62,    // 'glob'
             mElement: 0,
         };
         let _ = AudioObjectSetPropertyData(
@@ -73,7 +73,10 @@ pub fn set_macos_system_output_to_hardware() -> Result<String, String> {
     set_macos_system_output_to_device_id(hw_id)?;
     crate::driver::auto_heal_device_volume_and_mute(hw_id);
     let name = crate::driver::get_device_name(hw_id).unwrap_or_else(|| format!("ID {}", hw_id));
-    Ok(format!("macOS Default Output restored to hardware ({})", name))
+    Ok(format!(
+        "macOS Default Output restored to hardware ({})",
+        name
+    ))
 }
 
 /// Output device that was the system default before Orchestria routed system audio to its virtual device (0 = none).
@@ -167,14 +170,20 @@ pub(crate) fn prepare_output_device(streamer: &AudioStreamer, out_dev: &Device) 
     let init_vol = if streamer.is_input_capture_enabled() {
         get_macos_device_id_by_keyword("orchestria")
             .and_then(crate::driver::get_device_volume)
-            .unwrap_or_else(|| f32::from_bits(streamer.system_volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0))
+            .unwrap_or_else(|| {
+                f32::from_bits(streamer.system_volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+            })
     } else {
         streamer
             .physical_output_device_id()
             .and_then(crate::driver::get_device_volume)
-            .unwrap_or_else(|| f32::from_bits(streamer.system_volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0))
+            .unwrap_or_else(|| {
+                f32::from_bits(streamer.system_volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+            })
     };
-    streamer.system_volume_bits.store(init_vol.to_bits(), Ordering::Relaxed);
+    streamer
+        .system_volume_bits
+        .store(init_vol.to_bits(), Ordering::Relaxed);
 
     if let Ok(dev_name) = out_dev.name() {
         if let Some(id) = crate::driver::get_device_id_by_name(&dev_name) {
@@ -363,15 +372,20 @@ pub(crate) fn poll_platform_health(streamer: &mut AudioStreamer, now_ms: u64) {
                 .or_else(|| get_macos_device_id_by_keyword("blackhole"))
                 .or_else(get_macos_default_output_id)
         } else {
-            streamer.physical_output_device_id().or_else(get_macos_default_output_id)
+            streamer
+                .physical_output_device_id()
+                .or_else(get_macos_default_output_id)
         };
         if let Some(id) = target_id {
             if let Some(vol) = crate::driver::get_device_volume(id) {
-                streamer.system_volume_bits.store(vol.to_bits(), Ordering::Relaxed);
+                streamer
+                    .system_volume_bits
+                    .store(vol.to_bits(), Ordering::Relaxed);
                 if streamer.is_input_capture_enabled() {
                     if let Some(phys_id) = streamer.physical_output_device_id() {
                         if phys_id != id {
-                            let current_phys = crate::driver::get_device_volume(phys_id).unwrap_or(-1.0);
+                            let current_phys =
+                                crate::driver::get_device_volume(phys_id).unwrap_or(-1.0);
                             if (current_phys - vol).abs() > 0.005 {
                                 let _ = crate::driver::set_device_volume(phys_id, vol);
                             }

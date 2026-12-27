@@ -127,7 +127,13 @@ impl HardwareChipProfile {
         // 1. Check for dedicated external audiophile USB DACs first
         if let Some(dev_name) = active_device_name {
             let lower = dev_name.to_lowercase();
-            if lower.contains("ibasso") || lower.contains("dc03") || lower.contains("dc04") || lower.contains("dc05") || lower.contains("dc06") || lower.contains("dc07") {
+            if lower.contains("ibasso")
+                || lower.contains("dc03")
+                || lower.contains("dc04")
+                || lower.contains("dc05")
+                || lower.contains("dc06")
+                || lower.contains("dc07")
+            {
                 return Self {
                     chip_name: "Dual Cirrus Logic CS43131 Flagship 32-bit DAC".to_string(),
                     vendor: "iBasso Audio".to_string(),
@@ -145,7 +151,8 @@ impl HardwareChipProfile {
             }
             if lower.contains("ifi") || lower.contains("zen") {
                 return Self {
-                    chip_name: "Burr-Brown DSD1793 Bit-Perfect DAC + TrueBass Analog Stage".to_string(),
+                    chip_name: "Burr-Brown DSD1793 Bit-Perfect DAC + TrueBass Analog Stage"
+                        .to_string(),
                     vendor: "iFi Audio".to_string(),
                     hardware_model: machine_model,
                     chassis_tier: ChassisAcousticTier::ExternalDacDongle,
@@ -177,7 +184,8 @@ impl HardwareChipProfile {
             }
             if lower.contains("schiit") || lower.contains("bifrost") || lower.contains("modi") {
                 return Self {
-                    chip_name: "True Multibit R2R Ladder DAC Architecture (AD5781 / TI DAC11001)".to_string(),
+                    chip_name: "True Multibit R2R Ladder DAC Architecture (AD5781 / TI DAC11001)"
+                        .to_string(),
                     vendor: "Schiit Audio".to_string(),
                     hardware_model: machine_model,
                     chassis_tier: ChassisAcousticTier::ExternalDacDongle,
@@ -441,106 +449,106 @@ impl HardwareChipProfile {
         let lower = device_name.to_lowercase();
         let transducer = Self::classify_transducer(Some(device_name));
 
-        let (form_factor, enclosure, coupling, tonal_balance, source_amp, clean_name) =
-            if lower.contains("airpods")
+        let (form_factor, enclosure, coupling, tonal_balance, source_amp, clean_name) = if lower
+            .contains("airpods")
+            || lower.contains("galaxy buds")
+            || lower.contains("pixel buds")
+            || lower.contains("nothing ear")
+            || lower.contains("sony wf")
+        {
+            let ff = if lower.contains("pro")
                 || lower.contains("galaxy buds")
-                || lower.contains("pixel buds")
-                || lower.contains("nothing ear")
                 || lower.contains("sony wf")
+                || lower.contains("nothing ear")
             {
-                let ff = if lower.contains("pro")
-                    || lower.contains("galaxy buds")
-                    || lower.contains("sony wf")
-                    || lower.contains("nothing ear")
-                {
-                    GearFormFactor::InEar
-                } else {
-                    GearFormFactor::Earbuds
-                };
-                (
-                    ff,
-                    GearEnclosure::Anc,
-                    GearCoupling::Silicone,
+                GearFormFactor::InEar
+            } else {
+                GearFormFactor::Earbuds
+            };
+            (
+                ff,
+                GearEnclosure::Anc,
+                GearCoupling::Silicone,
+                GearTonalBalance::NeutralStudio,
+                GearSourceAmp::BluetoothWireless,
+                device_name.trim().to_string(),
+            )
+        } else if lower.contains("sony wh")
+            || lower.contains("bose")
+            || lower.contains("quietcomfort")
+            || lower.contains("momentum")
+        {
+            (
+                GearFormFactor::OverEar,
+                GearEnclosure::Anc,
+                GearCoupling::LeatherPads,
+                GearTonalBalance::BassHeavy,
+                GearSourceAmp::BluetoothWireless,
+                device_name.trim().to_string(),
+            )
+        } else if lower.contains("hd 6")
+            || lower.contains("hd6")
+            || lower.contains("hifiman")
+            || lower.contains("grado")
+        {
+            (
+                GearFormFactor::OverEar,
+                GearEnclosure::OpenBack,
+                GearCoupling::VelourPads,
+                GearTonalBalance::NeutralStudio,
+                GearSourceAmp::DesktopSolidState,
+                device_name.trim().to_string(),
+            )
+        } else if lower.contains("moondrop") || lower.contains("truthear") || lower.contains("iem")
+        {
+            (
+                GearFormFactor::InEar,
+                GearEnclosure::ClosedBack,
+                GearCoupling::Silicone,
+                GearTonalBalance::NeutralStudio,
+                GearSourceAmp::PortableDongle,
+                device_name.trim().to_string(),
+            )
+        } else {
+            match transducer {
+                TransducerType::BuiltinSpeakers => (
+                    GearFormFactor::BuiltinLaptopSpeakers,
+                    GearEnclosure::OpenBack,
+                    GearCoupling::OpenAir,
                     GearTonalBalance::NeutralStudio,
-                    GearSourceAmp::BluetoothWireless,
-                    device_name.trim().to_string(),
-                )
-            } else if lower.contains("sony wh")
-                || lower.contains("bose")
-                || lower.contains("quietcomfort")
-                || lower.contains("momentum")
-            {
-                (
+                    GearSourceAmp::DesktopSolidState,
+                    "Built-in Speakers".to_string(),
+                ),
+                TransducerType::BluetoothA2dp => (
                     GearFormFactor::OverEar,
                     GearEnclosure::Anc,
                     GearCoupling::LeatherPads,
-                    GearTonalBalance::BassHeavy,
+                    GearTonalBalance::NeutralStudio,
                     GearSourceAmp::BluetoothWireless,
                     device_name.trim().to_string(),
-                )
-            } else if lower.contains("hd 6")
-                || lower.contains("hd6")
-                || lower.contains("hifiman")
-                || lower.contains("grado")
-            {
-                (
+                ),
+                TransducerType::UsbDacLineOut => (
                     GearFormFactor::OverEar,
                     GearEnclosure::OpenBack,
                     GearCoupling::VelourPads,
                     GearTonalBalance::NeutralStudio,
-                    GearSourceAmp::DesktopSolidState,
-                    device_name.trim().to_string(),
-                )
-            } else if lower.contains("moondrop") || lower.contains("truthear") || lower.contains("iem")
-            {
-                (
-                    GearFormFactor::InEar,
-                    GearEnclosure::ClosedBack,
-                    GearCoupling::Silicone,
-                    GearTonalBalance::NeutralStudio,
                     GearSourceAmp::PortableDongle,
                     device_name.trim().to_string(),
-                )
-            } else {
-                match transducer {
-                    TransducerType::BuiltinSpeakers => (
-                        GearFormFactor::BuiltinLaptopSpeakers,
-                        GearEnclosure::OpenBack,
-                        GearCoupling::OpenAir,
-                        GearTonalBalance::NeutralStudio,
-                        GearSourceAmp::DesktopSolidState,
-                        "Built-in Speakers".to_string(),
-                    ),
-                    TransducerType::BluetoothA2dp => (
-                        GearFormFactor::OverEar,
-                        GearEnclosure::Anc,
-                        GearCoupling::LeatherPads,
-                        GearTonalBalance::NeutralStudio,
-                        GearSourceAmp::BluetoothWireless,
-                        device_name.trim().to_string(),
-                    ),
-                    TransducerType::UsbDacLineOut => (
-                        GearFormFactor::OverEar,
-                        GearEnclosure::OpenBack,
-                        GearCoupling::VelourPads,
-                        GearTonalBalance::NeutralStudio,
-                        GearSourceAmp::PortableDongle,
-                        device_name.trim().to_string(),
-                    ),
-                    _ => (
-                        GearFormFactor::OverEar,
-                        GearEnclosure::ClosedBack,
-                        GearCoupling::LeatherPads,
-                        GearTonalBalance::NeutralStudio,
-                        GearSourceAmp::DesktopSolidState,
-                        if device_name.trim().is_empty() {
-                            "My Headphones".to_string()
-                        } else {
-                            device_name.trim().to_string()
-                        },
-                    ),
-                }
-            };
+                ),
+                _ => (
+                    GearFormFactor::OverEar,
+                    GearEnclosure::ClosedBack,
+                    GearCoupling::LeatherPads,
+                    GearTonalBalance::NeutralStudio,
+                    GearSourceAmp::DesktopSolidState,
+                    if device_name.trim().is_empty() {
+                        "My Headphones".to_string()
+                    } else {
+                        device_name.trim().to_string()
+                    },
+                ),
+            }
+        };
 
         let mut profile = AcousticGearProfile {
             id: String::new(),
@@ -566,13 +574,23 @@ impl HardwareChipProfile {
     fn classify_mac_architecture(model: &str, transducer: TransducerType) -> Self {
         // Chassis Tier Classification based on Apple Silicon Machine Identifier:
         // Mac14,2 (MBA M2 13"), Mac14,15 (MBA M2 15"), Mac15,12 (MBA M3 13"), Mac15,13 (MBA M3 15"), MacBookAir10,1 (MBA M1)
-        let is_air = model == "Mac14,2" || model == "Mac14,15" || model == "Mac15,12" || model == "Mac15,13" || model == "MacBookAir10,1" || model.contains("Air");
+        let is_air = model == "Mac14,2"
+            || model == "Mac14,15"
+            || model == "Mac15,12"
+            || model == "Mac15,13"
+            || model == "MacBookAir10,1"
+            || model.contains("Air");
 
         // Mac14,6 (MBP M2 Max 16"), Mac14,5 (MBP M2 Max 14"), Mac14,9/10 (MBP M2 Pro), Mac15,3..11 (MBP M3 Pro/Max), Mac16,x (M4 MBP)
-        let is_pro_laptop = model.contains("MacBookPro") || (model.starts_with("Mac14,") && !is_air) || (model.starts_with("Mac15,") && !is_air) || model.starts_with("Mac16,");
+        let is_pro_laptop = model.contains("MacBookPro")
+            || (model.starts_with("Mac14,") && !is_air)
+            || (model.starts_with("Mac15,") && !is_air)
+            || model.starts_with("Mac16,");
 
         // Mac13,1/2 (Mac Studio M1), Mac14,13/14 (Mac Studio M2), Mac14,3/12 (Mac mini M2), Mac15,14 (Mac mini M4), MacPro
-        let is_desktop = model.contains("Studio") || model.contains("mini") || model.contains("Pro") && model.starts_with("MacPro");
+        let is_desktop = model.contains("Studio")
+            || model.contains("mini")
+            || model.contains("Pro") && model.starts_with("MacPro");
 
         let chassis_tier = if is_air {
             ChassisAcousticTier::Ultraportable
@@ -601,12 +619,19 @@ impl HardwareChipProfile {
             },
             TransducerType::BuiltinSpeakers => {
                 let acoustic_system = match chassis_tier {
-                    ChassisAcousticTier::Ultraportable => "4-Speaker Acoustic System (2 Woofers + 2 Tweeters)",
-                    ChassisAcousticTier::PerformanceLaptop => "High-Fidelity 6-Speaker System with Force-Cancelling Woofers",
+                    ChassisAcousticTier::Ultraportable => {
+                        "4-Speaker Acoustic System (2 Woofers + 2 Tweeters)"
+                    }
+                    ChassisAcousticTier::PerformanceLaptop => {
+                        "High-Fidelity 6-Speaker System with Force-Cancelling Woofers"
+                    }
                     _ => "Internal Reference Speaker System",
                 };
                 Self {
-                    chip_name: format!("Texas Instruments SN012776 SmartAmps + Cirrus CS42L84 ({})", acoustic_system),
+                    chip_name: format!(
+                        "Texas Instruments SN012776 SmartAmps + Cirrus CS42L84 ({})",
+                        acoustic_system
+                    ),
                     vendor: "Texas Instruments / Cirrus Logic".to_string(),
                     hardware_model: model.to_string(),
                     chassis_tier,
@@ -653,7 +678,11 @@ impl HardwareChipProfile {
 
     /// Single-line concise summary formatted for UI banners, status bars, and notifications.
     pub fn summary_line(&self) -> String {
-        let high_z_str = if self.high_impedance_amp_sensing { "3.0V RMS High-Z: Active" } else { "SmartAmp: Active" };
+        let high_z_str = if self.high_impedance_amp_sensing {
+            "3.0V RMS High-Z: Active"
+        } else {
+            "SmartAmp: Active"
+        };
         format!(
             "[{}] {} | Model: {} | {}kHz/{}-bit | {} | {}",
             self.vendor,
@@ -675,10 +704,30 @@ impl HardwareChipProfile {
             ("Architecture", self.architecture.label().to_string()),
             ("Active Transducer", self.transducer.label().to_string()),
             ("Chassis Tier", self.chassis_tier.label().to_string()),
-            ("Max Resolution", format!("{} kHz / {}-bit", self.max_sample_rate_khz, self.bit_depth)),
-            ("High-Impedance Sensing (3V RMS)", if self.high_impedance_amp_sensing { "Supported (Up to 500Ω)".to_string() } else { "N/A (Speaker Mode)".to_string() }),
-            ("SmartAmp Dynamic Limiter", if self.smart_amp_excursion_protection { "Active (Excursion Guard)".to_string() } else { "Bypassed (Direct Headphone Drive)".to_string() }),
-            ("Recommended Flavor", self.recommended_flavor.label().to_string()),
+            (
+                "Max Resolution",
+                format!("{} kHz / {}-bit", self.max_sample_rate_khz, self.bit_depth),
+            ),
+            (
+                "High-Impedance Sensing (3V RMS)",
+                if self.high_impedance_amp_sensing {
+                    "Supported (Up to 500Ω)".to_string()
+                } else {
+                    "N/A (Speaker Mode)".to_string()
+                },
+            ),
+            (
+                "SmartAmp Dynamic Limiter",
+                if self.smart_amp_excursion_protection {
+                    "Active (Excursion Guard)".to_string()
+                } else {
+                    "Bypassed (Direct Headphone Drive)".to_string()
+                },
+            ),
+            (
+                "Recommended Flavor",
+                self.recommended_flavor.label().to_string(),
+            ),
         ]
     }
 }
@@ -689,10 +738,16 @@ mod tests {
 
     #[test]
     fn test_macbook_air_m2_hardware_detection() {
-        let profile = HardwareChipProfile::classify_mac_architecture("Mac14,2", TransducerType::BuiltinSpeakers);
+        let profile = HardwareChipProfile::classify_mac_architecture(
+            "Mac14,2",
+            TransducerType::BuiltinSpeakers,
+        );
         assert_eq!(profile.hardware_model, "Mac14,2");
         assert_eq!(profile.chassis_tier, ChassisAcousticTier::Ultraportable);
-        assert_eq!(profile.architecture, SoundChipArchitecture::AppleSiliconCirrusTI);
+        assert_eq!(
+            profile.architecture,
+            SoundChipArchitecture::AppleSiliconCirrusTI
+        );
         assert!(profile.chip_name.contains("Texas Instruments SN012776"));
         assert!(profile.chip_name.contains("4-Speaker Acoustic System"));
         assert!(profile.smart_amp_excursion_protection);
@@ -702,7 +757,10 @@ mod tests {
 
     #[test]
     fn test_macbook_pro_16_m2_max_hardware_detection() {
-        let profile = HardwareChipProfile::classify_mac_architecture("Mac14,6", TransducerType::BuiltinSpeakers);
+        let profile = HardwareChipProfile::classify_mac_architecture(
+            "Mac14,6",
+            TransducerType::BuiltinSpeakers,
+        );
         assert_eq!(profile.hardware_model, "Mac14,6");
         assert_eq!(profile.chassis_tier, ChassisAcousticTier::PerformanceLaptop);
         assert!(profile.chip_name.contains("High-Fidelity 6-Speaker System"));
@@ -710,7 +768,10 @@ mod tests {
 
     #[test]
     fn test_headphone_jack_enables_high_impedance_sensing() {
-        let profile = HardwareChipProfile::classify_mac_architecture("Mac14,2", TransducerType::HeadphoneJack3_5mm);
+        let profile = HardwareChipProfile::classify_mac_architecture(
+            "Mac14,2",
+            TransducerType::HeadphoneJack3_5mm,
+        );
         assert_eq!(profile.transducer, TransducerType::HeadphoneJack3_5mm);
         assert!(profile.high_impedance_amp_sensing);
         assert!(!profile.smart_amp_excursion_protection);
@@ -721,8 +782,14 @@ mod tests {
     fn test_external_usb_dac_recognition() {
         // iBasso DC03 Pro
         let ibasso_prof = HardwareChipProfile::detect(Some("iBasso DC03 Pro"));
-        assert_eq!(ibasso_prof.architecture, SoundChipArchitecture::CirrusLogicDongle);
-        assert_eq!(ibasso_prof.recommended_flavor, DacHardwareFlavor::IbassoDcPro);
+        assert_eq!(
+            ibasso_prof.architecture,
+            SoundChipArchitecture::CirrusLogicDongle
+        );
+        assert_eq!(
+            ibasso_prof.recommended_flavor,
+            DacHardwareFlavor::IbassoDcPro
+        );
         assert_eq!(ibasso_prof.max_sample_rate_khz, 384);
         assert_eq!(ibasso_prof.bit_depth, 32);
 
@@ -733,18 +800,30 @@ mod tests {
 
         // Chord Mojo 2
         let chord_prof = HardwareChipProfile::detect(Some("Chord Mojo 2"));
-        assert_eq!(chord_prof.architecture, SoundChipArchitecture::ChordWtaCustomFpga);
+        assert_eq!(
+            chord_prof.architecture,
+            SoundChipArchitecture::ChordWtaCustomFpga
+        );
         assert_eq!(chord_prof.recommended_flavor, DacHardwareFlavor::ChordMojo2);
 
         // Schiit Multibit
         let schiit_prof = HardwareChipProfile::detect(Some("Schiit Bifrost Multibit"));
-        assert_eq!(schiit_prof.architecture, SoundChipArchitecture::SchiitR2rLadder);
-        assert_eq!(schiit_prof.recommended_flavor, DacHardwareFlavor::SchiitMultibit);
+        assert_eq!(
+            schiit_prof.architecture,
+            SoundChipArchitecture::SchiitR2rLadder
+        );
+        assert_eq!(
+            schiit_prof.recommended_flavor,
+            DacHardwareFlavor::SchiitMultibit
+        );
     }
 
     #[test]
     fn test_summary_line_and_specs_table() {
-        let profile = HardwareChipProfile::classify_mac_architecture("Mac14,2", TransducerType::HeadphoneJack3_5mm);
+        let profile = HardwareChipProfile::classify_mac_architecture(
+            "Mac14,2",
+            TransducerType::HeadphoneJack3_5mm,
+        );
         let summary = profile.summary_line();
         assert!(summary.contains("Cirrus Logic CS42L84"));
         assert!(summary.contains("Mac14,2"));
@@ -780,8 +859,14 @@ mod tests {
         );
 
         let suggested = HardwareChipProfile::suggest_gear_profile_for_device("Sony WH-1000XM5");
-        assert_eq!(suggested.form_factor, crate::dsp::enhancer::GearFormFactor::OverEar);
-        assert_eq!(suggested.enclosure, crate::dsp::enhancer::GearEnclosure::Anc);
+        assert_eq!(
+            suggested.form_factor,
+            crate::dsp::enhancer::GearFormFactor::OverEar
+        );
+        assert_eq!(
+            suggested.enclosure,
+            crate::dsp::enhancer::GearEnclosure::Anc
+        );
         assert_eq!(suggested.linked_device.as_deref(), Some("Sony WH-1000XM5"));
         assert!(!suggested.id.is_empty());
     }

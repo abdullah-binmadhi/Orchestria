@@ -1,5 +1,8 @@
 # 04 — Spectral Anti-Fraud Check (FFT cutoff detector)
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 Normative algorithm for `analysis/spectral.py`. Applies **only** to P2P-sourced files
 claiming lossless quality (Decision D3). Goal: detect MP3s (or other lossy audio) transcoded
 up to FLAC — the most common Soulseek fraud — by finding the brick-wall low-pass fingerprint

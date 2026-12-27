@@ -1,6 +1,6 @@
 use super::{
-    decode_html_entities, extract_html_title, extract_script_by_id, ParsedPlaylist,
-    ParsedTrack, PlaylistParser, StreamingService,
+    decode_html_entities, extract_html_title, extract_script_by_id, ParsedPlaylist, ParsedTrack,
+    PlaylistParser, StreamingService,
 };
 
 impl PlaylistParser {
@@ -33,7 +33,10 @@ impl PlaylistParser {
         // Fetch public Apple Music web page (handles playlists pl.u-..., curated playlists, and albums)
         let resp = self
             .get(url.trim())
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
             .header("Accept-Language", "en-US,en;q=0.9")
             .send()
             .await
@@ -118,9 +121,13 @@ pub fn extract_apple_music_id(url: &str) -> Option<String> {
 
 /// Parses Apple Music / iTunes lookup JSON.
 pub fn parse_itunes_lookup_json(json_str: &str) -> Result<ParsedPlaylist, String> {
-    let v: serde_json::Value = serde_json::from_str(json_str).map_err(|e| format!("iTunes lookup JSON error: {}", e))?;
+    let v: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("iTunes lookup JSON error: {}", e))?;
 
-    let results = v.get("results").and_then(|r| r.as_array()).ok_or_else(|| "Missing results array in iTunes response".to_string())?;
+    let results = v
+        .get("results")
+        .and_then(|r| r.as_array())
+        .ok_or_else(|| "Missing results array in iTunes response".to_string())?;
 
     if results.is_empty() {
         return Err("No tracks found in iTunes lookup".to_string());
@@ -138,12 +145,34 @@ pub fn parse_itunes_lookup_json(json_str: &str) -> Result<ParsedPlaylist, String
             continue;
         }
 
-        let title = item.get("trackName").and_then(|s| s.as_str()).unwrap_or("Unknown Title").to_string();
-        let artist = item.get("artistName").and_then(|s| s.as_str()).unwrap_or("Unknown Artist").to_string();
-        let album = item.get("collectionName").and_then(|s| s.as_str()).unwrap_or(&playlist_name).to_string();
-        let duration_secs = item.get("trackTimeMillis").and_then(|m| m.as_u64()).map(|ms| ms / 1000);
-        let track_number = item.get("trackNumber").and_then(|n| n.as_u64()).map(|n| n as u32).unwrap_or((i + 1) as u32);
-        let cover_art_url = item.get("artworkUrl100").and_then(|s| s.as_str()).map(|s| s.to_string());
+        let title = item
+            .get("trackName")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Unknown Title")
+            .to_string();
+        let artist = item
+            .get("artistName")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Unknown Artist")
+            .to_string();
+        let album = item
+            .get("collectionName")
+            .and_then(|s| s.as_str())
+            .unwrap_or(&playlist_name)
+            .to_string();
+        let duration_secs = item
+            .get("trackTimeMillis")
+            .and_then(|m| m.as_u64())
+            .map(|ms| ms / 1000);
+        let track_number = item
+            .get("trackNumber")
+            .and_then(|n| n.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or((i + 1) as u32);
+        let cover_art_url = item
+            .get("artworkUrl100")
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
 
         tracks.push(ParsedTrack {
             title,
@@ -165,7 +194,6 @@ pub fn parse_itunes_lookup_json(json_str: &str) -> Result<ParsedPlaylist, String
     })
 }
 
-
 /// Parses ISO-8601 duration strings like `"PT4M12S"`, `"PT1H2M3S"`, `"PT45S"` into seconds.
 fn parse_iso8601_duration_secs(dur: &str) -> Option<u64> {
     let s = dur.trim().strip_prefix("PT")?;
@@ -184,7 +212,11 @@ fn parse_iso8601_duration_secs(dur: &str) -> Option<u64> {
             num.clear();
         }
     }
-    if total > 0 { Some(total) } else { None }
+    if total > 0 {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 /// Stage 1 Apple Music parser: extracts tracks from modern `<script id="serialized-server-data">` SSR JSON.
@@ -218,7 +250,11 @@ pub fn parse_apple_music_serialized_server_data(html: &str) -> Result<ParsedPlay
                     .map(|k| k == "playlistDetailHeader" || k == "albumDetailHeader")
                     .unwrap_or(false);
                 if is_header {
-                    if let Some(t) = map.get("title").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    if let Some(t) = map
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
                         *playlist_name = t.trim().to_string();
                     }
                 }
@@ -237,7 +273,12 @@ pub fn parse_apple_music_serialized_server_data(html: &str) -> Result<ParsedPlay
                         && (map.contains_key("artistName") || map.contains_key("subtitleLinks")));
 
                 if is_song_lockup {
-                    if let Some(raw_title) = map.get("title").and_then(|v| v.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    if let Some(raw_title) = map
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
                         let artist = map
                             .get("artistName")
                             .and_then(|v| v.as_str())
@@ -321,13 +362,23 @@ pub fn parse_apple_music_json_ld(html: &str) -> Result<ParsedPlaylist, String> {
     let mut playlist_name = extract_html_title(html, "Apple Music Playlist");
 
     for block in html.split("application/ld+json").skip(1) {
-        let Some((_, after_gt)) = block.split_once('>') else { continue };
-        let Some((json_str, _)) = after_gt.split_once("</script>") else { continue };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str.trim()) else { continue };
+        let Some((_, after_gt)) = block.split_once('>') else {
+            continue;
+        };
+        let Some((json_str, _)) = after_gt.split_once("</script>") else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str.trim()) else {
+            continue;
+        };
 
         let ty = v.get("@type").and_then(|t| t.as_str()).unwrap_or("");
         if ty == "MusicPlaylist" || ty == "MusicAlbum" {
-            if let Some(name) = v.get("name").and_then(|n| n.as_str()).filter(|s| !s.trim().is_empty()) {
+            if let Some(name) = v
+                .get("name")
+                .and_then(|n| n.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
                 playlist_name = decode_html_entities(name.trim());
             }
             let default_artist = v
@@ -338,13 +389,22 @@ pub fn parse_apple_music_json_ld(html: &str) -> Result<ParsedPlaylist, String> {
 
             if let Some(arr) = v.get("track").and_then(|t| t.as_array()) {
                 for (i, item) in arr.iter().enumerate() {
-                    let Some(title) = item.get("name").and_then(|n| n.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                    let Some(title) = item
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    else {
                         continue;
                     };
                     let artist = item
                         .pointer("/byArtist/name")
                         .or_else(|| item.pointer("/byArtist/0/name"))
-                        .or_else(|| item.get("byArtist").and_then(|a| a.as_str()).map(|_| item.get("byArtist").unwrap()))
+                        .or_else(|| {
+                            item.get("byArtist")
+                                .and_then(|a| a.as_str())
+                                .map(|_| item.get("byArtist").unwrap())
+                        })
                         .and_then(|a| a.as_str())
                         .unwrap_or(default_artist);
                     let album = item
@@ -363,7 +423,10 @@ pub fn parse_apple_music_json_ld(html: &str) -> Result<ParsedPlaylist, String> {
                         isrc: None,
                         track_number: Some((i + 1) as u32),
                         cover_art_url: None,
-                        source_url: item.get("url").and_then(|u| u.as_str()).map(|s| s.to_string()),
+                        source_url: item
+                            .get("url")
+                            .and_then(|u| u.as_str())
+                            .map(|s| s.to_string()),
                     });
                 }
             }
@@ -400,21 +463,27 @@ pub fn parse_apple_music_html(html: &str) -> Result<ParsedPlaylist, String> {
     let mut tracks = Vec::new();
     let song_markers = html.split("class=\"songs-list-row\"");
     for (i, block) in song_markers.skip(1).enumerate() {
-        let track_title = if let Some((_, r)) = block.split_once("class=\"songs-list-row__song-name\">") {
-            r.split_once('<').map(|(s, _)| decode_html_entities(s.trim())).unwrap_or_default()
-        } else {
-            continue;
-        };
+        let track_title =
+            if let Some((_, r)) = block.split_once("class=\"songs-list-row__song-name\">") {
+                r.split_once('<')
+                    .map(|(s, _)| decode_html_entities(s.trim()))
+                    .unwrap_or_default()
+            } else {
+                continue;
+            };
 
         if track_title.is_empty() {
             continue;
         }
 
-        let artist_name = if let Some((_, r)) = block.split_once("class=\"songs-list-row__by-line\">") {
-            r.split_once('<').map(|(s, _)| decode_html_entities(s.trim())).unwrap_or_else(|| "Unknown Artist".to_string())
-        } else {
-            "Unknown Artist".to_string()
-        };
+        let artist_name =
+            if let Some((_, r)) = block.split_once("class=\"songs-list-row__by-line\">") {
+                r.split_once('<')
+                    .map(|(s, _)| decode_html_entities(s.trim()))
+                    .unwrap_or_else(|| "Unknown Artist".to_string())
+            } else {
+                "Unknown Artist".to_string()
+            };
 
         tracks.push(ParsedTrack {
             title: track_title,
@@ -439,4 +508,3 @@ pub fn parse_apple_music_html(html: &str) -> Result<ParsedPlaylist, String> {
         tracks,
     })
 }
-

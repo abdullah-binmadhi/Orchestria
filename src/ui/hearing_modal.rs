@@ -84,12 +84,20 @@ impl HearingSafetyModal {
 
     pub fn handle_key(&mut self, code: KeyCode) -> HearingModalAction {
         match code {
-            KeyCode::Esc | KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Char('q') | KeyCode::Char('Q') => {
+            KeyCode::Esc
+            | KeyCode::Char('h')
+            | KeyCode::Char('H')
+            | KeyCode::Char('q')
+            | KeyCode::Char('Q') => {
                 self.close();
                 HearingModalAction::Close
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.selected_row = if self.selected_row == 0 { 4 } else { self.selected_row - 1 };
+                self.selected_row = if self.selected_row == 0 {
+                    4
+                } else {
+                    self.selected_row - 1
+                };
                 HearingModalAction::None
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
@@ -135,7 +143,8 @@ impl HearingSafetyModal {
                 HearingModalAction::Close
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if !rect_contains(hb.modal_rect, col, row) || rect_contains(hb.btn_close, col, row) {
+                if !rect_contains(hb.modal_rect, col, row) || rect_contains(hb.btn_close, col, row)
+                {
                     self.close();
                     return HearingModalAction::Close;
                 }
@@ -213,7 +222,7 @@ impl HearingSafetyModal {
 
         f.render_widget(Clear, modal);
         let block = Block::default()
-            .title(" HEARING SAFETY & LISTENING COMFORT ")
+            .title(" LISTENING LEVEL ESTIMATE & COMFORT ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(match tracker.zone {
@@ -227,7 +236,7 @@ impl HearingSafetyModal {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3), // Output + current reading + optional Lower to Safe button
+                Constraint::Length(3), // Output + current estimate + optional Lower volume button
                 Constraint::Length(3), // 1. Safe Limit
                 Constraint::Length(5), // 2. Gear Power (4 rows)
                 Constraint::Length(3), // 3. Optional 1-Click Ear Match
@@ -240,14 +249,14 @@ impl HearingSafetyModal {
         let vol_pct = (os_volume_scalar.clamp(0.0, 1.5) * 100.0).round() as usize;
         let (lvl_text, lvl_color) = match tracker.smoothed_spl_db {
             Some(spl) => (
-                format!("~{:.0} dB ({})", spl.round(), tracker.zone.label()),
+                format!("~{:.0} dB est. ({})", spl.round(), tracker.zone.label()),
                 match tracker.zone {
                     HearingLevelZone::TooLoud => theme.error,
                     HearingLevelZone::GettingLoud => theme.warning,
                     _ => theme.success,
                 },
             ),
-            None => ("Quiet (play music to measure)".to_string(), theme.text_dim),
+            None => ("Quiet (play music to estimate)".to_string(), theme.text_dim),
         };
 
         let close_lbl = "[ Close ]";
@@ -258,50 +267,87 @@ impl HearingSafetyModal {
         let dev_max = rows[0].width.saturating_sub(28).max(12) as usize;
         let dev_short: String = device_name.chars().take(dev_max).collect();
         let mut status_spans = vec![
-            Span::styled("  Current Level : ", Style::default().fg(theme.text_dim)),
-            Span::styled(lvl_text, Style::default().fg(lvl_color).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("  ·  Vol {}%", vol_pct), Style::default().fg(theme.text_dim)),
+            Span::styled("  Estimated Level: ", Style::default().fg(theme.text_dim)),
+            Span::styled(
+                lvl_text,
+                Style::default().fg(lvl_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  Vol {}%", vol_pct),
+                Style::default().fg(theme.text_dim),
+            ),
         ];
 
         let over_limit = tracker.excess_db() > 0.5 && tracker.smoothed_spl_db.is_some();
         if over_limit {
-            let lower_lbl = format!("[ Lower to Safe ({} dB) ]", tracker.config.safe_limit_db);
+            let lower_lbl = "[ Lower volume ]";
             let lw = lower_lbl.chars().count() as u16;
-            let used_w: u16 = status_spans.iter().map(|s| s.content.chars().count() as u16).sum();
+            let used_w: u16 = status_spans
+                .iter()
+                .map(|s| s.content.chars().count() as u16)
+                .sum();
             if used_w + 2 + lw < rows[0].width {
                 let lx = rows[0].x + used_w + 2;
                 self.hitboxes.btn_lower_to_safe = Rect::new(lx, rows[0].y + 1, lw, 1);
                 status_spans.push(Span::raw("  "));
                 status_spans.push(Span::styled(
                     lower_lbl,
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ));
             }
         }
 
         let top_gap = close_x.saturating_sub(rows[0].x + 17 + dev_short.chars().count() as u16);
+        let assumption_note = format!(
+            "  Advisory only: assumes {} ({:.0} dB SPL @ 0 LUFS, 100% OS vol, {:+.0} dB offset)",
+            active_cal.drive_profile.short_label(),
+            active_cal.drive_profile.full_scale_spl_db(),
+            active_cal.personal_offset_db
+        );
         let top_lines = vec![
             Line::from(vec![
                 Span::styled("  Active Output : ", Style::default().fg(theme.text_dim)),
-                Span::styled(dev_short, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    dev_short,
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(" ".repeat(top_gap as usize)),
                 Span::styled(close_lbl, Style::default().fg(theme.text_dim)),
             ]),
             Line::from(status_spans),
-            Line::from(""),
+            Line::from(Span::styled(
+                assumption_note,
+                Style::default().fg(theme.text_dim),
+            )),
         ];
         f.render_widget(Paragraph::new(top_lines), rows[0]);
 
         // 1. Safe Limit
         let limit_val = tracker.config.safe_limit_db;
-        let sec1_color = if self.selected_row == 0 { theme.accent } else { theme.secondary };
+        let sec1_color = if self.selected_row == 0 {
+            theme.accent
+        } else {
+            theme.secondary
+        };
         let mut pill_spans = vec![Span::raw("  ")];
         let mut px = rows[1].x + 2;
         for (idx, &val) in SAFE_LIMIT_PRESETS.iter().enumerate() {
             let lbl = if val == 75 {
-                if limit_val == val { format!("[* {} dB Default]", val) } else { format!("[ {} dB Default ]", val) }
+                if limit_val == val {
+                    format!("[* {} dB Default]", val)
+                } else {
+                    format!("[ {} dB Default ]", val)
+                }
             } else if val == 70 {
-                if limit_val == val { format!("[* {} dB Gentle]", val) } else { format!("[ {} dB Gentle ]", val) }
+                if limit_val == val {
+                    format!("[* {} dB Gentle]", val)
+                } else {
+                    format!("[ {} dB Gentle ]", val)
+                }
             } else if limit_val == val {
                 format!("[* {} dB]", val)
             } else {
@@ -312,7 +358,9 @@ impl HearingSafetyModal {
             pill_spans.push(Span::styled(
                 lbl,
                 if limit_val == val {
-                    Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(theme.text_dim)
                 },
@@ -335,22 +383,39 @@ impl HearingSafetyModal {
 
         let sec1 = vec![
             Line::from(Span::styled(
-                "  1. YOUR SAFE LIMIT (pick what feels comfortable for your ears)",
+                "  1. COMFORT TARGET (estimated dB SPL — advisory only)",
                 Style::default().fg(sec1_color).add_modifier(Modifier::BOLD),
             )),
             Line::from(pill_spans),
             Line::from(vec![
                 Span::styled("  Fine-tune:  ", Style::default().fg(theme.text_dim)),
-                Span::styled(minus_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-                Span::styled(cur_lbl, Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
-                Span::styled(plus_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    minus_lbl,
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    cur_lbl,
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    plus_lbl,
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled("   (65 - 95 dB)", Style::default().fg(theme.text_dim)),
             ]),
         ];
         f.render_widget(Paragraph::new(sec1), rows[1]);
 
         // 2. Gear Power (saved per device)
-        let sec2_color = if self.selected_row == 1 { theme.accent } else { theme.secondary };
+        let sec2_color = if self.selected_row == 1 {
+            theme.accent
+        } else {
+            theme.secondary
+        };
         let mut sec2 = vec![Line::from(Span::styled(
             "  2. YOUR GEAR POWER (saved separately for this device)",
             Style::default().fg(sec2_color).add_modifier(Modifier::BOLD),
@@ -358,14 +423,19 @@ impl HearingSafetyModal {
         for (idx, prof) in GearDriveProfile::ALL.iter().enumerate() {
             let selected = active_cal.drive_profile == *prof;
             let ry = rows[2].y + 1 + idx as u16;
-            self.hitboxes.drive_rows[idx] = (*prof, Rect::new(rows[2].x + 2, ry, rows[2].width.saturating_sub(4), 1));
+            self.hitboxes.drive_rows[idx] = (
+                *prof,
+                Rect::new(rows[2].x + 2, ry, rows[2].width.saturating_sub(4), 1),
+            );
             let radio = if selected { "> [*]" } else { "  [ ]" };
             sec2.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(
                     format!("{} {:<14} ", radio, prof.label()),
                     if selected {
-                        Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(theme.success)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text)
                     },
@@ -376,7 +446,11 @@ impl HearingSafetyModal {
         f.render_widget(Paragraph::new(sec2), rows[2]);
 
         // 3. Optional 1-click ear match
-        let sec3_color = if self.selected_row == 2 { theme.accent } else { theme.secondary };
+        let sec3_color = if self.selected_row == 2 {
+            theme.accent
+        } else {
+            theme.secondary
+        };
         let cal_lbl = "[ This Feels Normal (~70 dB) ]";
         let off_str = format!("  Offset: {:+.0} dB  ", active_cal.personal_offset_db);
         let om_lbl = "[ -1 ]";
@@ -403,11 +477,26 @@ impl HearingSafetyModal {
             )),
             Line::from(vec![
                 Span::raw("  "),
-                Span::styled(cal_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    cal_lbl,
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(off_str, Style::default().fg(theme.text)),
-                Span::styled(om_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    om_lbl,
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(" "),
-                Span::styled(op_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    op_lbl,
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("  "),
                 Span::styled(rst_lbl, Style::default().fg(theme.text_dim)),
             ]),
@@ -415,30 +504,47 @@ impl HearingSafetyModal {
         f.render_widget(Paragraph::new(sec3), rows[3]);
 
         // 4. Preferences
-        let warn_mark = if tracker.config.warn_across_tabs { "[*]" } else { "[ ]" };
-        let warn_lbl = format!("{} Show calm warning in bottom bar on other tabs", warn_mark);
-        self.hitboxes.btn_toggle_cross_tab = Rect::new(rows[4].x + 2, rows[4].y, warn_lbl.len() as u16, 1);
+        let warn_mark = if tracker.config.warn_across_tabs {
+            "[*]"
+        } else {
+            "[ ]"
+        };
+        let warn_lbl = format!(
+            "{} Show calm warning in bottom bar on other tabs",
+            warn_mark
+        );
+        self.hitboxes.btn_toggle_cross_tab =
+            Rect::new(rows[4].x + 2, rows[4].y, warn_lbl.len() as u16, 1);
 
         let view_lbl = if tracker.config.show_digital_view {
-            "[ View: Digital dB (click for Ear Safety) ]"
+            "[ View: Digital dB (click for Level Estimate) ]"
         } else {
-            "[ View: Ear Safety (click for Digital dB) ]"
+            "[ View: Level Estimate (click for Digital dB) ]"
         };
-        self.hitboxes.btn_toggle_view = Rect::new(rows[4].x + 2, rows[4].y + 1, view_lbl.len() as u16, 1);
+        self.hitboxes.btn_toggle_view =
+            Rect::new(rows[4].x + 2, rows[4].y + 1, view_lbl.len() as u16, 1);
 
         let sec4 = vec![
             Line::from(vec![
                 Span::raw("  "),
                 Span::styled(
                     warn_lbl,
-                    Style::default().fg(if self.selected_row == 3 { theme.accent } else { theme.text }),
+                    Style::default().fg(if self.selected_row == 3 {
+                        theme.accent
+                    } else {
+                        theme.text
+                    }),
                 ),
             ]),
             Line::from(vec![
                 Span::raw("  "),
                 Span::styled(
                     view_lbl,
-                    Style::default().fg(if self.selected_row == 4 { theme.accent } else { theme.secondary }),
+                    Style::default().fg(if self.selected_row == 4 {
+                        theme.accent
+                    } else {
+                        theme.secondary
+                    }),
                 ),
             ]),
         ];
@@ -448,13 +554,18 @@ impl HearingSafetyModal {
         let footer = if let Some(ref msg) = self.feedback_msg {
             Line::from(vec![
                 Span::raw("  "),
-                Span::styled(msg.clone(), Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    msg.clone(),
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ])
         } else {
             Line::from(vec![
                 Span::raw("  "),
                 Span::styled(
-                    "Click any option · [Up/Down] Select · [Left/Right] Adjust · [L] Lower · [Esc] Done",
+                    "Click any option · [Up/Down] Select · [Left/Right] Adjust · [L] Lower volume · [Esc] Done",
                     Style::default().fg(theme.text_dim),
                 ),
             ])

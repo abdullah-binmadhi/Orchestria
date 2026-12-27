@@ -24,7 +24,9 @@ pub fn parse_parametric_eq(name: &str, text: &str, sample_rate: f32) -> Parametr
             if let Some(val_str) = trimmed.split(':').nth(1) {
                 let clean = val_str.replace("db", "").replace("dB", "");
                 if let Ok(val) = clean.trim().parse::<f32>() {
-                    preamp_db = val;
+                    if val.is_finite() {
+                        preamp_db = val.clamp(-48.0, 48.0);
+                    }
                 }
             }
             continue;
@@ -59,17 +61,23 @@ pub fn parse_parametric_eq(name: &str, text: &str, sample_rate: f32) -> Parametr
                     filter_type = BiquadFilterType::HighPass;
                 } else if p_up == "FC" && i + 1 < parts.len() {
                     if let Ok(f) = parts[i + 1].parse::<f32>() {
-                        freq = f;
+                        if f.is_finite() && f > 0.0 {
+                            freq = f;
+                        }
                         i += 1;
                     }
                 } else if p_up == "GAIN" && i + 1 < parts.len() {
                     if let Ok(g) = parts[i + 1].parse::<f32>() {
-                        gain_db = g;
+                        if g.is_finite() {
+                            gain_db = g.clamp(-48.0, 48.0);
+                        }
                         i += 1;
                     }
                 } else if p_up == "Q" && i + 1 < parts.len() {
                     if let Ok(q_val) = parts[i + 1].parse::<f32>() {
-                        q = q_val;
+                        if q_val.is_finite() && q_val > 0.0 {
+                            q = q_val.clamp(0.05, 50.0);
+                        }
                         i += 1;
                     }
                 }

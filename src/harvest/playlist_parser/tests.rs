@@ -11,7 +11,9 @@ fn test_streaming_service_detection() {
         StreamingService::Spotify
     );
     assert_eq!(
-        StreamingService::detect("https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb"),
+        StreamingService::detect(
+            "https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb"
+        ),
         StreamingService::AppleMusic
     );
     assert_eq!(
@@ -32,22 +34,35 @@ fn test_streaming_service_detection() {
 fn test_to_spotify_embed_url() {
     let input = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=12345";
     let embed = to_spotify_embed_url(input).unwrap();
-    assert_eq!(embed, "https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M");
+    assert_eq!(
+        embed,
+        "https://open.spotify.com/embed/playlist/37i9dQZF1DXcBWIGoYBM5M"
+    );
 
     // Test with international locale path
-    let intl = "https://open.spotify.com/intl-ja/playlist/3xxIH8OGgk1aBQgUmlJVqZ?si=7a4f531d8d1f4622";
+    let intl =
+        "https://open.spotify.com/intl-ja/playlist/3xxIH8OGgk1aBQgUmlJVqZ?si=7a4f531d8d1f4622";
     let embed_intl = to_spotify_embed_url(intl).unwrap();
-    assert_eq!(embed_intl, "https://open.spotify.com/embed/playlist/3xxIH8OGgk1aBQgUmlJVqZ");
+    assert_eq!(
+        embed_intl,
+        "https://open.spotify.com/embed/playlist/3xxIH8OGgk1aBQgUmlJVqZ"
+    );
 
     // Test with Spotify URI
     let uri = "spotify:playlist:3xxIH8OGgk1aBQgUmlJVqZ";
     let embed_uri = to_spotify_embed_url(uri).unwrap();
-    assert_eq!(embed_uri, "https://open.spotify.com/embed/playlist/3xxIH8OGgk1aBQgUmlJVqZ");
+    assert_eq!(
+        embed_uri,
+        "https://open.spotify.com/embed/playlist/3xxIH8OGgk1aBQgUmlJVqZ"
+    );
 
     // Test with user's specific URL
     let user_url = "https://open.spotify.com/playlist/3xxIH8OGgk1aBQgUmlJVqZ?si=7a4f531d8d1f4622";
     let embed_user = to_spotify_embed_url(user_url).unwrap();
-    assert_eq!(embed_user, "https://open.spotify.com/embed/playlist/3xxIH8OGgk1aBQgUmlJVqZ");
+    assert_eq!(
+        embed_user,
+        "https://open.spotify.com/embed/playlist/3xxIH8OGgk1aBQgUmlJVqZ"
+    );
 }
 
 #[test]
@@ -124,7 +139,11 @@ async fn test_spotify_playlist_pathfinder_full_pagination() {
     let url = "https://open.spotify.com/playlist/3xxIH8OGgk1aBQgUmlJVqZ?si=7a4f531d8d1f4622";
     let res = parser.parse_spotify(url).await;
     if let Ok(playlist) = res {
-        assert!(playlist.tracks.len() > 200, "Should have fetched full playlist (> 200 tracks), got {}", playlist.tracks.len());
+        assert!(
+            playlist.tracks.len() > 200,
+            "Should have fetched full playlist (> 200 tracks), got {}",
+            playlist.tracks.len()
+        );
         assert_eq!(playlist.name, "My Playlist ");
         assert_eq!(playlist.tracks[0].title, "Lose It");
         assert_eq!(playlist.tracks[0].artist, "Ken Carson");
@@ -133,8 +152,14 @@ async fn test_spotify_playlist_pathfinder_full_pagination() {
 
 #[test]
 fn test_v1_1_zero_app_url_detection_and_normalization() {
-    assert_eq!(StreamingService::detect("https://spotify.link/abc123"), StreamingService::Spotify);
-    assert_eq!(StreamingService::detect("https://spoti.fi/3XYZ"), StreamingService::Spotify);
+    assert_eq!(
+        StreamingService::detect("https://spotify.link/abc123"),
+        StreamingService::Spotify
+    );
+    assert_eq!(
+        StreamingService::detect("https://spoti.fi/3XYZ"),
+        StreamingService::Spotify
+    );
     assert_eq!(
         StreamingService::detect("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLtest123"),
         StreamingService::YouTubeMusic
@@ -143,16 +168,24 @@ fn test_v1_1_zero_app_url_detection_and_normalization() {
         StreamingService::detect("https://music.youtube.com/browse/VLPLmusic456"),
         StreamingService::YouTubeMusic
     );
-    assert!(StreamingService::is_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123"));
-    assert!(StreamingService::is_playlist_url("https://music.apple.com/us/playlist/vibes/pl.u-123"));
-    assert!(!StreamingService::is_playlist_url("jane remover backseat girl"));
+    assert!(StreamingService::is_playlist_url(
+        "https://www.youtube.com/watch?v=abc&list=PL123"
+    ));
+    assert!(StreamingService::is_playlist_url(
+        "https://music.apple.com/us/playlist/vibes/pl.u-123"
+    ));
+    assert!(!StreamingService::is_playlist_url(
+        "jane remover backseat girl"
+    ));
 
     assert_eq!(
         normalize_youtube_playlist_url("https://www.youtube.com/watch?v=xyz&list=PLabc999&index=3"),
         "https://www.youtube.com/playlist?list=PLabc999"
     );
     assert_eq!(
-        normalize_youtube_playlist_url("https://music.youtube.com/browse/VLPLmusic456?feature=share"),
+        normalize_youtube_playlist_url(
+            "https://music.youtube.com/browse/VLPLmusic456?feature=share"
+        ),
         "https://www.youtube.com/playlist?list=PLmusic456"
     );
     assert_eq!(
@@ -160,7 +193,9 @@ fn test_v1_1_zero_app_url_detection_and_normalization() {
         Some("1702945791".to_string())
     );
     assert_eq!(
-        extract_apple_music_id("https://music.apple.com/us/album/census-designated/1702945791?i=1702945795"),
+        extract_apple_music_id(
+            "https://music.apple.com/us/album/census-designated/1702945791?i=1702945795"
+        ),
         Some("1702945795".to_string())
     );
 }
@@ -192,7 +227,8 @@ fn test_v1_1_apple_music_serialized_server_data_and_json_ld() {
     {"@type":"MusicPlaylist","name":"Gym Mix","track":[
         {"@type":"MusicRecording","name":"Fling","byArtist":{"name":"Jane Remover"},"duration":"PT3M44S"}
     ]}</script></head></html>"#;
-    let ld_parsed = parse_apple_music_html(ld_html).expect("JSON-LD Apple Music parse must succeed");
+    let ld_parsed =
+        parse_apple_music_html(ld_html).expect("JSON-LD Apple Music parse must succeed");
     assert_eq!(ld_parsed.name, "Gym Mix");
     assert_eq!(ld_parsed.tracks.len(), 1);
     assert_eq!(ld_parsed.tracks[0].title, "Fling");
@@ -204,8 +240,12 @@ fn test_v1_1_apple_music_serialized_server_data_and_json_ld() {
 fn test_v1_1_spotify_initial_state_base64_and_web_api_pagination_json() {
     // Base64 of {"data":{"entity":{"name":"Base64 Mix","trackList":[{"title":"Video","subtitle":"Jane Remover","duration":268000}]}}}
     let b64_json = "eyJkYXRhIjp7ImVudGl0eSI6eyJuYW1lIjoiQmFzZTY0IE1peCIsInRyYWNrTGlzdCI6W3sidGl0bGUiOiJWaWRlbyIsInN1YnRpdGxlIjoiSmFuZSBSZW1vdmVyIiwiZHVyYXRpb24iOjI2ODAwMH1dfX19";
-    let html = format!(r#"<html><script id="initial-state" type="text/plain">{}</script></html>"#, b64_json);
-    let parsed = parse_spotify_embed_html(&html).expect("initial-state base64 Spotify parse must succeed");
+    let html = format!(
+        r#"<html><script id="initial-state" type="text/plain">{}</script></html>"#,
+        b64_json
+    );
+    let parsed =
+        parse_spotify_embed_html(&html).expect("initial-state base64 Spotify parse must succeed");
     assert_eq!(parsed.name, "Base64 Mix");
     assert_eq!(parsed.tracks.len(), 1);
     assert_eq!(parsed.tracks[0].title, "Video");
@@ -254,13 +294,17 @@ fn test_v1_1_youtube_pure_http_initial_data_scraper() {
     };
     </script></body></html>"#;
 
-    let parsed = parse_youtube_initial_data_html(yt_html).expect("ytInitialData parse must succeed");
+    let parsed =
+        parse_youtube_initial_data_html(yt_html).expect("ytInitialData parse must succeed");
     assert_eq!(parsed.name, "Lo-Fi Focus Beats");
     assert_eq!(parsed.tracks.len(), 2);
     assert_eq!(parsed.tracks[0].artist, "Nujabes");
     assert_eq!(parsed.tracks[0].title, "Feather");
     assert_eq!(parsed.tracks[0].duration_secs, Some(175));
-    assert_eq!(parsed.tracks[0].source_url.as_deref(), Some("https://www.youtube.com/watch?v=vid001"));
+    assert_eq!(
+        parsed.tracks[0].source_url.as_deref(),
+        Some("https://www.youtube.com/watch?v=vid001")
+    );
     assert_eq!(parsed.tracks[1].artist, "Nujabes");
     assert_eq!(parsed.tracks[1].title, "Aruarian Dance");
 }
@@ -304,7 +348,8 @@ fn test_v1_2_1_youtube_music_multi_renderer_and_list_id() {
         }
     });
 
-    let parsed = parse_youtube_initial_data_json(&ytm_json, "Fallback").expect("YTM parse must succeed");
+    let parsed =
+        parse_youtube_initial_data_json(&ytm_json, "Fallback").expect("YTM parse must succeed");
     assert_eq!(parsed.name, "Midnight Synths");
     assert_eq!(parsed.tracks.len(), 2);
     assert_eq!(parsed.tracks[0].title, "Nightcall");

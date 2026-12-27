@@ -40,7 +40,11 @@ pub async fn lookup_metadata(
 
     let lucene_query = match artist {
         Some(art) if !art.trim().is_empty() => {
-            format!("recording:\"{}\" AND artist:\"{}\"", clean_title, art.trim())
+            format!(
+                "recording:\"{}\" AND artist:\"{}\"",
+                clean_title,
+                art.trim()
+            )
         }
         _ => format!("recording:\"{}\"", clean_title),
     };
@@ -51,10 +55,18 @@ pub async fn lookup_metadata(
         .timeout(std::time::Duration::from_secs(8))
         .header(
             USER_AGENT,
-            concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
+            concat!(
+                "Orchestria/",
+                env!("CARGO_PKG_VERSION"),
+                " ( https://github.com/abdullah-binmadhi/Orchestria )"
+            ),
         )
         .header(ACCEPT, "application/json")
-        .query(&[("query", lucene_query.as_str()), ("fmt", "json"), ("limit", "3")])
+        .query(&[
+            ("query", lucene_query.as_str()),
+            ("fmt", "json"),
+            ("limit", "3"),
+        ])
         .send()
         .await
         .map_err(|e| format!("MusicBrainz network request failed: {}", e))?;
@@ -105,8 +117,14 @@ pub fn parse_recording_json(json: &serde_json::Value) -> Result<MusicBrainzMetad
 
     if let Some(releases) = top.get("releases").and_then(|r| r.as_array()) {
         if let Some(rel) = releases.first() {
-            album = rel.get("title").and_then(|t| t.as_str()).map(|s| s.to_string());
-            release_mbid = rel.get("id").and_then(|id| id.as_str()).map(|s| s.to_string());
+            album = rel
+                .get("title")
+                .and_then(|t| t.as_str())
+                .map(|s| s.to_string());
+            release_mbid = rel
+                .get("id")
+                .and_then(|id| id.as_str())
+                .map(|s| s.to_string());
 
             if let Some(date_str) = rel.get("date").and_then(|d| d.as_str()) {
                 year = date_str.get(..4).and_then(|prefix| prefix.parse().ok());
@@ -142,13 +160,20 @@ pub fn parse_recording_json(json: &serde_json::Value) -> Result<MusicBrainzMetad
 
 /// Fetches cover art image bytes from the Cover Art Archive using release MBID.
 pub async fn fetch_cover_art_archive(release_mbid: &str) -> Option<Vec<u8>> {
-    let url = format!("https://coverartarchive.org/release/{}/front-500", release_mbid.trim());
+    let url = format!(
+        "https://coverartarchive.org/release/{}/front-500",
+        release_mbid.trim()
+    );
     let resp = crate::harvest::http::shared_client()
         .get(&url)
         .timeout(std::time::Duration::from_secs(6))
         .header(
             USER_AGENT,
-            concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
+            concat!(
+                "Orchestria/",
+                env!("CARGO_PKG_VERSION"),
+                " ( https://github.com/abdullah-binmadhi/Orchestria )"
+            ),
         )
         .send()
         .await

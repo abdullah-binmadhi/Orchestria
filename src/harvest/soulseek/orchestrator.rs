@@ -12,9 +12,7 @@ use crate::harvest::soulseek::backend::{
     EnginePreference, ProgressCallback, SharePolicy, SoulseekBackend, SoulseekBackendKind,
     SoulseekError,
 };
-use crate::harvest::soulseek::edge_guard::{
-    EdgeGuard, RemediationAction, SoulseekAnomaly,
-};
+use crate::harvest::soulseek::edge_guard::{EdgeGuard, RemediationAction, SoulseekAnomaly};
 use crate::harvest::soulseek::native::NativeSoulseekBackend;
 use crate::harvest::soulseek::slskd_backend::SlskdBackend;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -245,18 +243,22 @@ impl SoulseekOrchestrator {
             EnginePreference::Slskd => true,
             EnginePreference::Native => false,
             EnginePreference::Auto => {
-                circuit_open || (self.persist_credentials && SlskdBackend::has_external_env_config())
+                circuit_open
+                    || (self.persist_credentials && SlskdBackend::has_external_env_config())
             }
         };
 
         if use_slskd_directly {
             // Ensure Native is disconnected before Slskd logs in (single-session rule).
-            if self.native.is_online() || self.active_backend_kind() == SoulseekBackendKind::Native {
+            if self.native.is_online() || self.active_backend_kind() == SoulseekBackendKind::Native
+            {
                 self.native.disconnect().await;
                 tokio::time::sleep(self.handoff_settle).await;
             }
             if self.session_epoch.load(Ordering::SeqCst) != epoch {
-                return Err(SoulseekError::NotConnected("Login cancelled by logout".to_string()));
+                return Err(SoulseekError::NotConnected(
+                    "Login cancelled by logout".to_string(),
+                ));
             }
             let res = self
                 .slskd
@@ -266,14 +268,19 @@ impl SoulseekOrchestrator {
                 Ok(()) => {
                     if self.session_epoch.load(Ordering::SeqCst) != epoch {
                         self.slskd.disconnect().await;
-                        return Err(SoulseekError::NotConnected("Login cancelled by logout".to_string()));
+                        return Err(SoulseekError::NotConnected(
+                            "Login cancelled by logout".to_string(),
+                        ));
                     }
                     self.on_login_verified(SoulseekBackendKind::Slskd, username, password);
                     return Ok(());
                 }
                 Err(e) => {
-                    let action = self.guard.remediate_login_error(SoulseekBackendKind::Slskd, &e);
-                    if matches!(action, RemediationAction::HaltReconnect { .. }) || e.is_relogged() {
+                    let action = self
+                        .guard
+                        .remediate_login_error(SoulseekBackendKind::Slskd, &e);
+                    if matches!(action, RemediationAction::HaltReconnect { .. }) || e.is_relogged()
+                    {
                         self.relogged_halt.store(true, Ordering::SeqCst);
                     }
                     return Err(e);
@@ -288,7 +295,9 @@ impl SoulseekOrchestrator {
             tokio::time::sleep(self.handoff_settle).await;
         }
         if self.session_epoch.load(Ordering::SeqCst) != epoch {
-            return Err(SoulseekError::NotConnected("Login cancelled by logout".to_string()));
+            return Err(SoulseekError::NotConnected(
+                "Login cancelled by logout".to_string(),
+            ));
         }
 
         match self
@@ -299,7 +308,9 @@ impl SoulseekOrchestrator {
             Ok(()) => {
                 if self.session_epoch.load(Ordering::SeqCst) != epoch {
                     self.native.disconnect().await;
-                    return Err(SoulseekError::NotConnected("Login cancelled by logout".to_string()));
+                    return Err(SoulseekError::NotConnected(
+                        "Login cancelled by logout".to_string(),
+                    ));
                 }
                 if let Ok(mut nat) = self.guard.nat_health.lock() {
                     nat.record_protocol_success();
@@ -325,14 +336,18 @@ impl SoulseekOrchestrator {
                         if pref == EnginePreference::Auto =>
                     {
                         if self.session_epoch.load(Ordering::SeqCst) != epoch {
-                            return Err(SoulseekError::NotConnected("Login cancelled by logout".to_string()));
+                            return Err(SoulseekError::NotConnected(
+                                "Login cancelled by logout".to_string(),
+                            ));
                         }
                         cb(format!("Connecting to Soulseek as '{}'...", username));
                         // Exclusive handoff: disconnect Native FIRST, then wait 500 ms before Slskd!
                         self.native.disconnect().await;
                         tokio::time::sleep(self.handoff_settle).await;
                         if self.session_epoch.load(Ordering::SeqCst) != epoch {
-                            return Err(SoulseekError::NotConnected("Login cancelled by logout".to_string()));
+                            return Err(SoulseekError::NotConnected(
+                                "Login cancelled by logout".to_string(),
+                            ));
                         }
 
                         match self
@@ -343,7 +358,9 @@ impl SoulseekOrchestrator {
                             Ok(()) => {
                                 if self.session_epoch.load(Ordering::SeqCst) != epoch {
                                     self.slskd.disconnect().await;
-                                    return Err(SoulseekError::NotConnected("Login cancelled by logout".to_string()));
+                                    return Err(SoulseekError::NotConnected(
+                                        "Login cancelled by logout".to_string(),
+                                    ));
                                 }
                                 self.on_login_verified(
                                     SoulseekBackendKind::Slskd,
@@ -438,7 +455,10 @@ impl SoulseekOrchestrator {
             if let Ok(mut creds) = self.credentials.lock() {
                 *creds = None;
             }
-            let _ = tokio::task::spawn_blocking(crate::harvest::slskd::SlskdClient::stop_managed_daemon).await;
+            let _ = tokio::task::spawn_blocking(
+                crate::harvest::slskd::SlskdClient::stop_managed_daemon,
+            )
+            .await;
         }
     }
 
@@ -524,8 +544,14 @@ impl SoulseekOrchestrator {
     /// Cleanly disconnects whichever backend is active with an upper timeout bound.
     pub async fn disconnect_with_timeout(&self, timeout: Duration) {
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
-        if tokio::time::timeout(timeout, self.disconnect()).await.is_err() {
-            let _ = tokio::task::spawn_blocking(crate::harvest::slskd::SlskdClient::stop_managed_daemon).await;
+        if tokio::time::timeout(timeout, self.disconnect())
+            .await
+            .is_err()
+        {
+            let _ = tokio::task::spawn_blocking(
+                crate::harvest::slskd::SlskdClient::stop_managed_daemon,
+            )
+            .await;
         }
     }
 
@@ -663,12 +689,10 @@ impl SoulseekOrchestrator {
                         );
                         if self.promote_to_slskd_fallback(err.message()).await.is_ok() {
                             let sid = self.slskd.start_search(query).await?;
-                            let evicted = self
-                                .guard
-                                .pacer
-                                .lock()
-                                .ok()
-                                .and_then(|mut p| p.record_dispatch(sid.clone(), Instant::now()));
+                            let evicted =
+                                self.guard.pacer.lock().ok().and_then(|mut p| {
+                                    p.record_dispatch(sid.clone(), Instant::now())
+                                });
                             if let Some(old_id) = evicted {
                                 let _ = self.slskd.delete_search(&old_id).await;
                             }
@@ -815,7 +839,8 @@ mod runtime_safety_tests {
         orch.logout_blocking();
         orch.shutdown_blocking();
         orch.logout_with_timeout(Duration::from_millis(200)).await;
-        orch.disconnect_with_timeout(Duration::from_millis(200)).await;
+        orch.disconnect_with_timeout(Duration::from_millis(200))
+            .await;
         assert!(!orch.is_online());
     }
 
@@ -826,7 +851,10 @@ mod runtime_safety_tests {
         use crate::harvest::soulseek::native::safe_remote_leaf;
 
         // 1. Path traversal / special-leaf validation
-        assert_eq!(safe_remote_leaf(r"Music\Album\01 Track.flac").unwrap(), "01 Track.flac");
+        assert_eq!(
+            safe_remote_leaf(r"Music\Album\01 Track.flac").unwrap(),
+            "01 Track.flac"
+        );
         assert!(safe_remote_leaf(r"foo\..").is_err());
         assert!(safe_remote_leaf("..").is_err());
         assert!(safe_remote_leaf(r"trailing\").is_err());
@@ -845,7 +873,8 @@ mod runtime_safety_tests {
         assert_eq!(SlskdClient::yaml_unquote(&quoted), tricky);
 
         // 4. Secret redaction covers JSON/colon formats too
-        let redacted = AnomalyJournal::redact_secrets(r#"{"password": "mySecret123", "x-api-key": "abc999"}"#);
+        let redacted =
+            AnomalyJournal::redact_secrets(r#"{"password": "mySecret123", "x-api-key": "abc999"}"#);
         assert!(!redacted.contains("mySecret123"));
         assert!(!redacted.contains("abc999"));
     }

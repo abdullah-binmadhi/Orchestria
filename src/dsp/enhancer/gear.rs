@@ -190,7 +190,9 @@ impl AcousticGearProfile {
     }
 
     /// Maps the gear form factor to a safe starting Hearing Safety drive profile.
-    pub fn recommended_hearing_drive_profile(&self) -> crate::dsp::hearing_safety::GearDriveProfile {
+    pub fn recommended_hearing_drive_profile(
+        &self,
+    ) -> crate::dsp::hearing_safety::GearDriveProfile {
         match self.form_factor {
             GearFormFactor::InEar | GearFormFactor::Earbuds => {
                 crate::dsp::hearing_safety::GearDriveProfile::EasyToDrive
@@ -219,7 +221,9 @@ impl AcousticGearProfile {
             GearFormFactor::OnEar => notes.push("Pad-leak bass support & smooth highs"),
             GearFormFactor::BoneConduction => notes.push("Air clarity & punchy transients"),
             GearFormFactor::BuiltinLaptopSpeakers => notes.push("Wider stereo & 45Hz bass guard"),
-            GearFormFactor::DesktopBookshelfSpeakers => notes.push("Near-field imaging & 35Hz guard"),
+            GearFormFactor::DesktopBookshelfSpeakers => {
+                notes.push("Near-field imaging & 35Hz guard")
+            }
         }
         match self.tonal_balance {
             GearTonalBalance::NeutralStudio => {}
@@ -247,12 +251,24 @@ impl AcousticGearProfile {
 
     pub fn driver_summary(&self) -> String {
         let mut parts = Vec::new();
-        if self.drivers[0] { parts.push("DD"); }
-        if self.drivers[1] { parts.push("Planar"); }
-        if self.drivers[2] { parts.push("BA"); }
-        if self.drivers[3] { parts.push("EST"); }
-        if self.drivers[4] { parts.push("Piezo"); }
-        if self.drivers[5] { parts.push("Bone"); }
+        if self.drivers[0] {
+            parts.push("DD");
+        }
+        if self.drivers[1] {
+            parts.push("Planar");
+        }
+        if self.drivers[2] {
+            parts.push("BA");
+        }
+        if self.drivers[3] {
+            parts.push("EST");
+        }
+        if self.drivers[4] {
+            parts.push("Piezo");
+        }
+        if self.drivers[5] {
+            parts.push("Bone");
+        }
         if parts.is_empty() {
             "Standard".to_string()
         } else if parts.len() > 1 {
@@ -317,6 +333,13 @@ impl AcousticGearProfile {
     }
 
     pub fn summary_badge(&self) -> String {
-        format!("\"{}\" [{} | {} | {} | {}]", self.name, self.form_factor_label(), self.enclosure_label(), self.driver_summary(), self.tonal_label())
+        format!(
+            "\"{}\" [{} | {} | {} | {}]",
+            self.name,
+            self.form_factor_label(),
+            self.enclosure_label(),
+            self.driver_summary(),
+            self.tonal_label()
+        )
     }
 }

@@ -23,7 +23,9 @@ use crossterm::event::{
     Event, KeyCode, MouseEventKind,
 };
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::widgets::ListState;
@@ -32,7 +34,7 @@ use std::collections::VecDeque;
 use std::io::stdout;
 use std::time::{Duration, Instant};
 
-
+mod actions;
 mod commands;
 mod input_keys;
 mod input_mouse;
@@ -45,8 +47,9 @@ mod render_routing;
 #[cfg(test)]
 mod tests;
 
-pub use modals::ActiveModal;
+pub use actions::AppAction;
 use input_keys::KeyOutcome;
+pub use modals::ActiveModal;
 
 const FREQS_10_BAND: [f32; 10] = [
     31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
@@ -448,7 +451,8 @@ impl App {
 
         let mut gear_library = crate::autoeq::storage::load_gear_library();
         let active_out_name = streamer.active_output_name();
-        let gear_profile = if let Some(linked) = gear_library.find_gear_for_device(&active_out_name) {
+        let gear_profile = if let Some(linked) = gear_library.find_gear_for_device(&active_out_name)
+        {
             gear_library.active_gear_id = Some(linked.id.clone());
             linked
         } else if let Some(active) = gear_library.active_gear().cloned() {
@@ -645,7 +649,6 @@ impl App {
         self.status_time = Instant::now();
     }
 
-
     pub fn open_exit_confirm(&mut self) {
         let audio_playing = self.downloader.player.is_playing()
             || self
@@ -754,7 +757,9 @@ impl App {
             self.streaming_hub.poll_stream_worker();
 
             // Poll Soulseek live login worker (Native primary + silent slskd fallback)
-            if let Some(NicotineModalAction::SelectAccount(acc)) = self.nicotine_modal.poll_connect_worker() {
+            if let Some(NicotineModalAction::SelectAccount(acc)) =
+                self.nicotine_modal.poll_connect_worker()
+            {
                 self.downloader.active_soulseek_user = Some(acc.username.clone());
                 self.set_status(&format!(
                     "Verified & connected to Soulseek as '@{}'.",
@@ -776,8 +781,20 @@ impl App {
                             self.set_status(&msg);
                         }
                         Err(e) => {
-                            self.set_status(&format!("Sound Engine installed (activation notice: {})", e));
+                            self.set_status(&format!(
+                                "Sound Engine installed (activation notice: {})",
+                                e
+                            ));
                         }
+                    }
+                }
+                crate::ui::setup_modal::SetupModalAction::RestoreOriginalRoute => {
+                    if self.streamer.is_input_capture_enabled() {
+                        let (_, msg) = self.streamer.toggle_input_capture();
+                        self.set_status(&format!("Original output restored ({})", msg));
+                    } else {
+                        crate::dsp::streamer::restore_system_output();
+                        self.set_status("Original system audio output route restored.");
                     }
                 }
                 crate::ui::setup_modal::SetupModalAction::RequestAppQuit => {
@@ -789,7 +806,9 @@ impl App {
                         self.streamer.terminate();
                         break;
                     }
-                    self.set_status("OS restart canceled or unavailable; restart manually when ready.");
+                    self.set_status(
+                        "OS restart canceled or unavailable; restart manually when ready.",
+                    );
                 }
             }
 
@@ -862,7 +881,8 @@ impl App {
                             break;
                         }
                         let next = event::read()?;
-                        if matches!(next, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved)) {
+                        if matches!(next, Event::Mouse(m) if matches!(m.kind, MouseEventKind::Moved))
+                        {
                             ev = next;
                         } else {
                             if self.has_mouse_hover_target() {
@@ -888,13 +908,17 @@ impl App {
                     Event::Paste(text) => {
                         if self.nicotine_modal.is_open && !self.nicotine_modal.is_connecting {
                             let clean = text.trim();
-                            if self.nicotine_modal.view_mode == crate::ui::nicotine_modal::NicotineModalView::ManualEntry {
+                            if self.nicotine_modal.view_mode
+                                == crate::ui::nicotine_modal::NicotineModalView::ManualEntry
+                            {
                                 if self.nicotine_modal.manual_field == 0 {
                                     self.nicotine_modal.manual_username.push_str(clean);
                                 } else {
                                     self.nicotine_modal.manual_password.push_str(clean);
                                 }
-                            } else if self.nicotine_modal.view_mode == crate::ui::nicotine_modal::NicotineModalView::Candidates {
+                            } else if self.nicotine_modal.view_mode
+                                == crate::ui::nicotine_modal::NicotineModalView::Candidates
+                            {
                                 self.nicotine_modal.query_input.push_str(clean);
                             }
                         } else if self.preset_modal.is_active() {
@@ -959,13 +983,8 @@ impl App {
     }
 
     fn render(&mut self, f: &mut ratatui::Frame) {
-        let snap = self.streamer.telemetry_snapshot();
-        let (spectrum, peak_l, peak_r, phase) = (
-            snap.spectrum_32,
-            snap.peak_left_db,
-            snap.peak_right_db,
-            snap.phase_correlation,
-        );
+        let diag = self.streamer.diagnostic_snapshot();
+        let spectrum = diag.audio.spectrum_32;
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -1007,7 +1026,13 @@ impl App {
                     4 => {
                         self.system_eq_hitboxes.visuals_area = eq_chunks[1];
                         let gains = self.band_gains;
-                        self.visuals.render(f, eq_chunks[1], &self.theme, &spectrum, peak_l, peak_r, phase, &gains);
+                        self.visuals.render_with_diagnostic(
+                            f,
+                            eq_chunks[1],
+                            &self.theme,
+                            &diag,
+                            &gains,
+                        );
                     }
                     _ => {}
                 }
@@ -1150,15 +1175,15 @@ impl App {
         }
     }
 
-    /// Explicitly lowers volume toward the user's safe limit.
-    /// ONLY invoked when the user clicks `[ Lower to Safe ]` or presses `[L]` in the popup.
+    /// Explicitly lowers volume toward the user's estimated comfort target.
+    /// ONLY invoked when the user clicks `[ Lower volume ]` or presses `[L]` in the popup.
     pub fn lower_volume_to_safe_limit(&mut self) -> String {
         let limit = self.hearing_safety.config.safe_limit_db;
         let Some(spl) = self.hearing_safety.smoothed_spl_db else {
             return "No active audio right now — volume unchanged.".to_string();
         };
         if spl <= limit as f32 {
-            return format!("Already within your {} dB safe limit.", limit);
+            return format!("Already within your ~{} dB estimated target.", limit);
         }
 
         let cur_vol = self.current_os_output_volume_scalar().clamp(0.05, 1.0);
@@ -1194,7 +1219,7 @@ impl App {
         self.hearing_safety.sustained_over_secs = 0.0;
         let pct = (new_scalar * 100.0).round() as usize;
         format!(
-            "Lowered volume by ~{:.0} dB toward {} dB safe limit ({}%).",
+            "Lowered volume by ~{:.0} dB toward ~{} dB estimate ({}%).",
             reduction_db.round(),
             limit,
             pct
@@ -1212,25 +1237,35 @@ impl App {
             HearingModalAction::None | HearingModalAction::Close => {}
             HearingModalAction::SetSafeLimit(limit) => {
                 self.hearing_safety.set_safe_limit(limit);
-                let msg = format!("Safe listening limit set to {} dB.", self.hearing_safety.config.safe_limit_db);
+                let msg = format!(
+                    "Estimated comfort target set to ~{} dB.",
+                    self.hearing_safety.config.safe_limit_db
+                );
                 self.hearing_modal.feedback_msg = Some(msg.clone());
                 self.set_status(&msg);
             }
             HearingModalAction::AdjustSafeLimit(delta) => {
                 self.hearing_safety.adjust_safe_limit(delta);
-                let msg = format!("Safe listening limit set to {} dB.", self.hearing_safety.config.safe_limit_db);
+                let msg = format!(
+                    "Estimated comfort target set to ~{} dB.",
+                    self.hearing_safety.config.safe_limit_db
+                );
                 self.hearing_modal.feedback_msg = Some(msg.clone());
                 self.set_status(&msg);
             }
             HearingModalAction::SetGearDrive(prof) => {
-                self.hearing_safety.set_device_drive_profile(&dev, &gear, prof);
+                self.hearing_safety
+                    .set_device_drive_profile(&dev, &gear, prof);
                 let msg = format!("Gear power for this device set to: {}.", prof.label());
                 self.hearing_modal.feedback_msg = Some(msg.clone());
                 self.set_status(&msg);
             }
             HearingModalAction::CalibrateNormal70Db => {
                 let msg = match self.hearing_safety.calibrate_normal_70db(&dev, &gear) {
-                    Ok(off) => format!("Matched your ears to ~70 dB (offset {:+.0} dB saved for this device).", off),
+                    Ok(off) => format!(
+                        "Matched your ears to ~70 dB (offset {:+.0} dB saved for this device).",
+                        off
+                    ),
                     Err(e) => e,
                 };
                 self.hearing_modal.feedback_msg = Some(msg.clone());
@@ -1265,7 +1300,7 @@ impl App {
                 let msg = if digital {
                     "Switched Live Sound Level to Digital dB view."
                 } else {
-                    "Switched Live Sound Level to Hearing Safety view."
+                    "Switched Live Sound Level to Listening Estimate view."
                 }
                 .to_string();
                 self.hearing_modal.feedback_msg = Some(msg.clone());
@@ -1278,5 +1313,4 @@ impl App {
             }
         }
     }
-
 }

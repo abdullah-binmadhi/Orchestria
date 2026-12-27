@@ -1,5 +1,8 @@
 # 10 — Roadmap (M0 → M7)
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 Each milestone ends with a **runnable app** and a demo script. Suggested cadence: one
 milestone per work session with a coding assistant, feeding it
 `docs/11-enhanced-prompt.md` + the docs listed under "Specs" for that milestone.

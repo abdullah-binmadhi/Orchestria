@@ -34,8 +34,16 @@ impl DownloaderState {
         let (cur, total) = self.player.position();
         let vol = self.player.volume_pct();
 
-        let play_btn = if is_playing { " [❚❚ PAUSE] " } else { " [▶ PLAY]  " };
-        let play_color = if is_playing { theme.success } else { theme.warning };
+        let play_btn = if is_playing {
+            " [❚❚ PAUSE] "
+        } else {
+            " [▶ PLAY]  "
+        };
+        let play_color = if is_playing {
+            theme.success
+        } else {
+            theme.warning
+        };
 
         let track_label = self
             .active_lab_track
@@ -49,10 +57,22 @@ impl DownloaderState {
         let tot_s = format!("{:02}:{:02}", (total as u64) / 60, (total as u64) % 60);
         let time_str = format!(" {}/{} ", cur_s, tot_s);
 
-        let eq_badge = if self.eq.bypass { "[EQ:OFF]" } else { "[EQ:ON]" };
-        let eq_color = if self.eq.bypass { theme.text_dim } else { theme.accent };
+        let eq_badge = if self.eq.bypass {
+            "[EQ:OFF]"
+        } else {
+            "[EQ:ON]"
+        };
+        let eq_color = if self.eq.bypass {
+            theme.text_dim
+        } else {
+            theme.accent
+        };
         let vol_str = format!(" Vol:{:3}% ", vol);
-        let export_label = if show_export_btn { " [X Export EQ] " } else { "" };
+        let export_label = if show_export_btn {
+            " [X Export EQ] "
+        } else {
+            ""
+        };
 
         let fixed_w = play_btn.chars().count()
             + time_str.chars().count()
@@ -82,29 +102,35 @@ impl DownloaderState {
             + play_w
             + padded_title.chars().count() as u16
             + time_str.chars().count() as u16;
-        self.hitboxes.mini_seek_bar = Rect::new(seek_x, inner.y, (bar_w as u16).saturating_add(2), 1);
+        self.hitboxes.mini_seek_bar =
+            Rect::new(seek_x, inner.y, (bar_w as u16).saturating_add(2), 1);
 
         let vol_w = vol_str.chars().count() as u16;
         let eq_w = eq_badge.chars().count() as u16;
         let mut spans = vec![
-            Span::styled(play_btn, Style::default().fg(play_color).add_modifier(Modifier::BOLD)),
-            Span::styled(padded_title, Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                play_btn,
+                Style::default().fg(play_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                padded_title,
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(time_str, Style::default().fg(theme.accent)),
             Span::styled("[", Style::default().fg(theme.border)),
             Span::styled("█".repeat(filled), Style::default().fg(theme.primary)),
             Span::styled("░".repeat(empty), Style::default().fg(theme.text_dim)),
             Span::styled("]", Style::default().fg(theme.border)),
             Span::styled(vol_str, Style::default().fg(theme.text_dim)),
-            Span::styled(eq_badge, Style::default().fg(eq_color).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                eq_badge,
+                Style::default().fg(eq_color).add_modifier(Modifier::BOLD),
+            ),
         ];
 
         if show_export_btn {
             let exp_w = export_label.chars().count() as u16;
-            let exp_x = seek_x
-                + (bar_w as u16).saturating_add(2)
-                + vol_w
-                + eq_w
-                + 1;
+            let exp_x = seek_x + (bar_w as u16).saturating_add(2) + vol_w + eq_w + 1;
             self.hitboxes.eq_export_btn = Rect::new(exp_x, inner.y, exp_w, 1);
             spans.push(Span::raw(" "));
             spans.push(Span::styled(
@@ -134,10 +160,7 @@ impl DownloaderState {
 
         let panes = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(65),
-                Constraint::Percentage(35),
-            ])
+            .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
             .split(root_chunks[0]);
 
         // Left Pane: Library Tree (Albums & Singles)
@@ -147,7 +170,10 @@ impl DownloaderState {
         let filter_label = if self.library.is_filtering {
             format!(" Filter: {}_ ", self.library.filter_text)
         } else if !self.library.filter_text.is_empty() {
-            format!(" Filter: '{}' (/) ", safe_truncate(&self.library.filter_text, 16))
+            format!(
+                " Filter: '{}' (/) ",
+                safe_truncate(&self.library.filter_text, 16)
+            )
         } else {
             " Filter: [/] · Refresh: [R] ".to_string()
         };
@@ -174,7 +200,8 @@ impl DownloaderState {
         f.render_widget(left_block, panes[0]);
 
         self.hitboxes.lib_list_area = left_inner;
-        self.hitboxes.lib_filter_box = Rect::new(panes[0].x, panes[0].y, panes[0].width.saturating_sub(14), 1);
+        self.hitboxes.lib_filter_box =
+            Rect::new(panes[0].x, panes[0].y, panes[0].width.saturating_sub(14), 1);
         self.hitboxes.lib_refresh_btn = Rect::new(
             panes[0].x + panes[0].width.saturating_sub(14),
             panes[0].y,
@@ -235,9 +262,13 @@ impl DownloaderState {
                                 w = name_w
                             );
                             let style = if is_sel {
-                                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD)
                             } else {
-                                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+                                Style::default()
+                                    .fg(theme.primary)
+                                    .add_modifier(Modifier::BOLD)
                             };
                             ListItem::new(Line::from(Span::styled(line, style)))
                         }
@@ -255,16 +286,12 @@ impl DownloaderState {
                             let is_playing_this =
                                 self.active_lab_track.as_deref() == Some(t.path.as_path());
                             let mark = if is_playing_this { "♪" } else { " " };
-                            let line = format!(
-                                "{}  {} {:<w$} {}",
-                                prefix,
-                                mark,
-                                shown,
-                                right,
-                                w = name_w
-                            );
+                            let line =
+                                format!("{}  {} {:<w$} {}", prefix, mark, shown, right, w = name_w);
                             let style = if is_sel {
-                                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD)
                             } else if is_playing_this {
                                 Style::default().fg(theme.success)
                             } else {
@@ -285,15 +312,11 @@ impl DownloaderState {
                             let shown = safe_truncate(&t.filename(), name_w);
                             let is_playing_this =
                                 self.active_lab_track.as_deref() == Some(t.path.as_path());
-                            let line = format!(
-                                "{}♪ {:<w$} {}",
-                                prefix,
-                                shown,
-                                right,
-                                w = name_w
-                            );
+                            let line = format!("{}♪ {:<w$} {}", prefix, shown, right, w = name_w);
                             let style = if is_sel {
-                                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD)
                             } else if is_playing_this {
                                 Style::default().fg(theme.success)
                             } else {
@@ -342,7 +365,10 @@ impl DownloaderState {
                 vec![
                     Line::from(vec![
                         Span::styled("Album:    ", Style::default().fg(theme.text_dim)),
-                        Span::styled(alb.name.clone(), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            alb.name.clone(),
+                            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                        ),
                     ]),
                     Line::from(vec![
                         Span::styled("Artist:   ", Style::default().fg(theme.text_dim)),
@@ -350,7 +376,10 @@ impl DownloaderState {
                     ]),
                     Line::from(vec![
                         Span::styled("Tracks:   ", Style::default().fg(theme.text_dim)),
-                        Span::styled(format!("{} files ({:.1} MB)", alb.tracks.len(), total_mb), Style::default().fg(theme.secondary)),
+                        Span::styled(
+                            format!("{} files ({:.1} MB)", alb.tracks.len(), total_mb),
+                            Style::default().fg(theme.secondary),
+                        ),
                     ]),
                     Line::from(vec![
                         Span::styled("Format:   ", Style::default().fg(theme.text_dim)),
@@ -358,14 +387,38 @@ impl DownloaderState {
                     ]),
                     Line::from(vec![
                         Span::styled("Artwork:  ", Style::default().fg(theme.text_dim)),
-                        Span::styled(if alb.has_cover_art { "Cover Art Found" } else { "Embedded / None" }, Style::default().fg(theme.text)),
+                        Span::styled(
+                            if alb.has_cover_art {
+                                "Cover Art Found"
+                            } else {
+                                "Embedded / None"
+                            },
+                            Style::default().fg(theme.text),
+                        ),
                     ]),
                     Line::from(""),
-                    Line::from(Span::styled("Actions (or Right-Click):", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))),
-                    Line::from(Span::styled("  [Enter] Expand / Collapse", Style::default().fg(theme.text))),
-                    Line::from(Span::styled("  [P]     Play Track 1", Style::default().fg(theme.text))),
-                    Line::from(Span::styled("  [X]     Batch Export Album w/ EQ", Style::default().fg(theme.text))),
-                    Line::from(Span::styled("  [R]     Rescan ~/Music", Style::default().fg(theme.text))),
+                    Line::from(Span::styled(
+                        "Actions (or Right-Click):",
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        "  [Enter] Expand / Collapse",
+                        Style::default().fg(theme.text),
+                    )),
+                    Line::from(Span::styled(
+                        "  [P]     Play Track 1",
+                        Style::default().fg(theme.text),
+                    )),
+                    Line::from(Span::styled(
+                        "  [X]     Batch Export Album w/ EQ",
+                        Style::default().fg(theme.text),
+                    )),
+                    Line::from(Span::styled(
+                        "  [R]     Rescan ~/Music",
+                        Style::default().fg(theme.text),
+                    )),
                 ]
             }
             Some(row) => {
@@ -378,11 +431,15 @@ impl DownloaderState {
                         .bit_depth
                         .map(|b| format!("{}-bit", b))
                         .unwrap_or_else(|| "Std".to_string());
-                    let pending_del = self.library.pending_delete_path.as_deref() == Some(t.path.as_path());
+                    let pending_del =
+                        self.library.pending_delete_path.as_deref() == Some(t.path.as_path());
                     let mut lines = vec![
                         Line::from(vec![
                             Span::styled("Title:    ", Style::default().fg(theme.text_dim)),
-                            Span::styled(t.title.clone(), Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+                            Span::styled(
+                                t.title.clone(),
+                                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                            ),
                         ]),
                         Line::from(vec![
                             Span::styled("Artist:   ", Style::default().fg(theme.text_dim)),
@@ -390,35 +447,69 @@ impl DownloaderState {
                         ]),
                         Line::from(vec![
                             Span::styled("Format:   ", Style::default().fg(theme.text_dim)),
-                            Span::styled(format!("{} · {} / {}", t.format, bd, sr_khz), Style::default().fg(theme.success)),
+                            Span::styled(
+                                format!("{} · {} / {}", t.format, bd, sr_khz),
+                                Style::default().fg(theme.success),
+                            ),
                         ]),
                         Line::from(vec![
                             Span::styled("Length:   ", Style::default().fg(theme.text_dim)),
-                            Span::styled(format!("{}  ({})", t.formatted_duration(), t.formatted_size()), Style::default().fg(theme.secondary)),
+                            Span::styled(
+                                format!("{}  ({})", t.formatted_duration(), t.formatted_size()),
+                                Style::default().fg(theme.secondary),
+                            ),
                         ]),
                         Line::from(vec![
                             Span::styled("Source:   ", Style::default().fg(theme.text_dim)),
                             Span::styled(t.origin.label(), Style::default().fg(theme.accent)),
                         ]),
                         Line::from(""),
-                        Line::from(Span::styled("Actions (or Right-Click):", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))),
-                        Line::from(Span::styled("  [Enter] Play Track", Style::default().fg(theme.text))),
-                        Line::from(Span::styled("  [E]     Send to EQ Lab", Style::default().fg(theme.text))),
-                        Line::from(Span::styled("  [C]     Send to Audio Editor", Style::default().fg(theme.text))),
-                        Line::from(Span::styled("  [+]     Add to Merge Queue", Style::default().fg(theme.text))),
-                        Line::from(Span::styled("  [X]     Export with EQ", Style::default().fg(theme.text))),
-                        Line::from(Span::styled("  [Del]   Delete from Disk", Style::default().fg(theme.error))),
+                        Line::from(Span::styled(
+                            "Actions (or Right-Click):",
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(Span::styled(
+                            "  [Enter] Play Track",
+                            Style::default().fg(theme.text),
+                        )),
+                        Line::from(Span::styled(
+                            "  [E]     Send to EQ Lab",
+                            Style::default().fg(theme.text),
+                        )),
+                        Line::from(Span::styled(
+                            "  [C]     Send to Audio Editor",
+                            Style::default().fg(theme.text),
+                        )),
+                        Line::from(Span::styled(
+                            "  [+]     Add to Merge Queue",
+                            Style::default().fg(theme.text),
+                        )),
+                        Line::from(Span::styled(
+                            "  [X]     Export with EQ",
+                            Style::default().fg(theme.text),
+                        )),
+                        Line::from(Span::styled(
+                            "  [Del]   Delete from Disk",
+                            Style::default().fg(theme.error),
+                        )),
                     ];
                     if pending_del {
                         lines.push(Line::from(""));
                         lines.push(Line::from(Span::styled(
                             "  ⚠ Press [Del] again to confirm delete!",
-                            Style::default().fg(theme.error).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme.error)
+                                .add_modifier(Modifier::BOLD),
                         )));
                     }
                     lines
                 } else {
-                    vec![Line::from(Span::styled("Select a track or album.", Style::default().fg(theme.text_dim)))]
+                    vec![Line::from(Span::styled(
+                        "Select a track or album.",
+                        Style::default().fg(theme.text_dim),
+                    ))]
                 }
             }
             None => vec![Line::from(Span::styled(
@@ -427,7 +518,10 @@ impl DownloaderState {
             ))],
         };
 
-        f.render_widget(Paragraph::new(detail_lines).wrap(Wrap { trim: false }), right_inner);
+        f.render_widget(
+            Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
+            right_inner,
+        );
 
         // Bottom: Shared Mini Transport Bar
         self.render_mini_transport_bar(f, root_chunks[1], theme, false);

@@ -1,5 +1,8 @@
 # 08 — TUI Design (Textual)
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 Specifies `ui/`: layout, widgets, event flow, throttling, keybindings. Hard rule (NFR-1/
 FR-16): the pipeline and services never touch widgets — everything flows through `JobEvent`
 queues and the UI bridge.

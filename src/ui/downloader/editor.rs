@@ -240,7 +240,13 @@ impl EditorState {
         (start, end)
     }
 
-    pub fn load_buffer(&mut self, source: Option<PathBuf>, title: String, samples: Vec<[f32; 2]>, sample_rate: f32) {
+    pub fn load_buffer(
+        &mut self,
+        source: Option<PathBuf>,
+        title: String,
+        samples: Vec<[f32; 2]>,
+        sample_rate: f32,
+    ) {
         self.source_path = source;
         self.track_title = title;
         self.sample_rate = sample_rate.max(8000.0);
@@ -321,10 +327,18 @@ impl EditorState {
     fn clamp_markers(&mut self) {
         let max_frame = self.samples.len();
         if let Some(a) = self.in_point {
-            self.in_point = if max_frame == 0 { None } else { Some(a.min(max_frame)) };
+            self.in_point = if max_frame == 0 {
+                None
+            } else {
+                Some(a.min(max_frame))
+            };
         }
         if let Some(b) = self.out_point {
-            self.out_point = if max_frame == 0 { None } else { Some(b.min(max_frame)) };
+            self.out_point = if max_frame == 0 {
+                None
+            } else {
+                Some(b.min(max_frame))
+            };
         }
         if let (Some(a), Some(b)) = (self.in_point, self.out_point) {
             if a > b {
@@ -393,7 +407,9 @@ impl EditorState {
             .selected_range()
             .ok_or_else(|| "Set [A] and [B] markers first to trim.".to_string())?;
         if s == 0 && e == self.samples.len() {
-            return Err("Selection covers the whole track — move [A] or [B] inward first.".to_string());
+            return Err(
+                "Selection covers the whole track — move [A] or [B] inward first.".to_string(),
+            );
         }
         let next = trim_buffer(&self.samples, s, e, self.sample_rate);
         if next.is_empty() {
@@ -447,10 +463,15 @@ impl EditorState {
         if self.samples.is_empty() {
             return Err("Load a track into the Editor first.".to_string());
         }
-        let (s, e) = self
-            .selected_range()
-            .unwrap_or((0, self.samples.len()));
-        let next = loop_region(&self.samples, s, e, self.loop_repeat_count, 8.0, self.sample_rate);
+        let (s, e) = self.selected_range().unwrap_or((0, self.samples.len()));
+        let next = loop_region(
+            &self.samples,
+            s,
+            e,
+            self.loop_repeat_count,
+            8.0,
+            self.sample_rate,
+        );
         if next.is_empty() {
             return Err("Loop region is empty.".to_string());
         }
@@ -472,7 +493,12 @@ impl EditorState {
             return Err("Load a track into the Editor first.".to_string());
         }
         self.push_undo();
-        apply_fades(&mut self.samples, self.fade_secs, self.fade_secs, self.sample_rate);
+        apply_fades(
+            &mut self.samples,
+            self.fade_secs,
+            self.fade_secs,
+            self.sample_rate,
+        );
         self.is_modified = true;
         self.edit_count += 1;
         self.invalidate_waveform();
@@ -585,12 +611,21 @@ impl EditorState {
         if self.merge_queue.is_empty() {
             return 0.0;
         }
-        let sum: f32 = self.merge_queue.iter().map(|e| e.duration_secs.max(0.0)).sum();
+        let sum: f32 = self
+            .merge_queue
+            .iter()
+            .map(|e| e.duration_secs.max(0.0))
+            .sum();
         let joins = self.merge_queue.len().saturating_sub(1) as f32;
         (sum + joins * self.merge_transition.delta_secs()).max(0.0)
     }
 
-    pub fn replace_with_merged_buffer(&mut self, merged: Vec<[f32; 2]>, title: String, sample_rate: f32) {
+    pub fn replace_with_merged_buffer(
+        &mut self,
+        merged: Vec<[f32; 2]>,
+        title: String,
+        sample_rate: f32,
+    ) {
         if self.has_buffer() {
             self.push_undo();
         }
@@ -689,7 +724,12 @@ impl ExportModalState {
         self.progress_msg.clear();
     }
 
-    pub fn open_for_editor(&mut self, title: &str, source_path: Option<&Path>, default_root: &Path) {
+    pub fn open_for_editor(
+        &mut self,
+        title: &str,
+        source_path: Option<&Path>,
+        default_root: &Path,
+    ) {
         let stem = source_path
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
@@ -714,7 +754,13 @@ impl ExportModalState {
         self.progress_msg.clear();
     }
 
-    pub fn open_for_album(&mut self, album_idx: usize, album_name: &str, album_dir: PathBuf, track_count: usize) {
+    pub fn open_for_album(
+        &mut self,
+        album_idx: usize,
+        album_name: &str,
+        album_dir: PathBuf,
+        track_count: usize,
+    ) {
         self.is_open = true;
         self.source = Some(ExportSource::AlbumBatch(album_idx));
         self.source_label = format!("{} ({} tracks — Batch EQ)", album_name, track_count);
@@ -754,7 +800,9 @@ mod tests {
     #[test]
     fn test_editor_state_trim_cut_loop_undo_redo() {
         let mut ed = EditorState::default();
-        let buf: Vec<[f32; 2]> = (0..1000).map(|i| [(i as f32 / 1000.0).min(1.0), 0.2]).collect();
+        let buf: Vec<[f32; 2]> = (0..1000)
+            .map(|i| [(i as f32 / 1000.0).min(1.0), 0.2])
+            .collect();
         ed.load_buffer(None, "Test".to_string(), buf, 1000.0);
 
         // Trim [200..700)

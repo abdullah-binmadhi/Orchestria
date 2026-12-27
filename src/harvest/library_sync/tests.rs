@@ -1,7 +1,7 @@
 use super::*;
 use crate::harvest::stream_resolver::AudioQualityTier;
 use crate::harvest::title_cleaner::clean_title;
-use crate::ui::streaming_hub::{StreamItemStatus, StreamQueueItem};
+use crate::queue::{StreamItemStatus, StreamQueueItem};
 
 #[test]
 fn test_linked_accounts_config_defaults() {
@@ -26,6 +26,7 @@ fn test_deduplicate_and_organize_tracks() {
             audio_file_path: None,
             library_name: "YT Favorites".to_string(),
             added_order: 10,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "One More Time".to_string(),
@@ -39,6 +40,7 @@ fn test_deduplicate_and_organize_tracks() {
             audio_file_path: None,
             library_name: "Spotify Discovery".to_string(),
             added_order: 20,
+            ..Default::default()
         },
         StreamQueueItem {
             title: "Blinding Lights".to_string(),
@@ -52,10 +54,12 @@ fn test_deduplicate_and_organize_tracks() {
             audio_file_path: None,
             library_name: "Apple Top Hits".to_string(),
             added_order: 30,
+            ..Default::default()
         },
     ];
 
-    let result = LibrarySyncEngine::deduplicate_and_organize_tracks(items, true, TrackSortMode::ArtistAZ);
+    let result =
+        LibrarySyncEngine::deduplicate_and_organize_tracks(items, true, TrackSortMode::ArtistAZ);
     // Duplicate Daft Punk track should be merged away!
     assert_eq!(result.len(), 2);
     // Sorted alphabetically: Daft Punk first, then The Weeknd
@@ -165,21 +169,49 @@ fn test_browser_detection_returns_available_browsers() {
 #[test]
 fn test_sanitize_youtube_music_entry() {
     // Valid track with duration
-    assert!(LibrarySyncEngine::sanitize_youtube_music_entry(Some(180), "Song Name", "Artist - Topic"));
+    assert!(LibrarySyncEngine::sanitize_youtube_music_entry(
+        Some(180),
+        "Song Name",
+        "Artist - Topic"
+    ));
 
     // Valid track with omitted duration (flat playlist entry)
-    assert!(LibrarySyncEngine::sanitize_youtube_music_entry(None, "Song Name", "Artist - Topic"));
+    assert!(LibrarySyncEngine::sanitize_youtube_music_entry(
+        None,
+        "Song Name",
+        "Artist - Topic"
+    ));
 
     // Too short (< 30s, e.g. meme / short)
-    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(Some(20), "Short Intro", "Artist - Topic"));
+    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(
+        Some(20),
+        "Short Intro",
+        "Artist - Topic"
+    ));
 
     // Too long (> 1200s / 20m, e.g. podcast / video essay)
-    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(Some(3600), "Full Live Show", "Artist"));
+    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(
+        Some(3600),
+        "Full Live Show",
+        "Artist"
+    ));
 
     // Non-music keywords
-    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(Some(300), "Joe Rogan Podcast #1999", "JRE"));
-    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(Some(240), "Elden Ring Gameplay Part 4", "GamerChannel"));
-    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(Some(200), "Album Review", "MusicCritic"));
+    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(
+        Some(300),
+        "Joe Rogan Podcast #1999",
+        "JRE"
+    ));
+    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(
+        Some(240),
+        "Elden Ring Gameplay Part 4",
+        "GamerChannel"
+    ));
+    assert!(!LibrarySyncEngine::sanitize_youtube_music_entry(
+        Some(200),
+        "Album Review",
+        "MusicCritic"
+    ));
 }
 
 #[test]
@@ -189,7 +221,9 @@ fn test_zen_browser_detection_and_auto_detect() {
     // fake placeholder libraries when no local apps or user links exist.
     let sources = LibrarySyncEngine::auto_detect_all_sources();
     assert!(
-        !sources.iter().any(|c| c.id == "apple_default" || c.id == "spotify_liked" || c.id == "zen_yt_liked"),
+        !sources
+            .iter()
+            .any(|c| c.id == "apple_default" || c.id == "spotify_liked" || c.id == "zen_yt_liked"),
         "Must not fabricate fake placeholder libraries when no local apps exist"
     );
     assert!(LibrarySyncEngine::scan_spotify("").unwrap().is_empty());
@@ -206,27 +240,44 @@ fn test_artist_extraction_prefers_real_artist_over_various_artists_uploader() {
         "channel": "Various Artists"
     });
 
-    let raw_track = entry.get("track").and_then(|t| t.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty());
-    let raw_artist = entry.get("artist")
+    let raw_track = entry
+        .get("track")
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let raw_artist = entry
+        .get("artist")
         .or_else(|| entry.get("creator"))
         .or_else(|| entry.get("track_artist"))
         .or_else(|| entry.get("album_artist"))
         .and_then(|a| a.as_str())
         .map(|s| s.trim())
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("various artists"));
-    let raw_title = entry.get("title").and_then(|t| t.as_str()).unwrap_or("Unknown").trim();
+    let raw_title = entry
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or("Unknown")
+        .trim();
     let cleaned_meta = clean_title(raw_title);
 
     let (artist, title) = if let Some(a) = raw_artist {
-        let t = raw_track.map(|s| s.to_string()).unwrap_or_else(|| cleaned_meta.title.clone());
+        let t = raw_track
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| cleaned_meta.title.clone());
         (a.to_string(), t)
     } else if let Some(ref a) = cleaned_meta.artist {
         (a.clone(), cleaned_meta.title)
     } else {
-        let up = entry.get("uploader").or_else(|| entry.get("channel"))
+        let up = entry
+            .get("uploader")
+            .or_else(|| entry.get("channel"))
             .and_then(|u| u.as_str())
             .map(|s| s.trim().trim_end_matches(" - Topic").trim())
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("various artists") && !s.eq_ignore_ascii_case("unknown"));
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("various artists")
+                    && !s.eq_ignore_ascii_case("unknown")
+            });
         let a = up.unwrap_or("Unknown Artist").to_string();
         (a, cleaned_meta.title)
     };
@@ -240,7 +291,11 @@ fn test_artist_extraction_prefers_real_artist_over_various_artists_uploader() {
         "uploader": "Various Artists - Topic"
     });
 
-    let raw_title2 = entry_fallback.get("title").and_then(|t| t.as_str()).unwrap_or("Unknown").trim();
+    let raw_title2 = entry_fallback
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or("Unknown")
+        .trim();
     let cleaned_meta2 = clean_title(raw_title2);
 
     assert_eq!(cleaned_meta2.artist.as_deref(), Some("Playboi Carti"));
@@ -262,5 +317,8 @@ async fn test_fetch_tracks_for_collection_inside_tokio_runtime_does_not_panic() 
     let res = std::panic::catch_unwind(|| {
         LibrarySyncEngine::fetch_track_items_for_collection(&col, "chrome")
     });
-    assert!(res.is_ok(), "fetch_track_items_for_collection must never panic inside tokio runtime");
+    assert!(
+        res.is_ok(),
+        "fetch_track_items_for_collection must never panic inside tokio runtime"
+    );
 }

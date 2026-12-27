@@ -30,8 +30,15 @@ impl App {
                         self.set_status(&msg);
                     }
                     "status" => {
-                        let st = if self.streamer.is_input_capture_enabled() { "ON" } else { "OFF" };
-                        self.set_status(&format!("Microphone isolation: [{}] (Loopback sound engine always active)", st));
+                        let st = if self.streamer.is_input_capture_enabled() {
+                            "ON"
+                        } else {
+                            "OFF"
+                        };
+                        self.set_status(&format!(
+                            "Microphone isolation: [{}] (Loopback sound engine always active)",
+                            st
+                        ));
                     }
                     _ => {
                         let (_, msg) = self.streamer.toggle_input_capture();
@@ -51,7 +58,11 @@ impl App {
                         self.set_status(&msg);
                     }
                     "status" => {
-                        let st = if self.streamer.is_game_mode_enabled() { "ON (512 frames / 10.6ms cushion)" } else { "OFF (Audiophile Sinc)" };
+                        let st = if self.streamer.is_game_mode_enabled() {
+                            "ON (512 frames / 10.6ms cushion)"
+                        } else {
+                            "OFF (Audiophile Sinc)"
+                        };
                         self.set_status(&format!("Low-Latency Game Mode: [{}]", st));
                     }
                     _ => {
@@ -65,32 +76,51 @@ impl App {
                 match sub {
                     "cycle" | "next" => {
                         let new_flavor = self.streamer.cycle_dac_flavor();
-                        self.set_status(&format!("DAC Mimicker switched to: {}", new_flavor.label()));
+                        self.set_status(&format!(
+                            "DAC Mimicker switched to: {}",
+                            new_flavor.label()
+                        ));
                     }
                     "prev" | "back" => {
                         let new_flavor = self.streamer.cycle_dac_flavor_reverse();
-                        self.set_status(&format!("DAC Mimicker switched to: {}", new_flavor.label()));
+                        self.set_status(&format!(
+                            "DAC Mimicker switched to: {}",
+                            new_flavor.label()
+                        ));
                     }
                     "status" | "current" => {
                         let cur = self.streamer.current_dac_flavor();
-                        self.set_status(&format!("Active DAC Mimicker: {} - {}", cur.label(), cur.description()));
+                        self.set_status(&format!(
+                            "Active DAC Mimicker: {} - {}",
+                            cur.label(),
+                            cur.description()
+                        ));
                     }
                     "list" | "all" => {
                         self.set_status("Flavors: :dac oem | :dac ifi | :dac ibasso | :dac chord | :dac schiit | :dac cycle");
                     }
                     flavor_str => {
-                        if let Some(flavor) = crate::dsp::enhancer::DacHardwareFlavor::from_str_loose(flavor_str) {
+                        if let Some(flavor) =
+                            crate::dsp::enhancer::DacHardwareFlavor::from_str_loose(flavor_str)
+                        {
                             self.streamer.set_dac_flavor(flavor);
-                            self.set_status(&format!("DAC Mimicker: {} ({})", flavor.label(), flavor.short_label()));
+                            self.set_status(&format!(
+                                "DAC Mimicker: {} ({})",
+                                flavor.label(),
+                                flavor.short_label()
+                            ));
                         } else {
-                            self.set_status(&format!("Unknown DAC flavor: '{}'. Use :dac list for available models.", flavor_str));
+                            self.set_status(&format!(
+                                "Unknown DAC flavor: '{}'. Use :dac list for available models.",
+                                flavor_str
+                            ));
                         }
                     }
                 }
             }
             "slsk-diag" | "slskdiag" => {
-                let summary = crate::harvest::soulseek::SoulseekOrchestrator::global()
-                    .diagnostic_summary();
+                let summary =
+                    crate::harvest::soulseek::SoulseekOrchestrator::global().diagnostic_summary();
                 self.set_status(&summary);
             }
             "slsk-engine" | "slskengine" => {
@@ -104,9 +134,7 @@ impl App {
                             orch.active_backend_kind()
                         ));
                     } else {
-                        self.set_status(
-                            "Usage: :slsk-engine auto|native|slskd",
-                        );
+                        self.set_status("Usage: :slsk-engine auto|native|slskd");
                     }
                 } else {
                     self.set_status(&format!(
@@ -122,7 +150,8 @@ impl App {
                 match sub {
                     "rescan" | "reload" | "detect" => {
                         let active_dev = self.streamer.selected_output_name.as_deref();
-                        let updated = crate::dsp::hardware_detect::HardwareChipProfile::detect(active_dev);
+                        let updated =
+                            crate::dsp::hardware_detect::HardwareChipProfile::detect(active_dev);
                         self.streamer.update_chip_profile(updated.clone());
                         self.set_status(&format!("Hardware Rescanned: {}", updated.summary_line()));
                     }
@@ -139,32 +168,53 @@ impl App {
                         let prof = crate::autoeq::storage::load_gear_for_transducer(
                             crate::dsp::hardware_detect::TransducerType::BuiltinSpeakers,
                             false,
-                        ).unwrap_or_else(|| crate::dsp::enhancer::AcousticGearProfile::default_builtin_speakers("MacBook Air"));
+                        )
+                        .unwrap_or_else(|| {
+                            crate::dsp::enhancer::AcousticGearProfile::default_builtin_speakers(
+                                "MacBook Air",
+                            )
+                        });
                         self.gear_profile = prof;
                         self.apply_mastering_preset_index(self.active_mastering_preset_idx);
-                        self.set_status(&format!("Acoustic Gear Profile set to: [{}]", self.gear_profile.name));
+                        self.set_status(&format!(
+                            "Acoustic Gear Profile set to: [{}]",
+                            self.gear_profile.name
+                        ));
                     }
                     "bookshelf" | "monitor" | "monitors" | "desktop" => {
                         let prof = crate::autoeq::storage::load_gear_for_transducer(
                             crate::dsp::hardware_detect::TransducerType::UsbDacLineOut,
                             true,
-                        ).unwrap_or_else(crate::dsp::enhancer::AcousticGearProfile::default_bookshelf_speakers);
+                        )
+                        .unwrap_or_else(
+                            crate::dsp::enhancer::AcousticGearProfile::default_bookshelf_speakers,
+                        );
                         self.gear_profile = prof;
                         self.apply_mastering_preset_index(self.active_mastering_preset_idx);
-                        self.set_status(&format!("Acoustic Gear Profile set to: [{}]", self.gear_profile.name));
+                        self.set_status(&format!(
+                            "Acoustic Gear Profile set to: [{}]",
+                            self.gear_profile.name
+                        ));
                     }
                     "headphone" | "headphones" | "iem" | "kato" => {
                         let prof = crate::autoeq::storage::load_gear_for_transducer(
                             crate::dsp::hardware_detect::TransducerType::HeadphoneJack3_5mm,
                             false,
-                        ).unwrap_or_default();
+                        )
+                        .unwrap_or_default();
                         self.gear_profile = prof;
                         self.apply_mastering_preset_index(self.active_mastering_preset_idx);
-                        self.set_status(&format!("Acoustic Gear Profile set to: [{}]", self.gear_profile.name));
+                        self.set_status(&format!(
+                            "Acoustic Gear Profile set to: [{}]",
+                            self.gear_profile.name
+                        ));
                     }
                     "sync" | "detect" | "auto" => {
                         self.sync_active_transducer_gear();
-                        self.set_status(&format!("Acoustic Gear auto-synced to active transducer: [{}]", self.gear_profile.name));
+                        self.set_status(&format!(
+                            "Acoustic Gear auto-synced to active transducer: [{}]",
+                            self.gear_profile.name
+                        ));
                     }
                     _ => {
                         self.set_status(&format!(
@@ -216,25 +266,25 @@ impl App {
                 let _ = self.update_modal.open_or_check_now();
                 self.set_status("Checking for latest release and initiating self-update...");
             }
-            "rollback" => {
-                match crate::harvest::updater::apply_rollback() {
-                    Ok(path) => {
-                        self.set_status(&format!(
-                            "Restored previous Orchestria build at {}. Restart Orchestria to use it.",
-                            path.display()
-                        ));
-                    }
-                    Err(e) => {
-                        self.set_status(&format!("Rollback notice: {}", e));
-                    }
+            "rollback" => match crate::harvest::updater::apply_rollback() {
+                Ok(path) => {
+                    self.set_status(&format!(
+                        "Restored previous Orchestria build at {}. Restart Orchestria to use it.",
+                        path.display()
+                    ));
                 }
-            }
+                Err(e) => {
+                    self.set_status(&format!("Rollback notice: {}", e));
+                }
+            },
             unknown => {
-                self.set_status(&format!("Unknown command: :{}. Type :help for commands.", unknown));
+                self.set_status(&format!(
+                    "Unknown command: :{}. Type :help for commands.",
+                    unknown
+                ));
             }
         }
     }
-
 
     pub fn execute_context_action(&mut self, action: ContextAction) -> bool {
         match action {
@@ -355,7 +405,10 @@ impl App {
                     Ok(Some(msg)) => self.set_status(&msg),
                     Ok(None) => {
                         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("track");
-                        self.set_status(&format!("Press [Del] again (or click Delete again) to permanently remove '{}'.", name));
+                        self.set_status(&format!(
+                            "Press [Del] again (or click Delete again) to permanently remove '{}'.",
+                            name
+                        ));
                     }
                     Err(e) => self.set_status(&e),
                 }
@@ -399,7 +452,11 @@ impl App {
             // Audio Editor & EQ Lab / Player
             ContextAction::DownloaderTogglePlay => {
                 let playing = self.downloader.player.toggle();
-                self.set_status(if playing { "Playback: [PLAYING]" } else { "Playback: [PAUSED]" });
+                self.set_status(if playing {
+                    "Playback: [PLAYING]"
+                } else {
+                    "Playback: [PAUSED]"
+                });
             }
             ContextAction::DownloaderEqToggleBypass => {
                 self.downloader.handle_key(KeyCode::Char('b'));
@@ -482,15 +539,21 @@ impl App {
             ContextAction::EditorBakeMerge => self.downloader.bake_merge_queue(),
             ContextAction::EditorUndo => self.downloader.handle_key(KeyCode::Char('u')),
             ContextAction::EditorRedo => self.downloader.handle_key(KeyCode::Char('y')),
-            ContextAction::EditorNextTimelineStyle => self.downloader.handle_key(KeyCode::Char('v')),
-            ContextAction::EditorPrevTimelineStyle => self.downloader.handle_key(KeyCode::Char('V')),
+            ContextAction::EditorNextTimelineStyle => {
+                self.downloader.handle_key(KeyCode::Char('v'))
+            }
+            ContextAction::EditorPrevTimelineStyle => {
+                self.downloader.handle_key(KeyCode::Char('V'))
+            }
             ContextAction::OpenExportModal => self.downloader.open_export_modal_for_context(),
             ContextAction::JobOpenReleasePicker(idx) => {
                 if !self.downloader.open_picker_for_job(idx) {
                     if let Some(job) = self.downloader.queue.jobs.get(idx) {
                         let name = job.display_name.clone();
                         self.downloader.open_search_modal_with_text(&name);
-                        self.set_status("No cached picker list — opened Search & Download for this track.");
+                        self.set_status(
+                            "No cached picker list — opened Search & Download for this track.",
+                        );
                     }
                 }
             }
@@ -557,7 +620,11 @@ impl App {
             }
             ContextAction::ToggleTestSound => {
                 let active = self.streamer.toggle_test_tone();
-                self.set_status(if active { "Test sound ON." } else { "Test sound OFF." });
+                self.set_status(if active {
+                    "Test sound ON."
+                } else {
+                    "Test sound OFF."
+                });
             }
             ContextAction::SavePreset => {
                 self.preset_modal = PresetModalState::new_save_current();

@@ -2,7 +2,9 @@
 //! Automatically scans the local device for saved Soulseek accounts, presents interactive
 //! account switching, provides empty-state guidance for new users, and supports manual login.
 
-use crate::harvest::nicotine::{score_candidate, DiscoveredAccount, NicotineCandidate, NicotineConfig};
+use crate::harvest::nicotine::{
+    score_candidate, DiscoveredAccount, NicotineCandidate, NicotineConfig,
+};
 use crate::harvest::slskd::SlskdClient;
 use crate::harvest::soulseek::SoulseekOrchestrator;
 use crate::ui::theme::ThemePalette;
@@ -87,7 +89,10 @@ impl NicotineModal {
         let status_msg = if accounts.is_empty() {
             "No Soulseek accounts detected. Press [M] for manual setup.".to_string()
         } else {
-            format!("Discovered {} Soulseek account(s) on device.", accounts.len())
+            format!(
+                "Discovered {} Soulseek account(s) on device.",
+                accounts.len()
+            )
         };
 
         Self {
@@ -111,7 +116,12 @@ impl NicotineModal {
         }
     }
 
-    pub fn handle_click(&mut self, col: u16, row: u16, double_click: bool) -> Option<NicotineModalAction> {
+    pub fn handle_click(
+        &mut self,
+        col: u16,
+        row: u16,
+        double_click: bool,
+    ) -> Option<NicotineModalAction> {
         use crate::ui::keybinds_modal::rect_contains;
         if !self.is_open {
             return None;
@@ -311,7 +321,10 @@ impl NicotineModal {
         self.status_msg = if self.accounts.is_empty() {
             "No Soulseek accounts detected. Press [M] for manual setup.".to_string()
         } else {
-            format!("Discovered {} Soulseek account(s) on device.", self.accounts.len())
+            format!(
+                "Discovered {} Soulseek account(s) on device.",
+                self.accounts.len()
+            )
         };
     }
 
@@ -326,7 +339,11 @@ impl NicotineModal {
         for c in candidates.iter_mut() {
             c.score = score_candidate(c);
         }
-        candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         self.candidates = candidates;
         self.selected_idx = 0;
         self.view_mode = NicotineModalView::Candidates;
@@ -365,7 +382,8 @@ impl NicotineModal {
                 }
                 KeyCode::Down => {
                     if !self.accounts.is_empty() {
-                        self.selected_account_idx = (self.selected_account_idx + 1) % self.accounts.len();
+                        self.selected_account_idx =
+                            (self.selected_account_idx + 1) % self.accounts.len();
                     }
                     None
                 }
@@ -381,7 +399,8 @@ impl NicotineModal {
                     Some(NicotineModalAction::Logout)
                 }
                 KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete => {
-                    if !self.accounts.is_empty() && self.selected_account_idx < self.accounts.len() {
+                    if !self.accounts.is_empty() && self.selected_account_idx < self.accounts.len()
+                    {
                         let selected = self.accounts[self.selected_account_idx].clone();
                         self.connect_error = None;
                         Some(NicotineModalAction::RemoveAccount(selected))
@@ -403,7 +422,8 @@ impl NicotineModal {
                             .enable_all()
                             .build()
                         {
-                            let _ = rt.block_on(SoulseekOrchestrator::global().set_share_policy(next));
+                            let _ =
+                                rt.block_on(SoulseekOrchestrator::global().set_share_policy(next));
                         }
                     });
                     None
@@ -413,7 +433,8 @@ impl NicotineModal {
                     None
                 }
                 KeyCode::Enter => {
-                    if !self.accounts.is_empty() && self.selected_account_idx < self.accounts.len() {
+                    if !self.accounts.is_empty() && self.selected_account_idx < self.accounts.len()
+                    {
                         let selected = self.accounts[self.selected_account_idx].clone();
                         self.start_connect(selected);
                         None
@@ -548,13 +569,25 @@ impl NicotineModal {
         let border_style = Style::default().fg(palette.accent);
 
         match self.view_mode {
-            NicotineModalView::Accounts => self.render_accounts_view(frame, modal_area, border_style, palette),
-            NicotineModalView::ManualEntry => self.render_manual_entry_view(frame, modal_area, border_style, palette),
-            NicotineModalView::Candidates => self.render_candidates_view(frame, modal_area, border_style, palette),
+            NicotineModalView::Accounts => {
+                self.render_accounts_view(frame, modal_area, border_style, palette)
+            }
+            NicotineModalView::ManualEntry => {
+                self.render_manual_entry_view(frame, modal_area, border_style, palette)
+            }
+            NicotineModalView::Candidates => {
+                self.render_candidates_view(frame, modal_area, border_style, palette)
+            }
         }
     }
 
-    fn render_accounts_view(&mut self, frame: &mut Frame, area: Rect, border_style: Style, palette: &ThemePalette) {
+    fn render_accounts_view(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        border_style: Style,
+        palette: &ThemePalette,
+    ) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(border_style)
@@ -586,17 +619,23 @@ impl NicotineModal {
             let spin = CONNECT_SPINNER_FRAMES[self.spinner_idx % CONNECT_SPINNER_FRAMES.len()];
             Span::styled(
                 format!(" [{} Connecting...] ", spin),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             )
         } else if soulseek_online {
             Span::styled(
                 " [● Soulseek Online] ",
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
             Span::styled(
                 " [○ Soulseek Offline: Press Enter or M] ",
-                Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
             )
         };
 
@@ -616,15 +655,33 @@ impl NicotineModal {
 
         let header_p = Paragraph::new(vec![
             Line::from(vec![
-                Span::styled(" STATUS: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " STATUS: ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(&self.status_msg, Style::default().fg(status_color)),
                 Span::raw("  "),
                 daemon_badge,
             ]),
             Line::from(vec![
-                Span::styled(" SHARING: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled(share_policy.ui_label(), Style::default().fg(share_color).add_modifier(Modifier::BOLD)),
-                Span::styled("  ([S] Toggle Polite / Off)", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    " SHARING: ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    share_policy.ui_label(),
+                    Style::default()
+                        .fg(share_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "  ([S] Toggle Polite / Off)",
+                    Style::default().fg(Color::DarkGray),
+                ),
             ]),
         ]);
         frame.render_widget(header_p, layout[0]);
@@ -660,9 +717,19 @@ impl NicotineModal {
             self.hitboxes.btn_close = Rect::new(fx, fy, b_close.chars().count() as u16, 1);
 
             let footer = Line::from(vec![
-                Span::styled(b_manual, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    b_manual,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(sep),
-                Span::styled(b_sharing, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    b_sharing,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(sep),
                 Span::styled(b_scan, Style::default().fg(Color::Green)),
                 Span::raw(sep),
@@ -672,10 +739,30 @@ impl NicotineModal {
         } else {
             let mut list_lines = Vec::new();
             list_lines.push(Line::from(vec![
-                Span::styled(" SEL ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled("USERNAME        ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled("SOURCE CLIENT / LOCATION                    ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-                Span::styled("STATUS", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " SEL ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "USERNAME        ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "SOURCE CLIENT / LOCATION                    ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "STATUS",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]));
 
             let live_online_user = if soulseek_online {
@@ -701,7 +788,12 @@ impl NicotineModal {
                     .map(|u| u.eq_ignore_ascii_case(&acc.username))
                     .unwrap_or(false);
                 let status_col = if is_live_this {
-                    Span::styled(" [ONLINE • VERIFIED] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+                    Span::styled(
+                        " [ONLINE • VERIFIED] ",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else if acc.is_active {
                     Span::styled(" [Saved • Offline] ", Style::default().fg(Color::Yellow))
                 } else {
@@ -709,13 +801,20 @@ impl NicotineModal {
                 };
 
                 let row_style = if is_selected {
-                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(palette.text)
                 };
 
                 list_lines.push(Line::from(vec![
-                    Span::styled(marker, Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        marker,
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(user_col, row_style),
                     Span::styled(source_col, Style::default().fg(Color::Gray)),
                     status_col,
@@ -737,16 +836,22 @@ impl NicotineModal {
             let max_x = layout[2].x.saturating_add(layout[2].width);
 
             // Split cleanly across 2 rows whenever the modal is narrower than all 7 buttons on 1 row
-            let one_row_needed: u16 = [b_sign, b_logout, b_remove, b_sharing, b_manual, b_scan, b_close]
-                .iter()
-                .map(|s| s.chars().count() as u16)
-                .sum::<u16>()
+            let one_row_needed: u16 = [
+                b_sign, b_logout, b_remove, b_sharing, b_manual, b_scan, b_close,
+            ]
+            .iter()
+            .map(|s| s.chars().count() as u16)
+            .sum::<u16>()
                 + sw * 6;
 
             let place = |fx: &mut u16, fy: u16, lbl: &str| -> Rect {
                 let w = lbl.chars().count() as u16;
                 let clamped_w = w.min(max_x.saturating_sub(*fx));
-                let r = if clamped_w > 0 { Rect::new(*fx, fy, clamped_w, 1) } else { Rect::default() };
+                let r = if clamped_w > 0 {
+                    Rect::new(*fx, fy, clamped_w, 1)
+                } else {
+                    Rect::default()
+                };
                 *fx = fx.saturating_add(w + sw);
                 r
             };
@@ -762,11 +867,26 @@ impl NicotineModal {
                 self.hitboxes.btn_scan = place(&mut fx, fy, b_scan);
                 self.hitboxes.btn_close = place(&mut fx, fy, b_close);
                 vec![Line::from(vec![
-                    Span::styled(b_sign, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        b_sign,
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::raw(sep),
-                    Span::styled(b_logout, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        b_logout,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::raw(sep),
-                    Span::styled(b_remove, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        b_remove,
+                        Style::default()
+                            .fg(Color::LightRed)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::raw(sep),
                     Span::styled(b_sharing, Style::default().fg(Color::Green)),
                     Span::raw(sep),
@@ -792,11 +912,26 @@ impl NicotineModal {
 
                 vec![
                     Line::from(vec![
-                        Span::styled(b_sign, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            b_sign,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::raw(sep),
-                        Span::styled(b_logout, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            b_logout,
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::raw(sep),
-                        Span::styled(b_remove, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            b_remove,
+                            Style::default()
+                                .fg(Color::LightRed)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                     ]),
                     Line::from(vec![
                         Span::styled(b_sharing, Style::default().fg(Color::Green)),
@@ -813,7 +948,13 @@ impl NicotineModal {
         }
     }
 
-    fn render_manual_entry_view(&mut self, frame: &mut Frame, area: Rect, border_style: Style, palette: &ThemePalette) {
+    fn render_manual_entry_view(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        border_style: Style,
+        palette: &ThemePalette,
+    ) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(border_style)
@@ -847,17 +988,33 @@ impl NicotineModal {
 
         // Username
         self.hitboxes.manual_user_rect = layout[1];
-        let user_border = if self.manual_field == 0 { Color::Yellow } else { Color::DarkGray };
-        let user_p = Paragraph::new(self.manual_username.as_str())
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(user_border)).title(" Username "));
+        let user_border = if self.manual_field == 0 {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        };
+        let user_p = Paragraph::new(self.manual_username.as_str()).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(user_border))
+                .title(" Username "),
+        );
         frame.render_widget(user_p, layout[1]);
 
         // Password (masked)
         self.hitboxes.manual_pass_rect = layout[2];
-        let pass_border = if self.manual_field == 1 { Color::Yellow } else { Color::DarkGray };
+        let pass_border = if self.manual_field == 1 {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        };
         let masked_pass: String = "•".repeat(self.manual_password.len());
-        let pass_p = Paragraph::new(masked_pass.as_str())
-            .block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(pass_border)).title(" Password "));
+        let pass_p = Paragraph::new(masked_pass.as_str()).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(pass_border))
+                .title(" Password "),
+        );
         frame.render_widget(pass_p, layout[2]);
 
         let mut note_lines = vec![Line::from("")];
@@ -865,13 +1022,17 @@ impl NicotineModal {
             let spin = CONNECT_SPINNER_FRAMES[self.spinner_idx % CONNECT_SPINNER_FRAMES.len()];
             note_lines.push(Line::from(Span::styled(
                 format!(" [{}] {}", spin, self.status_msg),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             )));
             note_lines.push(Line::from(""));
         } else if let Some(ref err) = self.connect_error {
             note_lines.push(Line::from(Span::styled(
                 format!(" [!] {}", err),
-                Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
             )));
             note_lines.push(Line::from(""));
         }
@@ -901,7 +1062,12 @@ impl NicotineModal {
                 1,
             );
             Line::from(vec![
-                Span::styled(b_conn, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    b_conn,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(sep),
                 Span::styled(b_cancel, Style::default().fg(Color::DarkGray)),
             ])
@@ -912,13 +1078,20 @@ impl NicotineModal {
             let sep = " | ";
             let sw = sep.chars().count() as u16;
             let mut fx = layout[4].x + b_tab.chars().count() as u16 + sw;
-            self.hitboxes.manual_submit_btn = Rect::new(fx, layout[4].y, b_sub.chars().count() as u16, 1);
+            self.hitboxes.manual_submit_btn =
+                Rect::new(fx, layout[4].y, b_sub.chars().count() as u16, 1);
             fx += b_sub.chars().count() as u16 + sw;
-            self.hitboxes.manual_back_btn = Rect::new(fx, layout[4].y, b_back.chars().count() as u16, 1);
+            self.hitboxes.manual_back_btn =
+                Rect::new(fx, layout[4].y, b_back.chars().count() as u16, 1);
             Line::from(vec![
                 Span::styled(b_tab, Style::default().fg(Color::Cyan)),
                 Span::raw(sep),
-                Span::styled(b_sub, Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    b_sub,
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(sep),
                 Span::styled(b_back, Style::default().fg(Color::DarkGray)),
             ])
@@ -926,7 +1099,13 @@ impl NicotineModal {
         frame.render_widget(Paragraph::new(footer), layout[4]);
     }
 
-    fn render_candidates_view(&mut self, frame: &mut Frame, area: Rect, border_style: Style, palette: &ThemePalette) {
+    fn render_candidates_view(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        border_style: Style,
+        palette: &ThemePalette,
+    ) {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(border_style)
@@ -959,7 +1138,9 @@ impl NicotineModal {
         let input_line = Line::from(vec![
             Span::styled(
                 format!(" [{}] Search: ", user_str),
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 if self.query_input.is_empty() {
@@ -980,14 +1161,54 @@ impl NicotineModal {
 
         let mut list_lines = Vec::new();
         list_lines.push(Line::from(vec![
-            Span::styled(" RANK ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("PEER        ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("FORMAT  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("DEPTH   ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("BITRATE  ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("SIZE     ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("SPEED     ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-            Span::styled("FILENAME", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " RANK ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "PEER        ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "FORMAT  ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "DEPTH   ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "BITRATE  ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "SIZE     ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "SPEED     ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "FILENAME",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]));
 
         if self.candidates.is_empty() {
@@ -1011,15 +1232,32 @@ impl NicotineModal {
                     format!("  #{:02} ", idx + 1)
                 };
                 let peer_str = format!("{:<12}", truncate_str(&c.username, 12));
-                let fmt_str = if c.is_flac() { "FLAC    " } else if c.is_wav() { "WAV     " } else { "MP3     " };
-                let depth_str = c.bit_depth.map(|d| format!("{:02}-bit  ", d)).unwrap_or_else(|| "--      ".into());
-                let br_str = c.bitrate_kbps.map(|b| format!("{:>4}kbps ", b)).unwrap_or_else(|| "--       ".into());
+                let fmt_str = if c.is_flac() {
+                    "FLAC    "
+                } else if c.is_wav() {
+                    "WAV     "
+                } else {
+                    "MP3     "
+                };
+                let depth_str = c
+                    .bit_depth
+                    .map(|d| format!("{:02}-bit  ", d))
+                    .unwrap_or_else(|| "--      ".into());
+                let br_str = c
+                    .bitrate_kbps
+                    .map(|b| format!("{:>4}kbps ", b))
+                    .unwrap_or_else(|| "--       ".into());
                 let size_str = format!("{:<9}", c.formatted_size());
-                let speed_str = c.speed_kbps.map(|s| format!("{:.0}KB/s   ", s)).unwrap_or_else(|| "--        ".into());
+                let speed_str = c
+                    .speed_kbps
+                    .map(|s| format!("{:.0}KB/s   ", s))
+                    .unwrap_or_else(|| "--        ".into());
                 let name_str = truncate_str(&c.filename, 35);
 
                 let row_style = if is_selected {
-                    Style::default().fg(palette.accent).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(palette.text)
                 };
@@ -1043,7 +1281,10 @@ impl NicotineModal {
         let status_line = Line::from(vec![
             Span::styled(&self.status_msg, Style::default().fg(Color::Yellow)),
             Span::raw(" | "),
-            Span::styled("[A] Accounts  [Enter] Select / Search  [Up/Down] Navigate  [Esc] Close", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                "[A] Accounts  [Enter] Select / Search  [Up/Down] Navigate  [Esc] Close",
+                Style::default().fg(Color::DarkGray),
+            ),
         ]);
         let status_p = Paragraph::new(status_line);
         frame.render_widget(status_p, layout[2]);
@@ -1100,14 +1341,21 @@ pub mod tests {
         }];
         modal.selected_account_idx = 0;
 
-        assert_eq!(modal.handle_key(KeyCode::Char('l')), Some(NicotineModalAction::Logout));
+        assert_eq!(
+            modal.handle_key(KeyCode::Char('l')),
+            Some(NicotineModalAction::Logout)
+        );
         assert_eq!(
             modal.handle_key(KeyCode::Char('x')),
-            Some(NicotineModalAction::RemoveAccount(modal.accounts[0].clone()))
+            Some(NicotineModalAction::RemoveAccount(
+                modal.accounts[0].clone()
+            ))
         );
         assert_eq!(
             modal.handle_key(KeyCode::Delete),
-            Some(NicotineModalAction::RemoveAccount(modal.accounts[0].clone()))
+            Some(NicotineModalAction::RemoveAccount(
+                modal.accounts[0].clone()
+            ))
         );
     }
 }

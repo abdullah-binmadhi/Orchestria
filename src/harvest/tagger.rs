@@ -17,6 +17,9 @@ pub struct AudioTrackInfo {
     pub track_number: Option<u32>,
     pub genre: Option<String>,
     pub duration_secs: u64,
+    pub codec: Option<String>,
+    pub container: Option<String>,
+    pub bit_depth: Option<u8>,
     pub bitrate_kbps: Option<u32>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u8>,
@@ -24,22 +27,40 @@ pub struct AudioTrackInfo {
     pub cover_art: Option<Vec<u8>>,
 }
 
-/// Reads metadata and audio stream properties from the given file path.
+/// Reads metadata and audio stream properties from the given file path using the shared media probe.
 pub fn read_tags<P: AsRef<Path>>(path: P) -> Result<AudioTrackInfo, String> {
     let path_ref = path.as_ref();
+    let probed = crate::harvest::stream_resolver::probe_media(path_ref);
     let tagged_file = Probe::open(path_ref)
         .map_err(|e| format!("Failed to open file: {}", e))?
         .read()
         .map_err(|e| format!("Failed to read metadata: {}", e))?;
 
-    let tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
+    let tag = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag());
     let props = tagged_file.properties();
 
     let mut info = AudioTrackInfo {
-        duration_secs: props.duration().as_secs(),
-        bitrate_kbps: props.audio_bitrate(),
-        sample_rate: props.sample_rate(),
-        channels: props.channels(),
+        duration_secs: probed
+            .as_ref()
+            .and_then(|m| m.duration_secs)
+            .unwrap_or_else(|| props.duration().as_secs()),
+        codec: probed.as_ref().and_then(|m| m.codec.clone()),
+        container: probed.as_ref().and_then(|m| m.container.clone()),
+        bit_depth: probed.as_ref().and_then(|m| m.bit_depth),
+        bitrate_kbps: probed
+            .as_ref()
+            .and_then(|m| m.bitrate_kbps)
+            .or_else(|| props.audio_bitrate()),
+        sample_rate: probed
+            .as_ref()
+            .and_then(|m| m.sample_rate_hz)
+            .or_else(|| props.sample_rate()),
+        channels: probed
+            .as_ref()
+            .and_then(|m| m.channels)
+            .or_else(|| props.channels()),
         ..Default::default()
     };
 
@@ -69,7 +90,9 @@ pub fn write_tags<P: AsRef<Path>>(path: P, info: &AudioTrackInfo) -> Result<(), 
         Some(t) => t,
         None => {
             tagged_file.insert_tag(Tag::new(tag_type));
-            tagged_file.tag_mut(tag_type).ok_or("Failed to initialize tag")?
+            tagged_file
+                .tag_mut(tag_type)
+                .ok_or("Failed to initialize tag")?
         }
     };
 
@@ -132,6 +155,9 @@ mod tests {
             track_number: Some(2),
             genre: Some("Thrash Metal".into()),
             duration_secs: 515,
+            codec: Some("FLAC".into()),
+            container: Some("FLAC".into()),
+            bit_depth: Some(16),
             bitrate_kbps: Some(1411),
             sample_rate: Some(44100),
             channels: Some(2),

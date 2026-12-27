@@ -157,80 +157,197 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
 
     let push_downloads = |r: &mut Vec<HelpRow>| {
         r.push(HelpRow::Section("Downloads & Queue"));
-        r.push(HelpRow::Binding("S / Click +", "Open Search & Download window"));
-        r.push(HelpRow::Binding("Ctrl+V (Paste)", "Paste any music link directly into Search & Download"));
-        r.push(HelpRow::Binding("Right-Click", "Open quick actions menu on any track or empty area"));
-        r.push(HelpRow::Binding("↑ / ↓ / Scroll", "Select a track in the download queue"));
-        r.push(HelpRow::Binding("Enter / Click", "Play selected track or pick a download source"));
-        r.push(HelpRow::Binding("E", "Enhance audio quality of the selected track"));
-        r.push(HelpRow::Binding("D / Delete", "Remove selected track from queue"));
-        r.push(HelpRow::Binding("A / Click Pill", "Open Soulseek Account & Sharing settings"));
+        r.push(HelpRow::Binding(
+            "S / Click +",
+            "Open Search & Download window",
+        ));
+        r.push(HelpRow::Binding(
+            "Ctrl+V (Paste)",
+            "Paste any music link directly into Search & Download",
+        ));
+        r.push(HelpRow::Binding(
+            "Right-Click",
+            "Open quick actions menu on any track or empty area",
+        ));
+        r.push(HelpRow::Binding(
+            "↑ / ↓ / Scroll",
+            "Select a track in the download queue",
+        ));
+        r.push(HelpRow::Binding(
+            "Enter / Click",
+            "Play selected track or pick a download source",
+        ));
+        r.push(HelpRow::Binding(
+            "E",
+            "Enhance audio quality of the selected track",
+        ));
+        r.push(HelpRow::Binding(
+            "D / Delete",
+            "Remove selected track from queue",
+        ));
+        r.push(HelpRow::Binding(
+            "A / Click Pill",
+            "Open Soulseek Account & Sharing settings",
+        ));
         r.push(HelpRow::Binding("F5 / W", "Reconnect Soulseek"));
-        r.push(HelpRow::Binding("1 / 2 / 3", "Switch between Downloads, EQ, and Audio Player"));
+        r.push(HelpRow::Binding(
+            "1 / 2 / 3",
+            "Switch between Downloads, EQ, and Audio Player",
+        ));
     };
 
     let push_picker = |r: &mut Vec<HelpRow>| {
         r.push(HelpRow::Section("Pick a Download (Release List)"));
-        r.push(HelpRow::Binding("↑ / ↓ / Scroll", "Move through available files"));
-        r.push(HelpRow::Binding("PgUp / PgDn", "Jump a full page up or down"));
-        r.push(HelpRow::Binding("Enter", "Download the selected track or album"));
-        r.push(HelpRow::Binding("Tab / Space", "Switch between Single Track and Full Album"));
-        r.push(HelpRow::Binding("Right-Click", "Open actions menu (copy file/peer, block peer, download)"));
-        r.push(HelpRow::Binding("V", "Check audio quality (verify authentic lossless)"));
+        r.push(HelpRow::Binding(
+            "↑ / ↓ / Scroll",
+            "Move through available files",
+        ));
+        r.push(HelpRow::Binding(
+            "PgUp / PgDn",
+            "Jump a full page up or down",
+        ));
+        r.push(HelpRow::Binding(
+            "Enter",
+            "Download the selected track or album",
+        ));
+        r.push(HelpRow::Binding(
+            "Tab / Space",
+            "Switch between Single Track and Full Album",
+        ));
+        r.push(HelpRow::Binding(
+            "Right-Click",
+            "Open actions menu (copy file/peer, block peer, download)",
+        ));
+        r.push(HelpRow::Binding(
+            "V",
+            "Check audio quality (verify authentic lossless)",
+        ));
         r.push(HelpRow::Binding("T", "Use Fast Web Download instead"));
-        r.push(HelpRow::Binding("S", "Change sort order (Fastest, Best Quality, Smallest)"));
-        r.push(HelpRow::Binding("D", "Pick multi-swarm search depth (1, 2, 3, 5, or 8 swarms)"));
-        r.push(HelpRow::Binding("M", "Search More across swarms (or stop active deep search)"));
-        r.push(HelpRow::Binding("/", "Filter results by artist, title, or format"));
+        r.push(HelpRow::Binding(
+            "S",
+            "Change sort order (Fastest, Best Quality, Smallest)",
+        ));
+        r.push(HelpRow::Binding(
+            "D",
+            "Pick multi-swarm search depth (1, 2, 3, 5, or 8 swarms)",
+        ));
+        r.push(HelpRow::Binding(
+            "M",
+            "Search More across swarms (or stop active deep search)",
+        ));
+        r.push(HelpRow::Binding(
+            "/",
+            "Filter results by artist, title, or format",
+        ));
         r.push(HelpRow::Binding("F2 / E", "Edit search query"));
-        r.push(HelpRow::Binding("Esc", "Close picker and return to Downloads"));
+        r.push(HelpRow::Binding(
+            "Esc",
+            "Close picker and return to Downloads",
+        ));
     };
 
     let push_sound_eq = |r: &mut Vec<HelpRow>| {
         r.push(HelpRow::Section("Sound & System EQ"));
-        r.push(HelpRow::Binding("X", "Turn System-Wide Sound Engine ON or OFF"));
+        r.push(HelpRow::Binding(
+            "X",
+            "Turn System-Wide Sound Engine ON or OFF",
+        ));
         r.push(HelpRow::Binding("← / →", "Select frequency band"));
         r.push(HelpRow::Binding("↑ / ↓", "Raise or lower selected EQ band"));
-        r.push(HelpRow::Binding("1-5 / Click Tab", "Switch between 10-Band EQ, Sound Enhancer, Audio Output, Presets & Visuals"));
-        r.push(HelpRow::Binding("H (Audio Output)", "Open Hearing Safety, Safe dB Limit & Gear Power calibration"));
-        r.push(HelpRow::Binding("Tab / Click", "Switch Sound Enhancer categories (Tone, Polish, Analog, Gaming)"));
-        r.push(HelpRow::Binding("Ctrl+D", "Switch sound flavor (DAC character)"));
+        r.push(HelpRow::Binding(
+            "1-5 / Click Tab",
+            "Switch between 10-Band EQ, Sound Enhancer, Audio Output, Presets & Visuals",
+        ));
+        r.push(HelpRow::Binding(
+            "H (Audio Output)",
+            "Open Listening Level Estimate, comfort target & gear calibration",
+        ));
+        r.push(HelpRow::Binding(
+            "Tab / Click",
+            "Switch Sound Enhancer categories (Tone, Polish, Analog, Gaming)",
+        ));
+        r.push(HelpRow::Binding(
+            "Ctrl+D",
+            "Switch sound flavor (DAC character)",
+        ));
         r.push(HelpRow::Binding("Shift+G", "Toggle Low-Delay Game Mode"));
-        r.push(HelpRow::Binding("Shift+S", "Save current EQ settings as a preset"));
+        r.push(HelpRow::Binding(
+            "Shift+S",
+            "Save current EQ settings as a preset",
+        ));
         r.push(HelpRow::Binding("Shift+R", "Reset EQ bands to flat"));
-        r.push(HelpRow::Binding("Right-Click", "Open quick Sound & EQ actions menu"));
+        r.push(HelpRow::Binding(
+            "Right-Click",
+            "Open quick Sound & EQ actions menu",
+        ));
         r.push(HelpRow::Blank);
         r.push(HelpRow::Section("Visuals Studio"));
-        r.push(HelpRow::Binding("Right-Click Tile", "Open tile menu (Pick Visual, Layout, Showcase, Zoom)"));
-        r.push(HelpRow::Binding("Left / Double-Click", "Focus tile / Maximize or restore tile"));
-        r.push(HelpRow::Binding("Scroll Over Tile", "Cycle visual mode on hovered tile"));
+        r.push(HelpRow::Binding(
+            "Right-Click Tile",
+            "Open tile menu (Pick Visual, Layout, Showcase, Zoom)",
+        ));
+        r.push(HelpRow::Binding(
+            "Left / Double-Click",
+            "Focus tile / Maximize or restore tile",
+        ));
+        r.push(HelpRow::Binding(
+            "Scroll Over Tile",
+            "Cycle visual mode on hovered tile",
+        ));
         r.push(HelpRow::Binding("Tab / ← / →", "Move focus between tiles"));
         r.push(HelpRow::Binding("P", "Open Visual & Layout Picker popup"));
-        r.push(HelpRow::Binding("V / B", "Next or previous visual on focused tile"));
+        r.push(HelpRow::Binding(
+            "V / B",
+            "Next or previous visual on focused tile",
+        ));
         r.push(HelpRow::Binding("L", "Switch layout & curated showcase"));
         r.push(HelpRow::Binding("Z", "Maximize or restore focused tile"));
-        r.push(HelpRow::Binding("R", "Reset to default Neon Stage showcase"));
+        r.push(HelpRow::Binding(
+            "R",
+            "Reset to default Neon Stage showcase",
+        ));
     };
 
     let push_streaming = |r: &mut Vec<HelpRow>| {
         r.push(HelpRow::Section("Streaming Player"));
-        r.push(HelpRow::Binding("S", "Search music across connected services"));
+        r.push(HelpRow::Binding(
+            "S",
+            "Search music across connected services",
+        ));
         r.push(HelpRow::Binding("Enter", "Play selected track now"));
         r.push(HelpRow::Binding("Space", "Play or pause playback"));
         r.push(HelpRow::Binding("N / P", "Next or previous track"));
         r.push(HelpRow::Binding("Z / R", "Toggle Shuffle or Repeat"));
-        r.push(HelpRow::Binding("V / Click Viz", "Switch visualizer style (Wave, Bars, Mirror)"));
-        r.push(HelpRow::Binding("O / [ Sort ▾ ]", "Open Sort & Partition dropdown (Platform & Playlist groups)"));
-        r.push(HelpRow::Binding("L", "Manage saved playlists (check multiple to mix!)"));
+        r.push(HelpRow::Binding(
+            "V / Click Viz",
+            "Switch visualizer style (Wave, Bars, Mirror)",
+        ));
+        r.push(HelpRow::Binding(
+            "O / [ Sort ▾ ]",
+            "Open Sort & Partition dropdown (Platform & Playlist groups)",
+        ));
+        r.push(HelpRow::Binding(
+            "L",
+            "Manage saved playlists (check multiple to mix!)",
+        ));
         r.push(HelpRow::Binding("C", "Clear play queue"));
         r.push(HelpRow::Binding("D / Delete", "Remove track from queue"));
-        r.push(HelpRow::Binding("Right-Click", "Open playback actions menu"));
+        r.push(HelpRow::Binding(
+            "Right-Click",
+            "Open playback actions menu",
+        ));
     };
 
     let push_general = |r: &mut Vec<HelpRow>| {
         r.push(HelpRow::Section("General & Navigation"));
-        r.push(HelpRow::Binding("M / Click Tab", "Switch workspace (Downloads, EQ & Sound, Stream)"));
-        r.push(HelpRow::Binding("? / [ Keybinds ]", "Open or close this shortcuts window"));
+        r.push(HelpRow::Binding(
+            "M / Click Tab",
+            "Switch workspace (Downloads, EQ & Sound, Stream)",
+        ));
+        r.push(HelpRow::Binding(
+            "? / [ Keybinds ]",
+            "Open or close this shortcuts window",
+        ));
         r.push(HelpRow::Binding("T", "Switch color theme"));
         r.push(HelpRow::Binding(":", "Open quick command bar"));
         r.push(HelpRow::Binding("Esc", "Close active popup or menu"));
@@ -284,7 +401,11 @@ pub fn render_keybinds_modal(
     state.hitboxes.clear();
 
     let width = area.width.saturating_sub(4).min(92).max(46.min(area.width));
-    let height = area.height.saturating_sub(4).min(30).max(14.min(area.height));
+    let height = area
+        .height
+        .saturating_sub(4)
+        .min(30)
+        .max(14.min(area.height));
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let modal_rect = Rect::new(x, y, width, height);
@@ -497,7 +618,11 @@ pub fn render_keybinds_modal(
 
     let quick_buttons = [
         ("[ Search (S) ]", KeybindsHit::QuickSearch, theme.secondary),
-        ("[ Soulseek (A) ]", KeybindsHit::QuickSoulseek, theme.success),
+        (
+            "[ Soulseek (A) ]",
+            KeybindsHit::QuickSoulseek,
+            theme.success,
+        ),
         ("[ Theme (T) ]", KeybindsHit::QuickTheme, theme.accent),
         ("[ Quit ]", KeybindsHit::QuickQuit, theme.error),
     ];
@@ -505,7 +630,9 @@ pub fn render_keybinds_modal(
     for (label, hit, color) in quick_buttons {
         let w = label.chars().count() as u16;
         if qx + w <= quick_area.x + quick_area.width {
-            state.hitboxes.push((Rect::new(qx, quick_area.y, w, 1), hit));
+            state
+                .hitboxes
+                .push((Rect::new(qx, quick_area.y, w, 1), hit));
             quick_spans.push(Span::styled(
                 label,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),

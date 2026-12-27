@@ -1,5 +1,8 @@
 # 06 — slskd Integration (Soulseek P2P lane)
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 `slskd` is a headless Soulseek daemon exposing a REST API + web UI. Harvester talks only to
 the daemon — never to the Soulseek network directly. This doc specifies the client in
 `services/slskd.py`, candidate scoring (`analysis/scoring.py`), and resilience behavior.

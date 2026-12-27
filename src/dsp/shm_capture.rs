@@ -88,6 +88,14 @@ impl OrchestriaShmRing {
         ring.magic = ORCHESTRIA_SHM_MAGIC;
         ring
     }
+
+    /// Validates that the HAL shared-memory header matches Orchestria's expected ABI contract.
+    pub fn is_header_valid(&self) -> bool {
+        self.magic == ORCHESTRIA_SHM_MAGIC
+            && self.version == ORCHESTRIA_SHM_VERSION
+            && self.channels == ORCHESTRIA_SHM_CHANNELS as u32
+            && self.capacity_frames == ORCHESTRIA_SHM_FRAMES as u32
+    }
 }
 
 #[cfg(unix)]
@@ -212,7 +220,10 @@ impl ShmRingReader {
     }
 
     pub fn sample_rate(&self) -> u32 {
-        self.ring().sample_rate_hz.load(Ordering::Relaxed).max(8_000)
+        self.ring()
+            .sample_rate_hz
+            .load(Ordering::Relaxed)
+            .max(8_000)
     }
 
     pub fn volume_scalar(&self) -> f32 {
@@ -228,11 +239,7 @@ impl ShmRingReader {
     }
 
     pub fn is_header_valid(&self) -> bool {
-        let r = self.ring();
-        r.magic == ORCHESTRIA_SHM_MAGIC
-            && r.version == ORCHESTRIA_SHM_VERSION
-            && r.channels == ORCHESTRIA_SHM_CHANNELS as u32
-            && r.capacity_frames == ORCHESTRIA_SHM_FRAMES as u32
+        self.ring().is_header_valid()
     }
 
     /// Reads newly written stereo frames into `out`, handling ring wraparound and overruns.
@@ -457,6 +464,85 @@ mod tests {
             std::mem::size_of::<OrchestriaShmRing>(),
             64 + ORCHESTRIA_SHM_FRAMES * ORCHESTRIA_SHM_CHANNELS * std::mem::size_of::<f32>()
         );
+        assert_eq!(std::mem::size_of::<OrchestriaShmRing>(), 262_208);
+
+        // Verify exact C struct field offsets matching drivers/orchestria_hal/OrchestriaAudio.h
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, magic), 0);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, version), 4);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, channels), 8);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, capacity_frames), 12);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, sample_rate_hz), 16);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, volume_bits), 20);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, is_muted), 24);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, io_running), 28);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, write_cursor), 32);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, heartbeat_ns), 40);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, _pad), 48);
+        assert_eq!(std::mem::offset_of!(OrchestriaShmRing, frames), 64);
+
+        // Cross-check constants directly against C header file so Rust and C cannot drift.
+        let header_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("drivers/orchestria_hal/OrchestriaAudio.h");
+        if let Ok(hdr) = std::fs::read_to_string(&header_path) {
+            assert!(hdr.contains("#define kOrchestria_ShmMagic 0x4F4D5348u"));
+            assert!(hdr.contains("#define kOrchestria_ShmVersion 2u"));
+            assert!(hdr.contains("#define kOrchestria_RingBufferFrames 32768u"));
+            assert!(hdr.contains("#define kOrchestria_Channels 2u"));
+        }
+    }
+
+    #[test]
+    fn shm_header_validation_rejects_wrong_version_magic_or_geometry() {
+        let mut ring = OrchestriaShmRing::new_boxed();
+        let reader = ShmRingReader::from_test_ring(&ring);
+        assert!(reader.is_header_valid());
+
+        ring.version = 1;
+        assert!(!ShmRingReader::from_test_ring(&ring).is_header_valid());
+
+        ring.version = ORCHESTRIA_SHM_VERSION;
+        ring.magic = 0xDEAD_BEEF;
+        assert!(!ShmRingReader::from_test_ring(&ring).is_header_valid());
+
+        ring.magic = ORCHESTRIA_SHM_MAGIC;
+        ring.capacity_frames = 1024;
+        assert!(!ShmRingReader::from_test_ring(&ring).is_header_valid());
+    }
+
+    #[test]
+    fn shm_reader_handles_repeated_cursor_wrap_and_writer_reset() {
+        let mut ring = OrchestriaShmRing::new_boxed();
+        let mut reader = ShmRingReader::from_test_ring(&ring);
+
+        // Drive 3 full ring revolutions in uneven 3,000-frame chunks across wrap boundaries.
+        let mut write_pos = 0u64;
+        let mut out = vec![[0.0f32; 2]; 3000];
+        for batch in 0..35u64 {
+            let chunk = 3000usize;
+            for i in 0..chunk {
+                let abs = write_pos + i as u64;
+                let slot = (abs as usize) % ORCHESTRIA_SHM_FRAMES;
+                ring.frames[slot] = [(abs % 997) as f32 * 0.001, -(batch as f32) * 0.01];
+            }
+            write_pos += chunk as u64;
+            ring.write_cursor.store(write_pos, Ordering::Release);
+
+            let got = reader.read_available(&mut out);
+            assert_eq!(got, chunk);
+            let expected_first = ((write_pos - chunk as u64) % 997) as f32 * 0.001;
+            let expected_last = ((write_pos - 1) % 997) as f32 * 0.001;
+            assert!((out[0][0] - expected_first).abs() < 1e-6);
+            assert!((out[chunk - 1][0] - expected_last).abs() < 1e-6);
+        }
+
+        // Simulate coreaudiod restart resetting write_cursor back to 0.
+        ring.write_cursor.store(0, Ordering::Release);
+        assert_eq!(reader.read_available(&mut out), 0);
+        // Subsequent writes resume cleanly from cursor 0.
+        ring.frames[0] = [0.25, -0.25];
+        ring.write_cursor.store(1, Ordering::Release);
+        assert_eq!(reader.read_available(&mut out), 1);
+        assert_eq!(out[0], [0.25, -0.25]);
     }
 
     #[test]
@@ -468,7 +554,8 @@ mod tests {
             let idx = (start + i) % ORCHESTRIA_SHM_FRAMES;
             ring.frames[idx] = [(i + 1) as f32 * 0.1, -(i as f32) * 0.1];
         }
-        ring.write_cursor.store((start + 8) as u64, Ordering::Release);
+        ring.write_cursor
+            .store((start + 8) as u64, Ordering::Release);
 
         let mut reader = ShmRingReader::from_test_ring(&ring);
         // Set reader cursor right before wraparound.

@@ -1,0 +1,125 @@
+name: Nightly Qualification
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: 'PRNG seed (u64, 0x-hex, or "random")'
+        required: false
+        default: 'random'
+      stress_frames:
+        description: 'Sustained playback frame count at 48 kHz (2400000 = 50 s)'
+        required: false
+        default: '2400000'
+      run_live_providers:
+        description: 'Also run ignored live provider network checks'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stress:
+    name: Nightly randomized stress & RT gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install ALSA headers and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config ffmpeg
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run randomized stress & fuzzing suite
+        env:
+          RUST_BACKTRACE: 1
+          ORCHESTRIA_STRESS_SEED: ${{ inputs.seed || 'random' }}
+          ORCHESTRIA_STRESS_FRAMES: ${{ inputs.stress_frames || '2400000' }}
+          ORCHESTRIA_STRESS_REPORT_DIR: target/stress-reports
+        run: cargo test --locked --test nightly_stress -- --test-threads=1 --nocapture
+
+      - name: Run release-mode 80,000-callback allocation & latency gate
+        env:
+          ORCHESTRIA_RT_REPORT_DIR: target/rt-reports
+        run: cargo test --release --locked --test realtime_callback -- --nocapture
+
+      - name: Publish nightly summary and failing seed (if any)
+        if: always()
+        run: |
+          if [ -f target/stress-reports/failing_seed.txt ]; then
+            echo "### Failing Seed" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            cat target/stress-reports/failing_seed.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f target/stress-reports/nightly_stress_report.md ]; then
+            cat target/stress-reports/nightly_stress_report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f target/rt-reports/realtime_callback_report.md ]; then
+            cat target/rt-reports/realtime_callback_report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload nightly stress & RT reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-stress-reports
+          path: |
+            target/stress-reports/
+            target/rt-reports/
+          if-no-files-found: warn
+
+  live-providers:
+    name: Live provider checks (isolated from deterministic suite)
+    if: github.event_name == 'schedule' || inputs.run_live_providers == true
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install ALSA headers and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config ffmpeg
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run ignored live-service tests in isolated HOME
+        shell: bash
+        run: |
+          set -euo pipefail
+          ISO_HOME="$(mktemp -d)"
+          trap 'rm -rf "$ISO_HOME"' EXIT
+          HOME="$ISO_HOME" cargo test --locked --lib -- --ignored --test-threads=1 --nocapture | tee target/live_providers.log
+
+      - name: Upload live provider log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-live-provider-log
+          path: target/live_providers.log
+          if-no-files-found: warn

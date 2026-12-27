@@ -35,7 +35,9 @@ fn virtual_sink_priority(name: &str) -> Option<u8> {
     let low = name.to_lowercase();
     if low.contains("orchestria") {
         Some(0)
-    } else if low.contains("cable input") || (low.contains("vb-audio") && !low.contains("voicemeeter")) {
+    } else if low.contains("cable input")
+        || (low.contains("vb-audio") && !low.contains("voicemeeter"))
+    {
         Some(1)
     } else if low.contains("voicemeeter") {
         Some(2)
@@ -72,7 +74,10 @@ pub fn select_best_physical_endpoint(devices: &[String]) -> Option<String> {
                 || low.contains("usb")
             {
                 0u8
-            } else if low.contains("headphone") || low.contains("headset") || low.contains("earphone") {
+            } else if low.contains("headphone")
+                || low.contains("headset")
+                || low.contains("earphone")
+            {
                 1u8
             } else if low.contains("speaker") || low.contains("realtek") {
                 2u8
@@ -212,7 +217,8 @@ mod win32_com {
 
     #[repr(C)]
     struct IUnknownVtbl {
-        query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
     }
@@ -226,8 +232,12 @@ mod win32_com {
             u32,
             *mut *mut IMMDeviceCollection,
         ) -> i32,
-        get_default_audio_endpoint:
-            unsafe extern "system" fn(*mut IMMDeviceEnumerator, u32, u32, *mut *mut IMMDevice) -> i32,
+        get_default_audio_endpoint: unsafe extern "system" fn(
+            *mut IMMDeviceEnumerator,
+            u32,
+            u32,
+            *mut *mut IMMDevice,
+        ) -> i32,
     }
 
     #[repr(C)]
@@ -377,8 +387,7 @@ mod win32_com {
             data_ptr: ptr::null_mut(),
             _pad: 0,
         };
-        let hr_val =
-            ((*(*store).lp_vtbl).get_value)(store, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv);
+        let hr_val = ((*(*store).lp_vtbl).get_value)(store, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv);
         let name = if hr_val >= 0 && pv.vt == VT_LPWSTR {
             wide_ptr_to_string(pv.data_ptr)
         } else {
@@ -503,12 +512,7 @@ mod win32_com {
                     .iter()
                     .find(|(_, name)| name.to_lowercase().contains(&needle_low))
             })
-            .ok_or_else(|| {
-                format!(
-                    "Windows playback endpoint matching '{}' not found.",
-                    needle
-                )
-            })?;
+            .ok_or_else(|| format!("Windows playback endpoint matching '{}' not found.", needle))?;
 
         let _com = ComGuard::init()
             .map_err(|hr| format!("CoInitializeEx failed with HRESULT 0x{:08X}", hr))?;
@@ -531,11 +535,8 @@ mod win32_com {
             let policy = raw as *mut IPolicyConfig;
             let mut ok_any = false;
             for role in [E_CONSOLE, E_MULTIMEDIA, E_COMMUNICATIONS] {
-                let r = ((*(*policy).lp_vtbl).set_default_endpoint)(
-                    policy,
-                    matched.0.as_ptr(),
-                    role,
-                );
+                let r =
+                    ((*(*policy).lp_vtbl).set_default_endpoint)(policy, matched.0.as_ptr(), role);
                 if r >= 0 {
                     ok_any = true;
                 }
@@ -577,7 +578,11 @@ pub fn list_physical_playback_device_names() -> Vec<String> {
         .collect();
     devices.sort_by_key(|name| {
         let low = name.to_lowercase();
-        if low.contains("dac") || low.contains("usb") || low.contains("ibasso") || low.contains("fiio") {
+        if low.contains("dac")
+            || low.contains("usb")
+            || low.contains("ibasso")
+            || low.contains("fiio")
+        {
             0u8
         } else if low.contains("headphone") || low.contains("headset") {
             1u8
@@ -862,8 +867,12 @@ mod tests {
     #[test]
     fn virtual_windows_endpoint_detection() {
         assert!(is_virtual_windows_endpoint("Orchestria Virtual Audio"));
-        assert!(is_virtual_windows_endpoint("CABLE Input (VB-Audio Virtual Cable)"));
-        assert!(is_virtual_windows_endpoint("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"));
+        assert!(is_virtual_windows_endpoint(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
+        assert!(is_virtual_windows_endpoint(
+            "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"
+        ));
         assert!(!is_virtual_windows_endpoint("Speakers (Realtek(R) Audio)"));
         assert!(!is_virtual_windows_endpoint("iBasso DC03 Pro USB DAC"));
     }

@@ -1,127 +1,20 @@
-//! Rendering for 10-band graphic EQ and the 4-category Sound Enhancer workbench.
+//! Panel renderer for the 4-category Sound Enhancer & Mastering workbench.
 
 use std::collections::VecDeque;
 
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::dsp::enhancer::CrossfeedMode;
 
-use super::render_header::truncate_text;
-use super::render_routing::render_braille_curve;
-use super::App;
+use super::super::render_header::truncate_text;
+use super::super::render_routing::render_braille_curve;
+use super::super::App;
 
 impl App {
-    pub(super) fn render_graphic_eq(&mut self, f: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(" 10-BAND ISO GRAPHIC EQUALIZER RAILS (-12.0 dB to +12.0 dB) ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(self.theme.border));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-
-        let labels = [
-            "31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz",
-        ];
-
-        let col_constraints = vec![Constraint::Ratio(1, 10); 10];
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints(col_constraints)
-            .split(inner);
-
-        for i in 0..10 {
-            self.system_eq_hitboxes.eq_band_cols[i] = cols[i];
-            let is_sel = i == self.selected_band;
-            let gain = self.band_gains[i];
-            let label = labels[i];
-
-            let border_color = if is_sel {
-                self.theme.accent
-            } else {
-                self.theme.border
-            };
-
-            let gain_str = if gain > 0.0 {
-                format!("+{:>4.1}dB", gain)
-            } else if gain < 0.0 {
-                format!("{:>5.1}dB", gain)
-            } else {
-                "  0.0dB".to_string()
-            };
-
-            let gain_color = if gain > 0.0 {
-                self.theme.accent
-            } else if gain < 0.0 {
-                self.theme.secondary
-            } else {
-                self.theme.text
-            };
-
-            let height = cols[i].height.saturating_sub(4) as usize;
-            let mut rail_lines = Vec::new();
-
-            let norm_gain = ((gain + 12.0) / 24.0).clamp(0.0, 1.0);
-            let knob_pos = if height > 0 {
-                ((1.0 - norm_gain) * (height.saturating_sub(1) as f32)).round() as usize
-            } else {
-                0
-            };
-
-            for row in 0..height {
-                let track_char = if row == knob_pos {
-                    "[#]"
-                } else if row == height / 2 {
-                    "---"
-                } else {
-                    " | "
-                };
-
-                let style = if row == knob_pos {
-                    Style::default()
-                        .fg(if is_sel { self.theme.accent } else { self.theme.primary })
-                        .add_modifier(Modifier::BOLD)
-                } else if row == height / 2 {
-                    Style::default().fg(self.theme.border)
-                } else {
-                    Style::default().fg(self.theme.text_dim)
-                };
-
-                rail_lines.push(Line::from(vec![Span::styled(track_char, style)]));
-            }
-
-            let col_block = Block::default()
-                .title(label)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(border_color));
-            let col_inner = col_block.inner(cols[i]);
-            f.render_widget(col_block, cols[i]);
-
-            let col_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1), // Gain readout
-                    Constraint::Min(1),    // Slider track
-                ])
-                .split(col_inner);
-
-            let p_gain = Paragraph::new(gain_str)
-                .alignment(Alignment::Center)
-                .style(
-                    Style::default()
-                        .fg(gain_color)
-                        .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
-                );
-            f.render_widget(p_gain, col_chunks[0]);
-
-            let p_rail = Paragraph::new(rail_lines).alignment(Alignment::Center);
-            f.render_widget(p_rail, col_chunks[1]);
-        }
-    }
-
-    pub(super) fn render_mastering(&mut self, f: &mut ratatui::Frame, area: Rect) {
+    pub(crate) fn render_mastering(&mut self, f: &mut ratatui::Frame, area: Rect) {
         // Keep category synced with selected_mastering_idx if changed externally
         if !mastering_controls_for_category(self.mastering_category)
             .contains(&self.selected_mastering_idx)
@@ -370,7 +263,12 @@ impl App {
 
         // Category tabs bar
         let cat_labels = if left_parts[0].width >= 58 {
-            ["Tone & Space", "Polish & Clarity", "Analog & Depth", "Gaming"]
+            [
+                "Tone & Space",
+                "Polish & Clarity",
+                "Analog & Depth",
+                "Gaming",
+            ]
         } else {
             ["Tone", "Polish", "Analog", "Gaming"]
         };
@@ -456,11 +354,7 @@ impl App {
             let is_sel = ctrl_idx == self.selected_mastering_idx;
             let prefix = if is_sel { " ▸ " } else { "   " };
             let name = mastering_friendly_name(ctrl_idx);
-            let padded_name = format!(
-                "{:<width$}",
-                truncate_text(name, label_w),
-                width = label_w
-            );
+            let padded_name = format!("{:<width$}", truncate_text(name, label_w), width = label_w);
 
             let (control_widget_str, value_str, is_active_fx, is_slider) = match ctrl_idx {
                 0 => (
@@ -512,7 +406,12 @@ impl App {
                         CrossfeedMode::Subtle => "[ ● Gentle ]",
                         CrossfeedMode::Standard => "[ ● Natural ]",
                     };
-                    (pill.to_string(), String::new(), cf != CrossfeedMode::Off, false)
+                    (
+                        pill.to_string(),
+                        String::new(),
+                        cf != CrossfeedMode::Off,
+                        false,
+                    )
                 }
                 9 => (
                     if de { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
@@ -534,7 +433,12 @@ impl App {
                     )
                 }
                 13 => (
-                    if loudness_contour { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    if loudness_contour {
+                        "[ ● ON ]"
+                    } else {
+                        "[ ○ OFF ]"
+                    }
+                    .to_string(),
                     String::new(),
                     loudness_contour,
                     false,
@@ -552,7 +456,12 @@ impl App {
                     false,
                 ),
                 4 => (
-                    if mono_bass { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    if mono_bass {
+                        "[ ● ON ]"
+                    } else {
+                        "[ ○ OFF ]"
+                    }
+                    .to_string(),
                     String::new(),
                     mono_bass,
                     false,
@@ -597,7 +506,12 @@ impl App {
                     true,
                 ),
                 14 => (
-                    if ms_matrix { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    if ms_matrix {
+                        "[ ● ON ]"
+                    } else {
+                        "[ ○ OFF ]"
+                    }
+                    .to_string(),
                     String::new(),
                     ms_matrix,
                     false,
@@ -609,25 +523,45 @@ impl App {
                     false,
                 ),
                 16 => (
-                    if sys_wide { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    if sys_wide {
+                        "[ ● ON ]"
+                    } else {
+                        "[ ○ OFF ]"
+                    }
+                    .to_string(),
                     String::new(),
                     sys_wide,
                     false,
                 ),
                 17 => (
-                    if game_mode { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    if game_mode {
+                        "[ ● ON ]"
+                    } else {
+                        "[ ○ OFF ]"
+                    }
+                    .to_string(),
                     String::new(),
                     game_mode,
                     false,
                 ),
                 18 => (
-                    if radar_eq { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    if radar_eq {
+                        "[ ● ON ]"
+                    } else {
+                        "[ ○ OFF ]"
+                    }
+                    .to_string(),
                     String::new(),
                     radar_eq,
                     false,
                 ),
                 19 => (
-                    if spike_shield { "[ ● ON ]" } else { "[ ○ OFF ]" }.to_string(),
+                    if spike_shield {
+                        "[ ● ON ]"
+                    } else {
+                        "[ ○ OFF ]"
+                    }
+                    .to_string(),
                     String::new(),
                     spike_shield,
                     false,
@@ -677,7 +611,9 @@ impl App {
             let ctrl_rect = Rect::new(
                 widget_x,
                 y,
-                widget_w.min(rows_area.x + rows_area.width - widget_x.min(rows_area.x + rows_area.width)),
+                widget_w.min(
+                    rows_area.x + rows_area.width - widget_x.min(rows_area.x + rows_area.width),
+                ),
                 1,
             );
             self.system_eq_hitboxes
@@ -808,7 +744,8 @@ impl App {
 
         // Friendly tonal signature summary
         let bass_boost = b + pultec_low + self.band_gains[0].max(0.0) * 0.5;
-        let high_boost = a + if pultec { pultec_air } else { 0.0 } + self.band_gains[9].max(0.0) * 0.5;
+        let high_boost =
+            a + if pultec { pultec_air } else { 0.0 } + self.band_gains[9].max(0.0) * 0.5;
         let signature_label = if bass_boost > 2.5 && high_boost > 2.0 {
             "Fun & Lively (Full Bass + Sparkle)"
         } else if bass_boost > 2.5 {
@@ -866,11 +803,7 @@ impl App {
 
         // Visual Stereo Stage Width Arc
         let half_arms = ((w - 0.5) / 1.5 * 8.0).round().clamp(2.0, 9.0) as usize;
-        let stage_visual = format!(
-            "◀{} ● {}▶",
-            "━".repeat(half_arms),
-            "━".repeat(half_arms)
-        );
+        let stage_visual = format!("◀{} ● {}▶", "━".repeat(half_arms), "━".repeat(half_arms));
         let stage_word = if w >= 1.35 {
             format!("Extra Wide ({:.0}%)", w * 100.0)
         } else if w >= 1.1 {
@@ -916,7 +849,10 @@ impl App {
                         .fg(self.theme.secondary)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!("  {}", stage_word), Style::default().fg(self.theme.text)),
+                Span::styled(
+                    format!("  {}", stage_word),
+                    Style::default().fg(self.theme.text),
+                ),
             ]),
             Line::from(vec![
                 Span::styled("  Focus  ", Style::default().fg(self.theme.text_dim)),
@@ -1028,21 +964,20 @@ impl App {
         }
         f.render_widget(Paragraph::new(fx_lines), fx_inner);
     }
-
 }
 
 /// Controls grouped into 4 intuitive plain-English categories for `[2] Sound Enhancer`.
-pub(super) fn mastering_controls_for_category(category: usize) -> &'static [usize] {
+pub(crate) fn mastering_controls_for_category(category: usize) -> &'static [usize] {
     match category {
-        0 => &[0, 1, 2, 3, 5],          // Tone & Space
-        1 => &[9, 8, 13, 10, 12, 4],    // Polish & Clarity
-        2 => &[6, 7, 15, 14, 11],       // Analog & Depth
-        3 => &[16, 17, 18, 19],         // Gaming & Focus
+        0 => &[0, 1, 2, 3, 5],       // Tone & Space
+        1 => &[9, 8, 13, 10, 12, 4], // Polish & Clarity
+        2 => &[6, 7, 15, 14, 11],    // Analog & Depth
+        3 => &[16, 17, 18, 19],      // Gaming & Focus
         _ => &[0, 1, 2, 3, 5],
     }
 }
 
-pub(super) fn mastering_category_for_control(ctrl_idx: usize) -> usize {
+pub(crate) fn mastering_category_for_control(ctrl_idx: usize) -> usize {
     for cat in 0..4 {
         if mastering_controls_for_category(cat).contains(&ctrl_idx) {
             return cat;
@@ -1051,7 +986,7 @@ pub(super) fn mastering_category_for_control(ctrl_idx: usize) -> usize {
     0
 }
 
-pub(super) fn mastering_friendly_name(ctrl_idx: usize) -> &'static str {
+pub(crate) fn mastering_friendly_name(ctrl_idx: usize) -> &'static str {
     match ctrl_idx {
         0 => "Room Width",
         1 => "Warmth",
@@ -1077,7 +1012,7 @@ pub(super) fn mastering_friendly_name(ctrl_idx: usize) -> &'static str {
     }
 }
 
-pub(super) fn mastering_friendly_guide(ctrl_idx: usize) -> (&'static str, &'static str) {
+pub(crate) fn mastering_friendly_guide(ctrl_idx: usize) -> (&'static str, &'static str) {
     match ctrl_idx {
         0 => (
             "Makes music feel wider, more open, and more spacious.",
@@ -1165,4 +1100,3 @@ pub(super) fn mastering_friendly_guide(ctrl_idx: usize) -> (&'static str, &'stat
         ),
     }
 }
-

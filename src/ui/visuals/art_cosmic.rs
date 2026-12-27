@@ -50,7 +50,10 @@ impl VisualsDashboard {
             let r = r_outer * (0.62 + 0.38 * (k * theta + rot1).cos());
             let px = (cx + theta.cos() * r).round() as isize;
             let py = (cy + theta.sin() * r).round() as isize;
-            let c = gradient_rgb(&[(157, 78, 221), (0, 240, 255)], (theta / std::f32::consts::TAU).sin().abs());
+            let c = gradient_rgb(
+                &[(157, 78, 221), (0, 240, 255)],
+                (theta / std::f32::consts::TAU).sin().abs(),
+            );
             canvas.set_prio(px, py, c, 2);
         }
 
@@ -62,7 +65,10 @@ impl VisualsDashboard {
             let r = r_mid * (0.55 + 0.45 * (4.0 * theta + rot2).cos());
             let px = (cx + theta.cos() * r).round() as isize;
             let py = (cy + theta.sin() * r).round() as isize;
-            let c = gradient_rgb(&[(255, 42, 133), (157, 78, 221)], (i as f32 / 180.0 * 4.0).sin().abs());
+            let c = gradient_rgb(
+                &[(255, 42, 133), (157, 78, 221)],
+                (i as f32 / 180.0 * 4.0).sin().abs(),
+            );
             canvas.set_prio(px, py, c, 3);
         }
 
@@ -121,7 +127,14 @@ impl VisualsDashboard {
         // Pulsing nebula vanishing-point halo
         let core_r = 2.0 + bass * 3.5 + self.beat_pulse * 2.5;
         canvas.draw_ellipse(cx, cy, core_r * 1.4, core_r, Color::Rgb(168, 85, 247), 2);
-        canvas.draw_ellipse(cx, cy, core_r * 0.6, core_r * 0.45, Color::Rgb(254, 240, 138), 3);
+        canvas.draw_ellipse(
+            cx,
+            cy,
+            core_r * 0.6,
+            core_r * 0.45,
+            Color::Rgb(254, 240, 138),
+            3,
+        );
 
         let star_count = (w * h / 7).clamp(28, 120);
         for i in 0..star_count {
@@ -170,7 +183,10 @@ impl VisualsDashboard {
             let sy = ((hash >> 11) as usize) % horizon_y;
             let glow = (t * 2.0 + i as f32).sin() * 0.5 + 0.5;
             if glow > 0.35 {
-                grid[sy][sx] = (if glow > 0.85 { '✧' } else { '·' }, Some(Color::Rgb(224, 242, 254)));
+                grid[sy][sx] = (
+                    if glow > 0.85 { '✧' } else { '·' },
+                    Some(Color::Rgb(224, 242, 254)),
+                );
             }
         }
 
@@ -204,7 +220,8 @@ impl VisualsDashboard {
             let norm_x = x as f32 / w.max(1) as f32;
             let edge = ((norm_x - 0.5).abs() * 2.0).clamp(0.0, 1.0);
             let bin = ((norm_x * 31.0) as usize).min(31);
-            let peak_h = (edge * horizon_y as f32 * 0.52 + agc[bin] * horizon_y as f32 * 0.34).min((horizon_y - 1) as f32);
+            let peak_h = (edge * horizon_y as f32 * 0.52 + agc[bin] * horizon_y as f32 * 0.34)
+                .min((horizon_y - 1) as f32);
             let top_y = horizon_y.saturating_sub(peak_h.round() as usize);
             if top_y < horizon_y {
                 grid[top_y][x] = ('▄', Some(Color::Rgb(0, 240, 255)));
@@ -239,7 +256,13 @@ impl VisualsDashboard {
                 } else if is_horiz {
                     grid[y][x] = ('─', Some(row_col));
                 } else if is_vert {
-                    let ch = if norm < -0.05 { '╱' } else if norm > 0.05 { '╲' } else { '│' };
+                    let ch = if norm < -0.05 {
+                        '╱'
+                    } else if norm > 0.05 {
+                        '╲'
+                    } else {
+                        '│'
+                    };
                     grid[y][x] = (ch, Some(Color::Rgb(0, 240, 255)));
                 }
             }
@@ -374,7 +397,10 @@ impl VisualsDashboard {
             let r = (age * max_r * 1.05).max(1.5);
             if r <= max_r * 1.15 {
                 let (cr, cg, cb) = JEWEL[i % JEWEL.len()];
-                let color = brighten_rgb(Color::Rgb(cr, cg, cb), (1.0 - age).clamp(0.0, 0.55) * strength);
+                let color = brighten_rgb(
+                    Color::Rgb(cr, cg, cb),
+                    (1.0 - age).clamp(0.0, 0.55) * strength,
+                );
                 canvas.draw_ellipse(cx, cy, r, r, color, 2);
             }
         }
@@ -461,7 +487,15 @@ impl VisualsDashboard {
 
         // Bright center diamond anchor
         let core_col = Color::Rgb(254, 240, 138);
-        canvas.draw_polygon(cx, cy, 3.0 + self.beat_pulse * 3.0, 3.0 + self.beat_pulse * 3.0, 4, t * 1.4, core_col);
+        canvas.draw_polygon(
+            cx,
+            cy,
+            3.0 + self.beat_pulse * 3.0,
+            3.0 + self.beat_pulse * 3.0,
+            4,
+            t * 1.4,
+            core_col,
+        );
         canvas.render(f, area);
     }
 }

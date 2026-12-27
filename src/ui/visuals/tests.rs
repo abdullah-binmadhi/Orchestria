@@ -92,12 +92,19 @@ fn test_braille_canvas_transparent_bg() {
             let cell = &buf[(x, y)];
             assert_eq!(cell.bg, Color::Reset);
             assert!(!cell.modifier.contains(Modifier::UNDERLINED));
-            if cell.symbol().chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)) {
+            if cell
+                .symbol()
+                .chars()
+                .any(|c| ('\u{2800}'..='\u{28FF}').contains(&c))
+            {
                 any_braille = true;
             }
         }
     }
-    assert!(any_braille, "BrailleCanvas should emit Unicode Braille glyphs");
+    assert!(
+        any_braille,
+        "BrailleCanvas should emit Unicode Braille glyphs"
+    );
 }
 
 #[test]
@@ -191,10 +198,26 @@ fn test_analog_vu_narrow_never_clips_db_or_scale() {
     let row0: String = (0..30).map(|x| buf[(x, 0)].symbol()).collect();
     let row1: String = (0..30).map(|x| buf[(x, 1)].symbol()).collect();
     let row2: String = (0..30).map(|x| buf[(x, 2)].symbol()).collect();
-    assert!(row0.contains("-12.3dB"), "Expected full -12.3dB, got {:?}", row0);
-    assert!(row1.contains("-14.1dB"), "Expected full -14.1dB, got {:?}", row1);
-    assert!(row2.contains("0dB"), "Scale should end with 0dB, got {:?}", row2);
-    assert!(!row2.ends_with("-6d"), "Scale must not clip -6dB to -6d: {:?}", row2);
+    assert!(
+        row0.contains("-12.3dB"),
+        "Expected full -12.3dB, got {:?}",
+        row0
+    );
+    assert!(
+        row1.contains("-14.1dB"),
+        "Expected full -14.1dB, got {:?}",
+        row1
+    );
+    assert!(
+        row2.contains("0dB"),
+        "Scale should end with 0dB, got {:?}",
+        row2
+    );
+    assert!(
+        !row2.ends_with("-6d"),
+        "Scale must not clip -6dB to -6d: {:?}",
+        row2
+    );
 }
 
 #[test]
@@ -246,6 +269,59 @@ fn test_all_showcases_render_transparent() {
             for x in 0..140 {
                 assert_eq!(buf[(x, y)].bg, Color::Reset, "Showcase {:?} leaked bg", sc);
                 assert!(!buf[(x, y)].modifier.contains(Modifier::UNDERLINED));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_no_diagnostic_view_presents_fixed_unmeasured_values() {
+    let theme = ThemePalette::for_kind(ThemeKind::CyberpunkNeon);
+    let eq = [0.0f32; 10];
+    let banned_claims = [
+        "+0.000 ppm",
+        "0.02 ms RMS",
+        "0 Underflows / 0 Drops",
+        "7.98 bits/byte",
+        "-14.2 LUFS",
+        "0.18 ms",
+        "0.02% Jitter",
+        "V/us",
+        "CLAMPING (-2.4 dB)",
+        "1024 frames (~21.3 ms)",
+        "HRTF Active",
+    ];
+
+    let mut dash = VisualsDashboard::new();
+    dash.is_zoomed = true;
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+
+    for (spectrum, peak) in [([-60.0f32; 32], -60.0f32), ([-12.0f32; 32], -12.0f32)] {
+        for mode in ALL_MODES {
+            dash.set_tile_visual(0, mode);
+            dash.focused_tile = 0;
+            terminal
+                .draw(|f| {
+                    dash.render(f, f.area(), &theme, &spectrum, peak, peak, 0.75, &eq);
+                })
+                .unwrap();
+
+            let buf = terminal.backend().buffer();
+            let mut rendered = String::new();
+            for y in 0..24 {
+                for x in 0..100 {
+                    rendered.push_str(buf[(x, y)].symbol());
+                }
+                rendered.push('\n');
+            }
+            for banned in banned_claims {
+                assert!(
+                    !rendered.contains(banned),
+                    "Diagnostic mode {:?} rendered fixed/unmeasured claim {:?}:\n{}",
+                    mode,
+                    banned,
+                    rendered
+                );
             }
         }
     }

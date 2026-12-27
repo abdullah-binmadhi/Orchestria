@@ -101,7 +101,10 @@ impl GearWizardModal {
         self.link_to_current_device = current
             .linked_device
             .as_deref()
-            .map(|d| !d.is_empty() && (output_device.is_empty() || d.eq_ignore_ascii_case(output_device.trim())))
+            .map(|d| {
+                !d.is_empty()
+                    && (output_device.is_empty() || d.eq_ignore_ascii_case(output_device.trim()))
+            })
             .unwrap_or(false);
         self.form_factor = current.form_factor;
         self.enclosure = current.enclosure;
@@ -142,7 +145,11 @@ impl GearWizardModal {
     }
 
     pub fn current_step_title(&self) -> String {
-        let mode_lbl = if self.is_editing { "EDIT GEAR" } else { "SETUP AUDIO GEAR" };
+        let mode_lbl = if self.is_editing {
+            "EDIT GEAR"
+        } else {
+            "SETUP AUDIO GEAR"
+        };
         let step_name = match self.current_step {
             0 => "1/4: What are you listening on?",
             1 => {
@@ -204,9 +211,15 @@ impl GearWizardModal {
             0 => vec![
                 ("Over-Ear Headphones", "Full earcups around your ears"),
                 ("On-Ear Headphones", "Smaller cushions resting on your ears"),
-                ("In-Ear Monitors (IEMs)", "Snug eartips sealed inside the ear canal"),
+                (
+                    "In-Ear Monitors (IEMs)",
+                    "Snug eartips sealed inside the ear canal",
+                ),
                 ("Open-Fit Earbuds", "Rest loosely without a deep seal"),
-                ("Built-in Laptop Speakers", "Speakers inside your laptop chassis"),
+                (
+                    "Built-in Laptop Speakers",
+                    "Speakers inside your laptop chassis",
+                ),
                 ("Desktop Speakers", "Separate left and right desk speakers"),
                 ("Bone Conduction", "Open-ear vibrating headband"),
             ],
@@ -215,7 +228,10 @@ impl GearWizardModal {
                     vec![
                         ("On a Desk", "Sitting flat on wood, glass, or desk surface"),
                         ("On Stands", "Raised off the desk at ear level"),
-                        ("Near a Wall or Corner", "Close to a wall (extra bass bounce)"),
+                        (
+                            "Near a Wall or Corner",
+                            "Close to a wall (extra bass bounce)",
+                        ),
                         ("On Lap / Soft Surface", "Bed, sofa, or lap dampening sound"),
                         ("Open Room", "Space around speakers with minimal echo"),
                     ]
@@ -223,7 +239,10 @@ impl GearWizardModal {
                     vec![
                         ("Open-Back", "Airy, wide sound; lets outside noise in"),
                         ("Closed-Back", "Sealed cups; blocks noise, stronger bass"),
-                        ("Active Noise Cancelling", "Wireless/ANC headphones with built-in mics"),
+                        (
+                            "Active Noise Cancelling",
+                            "Wireless/ANC headphones with built-in mics",
+                        ),
                         ("Semi-Open", "Balanced blend of openness and isolation"),
                     ]
                 }
@@ -234,7 +253,10 @@ impl GearWizardModal {
                 ("Warm / Muffled", "Voices feel dark or slightly veiled"),
                 ("Too Much Bass", "Low end feels boomy or muddy"),
                 ("Thin / Weak Bass", "Missing warmth and deep punch"),
-                ("V-Shaped (Boomy & Sharp)", "Big bass & treble, distant vocals"),
+                (
+                    "V-Shaped (Boomy & Sharp)",
+                    "Big bass & treble, distant vocals",
+                ),
             ],
             _ => Vec::new(),
         }
@@ -256,7 +278,8 @@ impl GearWizardModal {
             1 => {
                 if matches!(
                     profile.form_factor,
-                    GearFormFactor::BuiltinLaptopSpeakers | GearFormFactor::DesktopBookshelfSpeakers
+                    GearFormFactor::BuiltinLaptopSpeakers
+                        | GearFormFactor::DesktopBookshelfSpeakers
                 ) {
                     profile.speaker_placement = match self.selected_option {
                         0 => SpeakerPlacement::DeskSurface,
@@ -459,7 +482,11 @@ impl GearWizardModal {
                 }
                 GearModalAction::None
             }
-            KeyCode::Char(' ') if self.is_naming_step() && !self.current_output_device.is_empty() && self.custom_name.ends_with(' ') => {
+            KeyCode::Char(' ')
+                if self.is_naming_step()
+                    && !self.current_output_device.is_empty()
+                    && self.custom_name.ends_with(' ') =>
+            {
                 // Keep space typing natural in names; toggle link with Tab or click
                 if self.custom_name.len() < 36 {
                     self.custom_name.push(' ');
@@ -491,7 +518,10 @@ impl GearWizardModal {
             }
             KeyCode::Down => {
                 if !self.is_naming_step() {
-                    let max_idx = self.options_for_step(self.current_step).len().saturating_sub(1);
+                    let max_idx = self
+                        .options_for_step(self.current_step)
+                        .len()
+                        .saturating_sub(1);
                     if self.selected_option < max_idx {
                         self.selected_option += 1;
                         return GearModalAction::PreviewChanged(self.build_preview_profile());
@@ -697,13 +727,16 @@ impl GearWizardModal {
 
             let link_row_y = chunks[1].y + 2;
             if !self.current_output_device.is_empty() {
-                let check = if self.link_to_current_device { "[x]" } else { "[ ]" };
+                let check = if self.link_to_current_device {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
                 let label = format!(
                     "  {} Auto-select when \"{}\" is connected",
                     check, self.current_output_device
                 );
-                self.link_checkbox_rect =
-                    Rect::new(chunks[1].x, link_row_y, chunks[1].width, 1);
+                self.link_checkbox_rect = Rect::new(chunks[1].x, link_row_y, chunks[1].width, 1);
                 lines.push(Line::from(Span::styled(
                     label,
                     Style::default().fg(if self.link_to_current_device {
@@ -723,7 +756,11 @@ impl GearWizardModal {
             lines.push(Line::from(vec![
                 Span::styled("  Sound Tuning : ", Style::default().fg(theme.text_dim)),
                 Span::styled(
-                    format!("{} · {}", preview.form_factor_label(), preview.tonal_label()),
+                    format!(
+                        "{} · {}",
+                        preview.form_factor_label(),
+                        preview.tonal_label()
+                    ),
                     Style::default().fg(theme.primary),
                 ),
             ]));
@@ -732,15 +769,16 @@ impl GearWizardModal {
                 Span::styled(summary, Style::default().fg(theme.success)),
             ]));
 
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: false }),
-                chunks[1],
-            );
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[1]);
         }
 
         // Footer action buttons
         let btn_y = chunks[2].y + chunks[2].height.saturating_sub(1);
-        let back_lbl = if self.current_step > 0 { "[ Back ]" } else { "" };
+        let back_lbl = if self.current_step > 0 {
+            "[ Back ]"
+        } else {
+            ""
+        };
         let next_lbl = if self.is_naming_step() {
             "[ Save Gear ]"
         } else {
@@ -858,7 +896,9 @@ mod tests {
         wizard.selected_option = 4;
         let _ = wizard.handle_key_action(KeyCode::Enter);
         assert_eq!(wizard.current_step, 1);
-        assert!(wizard.current_step_title().contains("Where are the speakers"));
+        assert!(wizard
+            .current_step_title()
+            .contains("Where are the speakers"));
 
         // Near a Wall or Corner (idx 2)
         wizard.selected_option = 2;

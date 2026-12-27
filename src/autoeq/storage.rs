@@ -4,11 +4,11 @@
 //! synthesis of 10-band graphic EQ curves to parametric biquad matrices,
 //! and network fetching for remote AutoEQ/EqualizerAPO profiles.
 
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
-use serde::{Deserialize, Serialize};
 
 use crate::autoeq::parser::{parse_parametric_eq, ParametricProfile};
 use crate::dsp::biquad::{BiquadFilter, BiquadFilterType};
@@ -76,7 +76,13 @@ impl OrchestriaPreset {
         let mut filters = Vec::with_capacity(10);
         for (i, &freq) in GRAPHIC_EQ_FREQUENCIES.iter().enumerate() {
             let gain_db = self.band_gains[i];
-            let biquad = BiquadFilter::new(BiquadFilterType::Peaking, freq, gain_db, GRAPHIC_EQ_Q, sample_rate);
+            let biquad = BiquadFilter::new(
+                BiquadFilterType::Peaking,
+                freq,
+                gain_db,
+                GRAPHIC_EQ_Q,
+                sample_rate,
+            );
             filters.push(biquad);
         }
 
@@ -158,11 +164,17 @@ pub fn get_presets_dir() -> PathBuf {
     #[cfg(not(test))]
     {
         let target = if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join(".config").join("orchestria").join("presets")
+            PathBuf::from(home)
+                .join(".config")
+                .join("orchestria")
+                .join("presets")
         } else if let Ok(appdata) = std::env::var("APPDATA") {
             PathBuf::from(appdata).join("orchestria").join("presets")
         } else if let Ok(userprofile) = std::env::var("USERPROFILE") {
-            PathBuf::from(userprofile).join(".config").join("orchestria").join("presets")
+            PathBuf::from(userprofile)
+                .join(".config")
+                .join("orchestria")
+                .join("presets")
         } else {
             PathBuf::from("./presets")
         };
@@ -203,29 +215,38 @@ pub fn save_preset_to_disk(preset: &OrchestriaPreset) -> Result<PathBuf, String>
     let file_name = format!("{}.json", sanitize_filename(&preset.name));
     let path = dir.join(file_name);
 
-    let json = serde_json::to_string_pretty(preset)
-        .map_err(|e| format!("Serialization error: {}", e))?;
+    let json =
+        serde_json::to_string_pretty(preset).map_err(|e| format!("Serialization error: {}", e))?;
 
     fs::write(&path, json).map_err(|e| format!("File write error: {}", e))?;
     Ok(path)
 }
 
 /// Retrieve canonical filename for an acoustic gear profile based on form factor.
-pub fn gear_filename_for_form_factor(form_factor: crate::dsp::enhancer::GearFormFactor) -> &'static str {
+pub fn gear_filename_for_form_factor(
+    form_factor: crate::dsp::enhancer::GearFormFactor,
+) -> &'static str {
     match form_factor {
         crate::dsp::enhancer::GearFormFactor::BuiltinLaptopSpeakers => "active_gear_speaker.json",
-        crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers => "active_gear_bookshelf.json",
+        crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers => {
+            "active_gear_bookshelf.json"
+        }
         _ => "active_gear_headphone.json",
     }
 }
 
 /// Save active acoustic gear profile to disk, routing to transducer-specific file.
-pub fn save_gear_for_transducer(gear: &crate::dsp::enhancer::AcousticGearProfile) -> Result<PathBuf, String> {
-    let base_dir = get_presets_dir().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+pub fn save_gear_for_transducer(
+    gear: &crate::dsp::enhancer::AcousticGearProfile,
+) -> Result<PathBuf, String> {
+    let base_dir = get_presets_dir()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
     let filename = gear_filename_for_form_factor(gear.form_factor);
     let path = base_dir.join(filename);
-    let json = serde_json::to_string_pretty(gear)
-        .map_err(|e| format!("Serialization error: {}", e))?;
+    let json =
+        serde_json::to_string_pretty(gear).map_err(|e| format!("Serialization error: {}", e))?;
     fs::write(&path, &json).map_err(|e| format!("File write error: {}", e))?;
 
     // Also sync to active_gear.json for backward compatibility
@@ -239,13 +260,18 @@ pub fn load_gear_for_transducer(
     transducer: crate::dsp::hardware_detect::TransducerType,
     bookshelf_preferred: bool,
 ) -> Option<crate::dsp::enhancer::AcousticGearProfile> {
-    let base_dir = get_presets_dir().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let base_dir = get_presets_dir()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
 
     match transducer {
         crate::dsp::hardware_detect::TransducerType::BuiltinSpeakers => {
             let path = base_dir.join("active_gear_speaker.json");
             if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(gear) = serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content) {
+                if let Ok(gear) =
+                    serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content)
+                {
                     return Some(gear);
                 }
             }
@@ -255,16 +281,22 @@ pub fn load_gear_for_transducer(
         | crate::dsp::hardware_detect::TransducerType::BluetoothA2dp => {
             let path = base_dir.join("active_gear_headphone.json");
             if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(gear) = serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content) {
+                if let Ok(gear) =
+                    serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content)
+                {
                     return Some(gear);
                 }
             }
             // Backward compatibility fallback to active_gear.json (e.g. KATO IEMs)
             let legacy_path = base_dir.join("active_gear.json");
             if let Ok(content) = fs::read_to_string(&legacy_path) {
-                if let Ok(gear) = serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content) {
-                    if gear.form_factor != crate::dsp::enhancer::GearFormFactor::BuiltinLaptopSpeakers
-                        && gear.form_factor != crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers
+                if let Ok(gear) =
+                    serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content)
+                {
+                    if gear.form_factor
+                        != crate::dsp::enhancer::GearFormFactor::BuiltinLaptopSpeakers
+                        && gear.form_factor
+                            != crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers
                     {
                         return Some(gear);
                     }
@@ -276,7 +308,9 @@ pub fn load_gear_for_transducer(
             if bookshelf_preferred {
                 let path = base_dir.join("active_gear_bookshelf.json");
                 if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(gear) = serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content) {
+                    if let Ok(gear) =
+                        serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content)
+                    {
                         return Some(gear);
                     }
                 }
@@ -284,15 +318,21 @@ pub fn load_gear_for_transducer(
             } else {
                 let path = base_dir.join("active_gear_headphone.json");
                 if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(gear) = serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content) {
+                    if let Ok(gear) =
+                        serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content)
+                    {
                         return Some(gear);
                     }
                 }
                 let legacy_path = base_dir.join("active_gear.json");
                 if let Ok(content) = fs::read_to_string(&legacy_path) {
-                    if let Ok(gear) = serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content) {
-                        if gear.form_factor != crate::dsp::enhancer::GearFormFactor::BuiltinLaptopSpeakers
-                            && gear.form_factor != crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers
+                    if let Ok(gear) =
+                        serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content)
+                    {
+                        if gear.form_factor
+                            != crate::dsp::enhancer::GearFormFactor::BuiltinLaptopSpeakers
+                            && gear.form_factor
+                                != crate::dsp::enhancer::GearFormFactor::DesktopBookshelfSpeakers
                         {
                             return Some(gear);
                         }
@@ -301,9 +341,8 @@ pub fn load_gear_for_transducer(
                 Some(crate::dsp::enhancer::AcousticGearProfile::default())
             }
         }
-        _ => {
-            load_active_gear_from_disk().or_else(|| Some(crate::dsp::enhancer::AcousticGearProfile::default()))
-        }
+        _ => load_active_gear_from_disk()
+            .or_else(|| Some(crate::dsp::enhancer::AcousticGearProfile::default())),
     }
 }
 
@@ -462,7 +501,11 @@ pub fn load_gear_library() -> GearLibrary {
                     serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content)
                 {
                     gear.ensure_id();
-                    if !lib.gears.iter().any(|g| g.name == gear.name && g.form_factor == gear.form_factor) {
+                    if !lib
+                        .gears
+                        .iter()
+                        .any(|g| g.name == gear.name && g.form_factor == gear.form_factor)
+                    {
                         lib.gears.push(gear);
                     }
                 }
@@ -475,22 +518,28 @@ pub fn load_gear_library() -> GearLibrary {
 }
 
 /// Save active acoustic gear profile to ~/.config/orchestria/active_gear.json (legacy wrapper).
-pub fn save_active_gear_to_disk(gear: &crate::dsp::enhancer::AcousticGearProfile) -> Result<PathBuf, String> {
+pub fn save_active_gear_to_disk(
+    gear: &crate::dsp::enhancer::AcousticGearProfile,
+) -> Result<PathBuf, String> {
     save_gear_for_transducer(gear)
 }
 
 /// Load active acoustic gear profile from ~/.config/orchestria/active_gear.json (legacy wrapper).
 pub fn load_active_gear_from_disk() -> Option<crate::dsp::enhancer::AcousticGearProfile> {
-    let base_dir = get_presets_dir().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let base_dir = get_presets_dir()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
     let path = base_dir.join("active_gear.json");
     if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(gear) = serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content) {
+        if let Ok(gear) =
+            serde_json::from_str::<crate::dsp::enhancer::AcousticGearProfile>(&content)
+        {
             return Some(gear);
         }
     }
     None
 }
-
 
 /// Load all user presets from ~/.config/orchestria/presets/.
 pub fn load_all_user_presets(sample_rate: f32) -> Vec<(OrchestriaPreset, ParametricProfile)> {
@@ -521,7 +570,10 @@ pub fn load_all_user_presets(sample_rate: f32) -> Vec<(OrchestriaPreset, Paramet
 
 /// Return the directory for storing user custom mastering presets (~/.config/orchestria/mastering_presets/).
 pub fn get_mastering_presets_dir() -> PathBuf {
-    let base = get_presets_dir().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    let base = get_presets_dir()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("mastering_presets");
     if !dir.exists() {
         let _ = fs::create_dir_all(&dir);
@@ -530,14 +582,16 @@ pub fn get_mastering_presets_dir() -> PathBuf {
 }
 
 /// Save a user mastering preset as JSON in ~/.config/orchestria/mastering_presets/.
-pub fn save_mastering_preset_to_disk(preset: &crate::dsp::enhancer::MasteringPreset) -> Result<PathBuf, String> {
+pub fn save_mastering_preset_to_disk(
+    preset: &crate::dsp::enhancer::MasteringPreset,
+) -> Result<PathBuf, String> {
     let dir = get_mastering_presets_dir();
     let file_name = format!("{}.json", sanitize_filename(&preset.name));
     let path = dir.join(file_name);
 
     let saved = crate::dsp::enhancer::SavedMasteringPreset::from_preset(preset);
-    let json = serde_json::to_string_pretty(&saved)
-        .map_err(|e| format!("Serialization error: {}", e))?;
+    let json =
+        serde_json::to_string_pretty(&saved).map_err(|e| format!("Serialization error: {}", e))?;
     fs::write(&path, json).map_err(|e| format!("File write error: {}", e))?;
     Ok(path)
 }
@@ -554,7 +608,9 @@ pub fn load_all_user_mastering_presets() -> Vec<crate::dsp::enhancer::MasteringP
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
                 if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(saved) = serde_json::from_str::<crate::dsp::enhancer::SavedMasteringPreset>(&content) {
+                    if let Ok(saved) =
+                        serde_json::from_str::<crate::dsp::enhancer::SavedMasteringPreset>(&content)
+                    {
                         if seen_names.insert(saved.name.clone()) {
                             results.push(saved.to_mastering_preset());
                         }
@@ -576,11 +632,15 @@ pub fn load_all_user_mastering_presets() -> Vec<crate::dsp::enhancer::MasteringP
                 let path = entry.path();
                 if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
                     if let Ok(content) = fs::read_to_string(&path) {
-                        if let Ok(saved) = serde_json::from_str::<crate::dsp::enhancer::SavedMasteringPreset>(&content) {
+                        if let Ok(saved) = serde_json::from_str::<
+                            crate::dsp::enhancer::SavedMasteringPreset,
+                        >(&content)
+                        {
                             if seen_names.insert(saved.name.clone()) {
                                 results.push(saved.to_mastering_preset());
                             }
-                        } else if let Ok(omni) = serde_json::from_str::<OrchestriaPreset>(&content) {
+                        } else if let Ok(omni) = serde_json::from_str::<OrchestriaPreset>(&content)
+                        {
                             if seen_names.insert(omni.name.clone()) {
                                 results.push(omni.to_mastering_preset());
                             }
@@ -634,8 +694,14 @@ mod tests {
 
     #[test]
     fn test_sanitize_filename() {
-        assert_eq!(sanitize_filename("Sennheiser HD 600 / Harman"), "Sennheiser_HD_600___Harman");
-        assert_eq!(sanitize_filename("  My Custom:EQ*Test?  "), "My_Custom_EQ_Test");
+        assert_eq!(
+            sanitize_filename("Sennheiser HD 600 / Harman"),
+            "Sennheiser_HD_600___Harman"
+        );
+        assert_eq!(
+            sanitize_filename("  My Custom:EQ*Test?  "),
+            "My_Custom_EQ_Test"
+        );
         assert_eq!(sanitize_filename("///"), "custom_preset");
     }
 
@@ -684,20 +750,33 @@ mod tests {
         );
 
         let json = serde_json::to_string(&preset).expect("Serialization failed");
-        let decoded: OrchestriaPreset = serde_json::from_str(&json).expect("Deserialization failed");
+        let decoded: OrchestriaPreset =
+            serde_json::from_str(&json).expect("Deserialization failed");
 
         assert_eq!(preset, decoded);
     }
 
     #[test]
     fn test_gear_transducer_filename_and_routing() {
-        use crate::dsp::enhancer::{GearFormFactor, AcousticGearProfile};
+        use crate::dsp::enhancer::{AcousticGearProfile, GearFormFactor};
 
         // Filename mapping
-        assert_eq!(gear_filename_for_form_factor(GearFormFactor::BuiltinLaptopSpeakers), "active_gear_speaker.json");
-        assert_eq!(gear_filename_for_form_factor(GearFormFactor::DesktopBookshelfSpeakers), "active_gear_bookshelf.json");
-        assert_eq!(gear_filename_for_form_factor(GearFormFactor::InEar), "active_gear_headphone.json");
-        assert_eq!(gear_filename_for_form_factor(GearFormFactor::OverEar), "active_gear_headphone.json");
+        assert_eq!(
+            gear_filename_for_form_factor(GearFormFactor::BuiltinLaptopSpeakers),
+            "active_gear_speaker.json"
+        );
+        assert_eq!(
+            gear_filename_for_form_factor(GearFormFactor::DesktopBookshelfSpeakers),
+            "active_gear_bookshelf.json"
+        );
+        assert_eq!(
+            gear_filename_for_form_factor(GearFormFactor::InEar),
+            "active_gear_headphone.json"
+        );
+        assert_eq!(
+            gear_filename_for_form_factor(GearFormFactor::OverEar),
+            "active_gear_headphone.json"
+        );
 
         // Speaker default profile creation
         let spk = AcousticGearProfile::default_builtin_speakers("MacBook Pro");
@@ -724,7 +803,8 @@ mod tests {
 
         // 2. JSON roundtrip
         let json = serde_json::to_string(&saved).expect("JSON serialization failed");
-        let decoded: SavedMasteringPreset = serde_json::from_str(&json).expect("JSON deserialization failed");
+        let decoded: SavedMasteringPreset =
+            serde_json::from_str(&json).expect("JSON deserialization failed");
         assert_eq!(decoded.name, saved.name);
         assert_eq!(decoded.tube_warmth, saved.tube_warmth);
 
@@ -743,13 +823,19 @@ mod tests {
         custom_preset.tube_warmth = 0.65;
         custom_preset.eq_10_band = [1.0, 1.5, 0.5, 0.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0];
 
-        let saved_path = save_mastering_preset_to_disk(&custom_preset).expect("Failed to save mastering preset to disk");
+        let saved_path = save_mastering_preset_to_disk(&custom_preset)
+            .expect("Failed to save mastering preset to disk");
         assert!(saved_path.exists());
 
         // Verify loaded user presets contains our saved custom preset
         let user_presets = load_all_user_mastering_presets();
-        let found = user_presets.iter().find(|p| p.name == "Orchestria Reference Mastering Test");
-        assert!(found.is_some(), "Saved custom preset should be present in loaded user mastering presets");
+        let found = user_presets
+            .iter()
+            .find(|p| p.name == "Orchestria Reference Mastering Test");
+        assert!(
+            found.is_some(),
+            "Saved custom preset should be present in loaded user mastering presets"
+        );
         let found_preset = found.unwrap();
         assert_eq!(found_preset.spatial_width, 1.45);
         assert_eq!(found_preset.tube_warmth, 0.65);

@@ -101,7 +101,12 @@ impl VisualsDashboard {
         }
         let lines: Vec<Line> = grid
             .into_iter()
-            .map(|row| Line::from(Span::styled(row.into_iter().collect::<String>(), Style::default().fg(theme.accent))))
+            .map(|row| {
+                Line::from(Span::styled(
+                    row.into_iter().collect::<String>(),
+                    Style::default().fg(theme.accent),
+                ))
+            })
             .collect();
         f.render_widget(Paragraph::new(lines), area);
     }
@@ -124,19 +129,25 @@ impl VisualsDashboard {
                 max_idx = i;
             }
         }
-        let pitch_hz = 20.0 * 1000.0_f32.powf(max_idx as f32 / 31.0);
+        let band_hz = 20.0 * 1000.0_f32.powf(max_idx as f32 / 31.0);
         let lines = vec![
             Line::from(vec![
-                Span::styled(" Fundamental Pitch: ", Style::default().fg(theme.text_dim)),
+                Span::styled(" Dominant Band: ", Style::default().fg(theme.text_dim)),
                 Span::styled(
-                    format!("{:.1} Hz", pitch_hz),
-                    Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+                    if max_val > -55.0 {
+                        format!("~{:.0} Hz (32-band peak)", band_hz)
+                    } else {
+                        "Quiet".to_string()
+                    },
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]),
-            Line::from(vec![
-                Span::styled(" Stability: ", Style::default().fg(theme.text_dim)),
-                Span::styled("Lock-On Confirmed (0.02% Jitter)", Style::default().fg(theme.success)),
-            ]),
+            Line::from(Span::styled(
+                " Pitch Tracking: Illustrative (coarse FFT bin)",
+                Style::default().fg(theme.text_dim),
+            )),
         ];
         f.render_widget(Paragraph::new(lines), area);
     }
@@ -152,16 +163,26 @@ impl VisualsDashboard {
         if area.height < 2 || area.width < 8 {
             return;
         }
-        let attack_slew = (peak_l.max(peak_r) + 30.0).max(0.0) * 1.5;
+        let peak = peak_l.max(peak_r);
+        let activity = ((peak + 48.0) / 48.0).clamp(0.0, 1.0);
         let w = (area.width as usize).saturating_sub(4).max(6);
-        let filled = ((attack_slew / 45.0) * w as f32).round() as usize;
-        let bar = format!("[{}{}]", "█".repeat(filled.min(w)), " ".repeat(w.saturating_sub(filled)));
+        let filled = (activity * w as f32).round() as usize;
+        let bar = format!(
+            "[{}{}]",
+            "█".repeat(filled.min(w)),
+            " ".repeat(w.saturating_sub(filled))
+        );
         let lines = vec![
             Line::from(vec![
-                Span::styled(" Transient Slew: ", Style::default().fg(theme.text_dim)),
                 Span::styled(
-                    format!("{:.1} V/us", attack_slew),
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    " Level Activity (Illustrative): ",
+                    Style::default().fg(theme.text_dim),
+                ),
+                Span::styled(
+                    format!("{:>+5.1} dBFS", peak),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(Span::styled(bar, Style::default().fg(theme.primary))),

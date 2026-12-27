@@ -147,7 +147,9 @@ impl AccountSyncModal {
             track_list_state: ListState::default(),
             selected_track_idx: 0,
             is_scanning: false,
-            status_message: "Paste any Spotify, Apple Music, or YouTube playlist link above (no apps needed).".to_string(),
+            status_message:
+                "Public links work without login. Optional read-only browser cookies help with private playlists; audio plays via yt-dlp & local cache (<=500 MB)."
+                    .to_string(),
             sync_rx: None,
             track_loader_tx: Some(loader_tx),
             track_loader_rx: Some(loader_rx),
@@ -176,7 +178,10 @@ impl AccountSyncModal {
     }
 
     pub fn is_selected_playlist_saved(&self) -> bool {
-        let Some(col) = self.discovered_collections.get(self.selected_collection_idx) else {
+        let Some(col) = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+        else {
             return false;
         };
         let url = col.url.trim();
@@ -191,13 +196,19 @@ impl AccountSyncModal {
     }
 
     pub fn save_selected_playlist(&mut self) -> bool {
-        let Some(col) = self.discovered_collections.get(self.selected_collection_idx).cloned() else {
-            self.status_message = "Paste and fetch a playlist link first before saving.".to_string();
+        let Some(col) = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+            .cloned()
+        else {
+            self.status_message =
+                "Paste and fetch a playlist link first before saving.".to_string();
             return false;
         };
         let clean = col.url.trim();
         if clean.is_empty() {
-            self.status_message = "Selected playlist does not have a valid URL to save.".to_string();
+            self.status_message =
+                "Selected playlist does not have a valid URL to save.".to_string();
             return false;
         }
         if self.is_selected_playlist_saved() {
@@ -210,9 +221,7 @@ impl AccountSyncModal {
             .map(|t| t.len())
             .filter(|&n| n > 0)
             .unwrap_or(col.track_count);
-        self.link_bank_modal
-            .store
-            .add_link(clean, None, None);
+        self.link_bank_modal.store.add_link(clean, None, None);
         self.link_bank_modal
             .store
             .update_metadata(clean, &col.title, count);
@@ -242,7 +251,8 @@ impl AccountSyncModal {
             self.scan_accounts();
         }
         self.focused_field = 8;
-        self.status_message = "Paste any Spotify, Apple Music, or YouTube playlist link and press Enter.".to_string();
+        self.status_message =
+            "Paste any Spotify, Apple Music, or YouTube playlist link and press Enter.".to_string();
     }
 
     /// Opens the modal focused on the Saved Playlists browser.
@@ -251,7 +261,11 @@ impl AccountSyncModal {
         if self.discovered_collections.is_empty() {
             self.scan_accounts();
         }
-        self.focused_field = if self.discovered_collections.is_empty() { 8 } else { 6 };
+        self.focused_field = if self.discovered_collections.is_empty() {
+            8
+        } else {
+            6
+        };
     }
 
     /// Toggles Preview vs Auto-Play paste behavior and persists to accounts.json.
@@ -276,13 +290,16 @@ impl AccountSyncModal {
     pub fn add_and_scrape_url(&mut self, raw_url: &str) {
         let clean = raw_url.trim();
         if clean.is_empty() {
-            self.status_message = "Paste a Spotify, Apple Music, or YouTube playlist link first.".to_string();
+            self.status_message =
+                "Paste a Spotify, Apple Music, or YouTube playlist link first.".to_string();
             return;
         }
 
         let service = StreamingService::detect(clean);
         if service == StreamingService::Unknown {
-            self.status_message = "Unsupported link. Paste a Spotify, Apple Music, or YouTube playlist URL.".to_string();
+            self.status_message =
+                "Unsupported link. Paste a Spotify, Apple Music, or YouTube playlist URL."
+                    .to_string();
             return;
         }
 
@@ -332,7 +349,8 @@ impl AccountSyncModal {
     pub fn submit_paste_url(&mut self) {
         let url = self.paste_url_input.trim().to_string();
         if url.is_empty() {
-            self.status_message = "Paste a Spotify, Apple Music, or YouTube playlist link first.".to_string();
+            self.status_message =
+                "Paste a Spotify, Apple Music, or YouTube playlist link first.".to_string();
             return;
         }
         self.paste_url_input.clear();
@@ -345,7 +363,9 @@ impl AccountSyncModal {
             self.discovered_collections = LibrarySyncEngine::load_saved_playlists();
         }
         if self.discovered_collections.is_empty() {
-            self.status_message = "No saved playlists yet. Paste any Spotify, Apple Music, or YouTube link above!".to_string();
+            self.status_message =
+                "No saved playlists yet. Paste any Spotify, Apple Music, or YouTube link above!"
+                    .to_string();
             return;
         }
         self.is_syncing = true;
@@ -355,7 +375,10 @@ impl AccountSyncModal {
             self.active_fetches.insert(c.id.clone());
         }
         let browser = self.youtube_browser.clone();
-        self.status_message = format!("Scraping all {} saved playlists in background...", cols.len());
+        self.status_message = format!(
+            "Scraping all {} saved playlists in background...",
+            cols.len()
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         self.sync_rx = Some(rx);
         std::thread::spawn(move || {
@@ -368,9 +391,13 @@ impl AccountSyncModal {
         if idx >= self.discovered_collections.len() {
             return;
         }
-        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+        if let Some(col) = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+        {
             if !self.current_tracks.is_empty() {
-                self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                self.tracks_cache
+                    .insert(col.id.clone(), self.current_tracks.clone());
             }
         }
         self.selected_collection_idx = idx;
@@ -387,8 +414,12 @@ impl AccountSyncModal {
             self.track_list_state.select(Some(idx));
             self.focused_field = 7;
         }
-        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+        if let Some(col) = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+        {
+            self.tracks_cache
+                .insert(col.id.clone(), self.current_tracks.clone());
         }
     }
 
@@ -397,8 +428,12 @@ impl AccountSyncModal {
         for t in &mut self.current_tracks {
             t.is_selected = selected;
         }
-        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+        if let Some(col) = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+        {
+            self.tracks_cache
+                .insert(col.id.clone(), self.current_tracks.clone());
         }
         self.status_message = if selected {
             format!("Selected all {} songs.", self.current_tracks.len())
@@ -409,7 +444,10 @@ impl AccountSyncModal {
 
     /// Re-scrapes the currently highlighted saved playlist fresh from the web.
     pub fn resync_selected_playlist(&mut self) {
-        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+        if let Some(col) = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+        {
             let col_id = col.id.clone();
             let col_title = col.title.clone();
             self.tracks_cache.remove(&col_id);
@@ -424,7 +462,9 @@ impl AccountSyncModal {
         if self.selected_collection_idx >= self.discovered_collections.len() {
             return;
         }
-        let removed = self.discovered_collections.remove(self.selected_collection_idx);
+        let removed = self
+            .discovered_collections
+            .remove(self.selected_collection_idx);
         self.tracks_cache.remove(&removed.id);
         self.active_fetches.remove(&removed.id);
 
@@ -444,7 +484,8 @@ impl AccountSyncModal {
             self.selected_collection_idx = self
                 .selected_collection_idx
                 .min(self.discovered_collections.len() - 1);
-            self.collection_list_state.select(Some(self.selected_collection_idx));
+            self.collection_list_state
+                .select(Some(self.selected_collection_idx));
             self.load_tracks_for_selected_collection();
         }
         self.status_message = format!("Removed '{}' from Saved Playlists.", removed.title);
@@ -477,7 +518,8 @@ impl AccountSyncModal {
                 checked_count, checked_songs
             )
         } else {
-            "Cleared playlist checkboxes. Click [✓] to select playlists or play the previewed one.".to_string()
+            "Cleared playlist checkboxes. Click [✓] to select playlists or play the previewed one."
+                .to_string()
         };
     }
 
@@ -504,9 +546,13 @@ impl AccountSyncModal {
     /// Spawns non-blocking background scrapers for any checked playlists not yet in `tracks_cache`,
     /// returning the collection IDs still loading so callers never freeze the TUI thread.
     pub fn enqueue_missing_checked_fetches(&mut self) -> Vec<String> {
-        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+        if let Some(col) = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+        {
             if !self.current_tracks.is_empty() {
-                self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                self.tracks_cache
+                    .insert(col.id.clone(), self.current_tracks.clone());
             }
         }
         let mut waiting = Vec::new();
@@ -526,7 +572,8 @@ impl AccountSyncModal {
                     let browser = self.youtube_browser.clone();
                     let col_id = col.id.clone();
                     std::thread::spawn(move || {
-                        let items = LibrarySyncEngine::fetch_track_items_for_collection(&col, &browser);
+                        let items =
+                            LibrarySyncEngine::fetch_track_items_for_collection(&col, &browser);
                         let _ = tx_clone.send((col_id, items));
                     });
                 }
@@ -541,9 +588,13 @@ impl AccountSyncModal {
     /// currently previewed playlist when 0 playlists are checked).
     pub fn collect_selected_playlists_tracks(&mut self) -> Vec<DiscoveredTrackItem> {
         // Persist any individual song checkbox edits from the active preview pane first (never cache empty!)
-        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+        if let Some(col) = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+        {
             if !self.current_tracks.is_empty() {
-                self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                self.tracks_cache
+                    .insert(col.id.clone(), self.current_tracks.clone());
             }
         }
 
@@ -560,16 +611,17 @@ impl AccountSyncModal {
                 let Some(cached) = self.tracks_cache.get(&c.id) else {
                     continue;
                 };
-                let selected: Vec<DiscoveredTrackItem> = cached
-                    .iter()
-                    .filter(|t| t.is_selected)
-                    .cloned()
-                    .collect();
+                let selected: Vec<DiscoveredTrackItem> =
+                    cached.iter().filter(|t| t.is_selected).cloned().collect();
                 let n = selected.len();
                 for (idx, mut t) in selected.into_iter().enumerate() {
                     t.library_name = c.title.clone();
                     t.service = c.service;
-                    t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
+                    t.added_order = if n > 0 {
+                        ((idx as u64 + 1) * 1_000_000) / (n as u64)
+                    } else {
+                        0
+                    };
                     tracks_to_use.push(t);
                 }
             }
@@ -577,7 +629,11 @@ impl AccountSyncModal {
 
         // Graceful fallback: if 0 playlists were checked, use the currently previewed playlist.
         if tracks_to_use.is_empty() && checked_cols.is_empty() {
-            if let Some(c) = self.discovered_collections.get(self.selected_collection_idx).cloned() {
+            if let Some(c) = self
+                .discovered_collections
+                .get(self.selected_collection_idx)
+                .cloned()
+            {
                 let source_tracks = if !self.current_tracks.is_empty() {
                     self.current_tracks.clone()
                 } else if let Some(cached) = self.tracks_cache.get(&c.id) {
@@ -591,12 +647,20 @@ impl AccountSyncModal {
                     .filter(|t| t.is_selected)
                     .cloned()
                     .collect();
-                let raw = if selected.is_empty() { source_tracks } else { selected };
+                let raw = if selected.is_empty() {
+                    source_tracks
+                } else {
+                    selected
+                };
                 let n = raw.len();
                 for (idx, mut t) in raw.into_iter().enumerate() {
                     t.library_name = c.title.clone();
                     t.service = c.service;
-                    t.added_order = if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
+                    t.added_order = if n > 0 {
+                        ((idx as u64 + 1) * 1_000_000) / (n as u64)
+                    } else {
+                        0
+                    };
                     tracks_to_use.push(t);
                 }
             }
@@ -626,13 +690,18 @@ impl AccountSyncModal {
         }
         let tracks = self.collect_selected_playlists_tracks();
         if tracks.is_empty() {
-            self.status_message = "Wait for scraping to finish or select a playlist with songs first.".to_string();
+            self.status_message =
+                "Wait for scraping to finish or select a playlist with songs first.".to_string();
             return None;
         }
         self.pending_auto_action = None;
         self.pending_wait_ids.clear();
         self.is_open = false;
-        Some(AccountModalAction::PlayTracksNow(tracks, self.deduplicate, self.sort_mode))
+        Some(AccountModalAction::PlayTracksNow(
+            tracks,
+            self.deduplicate,
+            self.sort_mode,
+        ))
     }
 
     /// Appends all checked playlists' selected songs into the Play Queue (non-blocking).
@@ -649,13 +718,18 @@ impl AccountSyncModal {
         }
         let tracks = self.collect_selected_playlists_tracks();
         if tracks.is_empty() {
-            self.status_message = "Wait for scraping to finish or select a playlist with songs first.".to_string();
+            self.status_message =
+                "Wait for scraping to finish or select a playlist with songs first.".to_string();
             return None;
         }
         self.pending_auto_action = None;
         self.pending_wait_ids.clear();
         self.is_open = false;
-        Some(AccountModalAction::ImportTracks(tracks, self.deduplicate, self.sort_mode))
+        Some(AccountModalAction::ImportTracks(
+            tracks,
+            self.deduplicate,
+            self.sort_mode,
+        ))
     }
 
     /// Plays the specific playlist at `idx` cleanly (used when double-clicking a playlist row).
@@ -664,8 +738,13 @@ impl AccountSyncModal {
             return None;
         };
         if let Some(cached) = self.tracks_cache.get(&col.id).cloned() {
-            let selected: Vec<DiscoveredTrackItem> = cached.iter().filter(|t| t.is_selected).cloned().collect();
-            let raw = if selected.is_empty() { cached } else { selected };
+            let selected: Vec<DiscoveredTrackItem> =
+                cached.iter().filter(|t| t.is_selected).cloned().collect();
+            let raw = if selected.is_empty() {
+                cached
+            } else {
+                selected
+            };
             if !raw.is_empty() {
                 let n = raw.len();
                 let mut tracks: Vec<DiscoveredTrackItem> = raw
@@ -674,7 +753,11 @@ impl AccountSyncModal {
                     .map(|(i, mut t)| {
                         t.library_name = col.title.clone();
                         t.service = col.service;
-                        t.added_order = if n > 0 { ((i as u64 + 1) * 1_000_000) / (n as u64) } else { 0 };
+                        t.added_order = if n > 0 {
+                            ((i as u64 + 1) * 1_000_000) / (n as u64)
+                        } else {
+                            0
+                        };
                         t
                     })
                     .collect();
@@ -682,7 +765,11 @@ impl AccountSyncModal {
                 self.pending_auto_action = None;
                 self.pending_wait_ids.clear();
                 self.is_open = false;
-                return Some(AccountModalAction::PlayTracksNow(tracks, self.deduplicate, self.sort_mode));
+                return Some(AccountModalAction::PlayTracksNow(
+                    tracks,
+                    self.deduplicate,
+                    self.sort_mode,
+                ));
             }
         }
         // Not cached yet: ensure it is checked and wait non-blockingly for its background scrape
@@ -693,7 +780,10 @@ impl AccountSyncModal {
         self.pending_auto_action = Some(PendingPlaylistAction::PlayNow);
         self.pending_wait_ids.clear();
         self.pending_wait_ids.insert(col.id);
-        self.status_message = format!("◌ Scraping '{}' — playback will start automatically...", col.title);
+        self.status_message = format!(
+            "◌ Scraping '{}' — playback will start automatically...",
+            col.title
+        );
         None
     }
 
@@ -739,19 +829,26 @@ impl AccountSyncModal {
         self.save_config();
         self.link_bank_modal.store.add_link(clean, None, None);
         let _ = self.link_bank_modal.store.save();
-        if clean.starts_with("http://") || clean.starts_with("https://") || clean.starts_with("spotify:") {
+        if clean.starts_with("http://")
+            || clean.starts_with("https://")
+            || clean.starts_with("spotify:")
+        {
             self.scan_accounts();
         }
     }
 
     pub fn save_config(&self) {
-        let spotify_sources: Vec<String> = self.spotify_input
+        let spotify_sources: Vec<String> = self
+            .spotify_input
             .split(&[',', ';', '\n'][..])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
 
-        let first_spotify = spotify_sources.first().cloned().unwrap_or_else(|| self.spotify_input.trim().to_string());
+        let first_spotify = spotify_sources
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.spotify_input.trim().to_string());
 
         let existing = LinkedAccountsConfig::load();
         let cfg = LinkedAccountsConfig {
@@ -776,7 +873,8 @@ impl AccountSyncModal {
         self.is_scanning = true;
         self.is_syncing = true;
         self.sync_progress_pct = 5;
-        self.status_message = "Auto-detecting installed sources (Apple Music, Zen/Firefox, Spotify)...".to_string();
+        self.status_message =
+            "Auto-detecting installed sources (Apple Music, Zen/Firefox, Spotify)...".to_string();
         self.apple_status = "Scanning Apple Music...".to_string();
         self.yt_status = "Connecting to YouTube session...".to_string();
         self.spotify_status = "Detecting Spotify credentials...".to_string();
@@ -799,52 +897,66 @@ impl AccountSyncModal {
         if let Some(rx) = &self.sync_rx {
             while let Ok(event) = rx.try_recv() {
                 match event {
-                    LibrarySyncProgress::ServiceStarted(service, msg) => {
-                        match service {
-                            StreamingService::AppleMusic => self.apple_status = msg,
-                            StreamingService::YouTubeMusic => self.yt_status = msg,
-                            StreamingService::Spotify => self.spotify_status = msg,
-                            _ => {}
-                        }
-                    }
+                    LibrarySyncProgress::ServiceStarted(service, msg) => match service {
+                        StreamingService::AppleMusic => self.apple_status = msg,
+                        StreamingService::YouTubeMusic => self.yt_status = msg,
+                        StreamingService::Spotify => self.spotify_status = msg,
+                        _ => {}
+                    },
                     LibrarySyncProgress::ServiceProgress(service, cur, total, name) => {
                         match service {
                             StreamingService::YouTubeMusic => {
-                                self.yt_status = format!("Syncing [{}/{}]: {}", cur, total, truncate_str(&name, 18));
+                                self.yt_status = format!(
+                                    "Syncing [{}/{}]: {}",
+                                    cur,
+                                    total,
+                                    truncate_str(&name, 18)
+                                );
                                 self.sync_progress_pct = (30 + ((cur * 35) / total.max(1))) as u16;
                             }
                             StreamingService::Spotify => {
-                                self.spotify_status = format!("Syncing [{}/{}]: {}", cur, total, truncate_str(&name, 18));
+                                self.spotify_status = format!(
+                                    "Syncing [{}/{}]: {}",
+                                    cur,
+                                    total,
+                                    truncate_str(&name, 18)
+                                );
                                 self.sync_progress_pct = (65 + ((cur * 35) / total.max(1))) as u16;
                             }
                             _ => {}
                         }
                     }
-                    LibrarySyncProgress::ServiceCompleted(service, count) => {
-                        match service {
-                            StreamingService::AppleMusic => {
-                                self.apple_status = format!("Synced ({} items)", count);
-                                self.sync_progress_pct = self.sync_progress_pct.max(30);
-                            }
-                            StreamingService::YouTubeMusic => {
-                                self.yt_status = format!("Synced ({} items)", count);
-                                self.sync_progress_pct = self.sync_progress_pct.max(65);
-                            }
-                            StreamingService::Spotify => {
-                                self.spotify_status = format!("Synced ({} items)", count);
-                                self.sync_progress_pct = self.sync_progress_pct.max(95);
-                            }
-                            _ => {}
+                    LibrarySyncProgress::ServiceCompleted(service, count) => match service {
+                        StreamingService::AppleMusic => {
+                            self.apple_status = format!("Synced ({} items)", count);
+                            self.sync_progress_pct = self.sync_progress_pct.max(30);
                         }
-                    }
+                        StreamingService::YouTubeMusic => {
+                            self.yt_status = format!("Synced ({} items)", count);
+                            self.sync_progress_pct = self.sync_progress_pct.max(65);
+                        }
+                        StreamingService::Spotify => {
+                            self.spotify_status = format!("Synced ({} items)", count);
+                            self.sync_progress_pct = self.sync_progress_pct.max(95);
+                        }
+                        _ => {}
+                    },
                     LibrarySyncProgress::CollectionDiscovered(col) => {
                         if !self.discovered_collections.iter().any(|c| c.id == col.id) {
                             self.discovered_collections.push(col);
                             got_new_collection = true;
                         }
                     }
-                    LibrarySyncProgress::CollectionMetadataUpdated { collection_id, title, track_count } => {
-                        if let Some(col) = self.discovered_collections.iter_mut().find(|c| c.id == collection_id) {
+                    LibrarySyncProgress::CollectionMetadataUpdated {
+                        collection_id,
+                        title,
+                        track_count,
+                    } => {
+                        if let Some(col) = self
+                            .discovered_collections
+                            .iter_mut()
+                            .find(|c| c.id == collection_id)
+                        {
                             if !title.trim().is_empty() {
                                 col.title = title;
                             }
@@ -852,23 +964,39 @@ impl AccountSyncModal {
                         }
                         self.link_bank_modal.store.reload();
                     }
-                    LibrarySyncProgress::TracksLoaded { collection_id, tracks } => {
+                    LibrarySyncProgress::TracksLoaded {
+                        collection_id,
+                        tracks,
+                    } => {
                         self.active_fetches.remove(&collection_id);
                         self.pending_wait_ids.remove(&collection_id);
                         if !tracks.is_empty() {
-                            self.tracks_cache.insert(collection_id.clone(), tracks.clone());
-                            if let Some(col) = self.discovered_collections.iter_mut().find(|c| c.id == collection_id) {
+                            self.tracks_cache
+                                .insert(collection_id.clone(), tracks.clone());
+                            if let Some(col) = self
+                                .discovered_collections
+                                .iter_mut()
+                                .find(|c| c.id == collection_id)
+                            {
                                 col.track_count = tracks.len();
                             }
                         }
-                        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+                        if let Some(col) = self
+                            .discovered_collections
+                            .get(self.selected_collection_idx)
+                        {
                             if col.id == collection_id {
                                 let mut sorted = tracks;
                                 LibrarySyncEngine::sort_track_items(&mut sorted, self.sort_mode);
                                 self.current_tracks = sorted;
                                 self.is_loading_tracks = false;
                                 self.selected_track_idx = 0;
-                                self.track_list_state.select(if self.current_tracks.is_empty() { None } else { Some(0) });
+                                self.track_list_state
+                                    .select(if self.current_tracks.is_empty() {
+                                        None
+                                    } else {
+                                        Some(0)
+                                    });
                             }
                         }
                     }
@@ -888,7 +1016,10 @@ impl AccountSyncModal {
             }
         }
 
-        if got_new_collection && self.collection_list_state.selected().is_none() && !self.discovered_collections.is_empty() {
+        if got_new_collection
+            && self.collection_list_state.selected().is_none()
+            && !self.discovered_collections.is_empty()
+        {
             self.collection_list_state.select(Some(0));
             self.selected_collection_idx = 0;
             self.load_tracks_for_selected_collection();
@@ -901,7 +1032,11 @@ impl AccountSyncModal {
                 self.pending_wait_ids.remove(&col_id);
                 if !items.is_empty() {
                     self.tracks_cache.insert(col_id.clone(), items.clone());
-                    if let Some(col) = self.discovered_collections.iter_mut().find(|c| c.id == col_id) {
+                    if let Some(col) = self
+                        .discovered_collections
+                        .iter_mut()
+                        .find(|c| c.id == col_id)
+                    {
                         col.track_count = items.len();
                         let resolved_name = items[0].library_name.trim();
                         if !resolved_name.is_empty()
@@ -914,14 +1049,22 @@ impl AccountSyncModal {
                     }
                     self.link_bank_modal.store.reload();
                 }
-                if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+                if let Some(col) = self
+                    .discovered_collections
+                    .get(self.selected_collection_idx)
+                {
                     if col.id == col_id {
                         let mut sorted = items;
                         LibrarySyncEngine::sort_track_items(&mut sorted, self.sort_mode);
                         self.current_tracks = sorted;
                         self.is_loading_tracks = false;
                         self.selected_track_idx = 0;
-                        self.track_list_state.select(if self.current_tracks.is_empty() { None } else { Some(0) });
+                        self.track_list_state
+                            .select(if self.current_tracks.is_empty() {
+                                None
+                            } else {
+                                Some(0)
+                            });
                     }
                 }
             }
@@ -939,30 +1082,37 @@ impl AccountSyncModal {
         self.pending_auto_action = None;
         let tracks = self.collect_selected_playlists_tracks();
         if tracks.is_empty() {
-            self.status_message = "No playable tracks could be scraped from the selected playlists.".to_string();
+            self.status_message =
+                "No playable tracks could be scraped from the selected playlists.".to_string();
             return None;
         }
         self.is_open = false;
         match pending_kind {
-            PendingPlaylistAction::PlayNow => {
-                Some(AccountModalAction::PlayTracksNow(tracks, self.deduplicate, self.sort_mode))
-            }
-            PendingPlaylistAction::AddToQueue => {
-                Some(AccountModalAction::ImportTracks(tracks, self.deduplicate, self.sort_mode))
-            }
+            PendingPlaylistAction::PlayNow => Some(AccountModalAction::PlayTracksNow(
+                tracks,
+                self.deduplicate,
+                self.sort_mode,
+            )),
+            PendingPlaylistAction::AddToQueue => Some(AccountModalAction::ImportTracks(
+                tracks,
+                self.deduplicate,
+                self.sort_mode,
+            )),
         }
     }
 
     /// Scans entered account URLs.
     pub fn scan_accounts(&mut self) {
         self.is_scanning = true;
-        self.status_message = "Scanning linked accounts across Spotify, Apple Music & YouTube...".to_string();
+        self.status_message =
+            "Scanning linked accounts across Spotify, Apple Music & YouTube...".to_string();
         self.discovered_collections.clear();
         self.tracks_cache.clear();
         self.current_tracks.clear();
 
         // 1. Spotify (support multiple comma-, semicolon-, or newline-separated URLs or configured sources)
-        let mut spotify_urls: Vec<String> = self.spotify_input
+        let mut spotify_urls: Vec<String> = self
+            .spotify_input
             .split(&[',', ';', '\n'][..])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -975,7 +1125,9 @@ impl AccountSyncModal {
                 spotify_urls.push(trimmed);
             }
         }
-        if !cfg.spotify_profile.trim().is_empty() && !spotify_urls.contains(&cfg.spotify_profile.trim().to_string()) {
+        if !cfg.spotify_profile.trim().is_empty()
+            && !spotify_urls.contains(&cfg.spotify_profile.trim().to_string())
+        {
             spotify_urls.push(cfg.spotify_profile.trim().to_string());
         }
 
@@ -992,7 +1144,9 @@ impl AccountSyncModal {
                     if seen_spotify.insert(trimmed.to_string()) {
                         if let Ok(mut cols) = LibrarySyncEngine::scan_spotify(trimmed) {
                             for col in &mut cols {
-                                if !entry.curator.trim().is_empty() && entry.curator != "Shared Collection" {
+                                if !entry.curator.trim().is_empty()
+                                    && entry.curator != "Shared Collection"
+                                {
                                     col.title = format!("[{}] {}", entry.curator.trim(), col.title);
                                 }
                             }
@@ -1003,7 +1157,9 @@ impl AccountSyncModal {
                 StreamingService::YouTubeMusic => {
                     let col = DiscoveredCollection {
                         id: format!("linkbank_yt_{}", entry.id),
-                        title: if !entry.curator.trim().is_empty() && entry.curator != "Shared Collection" {
+                        title: if !entry.curator.trim().is_empty()
+                            && entry.curator != "Shared Collection"
+                        {
                             format!("[{}] {}", entry.curator.trim(), entry.title)
                         } else {
                             entry.title.clone()
@@ -1018,7 +1174,9 @@ impl AccountSyncModal {
                 StreamingService::AppleMusic => {
                     let col = DiscoveredCollection {
                         id: format!("linkbank_apple_{}", entry.id),
-                        title: if !entry.curator.trim().is_empty() && entry.curator != "Shared Collection" {
+                        title: if !entry.curator.trim().is_empty()
+                            && entry.curator != "Shared Collection"
+                        {
                             format!("[{}] {}", entry.curator.trim(), entry.title)
                         } else {
                             entry.title.clone()
@@ -1051,7 +1209,9 @@ impl AccountSyncModal {
 
         // 3. YouTube Music (only scan custom input URL here; broad feed search runs via [A] Auto-Detect)
         if !self.youtube_input.trim().is_empty() {
-            if let Ok(mut cols) = LibrarySyncEngine::scan_youtube_music(&self.youtube_browser, &self.youtube_input) {
+            if let Ok(mut cols) =
+                LibrarySyncEngine::scan_youtube_music(&self.youtube_browser, &self.youtube_input)
+            {
                 self.discovered_collections.append(&mut cols);
             }
         }
@@ -1061,15 +1221,22 @@ impl AccountSyncModal {
         if !self.discovered_collections.is_empty() {
             self.collection_list_state.select(Some(0));
             self.load_tracks_for_selected_collection();
-            self.status_message = format!("Found {} library collections. Press [Tab] to drill down into songs.", self.discovered_collections.len());
+            self.status_message = format!(
+                "Found {} library collections. Press [Tab] to drill down into songs.",
+                self.discovered_collections.len()
+            );
         } else {
-            self.status_message = "No library collections discovered. Verify URLs or browser selection.".to_string();
+            self.status_message =
+                "No library collections discovered. Verify URLs or browser selection.".to_string();
         }
     }
 
     /// Loads individual tracks for the currently focused collection into the right pane asynchronously.
     pub fn load_tracks_for_selected_collection(&mut self) {
-        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+        if let Some(col) = self
+            .discovered_collections
+            .get(self.selected_collection_idx)
+        {
             let col_id = col.id.clone();
             if let Some(cached) = self.tracks_cache.get(&col_id) {
                 let mut sorted = cached.clone();
@@ -1077,7 +1244,12 @@ impl AccountSyncModal {
                 self.current_tracks = sorted;
                 self.is_loading_tracks = false;
                 self.selected_track_idx = 0;
-                self.track_list_state.select(if self.current_tracks.is_empty() { None } else { Some(0) });
+                self.track_list_state
+                    .select(if self.current_tracks.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    });
             } else {
                 self.is_loading_tracks = true;
                 self.current_tracks.clear();
@@ -1090,7 +1262,10 @@ impl AccountSyncModal {
                     if let Some(tx) = &self.track_loader_tx {
                         let tx = tx.clone();
                         std::thread::spawn(move || {
-                            let items = LibrarySyncEngine::fetch_track_items_for_collection(&col_clone, &browser_clone);
+                            let items = LibrarySyncEngine::fetch_track_items_for_collection(
+                                &col_clone,
+                                &browser_clone,
+                            );
                             let _ = tx.send((col_id, items));
                         });
                     }
@@ -1205,7 +1380,11 @@ impl AccountSyncModal {
                 self.focused_field = (self.focused_field + 1) % 8;
             }
             KeyCode::BackTab => {
-                self.focused_field = if self.focused_field == 0 { 7 } else { self.focused_field - 1 };
+                self.focused_field = if self.focused_field == 0 {
+                    7
+                } else {
+                    self.focused_field - 1
+                };
             }
             KeyCode::Right => {
                 if self.focused_field == 6 && !self.current_tracks.is_empty() {
@@ -1224,10 +1403,18 @@ impl AccountSyncModal {
                     for t in &mut self.current_tracks {
                         t.is_selected = !all_sel;
                     }
-                    if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-                        self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                    if let Some(col) = self
+                        .discovered_collections
+                        .get(self.selected_collection_idx)
+                    {
+                        self.tracks_cache
+                            .insert(col.id.clone(), self.current_tracks.clone());
                     }
-                    self.status_message = if !all_sel { "Selected all tracks in this collection.".to_string() } else { "Deselected all tracks in this collection.".to_string() };
+                    self.status_message = if !all_sel {
+                        "Selected all tracks in this collection.".to_string()
+                    } else {
+                        "Deselected all tracks in this collection.".to_string()
+                    };
                 } else if self.focused_field <= 6 {
                     self.auto_detect();
                 }
@@ -1237,13 +1424,17 @@ impl AccountSyncModal {
             }
             KeyCode::Char('r') | KeyCode::Char('R') if self.focused_field >= 3 => {
                 if !self.discovered_collections.is_empty() {
-                    if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+                    if let Some(col) = self
+                        .discovered_collections
+                        .get(self.selected_collection_idx)
+                    {
                         let col_id = col.id.clone();
                         let col_title = col.title.clone();
                         self.tracks_cache.remove(&col_id);
                         self.active_fetches.remove(&col_id);
                         self.load_tracks_for_selected_collection();
-                        self.status_message = format!("Reloading fresh tracks for '{}'...", col_title);
+                        self.status_message =
+                            format!("Reloading fresh tracks for '{}'...", col_title);
                     }
                 }
             }
@@ -1273,9 +1464,13 @@ impl AccountSyncModal {
                     if let Some(t) = self.current_tracks.get_mut(self.selected_track_idx) {
                         t.is_selected = !t.is_selected;
                     }
-                    if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
+                    if let Some(col) = self
+                        .discovered_collections
+                        .get(self.selected_collection_idx)
+                    {
                         if !self.current_tracks.is_empty() {
-                            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                            self.tracks_cache
+                                .insert(col.id.clone(), self.current_tracks.clone());
                         }
                     }
                 } else if self.focused_field == 3 {
@@ -1296,12 +1491,17 @@ impl AccountSyncModal {
                 if self.focused_field == 6 && self.selected_collection_idx > 0 {
                     // Save active tracks before changing collection (never poison cache with empty Vec!)
                     if !self.current_tracks.is_empty() {
-                        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-                            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                        if let Some(col) = self
+                            .discovered_collections
+                            .get(self.selected_collection_idx)
+                        {
+                            self.tracks_cache
+                                .insert(col.id.clone(), self.current_tracks.clone());
                         }
                     }
                     self.selected_collection_idx -= 1;
-                    self.collection_list_state.select(Some(self.selected_collection_idx));
+                    self.collection_list_state
+                        .select(Some(self.selected_collection_idx));
                     self.load_tracks_for_selected_collection();
                 } else if self.focused_field == 7 && self.selected_track_idx > 0 {
                     self.selected_track_idx -= 1;
@@ -1309,37 +1509,54 @@ impl AccountSyncModal {
                 }
             }
             KeyCode::Down => {
-                if self.focused_field == 6 && self.selected_collection_idx + 1 < self.discovered_collections.len() {
+                if self.focused_field == 6
+                    && self.selected_collection_idx + 1 < self.discovered_collections.len()
+                {
                     // Save active tracks before changing collection (never poison cache with empty Vec!)
                     if !self.current_tracks.is_empty() {
-                        if let Some(col) = self.discovered_collections.get(self.selected_collection_idx) {
-                            self.tracks_cache.insert(col.id.clone(), self.current_tracks.clone());
+                        if let Some(col) = self
+                            .discovered_collections
+                            .get(self.selected_collection_idx)
+                        {
+                            self.tracks_cache
+                                .insert(col.id.clone(), self.current_tracks.clone());
                         }
                     }
                     self.selected_collection_idx += 1;
-                    self.collection_list_state.select(Some(self.selected_collection_idx));
+                    self.collection_list_state
+                        .select(Some(self.selected_collection_idx));
                     self.load_tracks_for_selected_collection();
-                } else if self.focused_field == 7 && self.selected_track_idx + 1 < self.current_tracks.len() {
+                } else if self.focused_field == 7
+                    && self.selected_track_idx + 1 < self.current_tracks.len()
+                {
                     self.selected_track_idx += 1;
                     self.track_list_state.select(Some(self.selected_track_idx));
                 }
             }
-            KeyCode::Backspace => {
-                match self.focused_field {
-                    0 => { self.spotify_input.pop(); }
-                    1 => { self.apple_input.pop(); }
-                    2 => { self.youtube_input.pop(); }
-                    _ => {}
+            KeyCode::Backspace => match self.focused_field {
+                0 => {
+                    self.spotify_input.pop();
                 }
-            }
-            KeyCode::Char(c) => {
-                match self.focused_field {
-                    0 => { self.spotify_input.push(c); }
-                    1 => { self.apple_input.push(c); }
-                    2 => { self.youtube_input.push(c); }
-                    _ => {}
+                1 => {
+                    self.apple_input.pop();
                 }
-            }
+                2 => {
+                    self.youtube_input.pop();
+                }
+                _ => {}
+            },
+            KeyCode::Char(c) => match self.focused_field {
+                0 => {
+                    self.spotify_input.push(c);
+                }
+                1 => {
+                    self.apple_input.push(c);
+                }
+                2 => {
+                    self.youtube_input.push(c);
+                }
+                _ => {}
+            },
             _ => {}
         }
         None
@@ -1380,12 +1597,16 @@ impl AccountSyncModal {
         let block = Block::default()
             .title(Span::styled(
                 " ♫ Import & Saved Playlists (Zero-App Web Scraper) ",
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
             ))
             .title_top(
                 Line::from(Span::styled(
                     close_lbl,
-                    Style::default().fg(theme.text_dim).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.text_dim)
+                        .add_modifier(Modifier::BOLD),
                 ))
                 .right_aligned(),
             )
@@ -1411,7 +1632,7 @@ impl AccountSyncModal {
             .constraints([
                 Constraint::Length(3), // 0: Universal Paste Link Input + [ + Add & Scrape ]
                 Constraint::Length(1), // 1: Services pills + [ Paste: Preview/Auto-Play ] + [ ↻ Sync All ]
-                Constraint::Min(10),   // 2: 2-Pane Split: Left Saved Playlists (44%), Right Preview Tracks (56%)
+                Constraint::Min(10), // 2: 2-Pane Split: Left Saved Playlists (44%), Right Preview Tracks (56%)
                 Constraint::Length(2), // 3: Primary Action Buttons + Status line
             ])
             .split(inner);
@@ -1425,7 +1646,11 @@ impl AccountSyncModal {
         let paste_block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(if is_paste_focused { theme.accent } else { theme.border }));
+            .border_style(Style::default().fg(if is_paste_focused {
+                theme.accent
+            } else {
+                theme.border
+            }));
         let paste_inner = paste_block.inner(sections[0]);
         f.render_widget(paste_block, sections[0]);
 
@@ -1452,10 +1677,14 @@ impl AccountSyncModal {
             if is_paste_focused {
                 "Paste Spotify, Apple Music, or YouTube playlist URL..._".to_string()
             } else {
-                "Click here to paste any Spotify, Apple Music, or YouTube playlist link...".to_string()
+                "Click here to paste any Spotify, Apple Music, or YouTube playlist link..."
+                    .to_string()
             }
         } else if is_paste_focused {
-            format!("{}_", truncate_str(&self.paste_url_input, input_budget.saturating_sub(1)))
+            format!(
+                "{}_",
+                truncate_str(&self.paste_url_input, input_budget.saturating_sub(1))
+            )
         } else {
             truncate_str(&self.paste_url_input, input_budget)
         };
@@ -1463,16 +1692,28 @@ impl AccountSyncModal {
         let input_style = if self.paste_url_input.is_empty() {
             Style::default().fg(theme.text_dim)
         } else if is_paste_focused {
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text)
         };
 
         let paste_line = Line::from(vec![
-            Span::styled(prefix, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(padded_input, input_style),
             Span::raw("  "),
-            Span::styled(add_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                add_lbl,
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]);
         f.render_widget(Paragraph::new(paste_line), paste_inner);
 
@@ -1481,7 +1722,9 @@ impl AccountSyncModal {
         let sync_all_lbl = "[ ↻ Sync All ]";
         let services_left = " Services: ● Spotify  ● Apple Music  ● YouTube Music  │  ";
         let max_s1_x = sections[1].x.saturating_add(sections[1].width);
-        let mut rx = sections[1].x.saturating_add(services_left.chars().count() as u16);
+        let mut rx = sections[1]
+            .x
+            .saturating_add(services_left.chars().count() as u16);
         let mode_w = mode_lbl.chars().count() as u16;
         if rx.saturating_add(mode_w) <= max_s1_x {
             self.hitboxes.btn_paste_mode = Rect::new(rx, sections[1].y, mode_w, 1);
@@ -1496,23 +1739,33 @@ impl AccountSyncModal {
             Span::styled(" Services: ", Style::default().fg(theme.text_dim)),
             Span::styled("● Spotify", Style::default().fg(Color::Green)),
             Span::raw("  "),
-            Span::styled("● Apple Music", Style::default().fg(Color::Rgb(255, 80, 100))),
+            Span::styled(
+                "● Apple Music",
+                Style::default().fg(Color::Rgb(255, 80, 100)),
+            ),
             Span::raw("  "),
             Span::styled("● YouTube Music", Style::default().fg(Color::LightRed)),
             Span::styled("  │  ", Style::default().fg(theme.text_dim)),
-            Span::styled(mode_lbl, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                mode_lbl,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("  "),
-            Span::styled(sync_all_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                sync_all_lbl,
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]);
         f.render_widget(Paragraph::new(bar_line), sections[1]);
 
         // 3. Middle 2-Pane Layout (Left: Saved Playlists 44% | Right: Track Preview 56%)
         let middle_split = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(44),
-                Constraint::Percentage(56),
-            ])
+            .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
             .split(sections[2]);
 
         // 3A. Left Pane: Saved Playlists (with multi-select checkboxes!)
@@ -1530,20 +1783,27 @@ impl AccountSyncModal {
         let col_block = Block::default()
             .title(Span::styled(
                 left_title,
-                Style::default().fg(if is_left_focused { theme.accent } else { theme.primary }).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(if is_left_focused {
+                        theme.accent
+                    } else {
+                        theme.primary
+                    })
+                    .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(if is_left_focused { theme.accent } else { theme.border }));
+            .border_style(Style::default().fg(if is_left_focused {
+                theme.accent
+            } else {
+                theme.border
+            }));
         let col_inner = col_block.inner(middle_split[0]);
         f.render_widget(col_block, middle_split[0]);
 
         let left_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(4),
-                Constraint::Length(1),
-            ])
+            .constraints([Constraint::Min(4), Constraint::Length(1)])
             .split(col_inner);
         self.hitboxes.playlist_list_area = left_chunks[0];
 
@@ -1561,78 +1821,102 @@ impl AccountSyncModal {
             );
         } else {
             let visible_h = left_chunks[0].height as usize;
-            let items: Vec<ListItem> = self.discovered_collections.iter().enumerate().map(|(idx, col)| {
-                let is_sel = idx == self.selected_collection_idx;
-                let chk = if col.is_selected { "[✓] " } else { "[ ] " };
-                let (badge, badge_color) = match col.service {
-                    StreamingService::YouTubeMusic => ("[YT] ", Color::LightRed),
-                    StreamingService::AppleMusic => ("[AM] ", Color::Rgb(255, 80, 100)),
-                    StreamingService::Spotify => ("[SP] ", Color::Green),
-                    _ => ("[PL] ", theme.text_dim),
-                };
-                let raw_title = col
-                    .title
-                    .replace("Spotify Target Playlist", "Spotify Playlist")
-                    .replace("Spotify Target Album", "Spotify Album")
-                    .replace("Spotify Collection: ", "")
-                    .replace("YouTube Custom Playlist", "YouTube Playlist")
-                    .replace("Apple Music Shared Collection", "Apple Music Playlist")
-                    .replace("YT Music: ", "")
-                    .replace("Music.app: ", "");
-                let clean_title = raw_title.trim();
+            let items: Vec<ListItem> = self
+                .discovered_collections
+                .iter()
+                .enumerate()
+                .map(|(idx, col)| {
+                    let is_sel = idx == self.selected_collection_idx;
+                    let chk = if col.is_selected { "[✓] " } else { "[ ] " };
+                    let (badge, badge_color) = match col.service {
+                        StreamingService::YouTubeMusic => ("[YT] ", Color::LightRed),
+                        StreamingService::AppleMusic => ("[AM] ", Color::Rgb(255, 80, 100)),
+                        StreamingService::Spotify => ("[SP] ", Color::Green),
+                        _ => ("[PL] ", theme.text_dim),
+                    };
+                    let raw_title = col
+                        .title
+                        .replace("Spotify Target Playlist", "Spotify Playlist")
+                        .replace("Spotify Target Album", "Spotify Album")
+                        .replace("Spotify Collection: ", "")
+                        .replace("YouTube Custom Playlist", "YouTube Playlist")
+                        .replace("Apple Music Shared Collection", "Apple Music Playlist")
+                        .replace("YT Music: ", "")
+                        .replace("Music.app: ", "");
+                    let clean_title = raw_title.trim();
 
-                let is_fetching = self.active_fetches.contains(&col.id);
-                let status_str = if is_fetching {
-                    "◌ Scraping..".to_string()
-                } else if col.track_count > 0 {
-                    format!("● {} songs", col.track_count)
-                } else {
-                    "○ Ready".to_string()
-                };
-                let status_w = status_str.chars().count();
-                // Account for "▸ " (2) + "[✓] " (4) + "[SP] " (5) + " " (1) + status_w
-                let max_name_len = (left_chunks[0].width as usize)
-                    .saturating_sub(2 + 4 + 5 + status_w + 2)
-                    .max(6);
-                let display_title = pad_display_str(clean_title, max_name_len);
+                    let is_fetching = self.active_fetches.contains(&col.id);
+                    let status_str = if is_fetching {
+                        "◌ Scraping..".to_string()
+                    } else if col.track_count > 0 {
+                        format!("● {} songs", col.track_count)
+                    } else {
+                        "○ Ready".to_string()
+                    };
+                    let status_w = status_str.chars().count();
+                    // Account for "▸ " (2) + "[✓] " (4) + "[SP] " (5) + " " (1) + status_w
+                    let max_name_len = (left_chunks[0].width as usize)
+                        .saturating_sub(2 + 4 + 5 + status_w + 2)
+                        .max(6);
+                    let display_title = pad_display_str(clean_title, max_name_len);
 
-                let status_style = if is_fetching {
-                    Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)
-                } else if col.track_count > 0 {
-                    Style::default().fg(Color::Green)
-                } else {
-                    Style::default().fg(theme.text_dim)
-                };
-
-                let line = Line::from(vec![
-                    Span::styled(
-                        if is_sel { "▸ " } else { "  " },
-                        Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        chk,
+                    let status_style = if is_fetching {
                         Style::default()
-                            .fg(if col.is_selected { theme.success } else { theme.text_dim })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(badge, Style::default().fg(badge_color).add_modifier(Modifier::BOLD)),
-                    Span::styled(
-                        display_title,
-                        if is_sel {
-                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                        } else if col.is_selected {
-                            Style::default().fg(theme.text)
-                        } else {
-                            Style::default().fg(theme.text_dim)
-                        },
-                    ),
-                    Span::raw(" "),
-                    Span::styled(status_str, status_style),
-                ]);
-                ListItem::new(line)
-            }).collect();
+                            .fg(theme.secondary)
+                            .add_modifier(Modifier::BOLD)
+                    } else if col.track_count > 0 {
+                        Style::default().fg(Color::Green)
+                    } else {
+                        Style::default().fg(theme.text_dim)
+                    };
 
-            f.render_stateful_widget(List::new(items), left_chunks[0], &mut self.collection_list_state);
+                    let line = Line::from(vec![
+                        Span::styled(
+                            if is_sel { "▸ " } else { "  " },
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            chk,
+                            Style::default()
+                                .fg(if col.is_selected {
+                                    theme.success
+                                } else {
+                                    theme.text_dim
+                                })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            badge,
+                            Style::default()
+                                .fg(badge_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            display_title,
+                            if is_sel {
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD)
+                            } else if col.is_selected {
+                                Style::default().fg(theme.text)
+                            } else {
+                                Style::default().fg(theme.text_dim)
+                            },
+                        ),
+                        Span::raw(" "),
+                        Span::styled(status_str, status_style),
+                    ]);
+                    ListItem::new(line)
+                })
+                .collect();
+
+            f.render_stateful_widget(
+                List::new(items),
+                left_chunks[0],
+                &mut self.collection_list_state,
+            );
 
             // Record exact hitboxes AFTER render_stateful_widget so ListState::offset() is up-to-date!
             let post_offset = self.collection_list_state.offset();
@@ -1641,10 +1925,9 @@ impl AccountSyncModal {
                 let real_idx = post_offset + row_offset;
                 if real_idx < self.discovered_collections.len() {
                     let row_y = left_chunks[0].y + row_offset as u16;
-                    self.hitboxes.playlist_checkbox_rects.push((
-                        Rect::new(left_chunks[0].x, row_y, chk_hit_w, 1),
-                        real_idx,
-                    ));
+                    self.hitboxes
+                        .playlist_checkbox_rects
+                        .push((Rect::new(left_chunks[0].x, row_y, chk_hit_w, 1), real_idx));
                     self.hitboxes.playlist_rows.push((
                         Rect::new(left_chunks[0].x, row_y, left_chunks[0].width, 1),
                         real_idx,
@@ -1688,13 +1971,28 @@ impl AccountSyncModal {
 
         let left_toolbar = Line::from(vec![
             Span::raw(" "),
-            Span::styled(all_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                all_lbl,
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" "),
             Span::styled(none_lbl, Style::default().fg(theme.text_dim)),
             Span::raw(" "),
-            Span::styled(resync_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                resync_lbl,
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" "),
-            Span::styled(remove_lbl, Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                remove_lbl,
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" "),
             Span::styled(browser_lbl, Style::default().fg(theme.text_dim)),
         ]);
@@ -1711,26 +2009,38 @@ impl AccountSyncModal {
         let right_title = if self.current_tracks.is_empty() {
             format!(" Preview: {} ", active_name)
         } else {
-            format!(" Preview: {} ({}/{} selected) ", active_name, selected_track_count, self.current_tracks.len())
+            format!(
+                " Preview: {} ({}/{} selected) ",
+                active_name,
+                selected_track_count,
+                self.current_tracks.len()
+            )
         };
 
         let track_block = Block::default()
             .title(Span::styled(
                 right_title,
-                Style::default().fg(if is_right_focused { theme.accent } else { theme.secondary }).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(if is_right_focused {
+                        theme.accent
+                    } else {
+                        theme.secondary
+                    })
+                    .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(if is_right_focused { theme.accent } else { theme.border }));
+            .border_style(Style::default().fg(if is_right_focused {
+                theme.accent
+            } else {
+                theme.border
+            }));
         let track_inner = track_block.inner(middle_split[1]);
         f.render_widget(track_block, middle_split[1]);
 
         let right_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(4),
-                Constraint::Length(1),
-            ])
+            .constraints([Constraint::Min(4), Constraint::Length(1)])
             .split(track_inner);
         self.hitboxes.track_list_area = right_chunks[0];
 
@@ -1745,14 +2055,19 @@ impl AccountSyncModal {
                 Line::from(""),
                 Line::from(Span::styled(
                     "◌ Scraping songs from the web...",
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
                     "No streaming app or login needed — tracks will appear here automatically.",
                     Style::default().fg(theme.text_dim),
                 )),
             ];
-            f.render_widget(Paragraph::new(loading_lines).alignment(Alignment::Center), right_chunks[0]);
+            f.render_widget(
+                Paragraph::new(loading_lines).alignment(Alignment::Center),
+                right_chunks[0],
+            );
         } else if self.current_tracks.is_empty() {
             let msg = if self.discovered_collections.is_empty() {
                 "Paste any playlist URL above to scrape & preview its songs."
@@ -1769,46 +2084,68 @@ impl AccountSyncModal {
             let total_w = right_chunks[0].width as usize;
             let fixed_w = 15; // "▸ [✓] " (6) + "  " (2) + "  04:12" (7)
             let rem_w = total_w.saturating_sub(fixed_w);
-            let title_w = if rem_w >= 16 { (rem_w * 58) / 100 } else { rem_w / 2 };
+            let title_w = if rem_w >= 16 {
+                (rem_w * 58) / 100
+            } else {
+                rem_w / 2
+            };
             let artist_w = rem_w.saturating_sub(title_w);
 
             let visible_h = right_chunks[0].height as usize;
 
-            let track_items: Vec<ListItem> = self.current_tracks.iter().enumerate().map(|(idx, t)| {
-                let is_sel = idx == self.selected_track_idx;
-                let chk = if t.is_selected { "[✓]" } else { "[ ]" };
-                let dur_str = t
-                    .duration_secs
-                    .map(|d| format!("{:02}:{:02}", d / 60, d % 60))
-                    .unwrap_or_else(|| "--:--".to_string());
-                let disp_title = pad_display_str(&t.title, title_w);
-                let disp_artist = pad_display_str(&t.artist, artist_w);
+            let track_items: Vec<ListItem> = self
+                .current_tracks
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| {
+                    let is_sel = idx == self.selected_track_idx;
+                    let chk = if t.is_selected { "[✓]" } else { "[ ]" };
+                    let dur_str = t
+                        .duration_secs
+                        .map(|d| format!("{:02}:{:02}", d / 60, d % 60))
+                        .unwrap_or_else(|| "--:--".to_string());
+                    let disp_title = pad_display_str(&t.title, title_w);
+                    let disp_artist = pad_display_str(&t.artist, artist_w);
 
-                let line = Line::from(vec![
-                    Span::styled(if is_sel { "▸ " } else { "  " }, Style::default().fg(theme.accent)),
-                    Span::styled(
-                        format!("{} ", chk),
-                        Style::default()
-                            .fg(if t.is_selected { theme.success } else { theme.text_dim })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        disp_title,
-                        if is_sel && is_right_focused {
-                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(theme.text)
-                        },
-                    ),
-                    Span::raw("  "),
-                    Span::styled(disp_artist, Style::default().fg(theme.text_dim)),
-                    Span::raw("  "),
-                    Span::styled(dur_str, Style::default().fg(theme.primary)),
-                ]);
-                ListItem::new(line)
-            }).collect();
+                    let line = Line::from(vec![
+                        Span::styled(
+                            if is_sel { "▸ " } else { "  " },
+                            Style::default().fg(theme.accent),
+                        ),
+                        Span::styled(
+                            format!("{} ", chk),
+                            Style::default()
+                                .fg(if t.is_selected {
+                                    theme.success
+                                } else {
+                                    theme.text_dim
+                                })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            disp_title,
+                            if is_sel && is_right_focused {
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(theme.text)
+                            },
+                        ),
+                        Span::raw("  "),
+                        Span::styled(disp_artist, Style::default().fg(theme.text_dim)),
+                        Span::raw("  "),
+                        Span::styled(dur_str, Style::default().fg(theme.primary)),
+                    ]);
+                    ListItem::new(line)
+                })
+                .collect();
 
-            f.render_stateful_widget(List::new(track_items), right_chunks[0], &mut self.track_list_state);
+            f.render_stateful_widget(
+                List::new(track_items),
+                right_chunks[0],
+                &mut self.track_list_state,
+            );
 
             // Record exact track row hitboxes AFTER render_stateful_widget so offset() matches painted rows!
             let post_track_offset = self.track_list_state.offset();
@@ -1851,18 +2188,31 @@ impl AccountSyncModal {
 
         let right_toolbar = Line::from(vec![
             Span::raw(" "),
-            Span::styled(sel_all_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                sel_all_lbl,
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw("  "),
             Span::styled(clear_lbl, Style::default().fg(theme.text_dim)),
             Span::raw("  "),
-            Span::styled(sort_lbl, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                sort_lbl,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]);
         f.render_widget(Paragraph::new(right_toolbar), right_chunks[1]);
 
         // 4. Footer: Dynamic [ ▶ Play N Playlists (X songs) ]  [ + Add N Playlists ]  + Status Line
         let (play_lbl, queue_lbl) = if checked_playlists_count > 1 {
             (
-                format!("[ ▶ Play {} Playlists ({} songs) ]", checked_playlists_count, checked_songs_count),
+                format!(
+                    "[ ▶ Play {} Playlists ({} songs) ]",
+                    checked_playlists_count, checked_songs_count
+                ),
                 format!("[ + Add {} Playlists ]", checked_playlists_count),
             )
         } else if checked_playlists_count == 1 {
@@ -1873,30 +2223,38 @@ impl AccountSyncModal {
             };
             (p_lbl, "[ + Add to Queue ]".to_string())
         } else {
-            ("[ ▶ Play Preview ]".to_string(), "[ + Add Preview ]".to_string())
+            (
+                "[ ▶ Play Preview ]".to_string(),
+                "[ + Add Preview ]".to_string(),
+            )
         };
         let is_saved = self.is_selected_playlist_saved();
         let save_lbl = if is_saved { "[ Saved ]" } else { "[ Save ]" };
         let save_style = if is_saved {
             Style::default().fg(theme.text_dim)
         } else {
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD)
         };
         let max_fx = sections[3].x.saturating_add(sections[3].width);
         let mut fx = sections[3].x + 1;
         let pw = play_lbl.chars().count() as u16;
         if fx < max_fx {
-            self.hitboxes.btn_play_selected = Rect::new(fx, sections[3].y, pw.min(max_fx.saturating_sub(fx)), 1);
+            self.hitboxes.btn_play_selected =
+                Rect::new(fx, sections[3].y, pw.min(max_fx.saturating_sub(fx)), 1);
         }
         fx = fx.saturating_add(pw + 2);
         let qw = queue_lbl.chars().count() as u16;
         if fx < max_fx {
-            self.hitboxes.btn_add_queue = Rect::new(fx, sections[3].y, qw.min(max_fx.saturating_sub(fx)), 1);
+            self.hitboxes.btn_add_queue =
+                Rect::new(fx, sections[3].y, qw.min(max_fx.saturating_sub(fx)), 1);
         }
         fx = fx.saturating_add(qw + 2);
         let svw = save_lbl.chars().count() as u16;
         if fx < max_fx {
-            self.hitboxes.btn_save_playlist = Rect::new(fx, sections[3].y, svw.min(max_fx.saturating_sub(fx)), 1);
+            self.hitboxes.btn_save_playlist =
+                Rect::new(fx, sections[3].y, svw.min(max_fx.saturating_sub(fx)), 1);
         }
 
         let max_status_len = (inner.width as usize).saturating_sub(12).max(20);
@@ -1904,9 +2262,19 @@ impl AccountSyncModal {
         let footer_lines = vec![
             Line::from(vec![
                 Span::raw(" "),
-                Span::styled(play_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    play_lbl,
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("  "),
-                Span::styled(queue_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    queue_lbl,
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("  "),
                 Span::styled(save_lbl, save_style),
                 Span::styled(
@@ -1915,7 +2283,12 @@ impl AccountSyncModal {
                 ),
             ]),
             Line::from(vec![
-                Span::styled(" Status: ", Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " Status: ",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(status_disp, Style::default().fg(theme.text)),
             ]),
         ];
@@ -1969,11 +2342,17 @@ mod tests {
 
         modal.focused_field = 0;
         modal.paste("https://open.spotify.com/user/audiodude");
-        assert_eq!(modal.spotify_input, "https://open.spotify.com/user/audiodude");
+        assert_eq!(
+            modal.spotify_input,
+            "https://open.spotify.com/user/audiodude"
+        );
 
         modal.focused_field = 1;
         modal.paste("https://music.apple.com/profile/musicfan");
-        assert_eq!(modal.apple_input, "https://music.apple.com/profile/musicfan");
+        assert_eq!(
+            modal.apple_input,
+            "https://music.apple.com/profile/musicfan"
+        );
     }
 
     #[test]
@@ -2040,8 +2419,9 @@ mod tests {
         modal.focused_field = 6; // Playlists pane
 
         // Pre-populate cache
-        modal.tracks_cache.insert("pl_favorites".to_string(), vec![
-            DiscoveredTrackItem {
+        modal.tracks_cache.insert(
+            "pl_favorites".to_string(),
+            vec![DiscoveredTrackItem {
                 id: "fav_1".to_string(),
                 title: "Old Song".to_string(),
                 artist: "Old Artist".to_string(),
@@ -2051,8 +2431,8 @@ mod tests {
                 library_name: "Favorites".to_string(),
                 service: StreamingService::Spotify,
                 added_order: 1,
-            }
-        ]);
+            }],
+        );
         assert!(modal.tracks_cache.contains_key("pl_favorites"));
 
         // Press 'r' to reload
@@ -2076,8 +2456,12 @@ mod tests {
         });
         modal.selected_collection_idx = 0;
         assert!(modal.current_tracks.is_empty());
-        let selected_col = modal.discovered_collections.get(modal.selected_collection_idx);
-        let is_spotify = selected_col.map(|c| c.service == StreamingService::Spotify || c.url.contains("spotify.com")).unwrap_or(false);
+        let selected_col = modal
+            .discovered_collections
+            .get(modal.selected_collection_idx);
+        let is_spotify = selected_col
+            .map(|c| c.service == StreamingService::Spotify || c.url.contains("spotify.com"))
+            .unwrap_or(false);
         assert!(is_spotify);
     }
 
@@ -2085,13 +2469,17 @@ mod tests {
     fn test_account_sync_modal_enter_key_and_paste_auto_scan() {
         let mut modal = AccountSyncModal::new_clean();
         modal.focused_field = 0;
-        let playlist_url = "https://open.spotify.com/playlist/3xxIH8OGgk1aBQgUmlJVqZ?si=7a4f531d8d1f4622";
+        let playlist_url =
+            "https://open.spotify.com/playlist/3xxIH8OGgk1aBQgUmlJVqZ?si=7a4f531d8d1f4622";
         modal.paste(playlist_url);
 
         // Paste must set input and auto-trigger scan
         assert_eq!(modal.spotify_input, playlist_url);
         assert!(!modal.discovered_collections.is_empty());
-        assert_eq!(modal.discovered_collections[0].service, StreamingService::Spotify);
+        assert_eq!(
+            modal.discovered_collections[0].service,
+            StreamingService::Spotify
+        );
 
         // Pressing Enter must also trigger scan_accounts
         modal.discovered_collections.clear();
@@ -2179,8 +2567,14 @@ mod tests {
 
         // Verify that scan_accounts discovered the link from Link Bank with the curator label
         assert!(!modal.discovered_collections.is_empty());
-        let found = modal.discovered_collections.iter().find(|c| c.title.contains("Bro's Hits"));
-        assert!(found.is_some(), "Collection from Link Bank with curator label must be discovered");
+        let found = modal
+            .discovered_collections
+            .iter()
+            .find(|c| c.title.contains("Bro's Hits"));
+        assert!(
+            found.is_some(),
+            "Collection from Link Bank with curator label must be discovered"
+        );
     }
 
     #[test]
@@ -2190,7 +2584,11 @@ mod tests {
         modal.scan_accounts();
         let elapsed = start.elapsed();
         // scan_accounts with empty profiles must be instant (< 100ms), never running blocking multi-process loops
-        assert!(elapsed.as_millis() < 500, "scan_accounts took too long: {}ms", elapsed.as_millis());
+        assert!(
+            elapsed.as_millis() < 500,
+            "scan_accounts took too long: {}ms",
+            elapsed.as_millis()
+        );
     }
 
     #[test]
@@ -2208,7 +2606,9 @@ mod tests {
         assert_eq!(modal.youtube_browser, "zen");
 
         // Complete cycle: zen -> chrome -> safari -> edge -> brave -> firefox -> opera -> zen
-        let expected = ["chrome", "safari", "edge", "brave", "firefox", "opera", "zen"];
+        let expected = [
+            "chrome", "safari", "edge", "brave", "firefox", "opera", "zen",
+        ];
         for exp in expected {
             modal.handle_key(KeyCode::Enter);
             assert_eq!(modal.youtube_browser, exp);

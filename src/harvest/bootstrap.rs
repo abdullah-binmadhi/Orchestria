@@ -106,7 +106,11 @@ impl ToolResolver {
 
         // 3. Check system PATH
         if let Ok(path_var) = std::env::var("PATH") {
-            let separator = if cfg!(target_os = "windows") { ';' } else { ':' };
+            let separator = if cfg!(target_os = "windows") {
+                ';'
+            } else {
+                ':'
+            };
             for dir in path_var.split(separator) {
                 if dir.is_empty() {
                     continue;
@@ -209,7 +213,11 @@ impl ToolResolver {
         if current_path.contains(dir) {
             current_path.to_string()
         } else {
-            let separator = if cfg!(target_os = "windows") { ";" } else { ":" };
+            let separator = if cfg!(target_os = "windows") {
+                ";"
+            } else {
+                ":"
+            };
             format!("{}{}{}", dir, separator, current_path)
         }
     }
@@ -388,11 +396,16 @@ impl ToolBootstrapper {
             .map_err(|e| format!("HTTP request failed: {}", e))?;
 
         if !res.status().is_success() {
-            return Err(format!("Download failed with HTTP status: {}", res.status()));
+            return Err(format!(
+                "Download failed with HTTP status: {}",
+                res.status()
+            ));
         }
 
         let temp_dest = dest_path.with_extension("tmp_download");
-        if let Err(e) = Self::stream_body_to_file(res, &temp_dest, &progress_cb, &cancel_signal).await {
+        if let Err(e) =
+            Self::stream_body_to_file(res, &temp_dest, &progress_cb, &cancel_signal).await
+        {
             let _ = std::fs::remove_file(&temp_dest);
             return Err(e);
         }
@@ -422,7 +435,10 @@ impl ToolBootstrapper {
         }
         if let Err(e) = std::fs::rename(&temp_dest, dest_path) {
             let _ = std::fs::remove_file(&temp_dest);
-            return Err(format!("Failed to move downloaded file to destination: {}", e));
+            return Err(format!(
+                "Failed to move downloaded file to destination: {}",
+                e
+            ));
         }
 
         // On Unix, apply executable permission (0o755)
@@ -470,7 +486,8 @@ impl ToolBootstrapper {
             progress_cb(downloaded, total_size);
         }
 
-        file.flush().map_err(|e| format!("Failed to flush file: {}", e))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush file: {}", e))?;
         drop(file);
         Self::check_complete(downloaded, total_size)
     }
@@ -489,7 +506,10 @@ impl ToolBootstrapper {
     /// Automatically bootstrap `yt-dlp` into the user tools directory. The digest comes from the release's
     /// SHA2-256SUMS, so corrupt or truncated downloads are refused. That list is served by the same release,
     /// so it guards against damage in transit but does not authenticate the release itself.
-    pub async fn bootstrap_yt_dlp<F>(progress_cb: F, cancel_signal: Arc<AtomicBool>) -> Result<PathBuf, String>
+    pub async fn bootstrap_yt_dlp<F>(
+        progress_cb: F,
+        cancel_signal: Arc<AtomicBool>,
+    ) -> Result<PathBuf, String>
     where
         F: Fn(u64, Option<u64>) + Send + 'static,
     {
@@ -514,7 +534,14 @@ impl ToolBootstrapper {
         let expected = crate::harvest::integrity::expected_sha256_for(&sums, asset)
             .ok_or_else(|| format!("{} is missing from yt-dlp SHA2-256SUMS", asset))?;
 
-        Self::download_file(url, &target_path, progress_cb, cancel_signal, Some(expected.as_str())).await?;
+        Self::download_file(
+            url,
+            &target_path,
+            progress_cb,
+            cancel_signal,
+            Some(expected.as_str()),
+        )
+        .await?;
         ToolResolver::activate_user_tools_path();
 
         Ok(target_path)
@@ -524,7 +551,9 @@ impl ToolBootstrapper {
     /// First tries a zero-dependency static release download (works across Linux x86_64/arm64,
     /// macOS arm64/x86_64, and Windows x64 without requiring Homebrew/apt/winget), validates native
     /// binary magic + `ffmpeg -version`, and falls back to `brew`/`winget` if needed.
-    pub async fn bootstrap_ffmpeg_if_missing(cancel_signal: Arc<AtomicBool>) -> Result<Option<PathBuf>, String> {
+    pub async fn bootstrap_ffmpeg_if_missing(
+        cancel_signal: Arc<AtomicBool>,
+    ) -> Result<Option<PathBuf>, String> {
         if let Some(existing) = ToolResolver::resolve_tool("ffmpeg") {
             return Ok(Some(existing));
         }
@@ -534,7 +563,14 @@ impl ToolBootstrapper {
 
         // 1. Universal static ffmpeg bootstrap (no package manager required on any OS)
         if let Some((url, archive_name, bin_name)) = OfficialToolUrls::ffmpeg_static_url() {
-            if let Ok(path) = Self::download_static_ffmpeg(url, archive_name, bin_name, Arc::clone(&cancel_signal)).await {
+            if let Ok(path) = Self::download_static_ffmpeg(
+                url,
+                archive_name,
+                bin_name,
+                Arc::clone(&cancel_signal),
+            )
+            .await
+            {
                 ToolResolver::activate_user_tools_path();
                 return Ok(Some(path));
             }
@@ -625,7 +661,9 @@ impl ToolBootstrapper {
         let archive_path = temp_root.join(archive_name);
         let extract_dir = temp_root.join("extracted");
 
-        if let Err(e) = Self::download_file(url, &archive_path, |_, _| {}, cancel_signal, None).await {
+        if let Err(e) =
+            Self::download_file(url, &archive_path, |_, _| {}, cancel_signal, None).await
+        {
             let _ = std::fs::remove_dir_all(&temp_root);
             return Err(e);
         }
@@ -647,7 +685,10 @@ impl ToolBootstrapper {
 
         if let Err(e) = Self::verify_native_binary_header(&located) {
             let _ = std::fs::remove_dir_all(&temp_root);
-            return Err(format!("Downloaded ffmpeg failed binary header check: {}", e));
+            return Err(format!(
+                "Downloaded ffmpeg failed binary header check: {}",
+                e
+            ));
         }
 
         #[cfg(unix)]
@@ -753,10 +794,7 @@ impl ToolBootstrapper {
     pub fn parse_github_release_tag_from_url(url: &str) -> Option<String> {
         let idx = url.find("/releases/tag/")?;
         let rest = &url[idx + "/releases/tag/".len()..];
-        let tag = rest
-            .split(['?', '#', '/'])
-            .next()?
-            .trim();
+        let tag = rest.split(['?', '#', '/']).next()?.trim();
         if tag.is_empty() {
             None
         } else {
@@ -776,19 +814,23 @@ impl ToolBootstrapper {
         if let Ok(resp) = api_res {
             if resp.status().is_success() {
                 if let Ok(release) = resp.json::<serde_json::Value>().await {
-                    if let Some(url) = release
-                        .get("assets")
-                        .and_then(|a| a.as_array())
-                        .and_then(|assets| {
-                            assets.iter().find_map(|asset| {
-                                let name = asset.get("name")?.as_str()?;
-                                if name.ends_with(suffix) && !name.contains("musl") {
-                                    asset.get("browser_download_url")?.as_str().map(|s| s.to_string())
-                                } else {
-                                    None
-                                }
+                    if let Some(url) =
+                        release
+                            .get("assets")
+                            .and_then(|a| a.as_array())
+                            .and_then(|assets| {
+                                assets.iter().find_map(|asset| {
+                                    let name = asset.get("name")?.as_str()?;
+                                    if name.ends_with(suffix) && !name.contains("musl") {
+                                        asset
+                                            .get("browser_download_url")?
+                                            .as_str()
+                                            .map(|s| s.to_string())
+                                    } else {
+                                        None
+                                    }
+                                })
                             })
-                        })
                     {
                         return Ok(url);
                     }
@@ -927,8 +969,14 @@ impl ToolBootstrapper {
             if src_path.is_dir() {
                 Self::copy_dir_contents(&src_path, &dst_path)?;
             } else {
-                std::fs::copy(&src_path, &dst_path)
-                    .map_err(|e| format!("Failed to copy {} to {}: {}", src_path.display(), dst_path.display(), e))?;
+                std::fs::copy(&src_path, &dst_path).map_err(|e| {
+                    format!(
+                        "Failed to copy {} to {}: {}",
+                        src_path.display(),
+                        dst_path.display(),
+                        e
+                    )
+                })?;
             }
         }
         Ok(())
@@ -936,7 +984,10 @@ impl ToolBootstrapper {
 
     /// Automatically downloads and installs the official `slskd` binary into Orchestria's isolated
     /// runtime directory (`~/.local/share/orchestria/slskd-runtime/`) if not already available.
-    pub async fn bootstrap_slskd<F>(progress_cb: F, cancel_signal: Arc<AtomicBool>) -> Result<PathBuf, String>
+    pub async fn bootstrap_slskd<F>(
+        progress_cb: F,
+        cancel_signal: Arc<AtomicBool>,
+    ) -> Result<PathBuf, String>
     where
         F: Fn(u64, Option<u64>) + Send + 'static,
     {
@@ -972,7 +1023,8 @@ impl ToolBootstrapper {
         let zip_path = temp_root.join("slskd.zip");
         let extract_dir = temp_root.join("extracted");
 
-        let dl_res = Self::download_file(&download_url, &zip_path, progress_cb, cancel_signal, None).await;
+        let dl_res =
+            Self::download_file(&download_url, &zip_path, progress_cb, cancel_signal, None).await;
         if let Err(e) = dl_res {
             let _ = std::fs::remove_dir_all(&temp_root);
             return Err(format!("Failed to download slskd: {}", e));
@@ -989,15 +1041,17 @@ impl ToolBootstrapper {
             "slskd"
         };
 
-        let located_bin = Self::find_extracted_binary(&extract_dir, exe_name)
-            .ok_or_else(|| {
-                let _ = std::fs::remove_dir_all(&temp_root);
-                format!("Downloaded archive did not contain '{}'", exe_name)
-            })?;
+        let located_bin = Self::find_extracted_binary(&extract_dir, exe_name).ok_or_else(|| {
+            let _ = std::fs::remove_dir_all(&temp_root);
+            format!("Downloaded archive did not contain '{}'", exe_name)
+        })?;
 
         if let Err(e) = Self::verify_native_binary_header(&located_bin) {
             let _ = std::fs::remove_dir_all(&temp_root);
-            return Err(format!("Downloaded slskd failed binary header check: {}", e));
+            return Err(format!(
+                "Downloaded slskd failed binary header check: {}",
+                e
+            ));
         }
 
         let source_root = located_bin.parent().unwrap_or(&extract_dir);
@@ -1105,13 +1159,20 @@ mod tests {
 
     #[test]
     fn test_activate_user_tools_path() {
-        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+        let sep = if cfg!(target_os = "windows") {
+            ";"
+        } else {
+            ":"
+        };
         let base = format!("/usr/bin{}/bin", sep);
         let dir = "/home/test/.local/share/orchestria/tools";
         let updated = ToolResolver::prepend_dir_to_path_value(&base, dir);
         assert_eq!(updated, format!("{}{}{}", dir, sep, base));
         // Idempotent when already present.
-        assert_eq!(ToolResolver::prepend_dir_to_path_value(&updated, dir), updated);
+        assert_eq!(
+            ToolResolver::prepend_dir_to_path_value(&updated, dir),
+            updated
+        );
     }
 
     #[test]

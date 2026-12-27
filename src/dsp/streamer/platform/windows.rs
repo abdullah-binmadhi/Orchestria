@@ -184,7 +184,9 @@ pub(crate) fn activate_capture(
 }
 
 pub(crate) fn deactivate_capture(streamer: &mut AudioStreamer) {
-    let should_restore_os_output = streamer.is_running.load(std::sync::atomic::Ordering::SeqCst)
+    let should_restore_os_output = streamer
+        .is_running
+        .load(std::sync::atomic::Ordering::SeqCst)
         || streamer.saved_physical_output_id.is_some()
         || streamer.platform.saved_windows_output_name.is_some()
         || streamer.platform.active_virtual_sink_name.is_some();

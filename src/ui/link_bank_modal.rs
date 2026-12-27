@@ -64,7 +64,11 @@ impl LinkBankModal {
         if self.selected_idx >= self.store.entries.len() {
             self.selected_idx = self.store.entries.len().saturating_sub(1);
         }
-        self.list_state.select(if self.store.entries.is_empty() { None } else { Some(self.selected_idx) });
+        self.list_state.select(if self.store.entries.is_empty() {
+            None
+        } else {
+            Some(self.selected_idx)
+        });
     }
 
     pub fn close(&mut self) {
@@ -88,7 +92,8 @@ impl LinkBankModal {
                         let _ = self.store.save();
                         self.selected_idx = self.store.entries.len().saturating_sub(1);
                         self.list_state.select(Some(self.selected_idx));
-                        self.status_message = Some(format!("Added {} link to Link Bank", entry.service.label()));
+                        self.status_message =
+                            Some(format!("Added {} link to Link Bank", entry.service.label()));
                     }
                     self.input_mode = LinkBankInputMode::Normal;
                     self.input_buffer.clear();
@@ -164,12 +169,18 @@ impl LinkBankModal {
                     }
                     true
                 }
-                KeyCode::Char('p') | KeyCode::Char('P') | KeyCode::Char('a') | KeyCode::Char('A') => {
+                KeyCode::Char('p')
+                | KeyCode::Char('P')
+                | KeyCode::Char('a')
+                | KeyCode::Char('A') => {
                     self.input_mode = LinkBankInputMode::AddingUrl;
                     self.input_buffer.clear();
                     true
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('e') | KeyCode::Char('E') => {
+                KeyCode::Char('n')
+                | KeyCode::Char('N')
+                | KeyCode::Char('e')
+                | KeyCode::Char('E') => {
                     if let Some(entry) = self.store.entries.get(self.selected_idx) {
                         self.input_buffer = if entry.curator == "Shared Collection" {
                             String::new()
@@ -199,7 +210,11 @@ impl LinkBankModal {
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     self.store.reload();
                     self.selected_idx = 0;
-                    self.list_state.select(if self.store.entries.is_empty() { None } else { Some(0) });
+                    self.list_state.select(if self.store.entries.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    });
                     self.status_message = Some("Reloaded from disk and links.txt".to_string());
                     true
                 }
@@ -224,7 +239,9 @@ impl LinkBankModal {
         let main_block = Block::default()
             .title(Span::styled(
                 " UNIVERSAL LINK BANK & SHARED LIBRARIES [ESC/Q: Close] ",
-                Style::default().fg(palette.accent).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(palette.accent));
@@ -244,15 +261,40 @@ impl LinkBankModal {
         // Header instructions
         let instructions = vec![
             Line::from(vec![
-                Span::styled("[P/A] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[P/A] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("Paste/Add Link  "),
-                Span::styled("[Space] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[Space] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("Toggle  "),
-                Span::styled("[N] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[N] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("Curator Note  "),
-                Span::styled("[D] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[D] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("Delete  "),
-                Span::styled("[R] ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[R] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("Sync links.txt"),
             ]),
             Line::from(vec![
@@ -263,11 +305,15 @@ impl LinkBankModal {
                 ),
             ]),
         ];
-        f.render_widget(Paragraph::new(instructions).alignment(Alignment::Left), chunks[0]);
+        f.render_widget(
+            Paragraph::new(instructions).alignment(Alignment::Left),
+            chunks[0],
+        );
 
         // Entries list
         if self.store.entries.is_empty() {
-            let empty_text = vec![
+            let empty_text =
+                vec![
                 Line::from(""),
                 Line::from(Span::styled(
                     "No links saved in Link Bank yet.",
@@ -293,7 +339,9 @@ impl LinkBankModal {
                 let is_selected = idx == self.selected_idx;
                 let active_box = if entry.enabled { "[X]" } else { "[ ]" };
                 let active_style = if entry.enabled {
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
@@ -306,11 +354,12 @@ impl LinkBankModal {
                     StreamingService::Unknown => ("LINK", Color::Gray),
                 };
 
-                let note_display = if !entry.curator.is_empty() && entry.curator != "Shared Collection" {
-                    format!(" [{}]", truncate_display_str(&entry.curator, 18))
-                } else {
-                    String::new()
-                };
+                let note_display =
+                    if !entry.curator.is_empty() && entry.curator != "Shared Collection" {
+                        format!(" [{}]", truncate_display_str(&entry.curator, 18))
+                    } else {
+                        String::new()
+                    };
 
                 let title_w = (chunks[1].width as usize).saturating_sub(42).max(15);
                 let title_str = truncate_display_str(&entry.title, title_w);
@@ -318,7 +367,9 @@ impl LinkBankModal {
                 let url_str = truncate_display_str(&entry.url, url_w);
 
                 let row_style = if is_selected {
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
                 };
@@ -332,7 +383,9 @@ impl LinkBankModal {
                     Span::styled(
                         format!("{:<width$}", title_str, width = title_w),
                         if is_selected {
-                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(Color::Rgb(220, 220, 220))
                         },
@@ -342,16 +395,15 @@ impl LinkBankModal {
                 if !note_display.is_empty() {
                     spans.push(Span::styled(
                         format!("{:<20}", note_display),
-                        Style::default().fg(Color::Yellow).add_modifier(Modifier::ITALIC),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::ITALIC),
                     ));
                 } else {
                     spans.push(Span::raw(" ".repeat(20)));
                 }
 
-                spans.push(Span::styled(
-                    url_str,
-                    Style::default().fg(Color::DarkGray),
-                ));
+                spans.push(Span::styled(url_str, Style::default().fg(Color::DarkGray)));
 
                 list_items.push(ListItem::new(Line::from(spans)).style(row_style));
             }
@@ -375,10 +427,18 @@ impl LinkBankModal {
         match self.input_mode {
             LinkBankInputMode::AddingUrl => {
                 let input_widget = Paragraph::new(Line::from(vec![
-                    Span::styled(" PASTE / TYPE URL: ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        " PASTE / TYPE URL: ",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(&self.input_buffer, Style::default().fg(Color::White)),
                     Span::styled("█", Style::default().fg(palette.accent)),
-                    Span::styled(" [ENTER: Save | ESC: Cancel]", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        " [ENTER: Save | ESC: Cancel]",
+                        Style::default().fg(Color::DarkGray),
+                    ),
                 ]))
                 .block(
                     Block::default()
@@ -390,10 +450,18 @@ impl LinkBankModal {
             }
             LinkBankInputMode::EditingNote => {
                 let input_widget = Paragraph::new(Line::from(vec![
-                    Span::styled(" CURATOR / FRIEND LABEL: ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        " CURATOR / FRIEND LABEL: ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(&self.input_buffer, Style::default().fg(Color::White)),
                     Span::styled("█", Style::default().fg(palette.accent)),
-                    Span::styled(" [ENTER: Save | ESC: Cancel]", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        " [ENTER: Save | ESC: Cancel]",
+                        Style::default().fg(Color::DarkGray),
+                    ),
                 ]))
                 .block(
                     Block::default()
@@ -406,7 +474,12 @@ impl LinkBankModal {
             LinkBankInputMode::Normal => {
                 let status_text = if let Some(ref msg) = self.status_message {
                     Line::from(vec![
-                        Span::styled(" STATUS: ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            " STATUS: ",
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(msg, Style::default().fg(Color::White)),
                     ])
                 } else {
@@ -415,12 +488,11 @@ impl LinkBankModal {
                         Span::raw("Add your friends' shared playlists to sync and harvest their tracklists effortlessly."),
                     ])
                 };
-                let status_widget = Paragraph::new(status_text)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(Color::Rgb(50, 50, 70))),
-                    );
+                let status_widget = Paragraph::new(status_text).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Rgb(50, 50, 70))),
+                );
                 f.render_widget(status_widget, chunks[2]);
             }
         }
@@ -441,8 +513,16 @@ mod tests {
         assert_eq!(modal.input_mode, LinkBankInputMode::Normal);
 
         // Add dummy entry
-        modal.store.add_link("https://open.spotify.com/playlist/test1", Some("Bestie Alex"), None);
-        modal.store.add_link("https://music.youtube.com/playlist?list=PL2", Some("Gym Mix"), None);
+        modal.store.add_link(
+            "https://open.spotify.com/playlist/test1",
+            Some("Bestie Alex"),
+            None,
+        );
+        modal.store.add_link(
+            "https://music.youtube.com/playlist?list=PL2",
+            Some("Gym Mix"),
+            None,
+        );
 
         modal.selected_idx = 0;
         modal.handle_key(KeyCode::Down);
@@ -468,7 +548,10 @@ mod tests {
         for c in "https://open.spotify.com/playlist/3xx123".chars() {
             modal.handle_key(KeyCode::Char(c));
         }
-        assert_eq!(modal.input_buffer, "https://open.spotify.com/playlist/3xx123");
+        assert_eq!(
+            modal.input_buffer,
+            "https://open.spotify.com/playlist/3xx123"
+        );
 
         // Submit Enter
         modal.handle_key(KeyCode::Enter);
@@ -488,14 +571,21 @@ mod tests {
         }
         modal.handle_key(KeyCode::Enter);
         assert_eq!(modal.input_mode, LinkBankInputMode::Normal);
-        assert_eq!(modal.store.entries.last().unwrap().curator, "Sarah's Roadtrip");
+        assert_eq!(
+            modal.store.entries.last().unwrap().curator,
+            "Sarah's Roadtrip"
+        );
     }
 
     #[test]
     fn test_link_bank_modal_toggle_and_delete() {
         let mut modal = LinkBankModal::default();
         modal.open();
-        modal.store.add_link("https://music.apple.com/us/playlist/lofi/pl.u-123", Some("Chill Beats"), None);
+        modal.store.add_link(
+            "https://music.apple.com/us/playlist/lofi/pl.u-123",
+            Some("Chill Beats"),
+            None,
+        );
         modal.selected_idx = modal.store.entries.len() - 1;
 
         assert!(modal.store.entries[modal.selected_idx].enabled);

@@ -7,27 +7,29 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+pub use super::resampler::{resample_stereo_hq, AntiAliasSincBank};
+
 /// Precomputed 4-term Blackman-Harris window (-92 dB sidelobes) for 16 taps,
 /// pre-multiplied by `(-1)^i` so `sinc_interp_16` needs zero `sin()`/`cos()` calls per sample.
 /// Derivation: for `t = (i - 7) - frac`, `sin(pi * t) = (-1)^i * sin(pi * frac)`.
 /// Since `sin(pi * frac) / pi` is a positive scalar shared across all 16 taps, it cancels
 /// exactly during weight normalization (`sum / sum_w`).
 const SIGNED_BH_WINDOW_16: [f32; 16] = [
-     0.00006000, // i=0,  +w
+    0.00006000,  // i=0,  +w
     -0.00462877, // i=1,  -w
-     0.03140020, // i=2,  +w
+    0.03140020,  // i=2,  +w
     -0.11121011, // i=3,  -w
-     0.27386510, // i=4,  +w
+    0.27386510,  // i=4,  +w
     -0.52057500, // i=5,  -w
-     0.79383430, // i=6,  +w
+    0.79383430,  // i=6,  +w
     -0.97565573, // i=7,  -w
-     0.97565573, // i=8,  +w
+    0.97565573,  // i=8,  +w
     -0.79383430, // i=9,  -w
-     0.52057500, // i=10, +w
+    0.52057500,  // i=10, +w
     -0.27386510, // i=11, -w
-     0.11121011, // i=12, +w
+    0.11121011,  // i=12, +w
     -0.03140020, // i=13, -w
-     0.00462877, // i=14, +w
+    0.00462877,  // i=14, +w
     -0.00006000, // i=15, -w
 ];
 
@@ -69,7 +71,13 @@ pub enum ResamplingMode {
 /// 4-point Hermite cubic polynomial interpolator (Catmull-Rom).
 /// Executes in nanoseconds with zero trigonometric calculations.
 #[inline(always)]
-pub fn hermite_interp_4(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], frac: f32) -> [f32; 2] {
+pub fn hermite_interp_4(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    p2: [f32; 2],
+    p3: [f32; 2],
+    frac: f32,
+) -> [f32; 2] {
     let f2 = frac * frac;
     let f3 = f2 * frac;
 
@@ -90,23 +98,65 @@ pub fn hermite_interp_4(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], 
     ]
 }
 
+/// Per-frame accounting snapshot across producers, ring buffer, and output rendering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameAccountingSnapshot {
+    pub requested_frames: u64,
+    pub accepted_frames: u64,
+    pub dropped_frames: u64,
+    pub rendered_frames: u64,
+    pub overflow_events: u64,
+    pub underrun_events: u64,
+}
+
 pub struct ServoWriter {
     producer: rtrb::Producer<[f32; 2]>,
+    shared: ServoControl,
 }
 
 impl ServoWriter {
-    /// Write stereo frames into lock-free ring buffer.
+    /// Write stereo frames into lock-free ring buffer and account for every requested,
+    /// accepted, and overflow-dropped frame without allocating or locking.
     #[inline]
     pub fn write(&mut self, frames: &[[f32; 2]]) -> usize {
+        let req = frames.len();
+        if req == 0 {
+            return 0;
+        }
+        self.shared
+            .0
+            .requested_frames
+            .fetch_add(req as u64, Ordering::Relaxed);
         let mut written = 0;
         for &frame in frames {
             if self.producer.push(frame).is_ok() {
                 written += 1;
             } else {
-                break; // Buffer full
+                break; // Buffer full (overflow)
             }
         }
+        if written > 0 {
+            self.shared
+                .0
+                .accepted_frames
+                .fetch_add(written as u64, Ordering::Relaxed);
+        }
+        if written < req {
+            let dropped = (req - written) as u64;
+            self.shared
+                .0
+                .dropped_frames
+                .fetch_add(dropped, Ordering::Relaxed);
+            self.shared
+                .0
+                .overflow_events
+                .fetch_add(1, Ordering::Relaxed);
+        }
         written
+    }
+
+    pub fn control(&self) -> ServoControl {
+        self.shared.clone()
     }
 
     pub fn slots(&self) -> usize {
@@ -136,9 +186,16 @@ fn decode_resampling_mode(raw: u8) -> ResamplingMode {
 }
 
 struct ServoShared {
+    capacity_frames: usize,
     target_frames: AtomicUsize,
     base_target_frames: AtomicUsize,
     underrun_count: AtomicU64,
+    total_underrun_events: AtomicU64,
+    requested_frames: AtomicU64,
+    accepted_frames: AtomicU64,
+    dropped_frames: AtomicU64,
+    rendered_frames: AtomicU64,
+    overflow_events: AtomicU64,
     pending_trim: AtomicBool,
     pending_reset: AtomicBool,
     nominal_ratio_bits: AtomicU64,
@@ -156,12 +213,19 @@ struct ServoShared {
 pub struct ServoControl(Arc<ServoShared>);
 
 impl ServoControl {
-    fn new(initial_target: usize) -> Self {
+    fn new(capacity_frames: usize, initial_target: usize) -> Self {
         let clamped = initial_target.max(64);
         Self(Arc::new(ServoShared {
+            capacity_frames,
             target_frames: AtomicUsize::new(clamped),
             base_target_frames: AtomicUsize::new(clamped),
             underrun_count: AtomicU64::new(0),
+            total_underrun_events: AtomicU64::new(0),
+            requested_frames: AtomicU64::new(0),
+            accepted_frames: AtomicU64::new(0),
+            dropped_frames: AtomicU64::new(0),
+            rendered_frames: AtomicU64::new(0),
+            overflow_events: AtomicU64::new(0),
             pending_trim: AtomicBool::new(false),
             pending_reset: AtomicBool::new(false),
             nominal_ratio_bits: AtomicU64::new(1.0f64.to_bits()),
@@ -173,6 +237,40 @@ impl ServoControl {
             grace_until_epoch_ms: AtomicU64::new(0),
             last_bump_epoch_ms: AtomicU64::new(0),
         }))
+    }
+
+    pub fn capacity_frames(&self) -> usize {
+        self.0.capacity_frames
+    }
+
+    #[inline]
+    pub fn record_rendered_frames(&self, frames: u64) {
+        self.0.rendered_frames.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    /// Accounts for frames requested from an external transport/capture source that were dropped
+    /// before entering the ring (e.g., rejected IPC packet or contended writer).
+    #[inline]
+    pub fn record_external_drop(&self, requested: u64, dropped: u64) {
+        if requested > 0 {
+            self.0
+                .requested_frames
+                .fetch_add(requested, Ordering::Relaxed);
+        }
+        if dropped > 0 {
+            self.0.dropped_frames.fetch_add(dropped, Ordering::Relaxed);
+        }
+    }
+
+    pub fn frame_accounting(&self) -> FrameAccountingSnapshot {
+        FrameAccountingSnapshot {
+            requested_frames: self.0.requested_frames.load(Ordering::Relaxed),
+            accepted_frames: self.0.accepted_frames.load(Ordering::Relaxed),
+            dropped_frames: self.0.dropped_frames.load(Ordering::Relaxed),
+            rendered_frames: self.0.rendered_frames.load(Ordering::Relaxed),
+            overflow_events: self.0.overflow_events.load(Ordering::Relaxed),
+            underrun_events: self.0.total_underrun_events.load(Ordering::Relaxed),
+        }
     }
 
     pub fn target_frames(&self) -> usize {
@@ -206,9 +304,10 @@ impl ServoControl {
             .store(clamped_max, Ordering::Relaxed);
         self.0.auto_cushion_bumped.store(false, Ordering::Relaxed);
         self.0.underrun_count.store(0, Ordering::Relaxed);
-        self.0
-            .grace_until_epoch_ms
-            .store(now_ms.saturating_add(AUTO_CUSHION_GRACE_MS), Ordering::Relaxed);
+        self.0.grace_until_epoch_ms.store(
+            now_ms.saturating_add(AUTO_CUSHION_GRACE_MS),
+            Ordering::Relaxed,
+        );
         if clamped < prev {
             self.0.pending_trim.store(true, Ordering::Relaxed);
         }
@@ -258,7 +357,9 @@ impl ServoControl {
     /// Extends the transition/resync grace window until at least `now_ms + duration_ms`.
     pub fn start_grace_window(&self, now_ms: u64, duration_ms: u64) {
         let until = now_ms.saturating_add(duration_ms);
-        self.0.grace_until_epoch_ms.fetch_max(until, Ordering::Relaxed);
+        self.0
+            .grace_until_epoch_ms
+            .fetch_max(until, Ordering::Relaxed);
     }
 
     /// Returns true while inside the post-start, preset-switch, or resync settling window.
@@ -303,6 +404,8 @@ impl ServoControl {
     }
 }
 
+const SERVO_HISTORY_CAP: usize = 1024; // power of two; holds up to 640-tap anti-alias kernel (192->44.1 kHz)
+
 pub struct ServoReader {
     consumer: rtrb::Consumer<[f32; 2]>,
     shared: ServoControl,
@@ -310,8 +413,12 @@ pub struct ServoReader {
     integral_err: f32,
     prev_err: f32,
     drift_ppm: f32,
-    // 16-sample history buffer for Blackman-Harris windowed sinc interpolation
+    // 16-sample history buffer for fast matched-rate/upsampling Blackman-Harris sinc & Hermite
     history: [[f32; 2]; 16],
+    // 512-sample circular history ring + ratio-dependent anti-aliasing polyphase bank for downsampling
+    aa_ring: Vec<[f32; 2]>,
+    aa_head: usize,
+    aa_bank: Option<AntiAliasSincBank>,
     phase: f64,
     primed: bool,
     gain_env: f32,
@@ -323,6 +430,32 @@ pub struct ServoReader {
 }
 
 impl ServoReader {
+    /// Ensures the ratio-dependent anti-aliasing filter bank is built whenever `nominal_ratio`
+    /// indicates downsampling (`> 1.005`), and cleared when not downsampling.
+    fn sync_anti_alias_bank(&mut self) {
+        if self.nominal_ratio > 1.005 {
+            let needs_rebuild = match self.aa_bank {
+                Some(ref bank) => (bank.designed_ratio() - self.nominal_ratio).abs() > 0.005,
+                None => true,
+            };
+            if needs_rebuild {
+                self.aa_bank = Some(AntiAliasSincBank::new(self.nominal_ratio));
+            }
+        } else {
+            self.aa_bank = None;
+        }
+    }
+
+    #[inline]
+    fn push_history(&mut self, sample: [f32; 2]) {
+        for k in 0..15 {
+            self.history[k] = self.history[k + 1];
+        }
+        self.history[15] = sample;
+        self.aa_ring[self.aa_head & (SERVO_HISTORY_CAP - 1)] = sample;
+        self.aa_head = self.aa_head.wrapping_add(1);
+    }
+
     pub fn control(&self) -> ServoControl {
         self.shared.clone()
     }
@@ -339,6 +472,7 @@ impl ServoReader {
         let clamped = ratio.clamp(0.1, 10.0);
         self.nominal_ratio = clamped;
         self.shared.set_nominal_ratio(clamped);
+        self.sync_anti_alias_bank();
     }
 
     pub fn set_resampling_mode(&mut self, mode: ResamplingMode) {
@@ -370,6 +504,8 @@ impl ServoReader {
         self.primed = false;
         self.phase = 0.0;
         self.history = [[0.0, 0.0]; 16];
+        self.aa_ring.fill([0.0, 0.0]);
+        self.aa_head = 0;
         self.integral_err = 0.0;
         self.prev_err = 0.0;
         self.drift_ppm = 0.0;
@@ -410,12 +546,12 @@ impl ServoReader {
                 let _ = self.consumer.pop();
             }
             let mut h_last = last;
-            for k in 0..16 {
+            for _ in 0..16 {
                 if let Ok(s) = self.consumer.pop() {
                     self.track_signal_amp(s);
                     h_last = s;
                 }
-                self.history[k] = h_last;
+                self.push_history(h_last);
             }
             self.phase = 0.0;
             self.xfade_pos = 0;
@@ -446,7 +582,11 @@ impl ServoReader {
         }
 
         // Sync lock-free control updates from other threads without taking any mutex.
-        self.nominal_ratio = self.shared.nominal_ratio();
+        let shared_ratio = self.shared.nominal_ratio();
+        if (shared_ratio - self.nominal_ratio).abs() > 1e-7 {
+            self.nominal_ratio = shared_ratio;
+            self.sync_anti_alias_bank();
+        }
         self.resampling_mode = self.shared.resampling_mode();
 
         if self.shared.0.pending_reset.swap(false, Ordering::AcqRel) {
@@ -464,6 +604,8 @@ impl ServoReader {
                 self.primed = false;
                 self.phase = 0.0;
                 self.history = [[0.0, 0.0]; 16];
+                self.aa_ring.fill([0.0, 0.0]);
+                self.aa_head = 0;
                 self.gain_env = 0.0;
                 self.in_underrun_recovery = true;
                 self.xfade_pos = self.xfade_tail.len();
@@ -510,14 +652,20 @@ impl ServoReader {
                     .store(self.drift_ppm.to_bits(), Ordering::Relaxed);
                 return 0;
             } else {
-                // Prime the 16-sample history
+                // Prime history buffers cleanly (fill aa_ring with leading sample to avoid startup edge pop)
                 let first = self.consumer.pop().unwrap_or([0.0, 0.0]);
                 self.track_signal_amp(first);
+                self.aa_ring.fill(first);
+                self.aa_head = 0;
                 self.history[0] = first;
+                self.aa_ring[0] = first;
+                self.aa_head = 1;
                 for k in 1..16 {
                     let s = self.consumer.pop().unwrap_or(self.history[k - 1]);
                     self.track_signal_amp(s);
                     self.history[k] = s;
+                    self.aa_ring[self.aa_head & (SERVO_HISTORY_CAP - 1)] = s;
+                    self.aa_head = self.aa_head.wrapping_add(1);
                 }
                 self.phase = 0.0;
                 self.primed = true;
@@ -549,17 +697,14 @@ impl ServoReader {
             .clamp(self.nominal_ratio * 0.95, self.nominal_ratio * 1.05);
         self.drift_ppm = (control * 1_000_000.0).clamp(-8000.0, 8000.0);
 
-        // 3. Continuous-phase resampling (Audiophile Sinc or Zero-Trig Fast Hermite) + Clickless Concealer
+        // 3. Continuous-phase resampling (Anti-Aliased Polyphase Sinc on downsampling,
+        //    16-tap Blackman-Harris Sinc on matched/upsampling, or Fast Hermite) + Clickless Concealer
         let mut hit_underrun = false;
         for out_frame in out.iter_mut() {
             while self.phase >= 1.0 {
-                // Shift history buffer left
-                for k in 0..15 {
-                    self.history[k] = self.history[k + 1];
-                }
-                if let Ok(next) = self.consumer.pop() {
+                let next_sample = if let Ok(next) = self.consumer.pop() {
                     self.track_signal_amp(next);
-                    self.history[15] = next;
+                    next
                 } else {
                     // Underflow concealment: ramp gain smoothly down instead of hard step to zero.
                     // Only count audible underruns (ignore digital silence when desktop playback pauses).
@@ -567,23 +712,34 @@ impl ServoReader {
                         hit_underrun = true;
                         if self.recent_signal_peak > 1e-4 {
                             self.shared.0.underrun_count.fetch_add(1, Ordering::Relaxed);
+                            self.shared
+                                .0
+                                .total_underrun_events
+                                .fetch_add(1, Ordering::Relaxed);
                         }
                         self.in_underrun_recovery = true;
                     }
-                    self.history[15] = [
-                        self.history[14][0] * 0.985,
-                        self.history[14][1] * 0.985,
-                    ];
                     self.primed = false;
-                }
+                    [self.history[15][0] * 0.985, self.history[15][1] * 0.985]
+                };
+                self.push_history(next_sample);
                 self.phase -= 1.0;
             }
 
             let frac = self.phase as f32;
-            let mut raw = match self.resampling_mode {
-                ResamplingMode::AudiophileSinc => sinc_interp_16(&self.history, frac),
-                ResamplingMode::FastHermite => {
-                    hermite_interp_4(self.history[6], self.history[7], self.history[8], self.history[9], frac)
+            let mut raw = if let Some(ref bank) = self.aa_bank {
+                // Ratio-dependent anti-aliased decimation (guarantees >= 90 dB alias rejection)
+                bank.eval_ring(&self.aa_ring, self.aa_head, self.phase)
+            } else {
+                match self.resampling_mode {
+                    ResamplingMode::AudiophileSinc => sinc_interp_16(&self.history, frac),
+                    ResamplingMode::FastHermite => hermite_interp_4(
+                        self.history[6],
+                        self.history[7],
+                        self.history[8],
+                        self.history[9],
+                        frac,
+                    ),
                 }
             };
 
@@ -636,9 +792,12 @@ pub fn create_servo_ring_buffer(
     initial_target: usize,
 ) -> (ServoWriter, ServoReader) {
     let (producer, consumer) = rtrb::RingBuffer::new(capacity);
-    let shared = ServoControl::new(initial_target);
+    let shared = ServoControl::new(capacity, initial_target);
 
-    let writer = ServoWriter { producer };
+    let writer = ServoWriter {
+        producer,
+        shared: shared.clone(),
+    };
     let reader = ServoReader {
         consumer,
         shared,
@@ -647,6 +806,9 @@ pub fn create_servo_ring_buffer(
         prev_err: 0.0,
         drift_ppm: 0.0,
         history: [[0.0, 0.0]; 16],
+        aa_ring: vec![[0.0, 0.0]; SERVO_HISTORY_CAP],
+        aa_head: 0,
+        aa_bank: None,
         phase: 0.0,
         primed: false,
         gain_env: 1.0,
@@ -671,8 +833,18 @@ mod tests {
         for step in 0..10 {
             let frac = step as f32 / 10.0;
             let out = sinc_interp_16(&history, frac);
-            assert!((out[0] - 0.75).abs() < 1e-3, "DC gain deviation at frac {}: {}", frac, out[0]);
-            assert!((out[1] - 0.75).abs() < 1e-3, "DC gain deviation at frac {}: {}", frac, out[1]);
+            assert!(
+                (out[0] - 0.75).abs() < 1e-3,
+                "DC gain deviation at frac {}: {}",
+                frac,
+                out[0]
+            );
+            assert!(
+                (out[1] - 0.75).abs() < 1e-3,
+                "DC gain deviation at frac {}: {}",
+                frac,
+                out[1]
+            );
         }
     }
 
@@ -767,12 +939,21 @@ mod tests {
                 if jump > max_boundary_jump {
                     max_boundary_jump = jump;
                 }
-                assert!(jump <= 0.15, "Discontinuity glitch at block {}: {:.4}", block_idx, jump);
+                assert!(
+                    jump <= 0.15,
+                    "Discontinuity glitch at block {}: {:.4}",
+                    block_idx,
+                    jump
+                );
             }
             prev_out_sample = out_block[block_size - 1][0];
         }
 
-        assert!(max_boundary_jump <= 0.14, "Max boundary jump was {:.4}", max_boundary_jump);
+        assert!(
+            max_boundary_jump <= 0.14,
+            "Max boundary jump was {:.4}",
+            max_boundary_jump
+        );
     }
 
     #[test]
@@ -871,9 +1052,7 @@ mod tests {
                 };
                 let tau = (i as f32) / 15.0;
                 let two_pi_tau = 2.0 * std::f32::consts::PI * tau;
-                let w = 0.35875
-                    - 0.48829 * two_pi_tau.cos()
-                    + 0.14128 * (2.0 * two_pi_tau).cos()
+                let w = 0.35875 - 0.48829 * two_pi_tau.cos() + 0.14128 * (2.0 * two_pi_tau).cos()
                     - 0.01168 * (3.0 * two_pi_tau).cos();
                 let weight = sinc * w;
                 sum_l += hist[i][0] * weight;
@@ -916,14 +1095,22 @@ mod tests {
 
         let (slots, target, _) = ctrl.pll_telemetry();
         assert_eq!(target, 256);
-        assert!(slots < 512, "Expected backlog trimmed near 256, got {}", slots);
+        assert!(
+            slots < 512,
+            "Expected backlog trimmed near 256, got {}",
+            slots
+        );
 
         writer.write(&vec![[0.25f32, 0.25f32]; 1200]);
         ctrl.request_reset();
         let n2 = reader.read(&mut out);
         assert_eq!(n2, 128);
         let (slots_after, _, _) = ctrl.pll_telemetry();
-        assert!(slots_after <= 256, "Expected reset to drain down to <= 256, got {}", slots_after);
+        assert!(
+            slots_after <= 256,
+            "Expected reset to drain down to <= 256, got {}",
+            slots_after
+        );
     }
 
     #[test]
@@ -1015,7 +1202,11 @@ mod tests {
             assert_eq!(n, 256);
         }
 
-        assert_eq!(reader.underrun_count(), 0, "Upward preset switch must produce zero underruns");
+        assert_eq!(
+            reader.underrun_count(),
+            0,
+            "Upward preset switch must produce zero underruns"
+        );
         assert!(
             reader.available() >= 1550,
             "Two-zone PLL should converge smoothly toward 2048f (post-read >= 1550 / pre-read >= 1806), got {}",
@@ -1052,10 +1243,18 @@ mod tests {
         );
         // Crossfade must keep transitions smooth without hard step pops or muting to 0.
         let peak = out.iter().fold(0.0f32, |acc, f| acc.max(f[0].abs()));
-        assert!(peak > 0.2, "Crossfade should preserve audible continuity, peak={}", peak);
+        assert!(
+            peak > 0.2,
+            "Crossfade should preserve audible continuity, peak={}",
+            peak
+        );
         for pair in out.windows(2) {
             let step = (pair[1][0] - pair[0][0]).abs();
-            assert!(step < 0.20, "Click detected during downward preset crossfade: {:.4}", step);
+            assert!(
+                step < 0.20,
+                "Click detected during downward preset crossfade: {:.4}",
+                step
+            );
         }
     }
 
@@ -1078,9 +1277,193 @@ mod tests {
         // Healthy buffer (~928f >= 512f): request_reset must keep streaming continuously without silence stall.
         ctrl.request_reset();
         let n = reader.read(&mut out);
-        assert_eq!(n, 256, "Re-Sync on a healthy buffer must not inject a silence stall");
+        assert_eq!(
+            n, 256,
+            "Re-Sync on a healthy buffer must not inject a silence stall"
+        );
         assert_eq!(reader.underrun_count(), 0);
         let peak = out.iter().fold(0.0f32, |acc, f| acc.max(f[0].abs()));
-        assert!(peak > 0.2, "Expected continuous audio across Re-Sync, got peak={}", peak);
+        assert!(
+            peak > 0.2,
+            "Expected continuous audio across Re-Sync, got peak={}",
+            peak
+        );
+    }
+
+    /// Measures the exact DFT magnitude (in dB relative to a full-scale 1.0-amplitude sine)
+    /// of `freq_hz` in the interior of `samples` using a Hann window.
+    fn measure_tone_dbfs(samples: &[[f32; 2]], sample_rate: f64, freq_hz: f64) -> f64 {
+        let n = samples.len();
+        assert!(n >= 256);
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let mut win_sum = 0.0f64;
+        let omega = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        for (i, frame) in samples.iter().enumerate() {
+            let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / (n as f64)).cos());
+            let x = (frame[0] as f64) * w;
+            let theta = omega * (i as f64);
+            re += x * theta.cos();
+            im -= x * theta.sin();
+            win_sum += w;
+        }
+        // For a cosine/sine of amplitude A, |sum x*w*e^{-j*w*n}| = (A / 2) * win_sum
+        let amp = (2.0 * (re * re + im * im).sqrt()) / win_sum.max(1e-12);
+        20.0 * amp.max(1e-12).log10()
+    }
+
+    fn run_servo_downsample(src: &[[f32; 2]], src_rate: f64, dst_rate: f64) -> Vec<[f32; 2]> {
+        let ratio = src_rate / dst_rate;
+        let (mut writer, mut reader) = create_servo_ring_buffer(src.len() + 8192, 1024);
+        reader.set_nominal_ratio(ratio);
+        reader.set_resampling_mode(ResamplingMode::AudiophileSinc);
+
+        // Stream in steady matched-rate chunks so PLL error stays tiny (~0 ppm)
+        let out_block = 256usize;
+        let mut out_all = Vec::new();
+        let mut in_pos = 0usize;
+
+        // Pre-fill so occupancy after the first write primes cleanly right at target (1024 + 16 prime samples)
+        let first_block_in = ((out_block as f64) * ratio).floor() as usize;
+        let prefill = (1024usize + 16)
+            .saturating_sub(first_block_in)
+            .min(src.len());
+        writer.write(&src[..prefill]);
+        in_pos += prefill;
+
+        let mut in_frac = 0.0f64;
+        let mut out_buf = vec![[0.0f32; 2]; out_block];
+        while in_pos < src.len() {
+            let want_in = (out_block as f64) * ratio + in_frac;
+            let take_in = (want_in.floor() as usize).min(src.len() - in_pos);
+            in_frac = want_in - (take_in as f64);
+            if take_in > 0 {
+                writer.write(&src[in_pos..in_pos + take_in]);
+                in_pos += take_in;
+            }
+            let n = reader.read(&mut out_buf);
+            if n > 0 {
+                out_all.extend_from_slice(&out_buf[..n]);
+            }
+        }
+        out_all
+    }
+
+    #[test]
+    fn test_downsampling_96_to_48_rejects_30khz_alias_over_90db() {
+        let src_rate = 96_000.0f64;
+        let dst_rate = 48_000.0f64;
+        let n_in = 32_768usize;
+        let alias_input_amp = 0.8f64;
+        let control_amp = 0.4f64;
+        let alias_input_db = 20.0 * alias_input_amp.log10();
+        let control_input_db = 20.0 * control_amp.log10();
+
+        let src: Vec<[f32; 2]> = (0..n_in)
+            .map(|i| {
+                let t = i as f64 / src_rate;
+                let s = (alias_input_amp * (2.0 * std::f64::consts::PI * 30_000.0 * t).sin()
+                    + control_amp * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin())
+                    as f32;
+                [s, s]
+            })
+            .collect();
+
+        // 1. Offline high-quality resampler (player.rs path)
+        let offline = resample_stereo_hq(&src, 96_000, 48_000);
+        let offline_mid = &offline[512..offline.len() - 512];
+        let alias_18k_db = measure_tone_dbfs(offline_mid, dst_rate, 18_000.0);
+        let ctrl_1k_db = measure_tone_dbfs(offline_mid, dst_rate, 1_000.0);
+        let rejection_db = alias_input_db - alias_18k_db;
+        assert!(
+            rejection_db >= 90.0,
+            "96->48 offline 30kHz->18kHz alias rejection must be >= 90 dB, got {:.2} dB (alias={:.2} dBFS)",
+            rejection_db,
+            alias_18k_db
+        );
+        assert!(
+            (ctrl_1k_db - control_input_db).abs() < 0.1,
+            "96->48 offline 1kHz control must stay flat within 0.1 dB, got {:.3} vs {:.3}",
+            ctrl_1k_db,
+            control_input_db
+        );
+
+        // 2. Real-time ServoReader downsampling path (servo.rs path)
+        let live = run_servo_downsample(&src, src_rate, dst_rate);
+        let live_mid = &live[1024..live.len() - 1024];
+        let live_alias_db = measure_tone_dbfs(live_mid, dst_rate, 18_000.0);
+        let live_ctrl_db = measure_tone_dbfs(live_mid, dst_rate, 1_000.0);
+        let live_rejection_db = alias_input_db - live_alias_db;
+        assert!(
+            live_rejection_db >= 90.0,
+            "96->48 ServoReader 30kHz->18kHz alias rejection must be >= 90 dB, got {:.2} dB (alias={:.2} dBFS)",
+            live_rejection_db,
+            live_alias_db
+        );
+        assert!(
+            (live_ctrl_db - control_input_db).abs() < 0.15,
+            "96->48 ServoReader 1kHz control must stay flat, got {:.3} vs {:.3}",
+            live_ctrl_db,
+            control_input_db
+        );
+    }
+
+    #[test]
+    fn test_downsampling_48_to_44_1_rejects_23khz_alias_and_preserves_1khz() {
+        let src_rate = 48_000.0f64;
+        let dst_rate = 44_100.0f64;
+        let n_in = 32_768usize;
+        let alias_input_amp = 0.8f64;
+        let control_amp = 0.4f64;
+        let alias_input_db = 20.0 * alias_input_amp.log10();
+        let control_input_db = 20.0 * control_amp.log10();
+
+        let src: Vec<[f32; 2]> = (0..n_in)
+            .map(|i| {
+                let t = i as f64 / src_rate;
+                let s = (alias_input_amp * (2.0 * std::f64::consts::PI * 23_000.0 * t).sin()
+                    + control_amp * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin())
+                    as f32;
+                [s, s]
+            })
+            .collect();
+
+        // 23 kHz aliased across 44.1 kHz lands at 44.1 - 23.0 = 21.1 kHz
+        let offline = resample_stereo_hq(&src, 48_000, 44_100);
+        let offline_mid = &offline[512..offline.len() - 512];
+        let alias_21_1k_db = measure_tone_dbfs(offline_mid, dst_rate, 21_100.0);
+        let ctrl_1k_db = measure_tone_dbfs(offline_mid, dst_rate, 1_000.0);
+        let rejection_db = alias_input_db - alias_21_1k_db;
+        assert!(
+            rejection_db >= 90.0,
+            "48->44.1 offline 23kHz->21.1kHz alias rejection must be >= 90 dB, got {:.2} dB (alias={:.2} dBFS)",
+            rejection_db,
+            alias_21_1k_db
+        );
+        assert!(
+            (ctrl_1k_db - control_input_db).abs() < 0.1,
+            "48->44.1 offline 1kHz control must stay flat within 0.1 dB, got {:.3} vs {:.3}",
+            ctrl_1k_db,
+            control_input_db
+        );
+
+        // Real-time ServoReader path
+        let live = run_servo_downsample(&src, src_rate, dst_rate);
+        let live_mid = &live[1024..live.len() - 1024];
+        let live_alias_db = measure_tone_dbfs(live_mid, dst_rate, 21_100.0);
+        let live_ctrl_db = measure_tone_dbfs(live_mid, dst_rate, 1_000.0);
+        let live_rejection_db = alias_input_db - live_alias_db;
+        assert!(
+            live_rejection_db >= 90.0,
+            "48->44.1 ServoReader 23kHz->21.1kHz alias rejection must be >= 90 dB, got {:.2} dB (alias={:.2} dBFS)",
+            live_rejection_db,
+            live_alias_db
+        );
+        assert!(
+            (live_ctrl_db - control_input_db).abs() < 0.15,
+            "48->44.1 ServoReader 1kHz control must stay flat, got {:.3} vs {:.3}",
+            live_ctrl_db,
+            control_input_db
+        );
     }
 }

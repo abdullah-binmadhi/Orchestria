@@ -110,34 +110,60 @@ impl SlskdFileResult {
 
     pub fn evaluate_authenticity(&self) -> crate::harvest::nicotine::AuthenticityBadge {
         if let Some(ref probed) = self.probed_verdict {
-            match probed.verdict {
-                crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes => {
-                    return crate::harvest::nicotine::AuthenticityBadge::ProbedAuthentic((probed.cutoff_freq_hz / 1000.0).round() as u32);
+            return match probed.verdict {
+                crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes
+                | crate::harvest::spectral::QualityVerdict::TrueLosslessCD
+                    if !probed.is_upsampled_hires =>
+                {
+                    crate::harvest::nicotine::AuthenticityBadge::ProbedAuthentic(
+                        (probed.cutoff_freq_hz / 1000.0).round() as u32,
+                    )
                 }
-                crate::harvest::spectral::QualityVerdict::TrueLosslessCD => {
-                    return crate::harvest::nicotine::AuthenticityBadge::ProbedAuthentic((probed.cutoff_freq_hz / 1000.0).round() as u32);
+                crate::harvest::spectral::QualityVerdict::FakeLossless(hz)
+                    if probed.confidence
+                        == crate::harvest::spectral::SpectralConfidence::ConfirmedFake =>
+                {
+                    crate::harvest::nicotine::AuthenticityBadge::ProbedFake(hz / 1000)
                 }
-                crate::harvest::spectral::QualityVerdict::FakeLossless(hz) |
-                crate::harvest::spectral::QualityVerdict::LossyCutoff(hz) => {
-                    return crate::harvest::nicotine::AuthenticityBadge::ProbedFake(hz / 1000);
-                }
-                crate::harvest::spectral::QualityVerdict::NearLossless320k => {
-                    return crate::harvest::nicotine::AuthenticityBadge::ProbedFake(20);
-                }
-            }
+                _ => crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(
+                    probed.evidence_summary(),
+                ),
+            };
         }
 
         let lower_path = self.filename.to_lowercase();
         let suspect_tokens = [
-            "transcode", "upscale", "upscaled", "lossy to flac", "youtube",
-            "yt-dlp", "128k to flac", "converted", "webrip 128", "soundclick",
-            "webrip", "spotify-rip", "spotdl", "aac2flac", "mp3toflac",
-            "opus2flac", "fake flac", "fakeflac", "lossy-master", "rip from youtube",
-            "re-encoded", "192k to flac", "256k to flac", "320k to flac",
+            "transcode",
+            "upscale",
+            "upscaled",
+            "lossy to flac",
+            "youtube",
+            "yt-dlp",
+            "128k to flac",
+            "converted",
+            "webrip 128",
+            "soundclick",
+            "webrip",
+            "spotify-rip",
+            "spotdl",
+            "aac2flac",
+            "mp3toflac",
+            "opus2flac",
+            "fake flac",
+            "fakeflac",
+            "lossy-master",
+            "rip from youtube",
+            "re-encoded",
+            "192k to flac",
+            "256k to flac",
+            "320k to flac",
         ];
         for token in suspect_tokens {
             if lower_path.contains(token) {
-                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!("Path contains '{}'", token));
+                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!(
+                    "Path contains '{}'",
+                    token
+                ));
             }
         }
 
@@ -153,30 +179,54 @@ impl SlskdFileResult {
         let mb = (self.size as f64) / (1024.0 * 1024.0);
 
         if is_lossless {
-            if (br == 128 || br == 160 || br == 192 || br == 256 || br == 320) && mb > 0.0 && mb < 18.0 {
-                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!("Lossless container reports exact lossy bitrate of {} kbps", br));
+            if (br == 128 || br == 160 || br == 192 || br == 256 || br == 320)
+                && mb > 0.0
+                && mb < 18.0
+            {
+                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!(
+                    "Lossless container reports exact lossy bitrate of {} kbps",
+                    br
+                ));
             }
             if br > 0 && br < 500 && mb > 0.0 && mb < 15.0 {
-                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!("Bitrate {} kbps is implausibly low for true lossless audio", br));
+                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!(
+                    "Bitrate {} kbps is implausibly low for true lossless audio",
+                    br
+                ));
             }
             if self.is_flac() && mb > 0.0 && mb < 4.0 {
-                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!("File size ({:.1} MB) is too small to contain true lossless audio", mb));
+                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!(
+                    "File size ({:.1} MB) is too small to contain true lossless audio",
+                    mb
+                ));
             }
             if self.is_wav() && mb > 0.0 && mb < 8.0 {
-                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!("WAV size ({:.1} MB) is too small for uncompressed PCM audio", mb));
+                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!(
+                    "WAV size ({:.1} MB) is too small for uncompressed PCM audio",
+                    mb
+                ));
             }
         }
 
         if bit_depth >= 24 || sample_rate >= 88200 {
             if br > 0 && br < 1200 {
-                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!("Bitrate {} kbps is implausibly low for genuine {}/{}", br, bit_depth, sample_rate));
+                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!(
+                    "Bitrate {} kbps is implausibly low for genuine {}/{}",
+                    br, bit_depth, sample_rate
+                ));
             }
-            return crate::harvest::nicotine::AuthenticityBadge::GenuineHiRes(bit_depth, sample_rate / 1000);
+            return crate::harvest::nicotine::AuthenticityBadge::GenuineHiRes(
+                bit_depth,
+                sample_rate / 1000,
+            );
         }
 
         if sample_rate == 44100 && bit_depth == 16 {
             if br > 0 && br < 400 && mb > 0.0 && mb < 12.0 {
-                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!("Bitrate {} kbps is too low for Red Book CD FLAC", br));
+                return crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(format!(
+                    "Bitrate {} kbps is too low for Red Book CD FLAC",
+                    br
+                ));
             }
             return crate::harvest::nicotine::AuthenticityBadge::GenuineCD;
         }
@@ -184,12 +234,17 @@ impl SlskdFileResult {
         if is_lossless {
             crate::harvest::nicotine::AuthenticityBadge::PlausibleLossless
         } else {
-            crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode("Lossy container format".to_string())
+            crate::harvest::nicotine::AuthenticityBadge::SuspectTranscode(
+                "Lossy container format".to_string(),
+            )
         }
     }
 
     pub fn evaluate_speed_tier(&self) -> crate::harvest::nicotine::SpeedTier {
-        let speed_kb = self.upload_speed.map(|s| (s as f32) / 1024.0).unwrap_or(0.0);
+        let speed_kb = self
+            .upload_speed
+            .map(|s| (s as f32) / 1024.0)
+            .unwrap_or(0.0);
         let q = self.queue_length as usize;
         if q > 4 || (speed_kb > 0.0 && speed_kb < 300.0) {
             crate::harvest::nicotine::SpeedTier::CongestedQueue
@@ -205,7 +260,10 @@ impl SlskdFileResult {
     }
 
     pub fn formatted_eta(&self) -> String {
-        let speed_kbytes_sec = self.upload_speed.map(|s| (s as f64) / 1024.0).unwrap_or(1000.0);
+        let speed_kbytes_sec = self
+            .upload_speed
+            .map(|s| (s as f64) / 1024.0)
+            .unwrap_or(1000.0);
         let size_kb = (self.size as f64) / 1024.0;
         let secs = (size_kb / speed_kbytes_sec.max(1.0)).round() as u64;
         let base_eta = if secs <= 3 {
@@ -341,7 +399,10 @@ impl SlskdClient {
             .map_err(|e| format!("slskd daemon unreachable: {}", e))?;
 
         if !resp.status().is_success() {
-            return Err(format!("slskd server health query returned status {}", resp.status()));
+            return Err(format!(
+                "slskd server health query returned status {}",
+                resp.status()
+            ));
         }
 
         resp.json::<SlskdServerStatus>()
@@ -358,7 +419,10 @@ impl SlskdClient {
             .map_err(|e| format!("slskd daemon unreachable: {}", e))?;
 
         if !resp.status().is_success() {
-            return Err(format!("slskd application query returned status {}", resp.status()));
+            return Err(format!(
+                "slskd application query returned status {}",
+                resp.status()
+            ));
         }
 
         resp.json::<SlskdApplicationInfo>()
@@ -380,11 +444,7 @@ impl SlskdClient {
                 return Ok(SoulseekLoginStatus::InvalidCredentials(log_err));
             }
             if status.is_connected && !status.is_logging_in {
-                let state_low = status
-                    .state
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let state_low = status.state.as_deref().unwrap_or("").to_ascii_lowercase();
                 if state_low.contains("invalid")
                     || state_low.contains("reject")
                     || state_low.contains("fail")
@@ -403,11 +463,7 @@ impl SlskdClient {
                 Ok(SoulseekLoginStatus::Offline)
             }
         } else if status.is_connected && !status.is_logging_in {
-            let state_low = status
-                .state
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let state_low = status.state.as_deref().unwrap_or("").to_ascii_lowercase();
             if state_low.contains("invalid")
                 || state_low.contains("reject")
                 || state_low.contains("fail")
@@ -429,8 +485,7 @@ impl SlskdClient {
     /// Generates a cryptographically secure 32-byte (64 hex characters) API key using the OS CSPRNG.
     pub fn generate_secure_api_key() -> String {
         let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes)
-            .expect("OS cryptographic RNG (getrandom) unavailable");
+        getrandom::getrandom(&mut bytes).expect("OS cryptographic RNG (getrandom) unavailable");
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
     }
 
@@ -654,7 +709,11 @@ impl SlskdClient {
                 in_soulseek_section = true;
                 continue;
             }
-            if in_soulseek_section && !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.is_empty() {
+            if in_soulseek_section
+                && !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && !trimmed.is_empty()
+            {
                 in_soulseek_section = false;
             }
             if in_soulseek_section {
@@ -714,7 +773,10 @@ impl SlskdClient {
         let _ = std::fs::create_dir_all(&incomplete_dir);
 
         let shares_block = if music_dir.is_dir() {
-            format!("shares:\n  directories:\n    - {}\n", Self::yaml_quote(&music_dir.to_string_lossy()))
+            format!(
+                "shares:\n  directories:\n    - {}\n",
+                Self::yaml_quote(&music_dir.to_string_lossy())
+            )
         } else {
             String::new()
         };
@@ -736,7 +798,11 @@ impl SlskdClient {
     }
 
     /// Auto-provisions slskd YAML config at a target path with the specified credentials and API key.
-    pub fn ensure_slskd_config_at(target_path: &Path, username: &str, password: &str) -> Result<(PathBuf, String), String> {
+    pub fn ensure_slskd_config_at(
+        target_path: &Path,
+        username: &str,
+        password: &str,
+    ) -> Result<(PathBuf, String), String> {
         let port = Self::active_port();
         Self::ensure_slskd_config_at_with_key(target_path, username, password, port, None)
     }
@@ -744,15 +810,25 @@ impl SlskdClient {
     /// Auto-provisions the canonical `~/.config/orchestria/slskd.yml` config with the specified
     /// Soulseek credentials and an auto-generated API key (and mirrors to `tools/slskd/slskd.local.yml`
     /// when running inside the source repository).
-    pub fn ensure_slskd_config(username: &str, password: &str) -> Result<(PathBuf, String), String> {
+    pub fn ensure_slskd_config(
+        username: &str,
+        password: &str,
+    ) -> Result<(PathBuf, String), String> {
         let global_path = Self::canonical_config_path();
         let port = Self::active_port();
-        let (path, api_key) = Self::ensure_slskd_config_at_with_key(&global_path, username, password, port, None)?;
+        let (path, api_key) =
+            Self::ensure_slskd_config_at_with_key(&global_path, username, password, port, None)?;
 
         let local_dir = PathBuf::from("tools/slskd");
         if local_dir.is_dir() {
             let local_path = local_dir.join("slskd.local.yml");
-            let _ = Self::ensure_slskd_config_at_with_key(&local_path, username, password, port, Some(&api_key));
+            let _ = Self::ensure_slskd_config_at_with_key(
+                &local_path,
+                username,
+                password,
+                port,
+                Some(&api_key),
+            );
         }
 
         Ok((path, api_key))
@@ -916,7 +992,11 @@ impl SlskdClient {
                         .args(["-p", &pid.to_string(), "-o", "comm="])
                         .output()
                         .ok()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("slskd"))
+                        .map(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .to_ascii_lowercase()
+                                .contains("slskd")
+                        })
                         .unwrap_or(false);
                     if is_slskd {
                         let _ = std::process::Command::new("kill")
@@ -1002,7 +1082,10 @@ impl SlskdClient {
     /// Spawns Orchestria's managed `slskd` daemon with explicit Soulseek credentials and an
     /// auto-generated API key injected directly via environment variables AND synced to
     /// `~/.config/orchestria/slskd.yml`.
-    pub fn spawn_managed_daemon_with_credentials(username: &str, password: &str) -> Result<(), String> {
+    pub fn spawn_managed_daemon_with_credentials(
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
         let bin = crate::harvest::bootstrap::ToolResolver::resolve_slskd().ok_or_else(|| {
             "slskd daemon binary is not installed yet. Open [A] Soulseek Accounts and sign in to auto-download it."
                 .to_string()
@@ -1098,9 +1181,15 @@ impl SlskdClient {
             let _ = std::fs::remove_file(Self::pid_file_path());
             let tail = Self::recent_log_tail().unwrap_or_default();
             if tail.is_empty() {
-                return Err(format!("slskd did not respond on localhost:{} within 8s", port));
+                return Err(format!(
+                    "slskd did not respond on localhost:{} within 8s",
+                    port
+                ));
             }
-            return Err(format!("slskd failed to start on localhost:{}: {}", port, tail));
+            return Err(format!(
+                "slskd failed to start on localhost:{}: {}",
+                port, tail
+            ));
         }
 
         if let Ok(mut guard) = managed_state().lock() {
@@ -1187,13 +1276,19 @@ impl SlskdClient {
         F: Fn(String),
     {
         let client = Self::detect_local();
-        status_cb(format!("Authenticating '{}' with Soulseek server...", username));
+        status_cb(format!(
+            "Authenticating '{}' with Soulseek server...",
+            username
+        ));
 
         let mut last_state = String::from("Connecting");
         for attempt in 0..30 {
             match client.check_login_status().await {
                 Ok(SoulseekLoginStatus::Valid) => {
-                    status_cb(format!("Verified & connected to Soulseek as '{}'!", username));
+                    status_cb(format!(
+                        "Verified & connected to Soulseek as '{}'!",
+                        username
+                    ));
                     return Ok(client);
                 }
                 Ok(SoulseekLoginStatus::InvalidCredentials(reason)) => {
@@ -1262,7 +1357,10 @@ impl SlskdClient {
     }
 
     /// Fetches search results for an active search ID.
-    pub async fn get_search_results(&self, search_id: &str) -> Result<Vec<SlskdFileResult>, String> {
+    pub async fn get_search_results(
+        &self,
+        search_id: &str,
+    ) -> Result<Vec<SlskdFileResult>, String> {
         let url = format!(
             "{}/api/v0/searches/{}/responses",
             self.base_url,
@@ -1284,7 +1382,9 @@ impl SlskdClient {
             .map_err(|e| format!("Failed to parse JSON: {}", e))?;
 
         let mut results = Vec::new();
-        let resp_list_opt = json.as_array().or_else(|| json.get("responses").and_then(|r| r.as_array()));
+        let resp_list_opt = json
+            .as_array()
+            .or_else(|| json.get("responses").and_then(|r| r.as_array()));
 
         if let Some(responses) = resp_list_opt {
             for r in responses {
@@ -1351,18 +1451,25 @@ impl SlskdClient {
         let mut transfers = Vec::new();
         if let Some(user_arr) = json.as_array() {
             for user_obj in user_arr {
-                let username = user_obj["username"].as_str().unwrap_or_default().to_string();
+                let username = user_obj["username"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
                 if let Some(dir_arr) = user_obj["directories"].as_array() {
                     for dir_obj in dir_arr {
                         if let Some(files) = dir_obj["files"].as_array() {
                             for f in files {
-                                let filename = f["filename"].as_str().unwrap_or_default().to_string();
+                                let filename =
+                                    f["filename"].as_str().unwrap_or_default().to_string();
                                 let size = f["size"].as_u64().unwrap_or_default();
                                 let state = f["state"].as_str().unwrap_or("Unknown").to_string();
-                                let bytes_transferred = f["bytesTransferred"].as_u64().unwrap_or_default();
-                                let percent_complete = f["percentComplete"].as_f64().unwrap_or(0.0) as f32;
+                                let bytes_transferred =
+                                    f["bytesTransferred"].as_u64().unwrap_or_default();
+                                let percent_complete =
+                                    f["percentComplete"].as_f64().unwrap_or(0.0) as f32;
                                 let average_speed = f["averageSpeed"].as_f64().unwrap_or(0.0);
-                                let remaining_time = f["remainingTime"].as_str().map(|s| s.to_string());
+                                let remaining_time =
+                                    f["remainingTime"].as_str().map(|s| s.to_string());
 
                                 transfers.push(SlskdTransferFile {
                                     username: username.clone(),
@@ -1389,7 +1496,11 @@ impl SlskdClient {
         let url = format!("{}/api/v0/options", self.base_url);
         if let Ok(resp) = self.get(&url).send().await {
             if let Ok(json) = resp.json::<serde_json::Value>().await {
-                if let Some(p) = json.get("directories").and_then(|d| d.get("downloads")).and_then(|v| v.as_str()) {
+                if let Some(p) = json
+                    .get("directories")
+                    .and_then(|d| d.get("downloads"))
+                    .and_then(|v| v.as_str())
+                {
                     let path = std::path::PathBuf::from(p);
                     if path.exists() {
                         return path;
@@ -1398,7 +1509,8 @@ impl SlskdClient {
             }
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        let mac_default = std::path::PathBuf::from(&home).join("Library/Application Support/slskd/downloads");
+        let mac_default =
+            std::path::PathBuf::from(&home).join("Library/Application Support/slskd/downloads");
         if mac_default.exists() {
             return mac_default;
         }
@@ -1421,12 +1533,20 @@ impl SlskdClient {
         if resp.status().is_success() {
             Ok(())
         } else {
-            Err(format!("Trigger shares scan failed: HTTP {}", resp.status()))
+            Err(format!(
+                "Trigger shares scan failed: HTTP {}",
+                resp.status()
+            ))
         }
     }
 
     /// Queues a file for download from a Soulseek user.
-    pub async fn queue_download(&self, username: &str, filename: &str, size: u64) -> Result<(), String> {
+    pub async fn queue_download(
+        &self,
+        username: &str,
+        filename: &str,
+        size: u64,
+    ) -> Result<(), String> {
         let enc_user = Self::percent_encode_path_segment(username);
         let url = format!("{}/api/v0/transfers/downloads/{}", self.base_url, enc_user);
         let body = serde_json::json!([
@@ -1519,8 +1639,7 @@ impl SlskdClient {
             }
         }
 
-        std::fs::write(&path, updated)
-            .map_err(|e| format!("Failed writing slskd.yml: {}", e))
+        std::fs::write(&path, updated).map_err(|e| format!("Failed writing slskd.yml: {}", e))
     }
 
     /// Fetches all active downloads and their current transfer states.
@@ -1639,7 +1758,10 @@ mod tests {
         let app_info: Result<SlskdApplicationInfo, _> = serde_json::from_str(sample);
         assert!(app_info.is_ok());
         let info = app_info.unwrap();
-        assert_eq!(info.user.and_then(|u| u.username), Some("abdullah".to_string()));
+        assert_eq!(
+            info.user.and_then(|u| u.username),
+            Some("abdullah".to_string())
+        );
         let s = info.server.unwrap();
         assert!(s.is_connected);
         assert!(s.is_logged_in);
@@ -1648,7 +1770,10 @@ mod tests {
     #[test]
     fn test_slskd_username_is_read_from_soulseek_section() {
         let config = "web:\n  port: 5030\nsoulseek:\n  username: \"alice\"\n  password: secret\n";
-        assert_eq!(SlskdClient::username_from_config(config), Some("alice".to_string()));
+        assert_eq!(
+            SlskdClient::username_from_config(config),
+            Some("alice".to_string())
+        );
         let placeholder = "soulseek:\n  username: YOUR_SOULSEEK_USERNAME\n";
         assert_eq!(SlskdClient::username_from_config(placeholder), None);
     }
@@ -1668,8 +1793,14 @@ mod tests {
         assert!(SoulseekLoginStatus::Valid.is_valid());
         assert_eq!(SoulseekLoginStatus::Valid.display_badge(), "Verified");
         assert!(!SoulseekLoginStatus::InvalidCredentials("bad pass".into()).is_valid());
-        assert_eq!(SoulseekLoginStatus::InvalidCredentials("bad pass".into()).display_badge(), "Wrong Password");
-        assert_eq!(SoulseekLoginStatus::Connecting.display_badge(), "Connecting");
+        assert_eq!(
+            SoulseekLoginStatus::InvalidCredentials("bad pass".into()).display_badge(),
+            "Wrong Password"
+        );
+        assert_eq!(
+            SoulseekLoginStatus::Connecting.display_badge(),
+            "Connecting"
+        );
         assert_eq!(SoulseekLoginStatus::Offline.display_badge(), "Offline");
     }
 
@@ -1722,13 +1853,15 @@ mod tests {
     #[ignore]
     async fn test_live_slskd_bootstrap_and_api_key_auth() {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let bin = crate::harvest::bootstrap::ToolBootstrapper::bootstrap_slskd(
-            |_dl, _tot| {},
-            cancel,
-        )
-        .await
-        .expect("bootstrap_slskd should download and extract slskd binary");
-        assert!(bin.is_file(), "Bootstrapped slskd binary must exist: {:?}", bin);
+        let bin =
+            crate::harvest::bootstrap::ToolBootstrapper::bootstrap_slskd(|_dl, _tot| {}, cancel)
+                .await
+                .expect("bootstrap_slskd should download and extract slskd binary");
+        assert!(
+            bin.is_file(),
+            "Bootstrapped slskd binary must exist: {:?}",
+            bin
+        );
 
         SlskdClient::spawn_managed_daemon_with_credentials(
             "orchestria_smoke_probe",
@@ -1737,7 +1870,10 @@ mod tests {
         .expect("spawn_managed_daemon_with_credentials should launch slskd");
 
         let authed_client = SlskdClient::detect_local();
-        assert!(authed_client.api_key.is_some(), "Auto-generated API key must be active");
+        assert!(
+            authed_client.api_key.is_some(),
+            "Auto-generated API key must be active"
+        );
 
         // 1. Authenticated health check must succeed (HTTP 200 + valid JSON)
         let health = authed_client.check_server_health().await;

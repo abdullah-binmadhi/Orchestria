@@ -1,4 +1,4 @@
-use super::{StreamItemStatus, StreamQueueItem, StreamingHubState};
+use super::{next_queue_entry_id, StreamItemStatus, StreamQueueItem, StreamingHubState};
 use crate::harvest::library_sync::{
     DividerPlatformPriority, LibrarySyncEngine, LinkedAccountsConfig, TrackSortMode,
 };
@@ -11,6 +11,34 @@ impl StreamingHubState {
         if self.saved_playlists_modal.is_open {
             if let Some(action) = self.saved_playlists_modal.handle_key(code) {
                 self.apply_saved_playlists_action(action);
+            }
+            return;
+        }
+        if self.match_picker_open {
+            match code {
+                KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('A') => {
+                    self.match_picker_open = false;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if self.match_picker_selected > 0 {
+                        self.match_picker_selected -= 1;
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.match_picker_selected + 1 < self.match_picker_candidates.len() {
+                        self.match_picker_selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(cand) = self
+                        .match_picker_candidates
+                        .get(self.match_picker_selected)
+                        .cloned()
+                    {
+                        self.select_alternate_match(cand);
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -66,7 +94,10 @@ impl StreamingHubState {
                     if self.sort_mode == TrackSortMode::PlatformDividers {
                         self.apply_sort_mode(TrackSortMode::PlatformDividers);
                     } else {
-                        self.status_message = format!("Lead Platform set to: {}", self.divider_platform_priority.label());
+                        self.status_message = format!(
+                            "Lead Platform set to: {}",
+                            self.divider_platform_priority.label()
+                        );
                     }
                 }
                 KeyCode::Char('s') | KeyCode::Char('S') => {
@@ -77,7 +108,10 @@ impl StreamingHubState {
                     if self.sort_mode == TrackSortMode::PlatformDividers {
                         self.apply_sort_mode(TrackSortMode::PlatformDividers);
                     } else {
-                        self.status_message = format!("Divider Section Sub-Sort set to: {}", self.divider_sub_sort.label());
+                        self.status_message = format!(
+                            "Divider Section Sub-Sort set to: {}",
+                            self.divider_sub_sort.label()
+                        );
                     }
                 }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -85,10 +119,17 @@ impl StreamingHubState {
                     let mut cfg = LinkedAccountsConfig::load();
                     cfg.platform_color_mode = self.platform_color_mode;
                     let _ = cfg.save();
-                    self.status_message = format!("Platform Color Coding set to: {}", self.platform_color_mode.label());
+                    self.status_message = format!(
+                        "Platform Color Coding set to: {}",
+                        self.platform_color_mode.label()
+                    );
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.sort_modal_selected_idx = if self.sort_modal_selected_idx == 0 { modes.len() - 1 } else { self.sort_modal_selected_idx - 1 };
+                    self.sort_modal_selected_idx = if self.sort_modal_selected_idx == 0 {
+                        modes.len() - 1
+                    } else {
+                        self.sort_modal_selected_idx - 1
+                    };
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     self.sort_modal_selected_idx = (self.sort_modal_selected_idx + 1) % modes.len();
@@ -138,11 +179,16 @@ impl StreamingHubState {
                 self.jump_input.clear();
                 self.is_editing_search = true;
                 self.search_input.clear();
-                self.status_message = "Enter song name (Artist - Title) or paste Spotify/Apple/YouTube URL:".to_string();
+                self.status_message =
+                    "Enter song name (Artist - Title) or paste Spotify/Apple/YouTube URL:"
+                        .to_string();
             }
             KeyCode::Char(c @ '0'..='9') => {
                 self.jump_input.push(c);
-                self.status_message = format!("Jump to track #{}: Press [Enter] to play or [Esc] to cancel", self.jump_input);
+                self.status_message = format!(
+                    "Jump to track #{}: Press [Enter] to play or [Esc] to cancel",
+                    self.jump_input
+                );
             }
             KeyCode::Esc => {
                 self.jump_input.clear();
@@ -167,7 +213,11 @@ impl StreamingHubState {
                 if !self.queue.is_empty() {
                     self.selected_idx = (self.selected_idx + 10).min(self.queue.len() - 1);
                     self.queue_list_state.select(Some(self.selected_idx));
-                    self.status_message = format!("Jumped to track #{}/{}", self.selected_idx + 1, self.queue.len());
+                    self.status_message = format!(
+                        "Jumped to track #{}/{}",
+                        self.selected_idx + 1,
+                        self.queue.len()
+                    );
                 }
             }
             KeyCode::PageUp | KeyCode::Char('K') => {
@@ -175,7 +225,11 @@ impl StreamingHubState {
                 if !self.queue.is_empty() {
                     self.selected_idx = self.selected_idx.saturating_sub(10);
                     self.queue_list_state.select(Some(self.selected_idx));
-                    self.status_message = format!("Jumped to track #{}/{}", self.selected_idx + 1, self.queue.len());
+                    self.status_message = format!(
+                        "Jumped to track #{}/{}",
+                        self.selected_idx + 1,
+                        self.queue.len()
+                    );
                 }
             }
             KeyCode::Home | KeyCode::Char('g') => {
@@ -191,7 +245,11 @@ impl StreamingHubState {
                 if !self.queue.is_empty() {
                     self.selected_idx = self.queue.len() - 1;
                     self.queue_list_state.select(Some(self.selected_idx));
-                    self.status_message = format!("Jumped to end track #{}/{}", self.selected_idx + 1, self.queue.len());
+                    self.status_message = format!(
+                        "Jumped to end track #{}/{}",
+                        self.selected_idx + 1,
+                        self.queue.len()
+                    );
                 }
             }
             KeyCode::Enter => {
@@ -203,7 +261,11 @@ impl StreamingHubState {
                             self.play_track_at_index(target);
                             return;
                         } else {
-                            self.status_message = format!("Track #{} is out of range (1 - {}).", num, self.queue.len());
+                            self.status_message = format!(
+                                "Track #{} is out of range (1 - {}).",
+                                num,
+                                self.queue.len()
+                            );
                             return;
                         }
                     }
@@ -214,7 +276,8 @@ impl StreamingHubState {
             }
             KeyCode::Char(' ') => {
                 if self.queue.is_empty() {
-                    self.status_message = "Play Queue is empty. Add or import a playlist first.".to_string();
+                    self.status_message =
+                        "Play Queue is empty. Add or import a playlist first.".to_string();
                     return;
                 }
                 if let Some(idx) = self.currently_playing_idx {
@@ -225,13 +288,26 @@ impl StreamingHubState {
                         }
                     }
                 }
-                let has_loaded_audio = self.player.as_ref().map(|p| p.has_loaded_audio()).unwrap_or(false);
-                let needs_resolve = match self.currently_playing_idx.and_then(|i| self.queue.get(i)) {
+                let has_loaded_audio = self
+                    .player
+                    .as_ref()
+                    .map(|p| p.has_loaded_audio())
+                    .unwrap_or(false);
+                let needs_resolve = match self.currently_playing_idx.and_then(|i| self.queue.get(i))
+                {
                     None => true,
-                    Some(item) => matches!(item.status, StreamItemStatus::Failed(_) | StreamItemStatus::Queued) || !has_loaded_audio,
+                    Some(item) => {
+                        matches!(
+                            item.status,
+                            StreamItemStatus::Failed(_) | StreamItemStatus::Queued
+                        ) || !has_loaded_audio
+                    }
                 };
                 if needs_resolve {
-                    let target_idx = self.currently_playing_idx.unwrap_or(self.selected_idx).min(self.queue.len().saturating_sub(1));
+                    let target_idx = self
+                        .currently_playing_idx
+                        .unwrap_or(self.selected_idx)
+                        .min(self.queue.len().saturating_sub(1));
                     self.play_track_at_index(target_idx);
                     return;
                 }
@@ -246,7 +322,14 @@ impl StreamingHubState {
                             };
                         }
                     }
-                    self.status_message = format!("Universal Player: {}", if is_active { "PLAYING [Active DSP]" } else { "PAUSED" });
+                    self.status_message = format!(
+                        "Universal Player: {}",
+                        if is_active {
+                            "PLAYING [Active DSP]"
+                        } else {
+                            "PAUSED"
+                        }
+                    );
                 }
             }
             KeyCode::Left => {
@@ -266,13 +349,15 @@ impl StreamingHubState {
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 if let Some(ref p) = self.player {
                     let new_vol = p.adjust_volume_pct(5);
-                    self.status_message = format!("Universal Audio Player Volume: {}% (Persisted)", new_vol);
+                    self.status_message =
+                        format!("Universal Audio Player Volume: {}% (Persisted)", new_vol);
                 }
             }
             KeyCode::Char('-') | KeyCode::Char('_') => {
                 if let Some(ref p) = self.player {
                     let new_vol = p.adjust_volume_pct(-5);
-                    self.status_message = format!("Universal Audio Player Volume: {}% (Persisted)", new_vol);
+                    self.status_message =
+                        format!("Universal Audio Player Volume: {}% (Persisted)", new_vol);
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -283,29 +368,48 @@ impl StreamingHubState {
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.loop_mode = self.loop_mode.next();
-                self.status_message = format!("Playback Loop Mode: {} ([R] cycles Off -> 1 -> All)", self.loop_mode.label());
+                self.status_message = format!(
+                    "Playback Loop Mode: {} ([R] cycles Off -> 1 -> All)",
+                    self.loop_mode.label()
+                );
             }
             KeyCode::Char('z') | KeyCode::Char('Z') => {
                 self.shuffle = !self.shuffle;
                 self.shuffle_history.clear();
-                self.status_message = format!("Playback Shuffle: {} ([Z] toggles)", if self.shuffle { "ON (Randomized Order)" } else { "OFF (Sequential Order)" });
+                self.status_message = format!(
+                    "Playback Shuffle: {} ([Z] toggles)",
+                    if self.shuffle {
+                        "ON (Randomized Order)"
+                    } else {
+                        "OFF (Sequential Order)"
+                    }
+                );
             }
             KeyCode::Char('v') | KeyCode::Char('V') => {
                 self.cycle_viz_mode();
             }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                self.open_match_picker();
+            }
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 self.sort_modal_open = false;
                 self.toggle_sort_modal();
-                self.status_message = format!("Sort & Partition Queue (Current: {})", self.sort_mode.label());
+                self.status_message = format!(
+                    "Sort & Partition Queue (Current: {})",
+                    self.sort_mode.label()
+                );
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if !self.queue.is_empty() && self.selected_idx < self.queue.len() {
                     let removed = self.queue.remove(self.selected_idx);
+                    self.match_metadata.remove(&removed.entry_id);
+                    self.shuffle_history.retain(|&id| id != removed.entry_id);
                     if self.currently_playing_idx == Some(self.selected_idx) {
                         if let Some(ref p) = self.player {
                             p.stop();
                         }
                         self.currently_playing_idx = None;
+                        self.active_play_op_id = None;
                     } else if let Some(curr) = self.currently_playing_idx {
                         if curr > self.selected_idx {
                             self.currently_playing_idx = Some(curr - 1);
@@ -314,14 +418,25 @@ impl StreamingHubState {
                     if self.selected_idx >= self.queue.len() && !self.queue.is_empty() {
                         self.selected_idx = self.queue.len() - 1;
                     }
-                    self.queue_list_state.select(if self.queue.is_empty() { None } else { Some(self.selected_idx) });
-                    self.status_message = format!("Removed '{} - {}' from streaming queue.", removed.artist, removed.title);
+                    self.queue_list_state.select(if self.queue.is_empty() {
+                        None
+                    } else {
+                        Some(self.selected_idx)
+                    });
+                    self.status_message = format!(
+                        "Removed '{} - {}' from streaming queue.",
+                        removed.artist, removed.title
+                    );
                 }
             }
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 if let Some(ref p) = self.player {
                     p.stop();
                 }
+                self.queue_generation = self.queue_generation.wrapping_add(1);
+                self.active_play_op_id = None;
+                self.shuffle_history.clear();
+                self.match_metadata.clear();
                 self.queue.clear();
                 self.currently_playing_idx = None;
                 self.selected_idx = 0;
@@ -344,10 +459,15 @@ impl StreamingHubState {
         match action {
             AccountModalAction::ImportCollections(collections, deduplicate, sort_mode) => {
                 let browser = self.account_modal.selected_browser();
-                self.status_message = format!("Importing tracks from {} saved playlists...", collections.len());
+                self.status_message = format!(
+                    "Importing tracks from {} saved playlists...",
+                    collections.len()
+                );
                 let mut all_items = Vec::new();
                 for col in &collections {
-                    if let Ok(tracks) = LibrarySyncEngine::fetch_tracks_for_collection(col, &browser) {
+                    if let Ok(tracks) =
+                        LibrarySyncEngine::fetch_tracks_for_collection(col, &browser)
+                    {
                         let n = tracks.len();
                         for (idx, t) in tracks.into_iter().enumerate() {
                             let query = if let Some(ref url) = t.source_url {
@@ -360,33 +480,52 @@ impl StreamingHubState {
                                 format!("{} - {}", t.artist, t.title)
                             };
                             all_items.push(StreamQueueItem {
+                                entry_id: next_queue_entry_id(),
                                 title: t.title.clone(),
                                 artist: t.artist.clone(),
                                 album: t.album,
                                 duration_secs: t.duration_secs.map(|d| d as u32),
-                                quality_tier: AudioQualityTier::CloudOpus160,
+                                quality_tier: AudioQualityTier::Unknown,
+                                media_info: None,
                                 service: col.service,
                                 source_query: query,
                                 status: StreamItemStatus::Queued,
                                 audio_file_path: None,
                                 library_name: col.title.clone(),
-                                added_order: if n > 0 { ((idx as u64 + 1) * 1_000_000) / (n as u64) } else { 0 },
+                                added_order: if n > 0 {
+                                    ((idx as u64 + 1) * 1_000_000) / (n as u64)
+                                } else {
+                                    0
+                                },
+                                active_op_id: None,
                             });
                         }
                     }
                 }
 
-                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
+                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(
+                    all_items,
+                    deduplicate,
+                    sort_mode,
+                );
                 self.merge_items_into_queue(organized, deduplicate, sort_mode, false);
             }
             AccountModalAction::ImportTracks(tracks, deduplicate, sort_mode) => {
                 let all_items = Self::discovered_tracks_to_queue_items(tracks);
-                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
+                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(
+                    all_items,
+                    deduplicate,
+                    sort_mode,
+                );
                 self.merge_items_into_queue(organized, deduplicate, sort_mode, false);
             }
             AccountModalAction::PlayTracksNow(tracks, deduplicate, sort_mode) => {
                 let all_items = Self::discovered_tracks_to_queue_items(tracks);
-                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(all_items, deduplicate, sort_mode);
+                let organized = LibrarySyncEngine::deduplicate_and_organize_tracks(
+                    all_items,
+                    deduplicate,
+                    sort_mode,
+                );
                 self.merge_items_into_queue(organized, deduplicate, sort_mode, true);
             }
             AccountModalAction::Close => {

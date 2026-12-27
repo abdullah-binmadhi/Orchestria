@@ -10,16 +10,18 @@
    ▁▂▃▄▅▆▇█▇▆▅▄▃▂▁  ♫  DOWNLOAD · STREAM · SOUND STUDIO  ♫  ▁▂▃▄▅▆▇█▇▆▅▄▃▂▁
 ```
 
-### Download real high-quality music, stream all your playlists, and make everything on your computer sound richer — in one fast, distraction-free app.
+### Tune your headphones across apps. Play and organize your music from the terminal.
 
-![Version](https://img.shields.io/badge/version-v1.3.6-6366f1?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.5.0-6366f1?style=flat-square)
+![CI](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/ci.yml/badge.svg)
+![Nightly](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/nightly.yml/badge.svg)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-457%20passing-10b981?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-522%20passing-10b981?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)
 
 Works with **mouse & keyboard** · Runs on **macOS, Windows & Linux** · **Updates itself** automatically
 
-[Demo](#demo) · [Install](#install-in-seconds) · [The 3 Workspaces](#the-3-workspaces-at-a-glance) · [Sound Flavors](#pick-a-sound-flavor-ctrld) · [Shortcuts](#handy-keyboard-shortcuts)
+[Demo](#demo) · [Install](#install-in-seconds) · [The 3 Workspaces](#the-3-workspaces-at-a-glance) · [Sound Flavors](#pick-a-sound-flavor-ctrld) · [Reports & Device Matrix](#tested-device-matrix--measurement-reports) · [Shortcuts](#handy-keyboard-shortcuts)
 
 </div>
 
@@ -42,7 +44,7 @@ Press **`M`** anytime (or click) to jump between Orchestria's three focused work
   │      ↓  ♫  ↓  ♫  ↓       │   │     ▂ ▅ █ ▆ ▄ ▇ ▃ ▅      │   │     ⏮   ▶  ━━━━━  ⏭      │
   │                          │   │                          │   │                          │
   │  Find songs & albums     │   │  Improve all app audio   │   │  Spotify, Apple Music    │
-  │  Spot fake upgrades [V]  │   │  5,000+ gear presets [G] │   │  & YouTube Music in      │
+  │  Spot fake upgrades [V]  │   │  20 EQ + 35 presets [G]  │   │  & YouTube Music in      │
   │  Best / Auto / Fast MP3  │   │  Gaming Mode + 5 flavors │   │  one clean live queue    │
   ╰──────────────────────────╯   ╰──────────────────────────╯   ╰──────────────────────────╯
 ```
@@ -71,7 +73,7 @@ flowchart TD
     W1 --> W1C["Quality rules: Best · Auto · MP3"]:::leaf
 
     W2 --> W2A["System-wide sound (X)"]:::leaf
-    W2 --> W2B["5,000+ headphone presets (G)"]:::leaf
+    W2 --> W2B["20 EQ profiles · 35 mastering presets · Gear Wizard (G)"]:::leaf
     W2 --> W2C["Gaming Mode (Shift+G) & 5 flavors"]:::leaf
 
     W3 --> W3A["Unified Spotify · Apple · YT queue"]:::leaf
@@ -166,9 +168,9 @@ flowchart LR
     M -- "Standard MP3" --> FAST["Fast, compact<br/>download"]:::fast
 ```
 
-#### Spot Fake High-Quality Files Before Downloading (`V`)
+#### Check for Possible Transcoding With Evidence (`V`)
 
-Some files claim to be studio-quality when they are really just low-quality MP3s in disguise. Press **`V`** on any song or album to check its real sound detail first:
+Some lossless-container files show sharp high-frequency cutoffs characteristic of lossy transcodes. Press **`V`** on any song or album to inspect its spectral cutoff, cliff slope, dead-zone floor, active duration, and confidence level (`High confidence` vs `Inconclusive`) rather than relying on file size alone. See [`docs/SPECTRAL_VALIDATION_REPORT.md`](docs/SPECTRAL_VALIDATION_REPORT.md) for measured false-positive and false-negative rates across labeled categories.
 
 ```text
   Genuine CD / Studio File                  Fake Upgraded File
@@ -194,13 +196,15 @@ flowchart LR
     classDef b fill:#0284c7,stroke:#075985,color:#ffffff
     classDef c fill:#6366f1,stroke:#312e81,color:#ffffff
 
-    G["Press G"]:::a --> T["Pick Headphones,<br/>Speakers or Laptop"]:::b
-    T --> M["Choose from<br/>5,000+ Models"]:::b
+    G["Press G"]:::a --> T["Acoustic Gear Wizard:<br/>Headphones or Speakers"]:::b
+    T --> M["20 Bundled EQ Profiles<br/>+ 35 Mastering Presets<br/>+ EQ Import (Shift+I)"]:::b
     M --> D["Balanced Sound<br/>Applied Instantly"]:::c
 ```
 
+- **Bundled EQ & Presets:** Ships with **20 bundled EQ profiles** (including flat/Harman/IEF targets, popular headphones/IEMs, and genre curves) plus **35 mastering presets**.
+- **Acoustic Gear Wizard (`G`) & Profile Import (`Shift+I`):** Build tailored tuning for your headphones, earbuds, or speakers in the Gear Wizard, or import external EqualizerAPO / Squiglink parametric EQ files separately.
 - **Gaming Mode (`Shift+G`):** Boosts quiet footsteps and cues while gently softening sudden explosions — smooth, snappy, and low delay.
-- **Live Visualizer:** Watch your audio dance across **32 visual styles** and themes (Cyberpunk, Matrix, Retrowave, Vaporwave, Lo-Fi, Tokyo Night).
+- **Live Visualizer:** Watch your audio across **44 visual styles** (artistic displays and live monitoring views) and themes (Cyberpunk, Matrix, Retrowave, Vaporwave, Lo-Fi, Tokyo Night).
 
 #### Pick a Sound Flavor (`Ctrl+D`)
 
@@ -240,10 +244,9 @@ flowchart LR
     QUEUE --> PLAY["Instant Play<br/>with Live EQ"]:::p4
 ```
 
-- **Multi-playlist checkboxes:** Load and mix several playlists together in one click.
-- **Sort & Group dropdown:** Keep huge queues tidy and easy to navigate.
-- **Browser Library Import (`L`):** Pull saved playlists & liked songs from **Chrome, Safari, Firefox, Edge, Brave, or Zen**.
-- **Jump straight to any song:** Type a number (like `25` + `Enter`) or press `J` / `K` to skip 10 tracks at a time.
+- **Playlist origin vs. playback source:** Importing a **Spotify**, **Apple Music**, or **YouTube** playlist supplies the track list (*origin*), while actual audio plays through the downloaded **`yt-dlp` helper** (and optional `ffmpeg`), clearly labeled in Now Playing and the **`[A]` Playback Source & Alternative Matches** picker.
+- **Browser access & local caching:** Public links work without login; optional read-only browser cookie access (**Chrome, Safari, Firefox, Edge, Brave, or Zen**) helps with private playlists or auth-gated tracks. Resolved streams are cached locally in `~/.cache/orchestria/streams/` (up to **500 MB**, LRU evicted).
+- **Multi-playlist checkboxes & sorting:** Load and mix several playlists together, keep queues grouped cleanly, and press `0`–`9` + `Enter` or `J` / `K` to jump straight to any track.
 
 ---
 
@@ -329,7 +332,7 @@ sequenceDiagram
 
 | Key | What it does |
 | :--- | :--- |
-| `G` | Open headphone & speaker preset finder (5,000+ models) |
+| `G` | Open Acoustic Gear Wizard (headphones, IEMs & speakers) |
 | `Shift+G` | Turn Gaming Mode on / off |
 | `Arrow keys` | Pick a band or setting and adjust it |
 | `B` | Compare before vs. after (bypass sound changes) |
@@ -358,13 +361,33 @@ sequenceDiagram
 
 ---
 
-## Tested on Every Platform
+## Tested Device Matrix & Measurement Reports
 
-Orchestria includes **~380 automated checks** run across **macOS, Windows, and Linux** before every release — covering playback, safety, fake-file checks, album grouping, streaming, and updates.
+Orchestria publishes reproducible offline audio, real-time callback, release qualification, and spectral transcoding reports alongside explicit tracking of pending physical hardware checks.
+
+- **Device & Release Qualification Matrix:** [`docs/QUALIFICATION_MATRIX.md`](docs/QUALIFICATION_MATRIX.md) (OS/audio stack coverage, release-mode 80,000-callback latency results, media roundtrips, nightly stress seeds, and pending VM/hardware checks)
+- **Spectral Transcoding Validation Report:** [`docs/SPECTRAL_VALIDATION_REPORT.md`](docs/SPECTRAL_VALIDATION_REPORT.md) (per-category false-positive and false-negative rates with fixture evidence)
+- **Usability Study Kit (`v1.5.0`):** [`docs/USABILITY_STUDY_KIT.md`](docs/USABILITY_STUDY_KIT.md) (15-participant cross-OS protocol; human sessions pending)
+- **Live CI & Nightly Workflows:** [GitHub Actions CI](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/ci.yml) · [Nightly Stress](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/nightly.yml)
 
 ```bash
+# Full deterministic suite
 cargo test --locked -- --test-threads=1
+
+# Reproducible measurement reports (written under target/*-reports/)
+cargo test --locked --test audio_accuracy -- --nocapture
+cargo test --release --locked --test realtime_callback -- --nocapture
+cargo test --locked --test release_qualification -- --nocapture
+cargo test --locked --test spectral_validation -- --nocapture
 ```
+
+<details>
+<summary><b>GitHub repository metadata (aligned positioning)</b></summary>
+
+- **Description:** `Tune your headphones across apps. Play and organize your music from the terminal.`
+- **Topics:** `audio`, `equalizer`, `headphones`, `music-player`, `tui`, `rust`, `dsp`, `autoeq`, `pipewire`, `coreaudio`
+
+</details>
 
 ---
 

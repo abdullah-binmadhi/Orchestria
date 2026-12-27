@@ -1,5 +1,8 @@
 # 15 — Obsidian Second-Brain Integration
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 Status: **merged** — two-way bridge between Orchestria and a local Obsidian vault
 (live-verified against a real vault, §11).
 

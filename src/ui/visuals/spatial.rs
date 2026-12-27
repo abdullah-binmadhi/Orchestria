@@ -62,7 +62,12 @@ impl VisualsDashboard {
             hdr_rect,
         );
 
-        let plot_area = Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(1));
+        let plot_area = Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1),
+        );
         if plot_area.height == 0 || plot_area.width == 0 {
             return;
         }
@@ -171,7 +176,12 @@ impl VisualsDashboard {
             }
         }
 
-        grid[center_y][center_x] = ('▲', Style::default().fg(theme.primary).add_modifier(Modifier::BOLD));
+        grid[center_y][center_x] = (
+            '▲',
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
+        );
         if center_x >= 12 && center_x + 12 < w {
             for (i, c) in "[-90 L]".chars().enumerate() {
                 grid[center_y][i + 1] = (c, Style::default().fg(theme.text_dim));
@@ -191,7 +201,12 @@ impl VisualsDashboard {
             phase
         );
         for (i, ch) in status_str.chars().enumerate().take(w) {
-            grid[0][i] = (ch, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD));
+            grid[0][i] = (
+                ch,
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            );
         }
 
         let lines: Vec<Line> = grid
@@ -240,7 +255,9 @@ impl VisualsDashboard {
         let hdr = format!(" CORR: {:>+5.2} [{}]", phase, coherence_str);
         lines.push(Line::from(Span::styled(
             hdr.chars().take(w).collect::<String>(),
-            Style::default().fg(verdict_color).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(verdict_color)
+                .add_modifier(Modifier::BOLD),
         )));
 
         let gauge_w = w.saturating_sub(14).max(6);
@@ -249,7 +266,12 @@ impl VisualsDashboard {
         gauge_spans.push(Span::styled(" -1 [", Style::default().fg(Color::Red)));
         for col in 0..gauge_w {
             if col == pos {
-                gauge_spans.push(Span::styled("▲", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
+                gauge_spans.push(Span::styled(
+                    "▲",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
             } else if col == gauge_w / 2 {
                 gauge_spans.push(Span::styled("┼", Style::default().fg(Color::White)));
             } else if col < gauge_w / 2 {
@@ -265,9 +287,13 @@ impl VisualsDashboard {
         for r in 0..rem_rows {
             let hist_phase = self.correlation_history.get(r).copied().unwrap_or(phase);
             let bar_w = w.saturating_sub(14).max(4);
-            let h_pos = (((hist_phase + 1.0) / 2.0) * (bar_w.saturating_sub(1) as f32)).round() as usize;
+            let h_pos =
+                (((hist_phase + 1.0) / 2.0) * (bar_w.saturating_sub(1) as f32)).round() as usize;
             let mut strip_spans = Vec::new();
-            strip_spans.push(Span::styled(format!(" T-{:<2}[", r), Style::default().fg(theme.text_dim)));
+            strip_spans.push(Span::styled(
+                format!(" T-{:<2}[", r),
+                Style::default().fg(theme.text_dim),
+            ));
             for c in 0..bar_w {
                 if c == h_pos {
                     strip_spans.push(Span::styled(
@@ -315,10 +341,18 @@ impl VisualsDashboard {
         let h = area.height as usize;
         let mut lines = Vec::with_capacity(h);
 
-        let hdr = format!(" M/S: M {:>4.1}dB ({:.0}%)  S {:>4.1}dB ({:.0}%)", mid, mid_ratio * 100.0, side, side_ratio * 100.0);
+        let hdr = format!(
+            " M/S: M {:>4.1}dB ({:.0}%)  S {:>4.1}dB ({:.0}%)",
+            mid,
+            mid_ratio * 100.0,
+            side,
+            side_ratio * 100.0
+        );
         lines.push(Line::from(Span::styled(
             hdr.chars().take(w).collect::<String>(),
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
         )));
 
         let bar_w = w.saturating_sub(18).max(4);
@@ -326,25 +360,45 @@ impl VisualsDashboard {
         let mid_empty = bar_w.saturating_sub(mid_filled);
         lines.push(Line::from(vec![
             Span::styled(" MID:  ", Style::default().fg(theme.text)),
-            Span::styled(format!("[{}{}]", "█".repeat(mid_filled), "░".repeat(mid_empty)), Style::default().fg(theme.primary)),
-            Span::styled(format!(" {:>4.0}%", mid_ratio * 100.0), Style::default().fg(theme.text)),
+            Span::styled(
+                format!("[{}{}]", "█".repeat(mid_filled), "░".repeat(mid_empty)),
+                Style::default().fg(theme.primary),
+            ),
+            Span::styled(
+                format!(" {:>4.0}%", mid_ratio * 100.0),
+                Style::default().fg(theme.text),
+            ),
         ]));
 
         let side_filled = (side_ratio * bar_w as f32).round() as usize;
         let side_empty = bar_w.saturating_sub(side_filled);
         lines.push(Line::from(vec![
             Span::styled(" SIDE: ", Style::default().fg(theme.text)),
-            Span::styled(format!("[{}{}]", "█".repeat(side_filled), "░".repeat(side_empty)), Style::default().fg(theme.accent)),
-            Span::styled(format!(" {:>4.0}%", side_ratio * 100.0), Style::default().fg(theme.text)),
+            Span::styled(
+                format!("[{}{}]", "█".repeat(side_filled), "░".repeat(side_empty)),
+                Style::default().fg(theme.accent),
+            ),
+            Span::styled(
+                format!(" {:>4.0}%", side_ratio * 100.0),
+                Style::default().fg(theme.text),
+            ),
         ]));
 
-        let mono_safe = if side_ratio > 0.65 { "Heavy Side" } else { "Mono Safe" };
+        let mono_safe = if side_ratio > 0.65 {
+            "Heavy Side"
+        } else {
+            "Mono Safe"
+        };
         lines.push(Line::from(vec![
             Span::styled(" CHECK: ", Style::default().fg(theme.text_dim)),
             Span::styled(
                 mono_safe,
                 Style::default()
-                    .fg(if side_ratio > 0.65 { Color::Red } else { theme.success })
+                    .fg(if side_ratio > 0.65 {
+                        Color::Red
+                    } else {
+                        theme.success
+                    })
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
@@ -359,7 +413,11 @@ impl VisualsDashboard {
                 let ratio = if is_mid_side { mid_ratio } else { side_ratio };
                 let full_steps = (ratio * rem_rows as f32 * 8.0) as usize;
                 let step = full_steps.saturating_sub(row_idx * 8).min(8);
-                let color = if is_mid_side { theme.primary } else { theme.accent };
+                let color = if is_mid_side {
+                    theme.primary
+                } else {
+                    theme.accent
+                };
                 spans.push(Span::styled(blocks[step], Style::default().fg(color)));
             }
             lines.push(Line::from(spans));
@@ -384,19 +442,27 @@ impl VisualsDashboard {
 
         let max_spread = w.saturating_sub(18) / 2;
         let spread = (((phase.max(0.0) + 0.3) * 16.0) as usize).min(max_spread);
-        let aperture_pct = (spread * 8).min(180);
 
-        let hdr = format!(" BINAURAL APERTURE: {}% | HRTF Active", aperture_pct);
+        let hdr = format!(" STEREO APERTURE (Illustrative) | r = {:+.2}", phase);
         lines.push(Line::from(Span::styled(
             hdr.chars().take(w).collect::<String>(),
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
         )));
 
         let pad = w.saturating_sub(spread * 2 + 16) / 2;
-        let line_str = format!("{}[L] <{} (YOU) {}> [R]", " ".repeat(pad), "═".repeat(spread), "═".repeat(spread));
+        let line_str = format!(
+            "{}[L] <{} (YOU) {}> [R]",
+            " ".repeat(pad),
+            "═".repeat(spread),
+            "═".repeat(spread)
+        );
         lines.push(Line::from(Span::styled(
             line_str.chars().take(w).collect::<String>(),
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
         )));
 
         let rem_rows = h.saturating_sub(2);
@@ -407,9 +473,15 @@ impl VisualsDashboard {
             let mut spans = Vec::new();
             spans.push(Span::raw(" ".repeat(cur_pad)));
             spans.push(Span::styled("╭", Style::default().fg(theme.primary)));
-            spans.push(Span::styled("─".repeat(cur_spread), Style::default().fg(theme.secondary)));
+            spans.push(Span::styled(
+                "─".repeat(cur_spread),
+                Style::default().fg(theme.secondary),
+            ));
             spans.push(Span::styled("◆", Style::default().fg(theme.accent)));
-            spans.push(Span::styled("─".repeat(cur_spread), Style::default().fg(theme.secondary)));
+            spans.push(Span::styled(
+                "─".repeat(cur_spread),
+                Style::default().fg(theme.secondary),
+            ));
             spans.push(Span::styled("╮", Style::default().fg(theme.primary)));
             lines.push(Line::from(spans));
         }
@@ -462,7 +534,8 @@ impl VisualsDashboard {
 
         for k in 0..num_cloud {
             let angle = k as f32 * std::f32::consts::TAU / num_cloud as f32;
-            let rx = (angle.cos() * radius_x as f32 * amp * (1.0 - phase * 0.4) + balance * 6.0) as isize;
+            let rx = (angle.cos() * radius_x as f32 * amp * (1.0 - phase * 0.4) + balance * 6.0)
+                as isize;
             let ry = (angle.sin() * radius_y as f32 * amp) as isize;
             let cx = (mid_x as isize + rx).clamp(0, w as isize - 1) as usize;
             let cy = (mid_y as isize - ry).clamp(1, h as isize - 1) as usize;
@@ -476,9 +549,17 @@ impl VisualsDashboard {
             grid[cy][cx] = (cloud_ch, Style::default().fg(cloud_color));
         }
 
-        let status_str = format!(" DIAMOND SCOPE: L:{:>4.1} R:{:>4.1} dB | r:{:+.2}", peak_l, peak_r, phase);
+        let status_str = format!(
+            " DIAMOND SCOPE: L:{:>4.1} R:{:>4.1} dB | r:{:+.2}",
+            peak_l, peak_r, phase
+        );
         for (i, ch) in status_str.chars().enumerate().take(w) {
-            grid[0][i] = (ch, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD));
+            grid[0][i] = (
+                ch,
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            );
         }
 
         let lines: Vec<Line> = grid

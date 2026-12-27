@@ -39,11 +39,18 @@ impl NicotineConfig {
         let active_opt = Self::detect_local();
 
         // 1. Check environment variables
-        if let Ok(env_user) = std::env::var("SOULSEEK_USERNAME").or_else(|_| std::env::var("SOULSEEK_LOGIN")) {
+        if let Ok(env_user) =
+            std::env::var("SOULSEEK_USERNAME").or_else(|_| std::env::var("SOULSEEK_LOGIN"))
+        {
             let u = env_user.trim().to_string();
             if !u.is_empty() {
-                let pass = std::env::var("SOULSEEK_PASSWORD").or_else(|_| std::env::var("SOULSEEK_PASS")).ok();
-                let is_active = active_opt.as_ref().map(|a| a.username == u).unwrap_or(false);
+                let pass = std::env::var("SOULSEEK_PASSWORD")
+                    .or_else(|_| std::env::var("SOULSEEK_PASS"))
+                    .ok();
+                let is_active = active_opt
+                    .as_ref()
+                    .map(|a| a.username == u)
+                    .unwrap_or(false);
                 accounts.push(DiscoveredAccount {
                     username: u.clone(),
                     password: pass,
@@ -59,16 +66,28 @@ impl NicotineConfig {
         let mut paths: Vec<(PathBuf, &str)> = Vec::new();
         if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             let h = PathBuf::from(&home);
-            paths.push((h.join(".config/orchestria/soulseek.ini"), "Orchestria Config"));
+            paths.push((
+                h.join(".config/orchestria/soulseek.ini"),
+                "Orchestria Config",
+            ));
             paths.push((h.join(".config/nicotine/config"), "Nicotine+ (Config)"));
-            paths.push((h.join("Library/Application Support/Nicotine/config"), "Nicotine+ (macOS AppSupport)"));
-            paths.push((h.join("Library/Application Support/Nicotine+/config"), "Nicotine+ (macOS AppSupport)"));
+            paths.push((
+                h.join("Library/Application Support/Nicotine/config"),
+                "Nicotine+ (macOS AppSupport)",
+            ));
+            paths.push((
+                h.join("Library/Application Support/Nicotine+/config"),
+                "Nicotine+ (macOS AppSupport)",
+            ));
             paths.push((h.join(".nicotine/config"), "Nicotine+ (Legacy)"));
             paths.push((h.join(".SoulseekQt/soulseek.ini"), "SoulseekQt"));
         }
         if let Ok(appdata) = std::env::var("APPDATA") {
             let a = PathBuf::from(&appdata);
-            paths.push((a.join("orchestria/soulseek.ini"), "Orchestria Config (Windows)"));
+            paths.push((
+                a.join("orchestria/soulseek.ini"),
+                "Orchestria Config (Windows)",
+            ));
             paths.push((a.join("nicotine/config"), "Nicotine+ (Windows)"));
             paths.push((a.join("SoulseekQt/soulseek.ini"), "SoulseekQt (Windows)"));
         }
@@ -78,7 +97,10 @@ impl NicotineConfig {
                 if let Ok(content) = std::fs::read_to_string(&path) {
                     if let Some(cfg) = Self::parse_ini_content(&content) {
                         if !seen_usernames.contains(&cfg.username) {
-                            let is_active = active_opt.as_ref().map(|a| a.username == cfg.username).unwrap_or(false)
+                            let is_active = active_opt
+                                .as_ref()
+                                .map(|a| a.username == cfg.username)
+                                .unwrap_or(false)
                                 || (accounts.is_empty() && seen_usernames.is_empty());
                             seen_usernames.insert(cfg.username.clone());
                             accounts.push(DiscoveredAccount {
@@ -96,11 +118,20 @@ impl NicotineConfig {
 
         // 3. Scan slskd YAML configs
         let mut slskd_paths: Vec<(PathBuf, &str)> = Vec::new();
-        slskd_paths.push((PathBuf::from("tools/slskd/slskd.local.yml"), "slskd Local Daemon"));
+        slskd_paths.push((
+            PathBuf::from("tools/slskd/slskd.local.yml"),
+            "slskd Local Daemon",
+        ));
         if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             let h = PathBuf::from(&home);
-            slskd_paths.push((h.join(".config/orchestria/slskd.yml"), "Orchestria slskd Config"));
-            slskd_paths.push((h.join("Projects/Orchestria/tools/slskd/slskd.local.yml"), "slskd Workspace Daemon"));
+            slskd_paths.push((
+                h.join(".config/orchestria/slskd.yml"),
+                "Orchestria slskd Config",
+            ));
+            slskd_paths.push((
+                h.join("Projects/Orchestria/tools/slskd/slskd.local.yml"),
+                "slskd Workspace Daemon",
+            ));
         }
         for (path, label) in slskd_paths {
             if path.exists() {
@@ -141,7 +172,10 @@ impl NicotineConfig {
                     }
                     if let Some(user) = user_opt {
                         if !seen_usernames.contains(&user) {
-                            let is_active = active_opt.as_ref().map(|a| a.username == user).unwrap_or(false)
+                            let is_active = active_opt
+                                .as_ref()
+                                .map(|a| a.username == user)
+                                .unwrap_or(false)
                                 || (accounts.is_empty() && seen_usernames.is_empty());
                             seen_usernames.insert(user.clone());
                             accounts.push(DiscoveredAccount {
@@ -320,9 +354,10 @@ impl NicotineConfig {
             ))
         } else {
             // Check if another external source still holds this username after Orchestria removal
-            let remaining_ext = Self::discover_all_accounts()
-                .into_iter()
-                .find(|a| a.username.eq_ignore_ascii_case(username) && !a.source.to_ascii_lowercase().contains("orchestria"));
+            let remaining_ext = Self::discover_all_accounts().into_iter().find(|a| {
+                a.username.eq_ignore_ascii_case(username)
+                    && !a.source.to_ascii_lowercase().contains("orchestria")
+            });
             if let Some(ext) = remaining_ext {
                 Ok(RemoveAccountResult::RemovedFromOrchestriaExternalRemains(
                     ext.source,
@@ -484,12 +519,12 @@ impl NicotineConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthenticityBadge {
-    GenuineHiRes(u32, u32),     // bit_depth, sample_rate in kHz
-    GenuineCD,                  // 16-bit / 44.1kHz standard
-    PlausibleLossless,          // Standard valid FLAC/WAV
-    SuspectTranscode(String),   // Reason for suspicion
-    ProbedAuthentic(u32),       // Ground-truth verified cutoff in kHz
-    ProbedFake(u32),            // Ground-truth detected low cutoff in kHz
+    GenuineHiRes(u32, u32),   // bit_depth, sample_rate in kHz
+    GenuineCD,                // 16-bit / 44.1kHz standard
+    PlausibleLossless,        // Standard valid FLAC/WAV
+    SuspectTranscode(String), // Reason for suspicion
+    ProbedAuthentic(u32),     // Ground-truth verified cutoff in kHz
+    ProbedFake(u32),          // Ground-truth detected low cutoff in kHz
 }
 
 impl AuthenticityBadge {
@@ -528,7 +563,10 @@ impl AuthenticityBadge {
     }
 
     pub fn is_suspect_or_fake(&self) -> bool {
-        matches!(self, AuthenticityBadge::SuspectTranscode(_) | AuthenticityBadge::ProbedFake(_))
+        matches!(
+            self,
+            AuthenticityBadge::SuspectTranscode(_) | AuthenticityBadge::ProbedFake(_)
+        )
     }
 
     pub fn explanation(&self) -> String {
@@ -553,7 +591,7 @@ impl AuthenticityBadge {
                 }
             }
             AuthenticityBadge::ProbedFake(_) => {
-                "FAKE LOSSLESS: Audio was upsampled from a low-quality MP3/lossy file (cutoff detected)".to_string()
+                "POSSIBLE TRANSCODE (high confidence): sharp spectral cutoff detected — inspect evidence before discarding".to_string()
             }
         }
     }
@@ -561,11 +599,11 @@ impl AuthenticityBadge {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpeedTier {
-    EdgeCdn,           // 50 - 100+ MB/s line-speed direct CDN stream
-    DistributedSwarm,  // 15 - 25 MB/s multi-peer parallel swarm
-    HighSpeedPeer,     // >= 1.5 MB/s, <= 1 in queue
-    StandardPeer,      // 400 KB/s - 1.5 MB/s, <= 3 in queue
-    CongestedQueue,    // < 300 KB/s or > 4 in queue
+    EdgeCdn,          // 50 - 100+ MB/s line-speed direct CDN stream
+    DistributedSwarm, // 15 - 25 MB/s multi-peer parallel swarm
+    HighSpeedPeer,    // >= 1.5 MB/s, <= 1 in queue
+    StandardPeer,     // 400 KB/s - 1.5 MB/s, <= 3 in queue
+    CongestedQueue,   // < 300 KB/s or > 4 in queue
 }
 
 impl SpeedTier {
@@ -616,30 +654,51 @@ impl NicotineCandidate {
 
     pub fn evaluate_authenticity(&self) -> AuthenticityBadge {
         if let Some(ref probed) = self.probed_verdict {
-            match probed.verdict {
-                crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes => {
-                    return AuthenticityBadge::ProbedAuthentic((probed.cutoff_freq_hz / 1000.0).round() as u32);
+            return match probed.verdict {
+                crate::harvest::spectral::QualityVerdict::TrueLosslessHiRes
+                | crate::harvest::spectral::QualityVerdict::TrueLosslessCD
+                    if !probed.is_upsampled_hires =>
+                {
+                    AuthenticityBadge::ProbedAuthentic(
+                        (probed.cutoff_freq_hz / 1000.0).round() as u32,
+                    )
                 }
-                crate::harvest::spectral::QualityVerdict::TrueLosslessCD => {
-                    return AuthenticityBadge::ProbedAuthentic((probed.cutoff_freq_hz / 1000.0).round() as u32);
+                crate::harvest::spectral::QualityVerdict::FakeLossless(hz)
+                    if probed.confidence
+                        == crate::harvest::spectral::SpectralConfidence::ConfirmedFake =>
+                {
+                    AuthenticityBadge::ProbedFake(hz / 1000)
                 }
-                crate::harvest::spectral::QualityVerdict::FakeLossless(hz) |
-                crate::harvest::spectral::QualityVerdict::LossyCutoff(hz) => {
-                    return AuthenticityBadge::ProbedFake(hz / 1000);
-                }
-                crate::harvest::spectral::QualityVerdict::NearLossless320k => {
-                    return AuthenticityBadge::ProbedFake(20);
-                }
-            }
+                _ => AuthenticityBadge::SuspectTranscode(probed.evidence_summary()),
+            };
         }
 
         let lower_path = format!("{} {}", self.filename, self.directory_name()).to_lowercase();
         let suspect_tokens = [
-            "transcode", "upscale", "upscaled", "lossy to flac", "youtube",
-            "yt-dlp", "128k to flac", "converted", "webrip 128", "soundclick",
-            "webrip", "spotify-rip", "spotdl", "aac2flac", "mp3toflac",
-            "opus2flac", "fake flac", "fakeflac", "lossy-master", "rip from youtube",
-            "re-encoded", "192k to flac", "256k to flac", "320k to flac",
+            "transcode",
+            "upscale",
+            "upscaled",
+            "lossy to flac",
+            "youtube",
+            "yt-dlp",
+            "128k to flac",
+            "converted",
+            "webrip 128",
+            "soundclick",
+            "webrip",
+            "spotify-rip",
+            "spotdl",
+            "aac2flac",
+            "mp3toflac",
+            "opus2flac",
+            "fake flac",
+            "fakeflac",
+            "lossy-master",
+            "rip from youtube",
+            "re-encoded",
+            "192k to flac",
+            "256k to flac",
+            "320k to flac",
         ];
         for token in suspect_tokens {
             if lower_path.contains(token) {
@@ -659,30 +718,51 @@ impl NicotineCandidate {
         let mb = (self.size_bytes as f64) / (1024.0 * 1024.0);
 
         if is_lossless {
-            if (br == 128 || br == 160 || br == 192 || br == 256 || br == 320) && mb > 0.0 && mb < 18.0 {
-                return AuthenticityBadge::SuspectTranscode(format!("Lossless container reports exact lossy bitrate of {} kbps", br));
+            if (br == 128 || br == 160 || br == 192 || br == 256 || br == 320)
+                && mb > 0.0
+                && mb < 18.0
+            {
+                return AuthenticityBadge::SuspectTranscode(format!(
+                    "Lossless container reports exact lossy bitrate of {} kbps",
+                    br
+                ));
             }
             if br > 0 && br < 500 && mb > 0.0 && mb < 15.0 {
-                return AuthenticityBadge::SuspectTranscode(format!("Bitrate {} kbps is implausibly low for true lossless audio", br));
+                return AuthenticityBadge::SuspectTranscode(format!(
+                    "Bitrate {} kbps is implausibly low for true lossless audio",
+                    br
+                ));
             }
             if self.is_flac() && mb > 0.0 && mb < 4.0 {
-                return AuthenticityBadge::SuspectTranscode(format!("File size ({:.1} MB) is too small to contain true lossless audio", mb));
+                return AuthenticityBadge::SuspectTranscode(format!(
+                    "File size ({:.1} MB) is too small to contain true lossless audio",
+                    mb
+                ));
             }
             if self.is_wav() && mb > 0.0 && mb < 8.0 {
-                return AuthenticityBadge::SuspectTranscode(format!("WAV size ({:.1} MB) is too small for uncompressed PCM audio", mb));
+                return AuthenticityBadge::SuspectTranscode(format!(
+                    "WAV size ({:.1} MB) is too small for uncompressed PCM audio",
+                    mb
+                ));
             }
         }
 
         if bit_depth >= 24 || sample_rate >= 88200 {
             if br > 0 && br < 1200 {
-                return AuthenticityBadge::SuspectTranscode(format!("Bitrate {} kbps is implausibly low for genuine {}/{}", br, bit_depth, sample_rate));
+                return AuthenticityBadge::SuspectTranscode(format!(
+                    "Bitrate {} kbps is implausibly low for genuine {}/{}",
+                    br, bit_depth, sample_rate
+                ));
             }
             return AuthenticityBadge::GenuineHiRes(bit_depth, sample_rate / 1000);
         }
 
         if sample_rate == 44100 && bit_depth == 16 {
             if br > 0 && br < 400 && mb > 0.0 && mb < 12.0 {
-                return AuthenticityBadge::SuspectTranscode(format!("Bitrate {} kbps is too low for Red Book CD FLAC", br));
+                return AuthenticityBadge::SuspectTranscode(format!(
+                    "Bitrate {} kbps is too low for Red Book CD FLAC",
+                    br
+                ));
             }
             return AuthenticityBadge::GenuineCD;
         }
@@ -739,7 +819,13 @@ impl NicotineCandidate {
     pub fn formatted_resolution(&self) -> String {
         let depth_str = match self.bit_depth {
             Some(d) => format!("{}-bit", d),
-            None => if self.is_flac() { "Lossless".to_string() } else { "16-bit".to_string() },
+            None => {
+                if self.is_flac() {
+                    "Lossless".to_string()
+                } else {
+                    "16-bit".to_string()
+                }
+            }
         };
         let rate_str = match self.sample_rate {
             Some(sr) => format!("{:.1} kHz", (sr as f32) / 1000.0),
@@ -783,7 +869,13 @@ impl NicotineCandidate {
         let combined = format!("{} {}", self.filename, self.directory_name()).to_lowercase();
         let clean_combined: String = combined
             .chars()
-            .map(|ch| if ch.is_alphanumeric() || ch.is_whitespace() { ch } else { ' ' })
+            .map(|ch| {
+                if ch.is_alphanumeric() || ch.is_whitespace() {
+                    ch
+                } else {
+                    ' '
+                }
+            })
             .collect();
         let mut score = 0u32;
 
@@ -793,10 +885,12 @@ impl NicotineCandidate {
         let mut artist_matched = false;
         if !clean_artist.is_empty() {
             let tokens: Vec<&str> = clean_artist.split_whitespace().collect();
-            if !tokens.is_empty() && tokens.iter().all(|t| {
-                let clean_t: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
-                clean_combined.contains(&clean_t) || combined.contains(t)
-            }) {
+            if !tokens.is_empty()
+                && tokens.iter().all(|t| {
+                    let clean_t: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
+                    clean_combined.contains(&clean_t) || combined.contains(t)
+                })
+            {
                 artist_matched = true;
                 score += 30_000;
             }
@@ -805,10 +899,12 @@ impl NicotineCandidate {
         let mut title_matched = false;
         if !clean_title.is_empty() {
             let tokens: Vec<&str> = clean_title.split_whitespace().collect();
-            if !tokens.is_empty() && tokens.iter().all(|t| {
-                let clean_t: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
-                clean_combined.contains(&clean_t) || combined.contains(t)
-            }) {
+            if !tokens.is_empty()
+                && tokens.iter().all(|t| {
+                    let clean_t: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
+                    clean_combined.contains(&clean_t) || combined.contains(t)
+                })
+            {
                 title_matched = true;
                 score += 40_000;
             }
@@ -1001,7 +1097,10 @@ downloaddir = /Users/test/Music/NicotineDownloads
         let temp_dir = std::env::temp_dir().join("orchestria_test_acc");
         let _ = std::fs::create_dir_all(&temp_dir);
         let ini_file = temp_dir.join("soulseek.ini");
-        let _ = std::fs::write(&ini_file, "[server]\nlogin = test_save_user\npassw = test_pass\n");
+        let _ = std::fs::write(
+            &ini_file,
+            "[server]\nlogin = test_save_user\npassw = test_pass\n",
+        );
 
         let content = std::fs::read_to_string(&ini_file).unwrap();
         let parsed = NicotineConfig::parse_ini_content(&content).unwrap();
@@ -1075,7 +1174,12 @@ downloaddir = /Users/test/Music/NicotineDownloads
         let congested_score = score_candidate(&congested_hires);
 
         // Instant start peer must comfortably outrank congested donor-only peer
-        assert!(instant_score > congested_score, "Instant start 16-bit FLAC ({}) should outrank congested 24-bit FLAC ({})", instant_score, congested_score);
+        assert!(
+            instant_score > congested_score,
+            "Instant start 16-bit FLAC ({}) should outrank congested 24-bit FLAC ({})",
+            instant_score,
+            congested_score
+        );
     }
 
     #[test]
@@ -1093,7 +1197,10 @@ downloaddir = /Users/test/Music/NicotineDownloads
         // Write credentials first, then toggle to Off and verify credentials remain intact
         std::fs::write(&tmp, "[server]\nlogin = audiophile\npassw = secret123\n").unwrap();
         NicotineConfig::save_share_policy_to(&tmp, &SharePolicy::Off).unwrap();
-        assert_eq!(NicotineConfig::load_share_policy_from(&tmp), SharePolicy::Off);
+        assert_eq!(
+            NicotineConfig::load_share_policy_from(&tmp),
+            SharePolicy::Off
+        );
         let parsed = NicotineConfig::parse_ini_content(&std::fs::read_to_string(&tmp).unwrap())
             .expect("credentials must stay intact");
         assert_eq!(parsed.username, "audiophile");
@@ -1109,10 +1216,8 @@ downloaddir = /Users/test/Music/NicotineDownloads
     #[test]
     fn test_remove_account_wipes_orchestria_configs_preserving_share_policy() {
         use crate::harvest::soulseek::SharePolicy;
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "orchestria_remove_acc_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("orchestria_remove_acc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -1128,22 +1233,25 @@ downloaddir = /Users/test/Music/NicotineDownloads
         let res = NicotineConfig::remove_account_in_dir(&tmp_dir, "test_user", "Orchestria Config")
             .unwrap();
         assert_eq!(res, RemoveAccountResult::RemovedCompletely);
-        assert!(!slskd_path.exists(), "slskd.yml must be deleted on account removal");
+        assert!(
+            !slskd_path.exists(),
+            "slskd.yml must be deleted on account removal"
+        );
 
         let remaining = std::fs::read_to_string(&ini_path).unwrap();
         assert!(!remaining.contains("test_user"));
         assert!(!remaining.contains("supersecret"));
         assert_eq!(NicotineConfig::parse_ini_content(&remaining), None);
         // SharePolicy preference must be preserved!
-        assert_eq!(NicotineConfig::load_share_policy_from(&ini_path), SharePolicy::Off);
+        assert_eq!(
+            NicotineConfig::load_share_policy_from(&ini_path),
+            SharePolicy::Off
+        );
 
         // External account source reports external config untouched
-        let ext_res = NicotineConfig::remove_account_in_dir(
-            &tmp_dir,
-            "ext_user",
-            "Nicotine+ (Config)",
-        )
-        .unwrap();
+        let ext_res =
+            NicotineConfig::remove_account_in_dir(&tmp_dir, "ext_user", "Nicotine+ (Config)")
+                .unwrap();
         assert_eq!(
             ext_res,
             RemoveAccountResult::RemovedFromOrchestriaExternalRemains("Nicotine+ (Config)".into())

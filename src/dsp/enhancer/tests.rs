@@ -3,7 +3,11 @@ use super::*;
 #[test]
 fn test_enhancer_presets_count_and_application() {
     let presets = MasteringPreset::all();
-    assert_eq!(presets.len(), 35, "Should provide 35 handcrafted audiophile and genre presets");
+    assert_eq!(
+        presets.len(),
+        35,
+        "Should provide 35 handcrafted audiophile and genre presets"
+    );
 
     let mut enh = AudiophileEnhancer::new(48000.0);
     let gear = AcousticGearProfile::default();
@@ -15,8 +19,14 @@ fn test_enhancer_presets_count_and_application() {
         assert!(!preset.name.is_empty());
         assert!(!preset.description.is_empty());
         assert!(!preset.target.is_empty());
-        assert!(preset.limiter_ceiling_dbfs <= -0.1, "Limiter ceiling must protect against inter-sample peaks");
-        assert!(preset.recommended_headroom_db() >= 0.0, "Headroom should always be non-negative");
+        assert!(
+            preset.limiter_ceiling_dbfs <= -0.1,
+            "Limiter ceiling must protect against inter-sample peaks"
+        );
+        assert!(
+            preset.recommended_headroom_db() >= 0.0,
+            "Headroom should always be non-negative"
+        );
     }
 }
 
@@ -54,7 +64,10 @@ fn test_mono_bass_consolidation() {
     let mut audio = vec![[1.0f32, -1.0f32]; 256];
     enh.process(&mut audio);
 
-    assert!(audio[200][0].abs() < 0.5, "Sub-bass out-of-phase energy should be collapsed");
+    assert!(
+        audio[200][0].abs() < 0.5,
+        "Sub-bass out-of-phase energy should be collapsed"
+    );
 }
 
 #[test]
@@ -76,7 +89,10 @@ fn test_tape_emulation_and_transient_shaper() {
 fn test_esports_tactical_gaming_preset_and_radar_processing() {
     let presets = MasteringPreset::all();
     let gaming_preset = &presets[20];
-    assert_eq!(gaming_preset.name, "21. Esports Tactical & Low-Latency Gaming");
+    assert_eq!(
+        gaming_preset.name,
+        "21. Esports Tactical & Low-Latency Gaming"
+    );
     assert!(gaming_preset.game_mode);
     assert!(gaming_preset.radar_eq);
     assert!(gaming_preset.spike_shield);
@@ -117,11 +133,26 @@ fn test_dac_hardware_flavor_cycling_and_parsing() {
 
     assert_eq!(f0.cycle_prev(), DacHardwareFlavor::SchiitMultibit);
 
-    assert_eq!(DacHardwareFlavor::from_str_loose("ifi"), Some(DacHardwareFlavor::IfiZenDac));
-    assert_eq!(DacHardwareFlavor::from_str_loose("chord"), Some(DacHardwareFlavor::ChordMojo2));
-    assert_eq!(DacHardwareFlavor::from_str_loose("ibasso"), Some(DacHardwareFlavor::IbassoDcPro));
-    assert_eq!(DacHardwareFlavor::from_str_loose("schiit"), Some(DacHardwareFlavor::SchiitMultibit));
-    assert_eq!(DacHardwareFlavor::from_str_loose("oem"), Some(DacHardwareFlavor::StockOemPlus));
+    assert_eq!(
+        DacHardwareFlavor::from_str_loose("ifi"),
+        Some(DacHardwareFlavor::IfiZenDac)
+    );
+    assert_eq!(
+        DacHardwareFlavor::from_str_loose("chord"),
+        Some(DacHardwareFlavor::ChordMojo2)
+    );
+    assert_eq!(
+        DacHardwareFlavor::from_str_loose("ibasso"),
+        Some(DacHardwareFlavor::IbassoDcPro)
+    );
+    assert_eq!(
+        DacHardwareFlavor::from_str_loose("schiit"),
+        Some(DacHardwareFlavor::SchiitMultibit)
+    );
+    assert_eq!(
+        DacHardwareFlavor::from_str_loose("oem"),
+        Some(DacHardwareFlavor::StockOemPlus)
+    );
 }
 
 #[test]
@@ -142,8 +173,16 @@ fn test_dac_mimicker_engine_processing_and_crossfade() {
     engine.set_flavor(DacHardwareFlavor::StockOemPlus);
     engine.process(&mut oem_sig);
     for frame in &oem_sig {
-        assert!((frame[0] - 0.42).abs() < 1e-6, "Stock OEM+ must be bit-perfect pass-through: got {}", frame[0]);
-        assert!((frame[1] - (-0.38)).abs() < 1e-6, "Stock OEM+ must be bit-perfect pass-through: got {}", frame[1]);
+        assert!(
+            (frame[0] - 0.42).abs() < 1e-6,
+            "Stock OEM+ must be bit-perfect pass-through: got {}",
+            frame[0]
+        );
+        assert!(
+            (frame[1] - (-0.38)).abs() < 1e-6,
+            "Stock OEM+ must be bit-perfect pass-through: got {}",
+            frame[1]
+        );
     }
 
     // Process test signal with each flavor and assert audible variance and stability
@@ -167,7 +206,12 @@ fn test_dac_mimicker_engine_processing_and_crossfade() {
         if *flavor != DacHardwareFlavor::StockOemPlus {
             let last = test_sig.last().unwrap();
             let diff_l = (last[0] - 0.5).abs();
-            assert!(diff_l > 0.001, "Flavor {:?} must produce distinct audible modification: diff={}", flavor, diff_l);
+            assert!(
+                diff_l > 0.001,
+                "Flavor {:?} must produce distinct audible modification: diff={}",
+                flavor,
+                diff_l
+            );
         }
     }
 
@@ -189,20 +233,51 @@ fn test_speaker_and_bookshelf_acoustic_adaptations() {
     // 1. Built-in Laptop Speakers
     let laptop_gear = AcousticGearProfile::default_builtin_speakers("MacBook Air");
     enh.apply_preset_with_gear(&preset, &laptop_gear);
-    assert!(enh.spatial_width >= 1.30, "Laptop speakers should expand spatial width for narrow stereo chassis: got {}", enh.spatial_width);
-    assert_eq!(enh.crossfeed, CrossfeedMode::Off, "Laptop speakers should disable headphone crossfeed");
-    assert!(enh.subsonic_filter, "Laptop speakers should engage subsonic protection filter");
-    assert_eq!(enh.subsonic_freq, 45.0, "Subsonic high-pass should be tuned to 45Hz for micro-woofers");
+    assert!(
+        enh.spatial_width >= 1.30,
+        "Laptop speakers should expand spatial width for narrow stereo chassis: got {}",
+        enh.spatial_width
+    );
+    assert_eq!(
+        enh.crossfeed,
+        CrossfeedMode::Off,
+        "Laptop speakers should disable headphone crossfeed"
+    );
+    assert!(
+        enh.subsonic_filter,
+        "Laptop speakers should engage subsonic protection filter"
+    );
+    assert_eq!(
+        enh.subsonic_freq, 45.0,
+        "Subsonic high-pass should be tuned to 45Hz for micro-woofers"
+    );
     assert!(!enh.mono_bass, "Laptop speakers should not clamp mono bass");
 
     // 2. Desktop Bookshelf Speakers
     let bookshelf_gear = AcousticGearProfile::default_bookshelf_speakers();
     enh.apply_preset_with_gear(&preset, &bookshelf_gear);
-    assert!(enh.spatial_width <= 1.25, "Bookshelf monitors should maintain true nearfield imaging: got {}", enh.spatial_width);
-    assert_eq!(enh.crossfeed, CrossfeedMode::Off, "Bookshelf speakers should disable headphone crossfeed");
-    assert!(enh.subsonic_filter, "Bookshelf speakers should engage subsonic filter");
-    assert_eq!(enh.subsonic_freq, 35.0, "Subsonic high-pass should be 35Hz for desktop monitors");
-    assert!(!enh.mono_bass, "Bookshelf monitors should preserve stereo bass");
+    assert!(
+        enh.spatial_width <= 1.25,
+        "Bookshelf monitors should maintain true nearfield imaging: got {}",
+        enh.spatial_width
+    );
+    assert_eq!(
+        enh.crossfeed,
+        CrossfeedMode::Off,
+        "Bookshelf speakers should disable headphone crossfeed"
+    );
+    assert!(
+        enh.subsonic_filter,
+        "Bookshelf speakers should engage subsonic filter"
+    );
+    assert_eq!(
+        enh.subsonic_freq, 35.0,
+        "Subsonic high-pass should be 35Hz for desktop monitors"
+    );
+    assert!(
+        !enh.mono_bass,
+        "Bookshelf monitors should preserve stereo bass"
+    );
 
     // 3. Contrast with IEM (KATO style)
     let iem_gear = AcousticGearProfile {
@@ -219,9 +294,16 @@ fn test_speaker_and_bookshelf_acoustic_adaptations() {
         linked_device: None,
     };
     enh.apply_preset_with_gear(&preset, &iem_gear);
-    assert!(enh.spatial_width <= 1.25, "IEM must cap spatial width <= 1.25: got {}", enh.spatial_width);
+    assert!(
+        enh.spatial_width <= 1.25,
+        "IEM must cap spatial width <= 1.25: got {}",
+        enh.spatial_width
+    );
     assert!(enh.mono_bass, "IEM must enforce mono bass");
-    assert!(enh.mono_bass_freq >= 85.0, "IEM mono bass frequency must be at least 85Hz");
+    assert!(
+        enh.mono_bass_freq >= 85.0,
+        "IEM mono bass frequency must be at least 85Hz"
+    );
     assert!(enh.deesser_enabled, "IEM should engage de-esser");
 }
 
@@ -235,20 +317,33 @@ fn test_dynamic_speaker_placement_and_target_dsp_adaptations() {
     laptop_gear.speaker_placement = SpeakerPlacement::ElevatedStand;
     laptop_gear.speaker_target = SpeakerCalibrationTarget::SpatialExpansion;
     enh.apply_preset_with_gear(&preset, &laptop_gear);
-    assert!(enh.spatial_width >= 1.20, "Elevated stand + spatial expansion should widen stage: got {}", enh.spatial_width);
+    assert!(
+        enh.spatial_width >= 1.20,
+        "Elevated stand + spatial expansion should widen stage: got {}",
+        enh.spatial_width
+    );
     assert_eq!(enh.crossfeed, CrossfeedMode::Off);
 
     // 2. Laptop on desk with vocal clarity target
     laptop_gear.speaker_placement = SpeakerPlacement::DeskSurface;
     laptop_gear.speaker_target = SpeakerCalibrationTarget::VocalClarity;
     enh.apply_preset_with_gear(&preset, &laptop_gear);
-    assert!(enh.deharsh_enabled, "Vocal clarity target should engage deharsh filter to tame boxiness");
-    assert!(enh.air_clarity_db >= 1.0, "Vocal clarity should lift upper speech presence");
+    assert!(
+        enh.deharsh_enabled,
+        "Vocal clarity target should engage deharsh filter to tame boxiness"
+    );
+    assert!(
+        enh.air_clarity_db >= 1.0,
+        "Vocal clarity should lift upper speech presence"
+    );
 
     // 3. Laptop with bass protection target
     laptop_gear.speaker_target = SpeakerCalibrationTarget::BassProtection;
     enh.apply_preset_with_gear(&preset, &laptop_gear);
-    assert_eq!(enh.subsonic_freq, 52.0, "Bass protection target must engage tighter 52Hz subsonic guard");
+    assert_eq!(
+        enh.subsonic_freq, 52.0,
+        "Bass protection target must engage tighter 52Hz subsonic guard"
+    );
 
     // 4. Bookshelf speakers: rear ported close to wall corner
     let mut bookshelf = AcousticGearProfile::default_bookshelf_speakers();
@@ -263,7 +358,10 @@ fn test_dynamic_speaker_placement_and_target_dsp_adaptations() {
     overear.coupling = GearCoupling::VelourPads;
     let baseline_bass = preset.bass_punch_db;
     enh.apply_preset_with_gear(&preset, &overear);
-    assert!(enh.bass_punch_db >= baseline_bass, "Velour pads should gently compensate for porous seal");
+    assert!(
+        enh.bass_punch_db >= baseline_bass,
+        "Velour pads should gently compensate for porous seal"
+    );
 }
 
 #[test]
@@ -309,8 +407,20 @@ fn test_every_form_factor_and_tonal_balance_produces_finite_safe_output() {
                 .collect();
             enh.process(&mut buf);
             for &[ol, or] in &buf {
-                assert!(ol.is_finite() && or.is_finite(), "Non-finite output for {:?}/{:?}", ff, tb);
-                assert!(ol.abs() <= 1.2 && or.abs() <= 1.2, "Runaway output for {:?}/{:?}: ({}, {})", ff, tb, ol, or);
+                assert!(
+                    ol.is_finite() && or.is_finite(),
+                    "Non-finite output for {:?}/{:?}",
+                    ff,
+                    tb
+                );
+                assert!(
+                    ol.abs() <= 1.2 && or.abs() <= 1.2,
+                    "Runaway output for {:?}/{:?}: ({}, {})",
+                    ff,
+                    tb,
+                    ol,
+                    or
+                );
             }
             assert!(!gear.dsp_effect_summary().is_empty());
         }

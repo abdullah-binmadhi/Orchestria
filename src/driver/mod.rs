@@ -1,6 +1,7 @@
 //! Orchestria Cross-Platform Audio Driver Management, System Loopback Binding & OS Elevation.
 
 pub mod bundle;
+pub mod interface;
 pub mod linux;
 pub mod windows;
 
@@ -171,7 +172,10 @@ mod macos_driver {
     pub fn check_system_audio_health() -> SystemAudioHealth {
         let st = check_status();
         let ver = installed_driver_version();
-        let needs_upgrade = st.installed && ver.map(|v| v < EXPECTED_DRIVER_BUNDLE_VERSION).unwrap_or(true);
+        let needs_upgrade = st.installed
+            && ver
+                .map(|v| v < EXPECTED_DRIVER_BUNDLE_VERSION)
+                .unwrap_or(true);
         let shm_ready = crate::dsp::shm_capture::ShmRingReader::is_available();
         let phys_name = first_physical_output_device_id().and_then(get_device_name);
 
@@ -186,7 +190,10 @@ mod macos_driver {
             default_output_name: st.current_default_device_name,
             missing_system_packages: Vec::new(),
             fix_hint: if !st.installed || needs_upgrade {
-                Some("Run `orchestria driver install-gui` (or press F12 inside Orchestria)".to_string())
+                Some(
+                    "Run `orchestria driver install-gui` (or press F12 inside Orchestria)"
+                        .to_string(),
+                )
             } else {
                 None
             },
@@ -245,7 +252,10 @@ mod macos_driver {
         if status == 0 {
             Ok(())
         } else {
-            Err(format!("AudioObjectSetPropertyData failed with status: {}", status))
+            Err(format!(
+                "AudioObjectSetPropertyData failed with status: {}",
+                status
+            ))
         }
     }
 
@@ -290,13 +300,7 @@ mod macos_driver {
         };
         let mut size: u32 = 0;
         let status = unsafe {
-            AudioObjectGetPropertyDataSize(
-                device_id,
-                &address,
-                0,
-                std::ptr::null(),
-                &mut size,
-            )
+            AudioObjectGetPropertyDataSize(device_id, &address, 0, std::ptr::null(), &mut size)
         };
         status == 0 && size > 0
     }
@@ -360,7 +364,12 @@ mod macos_driver {
         }
         list.sort_by_key(|(_, name)| {
             let n = name.to_lowercase();
-            if n.contains("ibasso") || n.contains("dac") || n.contains("fiio") || n.contains("chord") || n.contains("schiit") {
+            if n.contains("ibasso")
+                || n.contains("dac")
+                || n.contains("fiio")
+                || n.contains("chord")
+                || n.contains("schiit")
+            {
                 0
             } else if n.contains("headphone") {
                 1
@@ -377,7 +386,10 @@ mod macos_driver {
 
     /// Picks the highest-priority physical output device ID available on this Mac.
     pub fn first_physical_output_device_id() -> Option<u32> {
-        list_physical_output_devices().into_iter().next().map(|(id, _)| id)
+        list_physical_output_devices()
+            .into_iter()
+            .next()
+            .map(|(id, _)| id)
     }
 
     /// Find device ID matching a substring.
@@ -522,7 +534,10 @@ mod macos_driver {
         if any_success {
             Ok(())
         } else {
-            Err(format!("unmute_device failed or not supported on device {}", device_id))
+            Err(format!(
+                "unmute_device failed or not supported on device {}",
+                device_id
+            ))
         }
     }
 
@@ -573,14 +588,7 @@ mod macos_driver {
         let mut fetched = false;
         for base in &base_urls {
             let ok_archive = Command::new("curl")
-                .args([
-                    "-fsSL",
-                    "--retry",
-                    "2",
-                    "--connect-timeout",
-                    "15",
-                    "-o",
-                ])
+                .args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "-o"])
                 .arg(&archive_path)
                 .arg(format!("{}/{}", base, asset))
                 .status()
@@ -588,14 +596,7 @@ mod macos_driver {
                 .unwrap_or(false);
             let ok_sums = ok_archive
                 && Command::new("curl")
-                    .args([
-                        "-fsSL",
-                        "--retry",
-                        "2",
-                        "--connect-timeout",
-                        "15",
-                        "-o",
-                    ])
+                    .args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "-o"])
                     .arg(&sums_path)
                     .arg(format!("{}/SHA256SUMS", base))
                     .status()
@@ -603,14 +604,7 @@ mod macos_driver {
                     .unwrap_or(false);
             let ok_sig = ok_sums
                 && Command::new("curl")
-                    .args([
-                        "-fsSL",
-                        "--retry",
-                        "2",
-                        "--connect-timeout",
-                        "15",
-                        "-o",
-                    ])
+                    .args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "-o"])
                     .arg(&sig_path)
                     .arg(format!("{}/SHA256SUMS.minisig", base))
                     .status()
@@ -644,7 +638,10 @@ mod macos_driver {
             crate::harvest::updater::UPDATE_PUBLIC_KEY,
         ) {
             let _ = std::fs::remove_dir_all(&tmp);
-            return Err(format!("Driver release signature verification failed: {}", e));
+            return Err(format!(
+                "Driver release signature verification failed: {}",
+                e
+            ));
         }
 
         let sums_text = String::from_utf8_lossy(&sums_bytes);
@@ -676,7 +673,9 @@ mod macos_driver {
         let extracted_driver = extract_dir.join("OrchestriaAudio.driver");
         if !matches!(untar, Ok(s) if s.success()) || !extracted_driver.is_dir() {
             let _ = std::fs::remove_dir_all(&tmp);
-            return Err("Downloaded release archive did not contain OrchestriaAudio.driver.".to_string());
+            return Err(
+                "Downloaded release archive did not contain OrchestriaAudio.driver.".to_string(),
+            );
         }
 
         let cache_dir = super::bundle::user_driver_cache_dir();
@@ -778,16 +777,23 @@ mod macos_driver {
 
         let bundle_path = prepare_driver_bundle()?;
         let shell_cmd = build_elevated_install_shell_cmd(&bundle_path);
-        println!("[Orchestria] Installing OrchestriaAudio.driver v{} to /Library/Audio/Plug-Ins/HAL/...", EXPECTED_DRIVER_BUNDLE_VERSION);
+        println!(
+            "[Orchestria] Installing OrchestriaAudio.driver v{} to /Library/Audio/Plug-Ins/HAL/...",
+            EXPECTED_DRIVER_BUNDLE_VERSION
+        );
 
         let status = if is_root {
             Command::new("sh").args(["-c", &shell_cmd]).status()?
         } else {
-            Command::new("sudo").args(["sh", "-c", &shell_cmd]).status()?
+            Command::new("sudo")
+                .args(["sh", "-c", &shell_cmd])
+                .status()?
         };
 
         if !status.success() {
-            return Err("Failed to install OrchestriaAudio.driver to /Library/Audio/Plug-Ins/HAL/.".into());
+            return Err(
+                "Failed to install OrchestriaAudio.driver to /Library/Audio/Plug-Ins/HAL/.".into(),
+            );
         }
 
         match wait_for_driver_registration() {
@@ -852,7 +858,10 @@ mod macos_driver {
             Ok("Orchestria Audio driver removed cleanly.".to_string())
         } else {
             let err = String::from_utf8_lossy(&output.stderr);
-            Err(format!("Uninstall authorization canceled or failed: {}", err.trim()))
+            Err(format!(
+                "Uninstall authorization canceled or failed: {}",
+                err.trim()
+            ))
         }
     }
 
@@ -882,7 +891,9 @@ mod macos_driver {
         let status = if is_root {
             Command::new("sh").args(["-c", &shell_cmd]).status()?
         } else {
-            Command::new("sudo").args(["sh", "-c", &shell_cmd]).status()?
+            Command::new("sudo")
+                .args(["sh", "-c", &shell_cmd])
+                .status()?
         };
         if !status.success() {
             return Err("Failed to remove OrchestriaAudio.driver.".into());
@@ -1146,7 +1157,10 @@ mod tests {
     #[test]
     fn test_driver_status_query() {
         let status = check_status();
-        println!("Driver status: installed={}, loaded={}", status.installed, status.loaded);
+        println!(
+            "Driver status: installed={}, loaded={}",
+            status.installed, status.loaded
+        );
         if let Some(name) = status.current_default_device_name {
             println!("Default output device: {}", name);
             assert!(!name.is_empty());
@@ -1157,7 +1171,9 @@ mod tests {
     fn virtual_device_filter_rejects_loopbacks_and_keeps_bluetooth_dacs() {
         assert!(is_virtual_audio_device_name("Orchestria Audio"));
         assert!(is_virtual_audio_device_name("BlackHole 2ch"));
-        assert!(is_virtual_audio_device_name("CABLE Input (VB-Audio Virtual)"));
+        assert!(is_virtual_audio_device_name(
+            "CABLE Input (VB-Audio Virtual)"
+        ));
         assert!(is_virtual_audio_device_name("null"));
         assert!(is_virtual_audio_device_name("null:CARD=0"));
         assert!(is_virtual_audio_device_name("lavrate"));
@@ -1173,7 +1189,10 @@ mod tests {
     #[test]
     fn test_get_default_output_device_id() {
         let dev_id = get_default_output_device_id();
-        assert!(dev_id.is_some(), "System must have a default output audio device");
+        assert!(
+            dev_id.is_some(),
+            "System must have a default output audio device"
+        );
         let id = dev_id.unwrap();
         let name = get_device_name(id);
         assert!(name.is_some(), "Default output device must have a name");
@@ -1185,7 +1204,10 @@ mod tests {
     fn test_auto_heal_physical_output_and_volume() {
         if let Some(id) = get_default_output_device_id() {
             let cur_vol = get_device_volume(id);
-            println!("Current physical volume on default device {}: {:?}", id, cur_vol);
+            println!(
+                "Current physical volume on default device {}: {:?}",
+                id, cur_vol
+            );
             assert!(id > 0);
         }
     }
@@ -1221,14 +1243,27 @@ pub fn run_driver_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         "status" => {
             let health = check_system_audio_health();
             println!("--- Orchestria Audio Driver Status ---");
-            println!("Installed: {}", if health.driver_installed { "Yes" } else { "No" });
-            println!("Loaded in OS Audio: {}", if health.driver_loaded { "Yes" } else { "No" });
+            println!(
+                "Installed: {}",
+                if health.driver_installed { "Yes" } else { "No" }
+            );
+            println!(
+                "Loaded in OS Audio: {}",
+                if health.driver_loaded { "Yes" } else { "No" }
+            );
             if let Some(v) = health.driver_version {
-                println!("Driver Version: v{} (expected v{})", v, health.expected_version);
+                println!(
+                    "Driver Version: v{} (expected v{})",
+                    v, health.expected_version
+                );
             }
             println!(
                 "Zero-Dot / Zero-Echo Ready: {}",
-                if health.zero_dot_shm_ready { "Yes" } else { "No" }
+                if health.zero_dot_shm_ready {
+                    "Yes"
+                } else {
+                    "No"
+                }
             );
             if let Some(name) = health.default_output_name {
                 println!("Current Default Output: {}", name);
@@ -1240,13 +1275,11 @@ pub fn run_driver_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         "install" => {
             install_driver()?;
         }
-        "install-gui" => {
-            match install_driver_gui() {
-                Ok(DriverInstallOutcome::ActivatedImmediate(msg))
-                | Ok(DriverInstallOutcome::RebootRequired(msg)) => println!("[Orchestria] {}", msg),
-                Err(e) => return Err(e.into()),
-            }
-        }
+        "install-gui" => match install_driver_gui() {
+            Ok(DriverInstallOutcome::ActivatedImmediate(msg))
+            | Ok(DriverInstallOutcome::RebootRequired(msg)) => println!("[Orchestria] {}", msg),
+            Err(e) => return Err(e.into()),
+        },
         "uninstall" => {
             uninstall_driver()?;
         }
@@ -1282,7 +1315,10 @@ fn check_or_rescue_stranded_default(health: &SystemAudioHealth, fix: bool) -> Op
             let _ = set_default_output_device_id(phys_id);
             auto_heal_device_volume_and_mute(phys_id);
             let name = get_device_name(phys_id).unwrap_or_else(|| "Physical Output".to_string());
-            return Some(format!("Restored default output to '{}' and unmuted.", name));
+            return Some(format!(
+                "Restored default output to '{}' and unmuted.",
+                name
+            ));
         }
     }
     #[cfg(target_os = "linux")]
@@ -1294,7 +1330,10 @@ fn check_or_rescue_stranded_default(health: &SystemAudioHealth, fix: bool) -> Op
     #[cfg(target_os = "windows")]
     {
         if let Some(restored) = windows::rescue_stranded_virtual_output() {
-            return Some(format!("Restored default Windows playback device to '{}'.", restored));
+            return Some(format!(
+                "Restored default Windows playback device to '{}'.",
+                restored
+            ));
         }
     }
     Some("Could not locate a physical output to restore automatically.".to_string())
@@ -1370,7 +1409,11 @@ pub fn run_doctor_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
     println!("=======================================================================");
     println!();
     println!("  INSTALLATION");
-    println!("  [ok] Binary Path      : {} ({})", exe_path, channel.label());
+    println!(
+        "  [ok] Binary Path      : {} ({})",
+        exe_path,
+        channel.label()
+    );
     println!(
         "  [ok] Update Security  : {}",
         if minisign_active {
@@ -1396,7 +1439,11 @@ pub fn run_doctor_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         println!(
             "  [ok] Driver / Bridge  : Installed ({}, loaded={})",
             ver_str,
-            if health.driver_loaded { "active" } else { "on-demand" }
+            if health.driver_loaded {
+                "active"
+            } else {
+                "on-demand"
+            }
         );
     } else if health.needs_upgrade {
         println!(

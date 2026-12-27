@@ -8,6 +8,7 @@
 //! A packet is a 16-byte little-endian header followed by interleaved f32 stereo frames. The header is
 //! validated before any payload is read, so a client cannot force a large allocation.
 
+use super::resampler::FixedRateConverter;
 use super::servo::ServoWriter;
 #[cfg(unix)]
 use std::fs;
@@ -17,7 +18,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -153,8 +154,26 @@ fn frame_from_bytes(chunk: &[u8; FRAME_BYTES]) -> [f32; 2] {
     .map(|sample| if sample.is_finite() { sample } else { 0.0 })
 }
 
-/// Decodes one complete packet (header plus payload) into stereo frames.
-pub fn decode_packet(bytes: &[u8]) -> Result<Vec<[f32; 2]>, PacketError> {
+/// Complete decoded IPC audio packet preserving header metadata (sequence & sample rate)
+/// until sample-rate conversion or explicit rejection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedAudioPacket {
+    pub header: AudioPacketHeader,
+    pub frames: Vec<[f32; 2]>,
+}
+
+/// How the IPC server handles packets whose `header.sample_rate` differs from the active output rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IpcSampleRatePolicy {
+    /// Convert mismatched packet sample rates through a stateful per-client `FixedRateConverter`.
+    #[default]
+    ConvertToTarget,
+    /// Explicitly reject packets whose sample rate does not match the active engine rate.
+    RejectMismatch,
+}
+
+/// Decodes one complete packet (header plus payload) while preserving `AudioPacketHeader`.
+pub fn decode_packet_with_header(bytes: &[u8]) -> Result<DecodedAudioPacket, PacketError> {
     let header = parse_header(bytes)?;
     let payload = &bytes[AudioPacketHeader::SIZE..];
     let expected = header.frame_count as usize * FRAME_BYTES;
@@ -164,12 +183,18 @@ pub fn decode_packet(bytes: &[u8]) -> Result<Vec<[f32; 2]>, PacketError> {
             actual: payload.len(),
         });
     }
-    Ok(payload
+    let frames = payload
         .as_chunks::<FRAME_BYTES>()
         .0
         .iter()
         .map(frame_from_bytes)
-        .collect())
+        .collect();
+    Ok(DecodedAudioPacket { header, frames })
+}
+
+/// Decodes one complete packet (header plus payload) into stereo frames.
+pub fn decode_packet(bytes: &[u8]) -> Result<Vec<[f32; 2]>, PacketError> {
+    decode_packet_with_header(bytes).map(|pkt| pkt.frames)
 }
 
 /// Moves every complete stereo frame out of `carry` and keeps a trailing partial frame for the next read.
@@ -186,22 +211,119 @@ pub fn take_whole_frames(carry: &mut Vec<u8>) -> Vec<[f32; 2]> {
     frames
 }
 
+/// Per-client IPC session state preserving sequence continuity and stateful sample-rate conversion.
+struct ClientSession {
+    expected_seq: Option<u32>,
+    converter_src_rate: u32,
+    converter: Option<FixedRateConverter>,
+    converted_buf: Vec<[f32; 2]>,
+}
+
+impl ClientSession {
+    fn new() -> Self {
+        Self {
+            expected_seq: None,
+            converter_src_rate: 0,
+            converter: None,
+            converted_buf: Vec::with_capacity(MAX_FRAMES_PER_PACKET as usize * 4),
+        }
+    }
+}
+
 /// Where decoded frames go. Shared by every client.
 #[derive(Clone)]
 struct FrameSink {
     writer: Arc<Mutex<ServoWriter>>,
+    target_sample_rate: Arc<AtomicU32>,
+    rate_policy: IpcSampleRatePolicy,
     packets: Arc<AtomicU64>,
     frames: Arc<AtomicU64>,
+    requested_frames: Arc<AtomicU64>,
+    dropped_frames: Arc<AtomicU64>,
+    rejected_packets: Arc<AtomicU64>,
+    sequence_gaps: Arc<AtomicU64>,
+    out_of_order_packets: Arc<AtomicU64>,
+    converted_packets: Arc<AtomicU64>,
+    last_sample_rate: Arc<AtomicU32>,
+    last_sequence: Arc<AtomicU32>,
 }
 
 impl FrameSink {
-    fn push(&self, frames: &[[f32; 2]]) {
-        if let Ok(mut writer) = self.writer.lock() {
-            writer.write(frames);
+    fn push_packet(
+        &self,
+        packet: &DecodedAudioPacket,
+        session: &mut ClientSession,
+    ) -> Result<usize, PacketError> {
+        let header = packet.header;
+        let in_frames = packet.frames.len() as u64;
+        self.requested_frames
+            .fetch_add(in_frames, Ordering::Relaxed);
+        self.last_sample_rate
+            .store(header.sample_rate, Ordering::Relaxed);
+        self.last_sequence.store(header.sequence, Ordering::Relaxed);
+
+        // Preserve and verify sequence continuity per client
+        if let Some(expected) = session.expected_seq {
+            if header.sequence != expected {
+                let forward_delta = header.sequence.wrapping_sub(expected);
+                if forward_delta < (u32::MAX / 2) {
+                    self.sequence_gaps.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.out_of_order_packets.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        session.expected_seq = Some(header.sequence.wrapping_add(1));
+
+        let target_sr = self.target_sample_rate.load(Ordering::Relaxed).max(8_000);
+        let frames_to_write: &[[f32; 2]] = if header.sample_rate == target_sr {
+            session.converter = None;
+            session.converter_src_rate = 0;
+            &packet.frames
+        } else {
+            match self.rate_policy {
+                IpcSampleRatePolicy::RejectMismatch => {
+                    self.rejected_packets.fetch_add(1, Ordering::Relaxed);
+                    self.dropped_frames.fetch_add(in_frames, Ordering::Relaxed);
+                    if let Ok(writer) = self.writer.lock() {
+                        writer.control().record_external_drop(in_frames, in_frames);
+                    }
+                    return Err(PacketError::BadSampleRate(header.sample_rate));
+                }
+                IpcSampleRatePolicy::ConvertToTarget => {
+                    if session.converter.is_none()
+                        || session.converter_src_rate != header.sample_rate
+                    {
+                        session.converter =
+                            Some(FixedRateConverter::new(header.sample_rate, target_sr));
+                        session.converter_src_rate = header.sample_rate;
+                    }
+                    session.converted_buf.clear();
+                    if let Some(conv) = session.converter.as_mut() {
+                        conv.process_block(&packet.frames, &mut session.converted_buf);
+                    }
+                    self.converted_packets.fetch_add(1, Ordering::Relaxed);
+                    &session.converted_buf
+                }
+            }
+        };
+
+        let written = if let Ok(mut writer) = self.writer.lock() {
+            writer.write(frames_to_write)
+        } else {
+            0
+        };
+        let dropped = frames_to_write.len().saturating_sub(written) as u64;
+        if dropped > 0 {
+            self.dropped_frames.fetch_add(dropped, Ordering::Relaxed);
         }
         self.packets.fetch_add(1, Ordering::Relaxed);
-        self.frames
-            .fetch_add(frames.len() as u64, Ordering::Relaxed);
+        self.frames.fetch_add(written as u64, Ordering::Relaxed);
+        Ok(written)
+    }
+
+    fn record_rejected_packet(&self) {
+        self.rejected_packets.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -210,6 +332,7 @@ fn serve_raw<R: Read>(stream: &mut R, running: &AtomicBool, sink: &FrameSink) {
     // Sized for the largest valid packet once, so reading a payload never allocates.
     let mut packet =
         vec![0u8; AudioPacketHeader::SIZE + MAX_FRAMES_PER_PACKET as usize * FRAME_BYTES];
+    let mut session = ClientSession::new();
     while running.load(Ordering::SeqCst) {
         if stream
             .read_exact(&mut packet[..AudioPacketHeader::SIZE])
@@ -219,7 +342,10 @@ fn serve_raw<R: Read>(stream: &mut R, running: &AtomicBool, sink: &FrameSink) {
         }
         let header = match parse_header(&packet[..AudioPacketHeader::SIZE]) {
             Ok(header) => header,
-            Err(_) => break,
+            Err(_) => {
+                sink.record_rejected_packet();
+                break;
+            }
         };
         let total = AudioPacketHeader::SIZE + header.frame_count as usize * FRAME_BYTES;
         if stream
@@ -228,9 +354,16 @@ fn serve_raw<R: Read>(stream: &mut R, running: &AtomicBool, sink: &FrameSink) {
         {
             break;
         }
-        match decode_packet(&packet[..total]) {
-            Ok(frames) => sink.push(&frames),
-            Err(_) => break,
+        match decode_packet_with_header(&packet[..total]) {
+            Ok(decoded) => {
+                if sink.push_packet(&decoded, &mut session).is_err() {
+                    break;
+                }
+            }
+            Err(_) => {
+                sink.record_rejected_packet();
+                break;
+            }
         }
     }
 }
@@ -241,11 +374,19 @@ fn serve_websocket(stream: std::net::TcpStream, running: &AtomicBool, sink: &Fra
         Ok(socket) => socket,
         Err(_) => return,
     };
+    let mut session = ClientSession::new();
     while running.load(Ordering::SeqCst) {
         match socket.read() {
-            Ok(tungstenite::Message::Binary(data)) => match decode_packet(&data) {
-                Ok(frames) => sink.push(&frames),
-                Err(_) => break,
+            Ok(tungstenite::Message::Binary(data)) => match decode_packet_with_header(&data) {
+                Ok(decoded) => {
+                    if sink.push_packet(&decoded, &mut session).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    sink.record_rejected_packet();
+                    break;
+                }
             },
             Ok(tungstenite::Message::Close(_)) | Err(_) => break,
             Ok(_) => {}
@@ -289,29 +430,80 @@ pub struct IpcServerTelemetry {
     pub active_clients: usize,
     pub total_packets: u64,
     pub total_frames: u64,
+    pub requested_frames: u64,
+    pub dropped_frames: u64,
+    pub rejected_packets: u64,
+    pub sequence_gaps: u64,
+    pub out_of_order_packets: u64,
+    pub converted_packets: u64,
+    pub last_sample_rate: u32,
+    pub last_sequence: u32,
 }
 
 pub struct IpcAudioServer {
     is_running: Arc<AtomicBool>,
     writer: Arc<Mutex<ServoWriter>>,
+    target_sample_rate: Arc<AtomicU32>,
+    rate_policy: IpcSampleRatePolicy,
     active_clients: Arc<AtomicUsize>,
     total_packets: Arc<AtomicU64>,
     total_frames: Arc<AtomicU64>,
+    requested_frames: Arc<AtomicU64>,
+    dropped_frames: Arc<AtomicU64>,
+    rejected_packets: Arc<AtomicU64>,
+    sequence_gaps: Arc<AtomicU64>,
+    out_of_order_packets: Arc<AtomicU64>,
+    converted_packets: Arc<AtomicU64>,
+    last_sample_rate: Arc<AtomicU32>,
+    last_sequence: Arc<AtomicU32>,
+    last_start_error: Mutex<Option<String>>,
     lifecycle: Mutex<()>,
     listener_threads: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl IpcAudioServer {
     pub fn new(writer: ServoWriter) -> Self {
+        Self::new_with_config(writer, 48_000, IpcSampleRatePolicy::ConvertToTarget)
+    }
+
+    pub fn new_with_config(
+        writer: ServoWriter,
+        target_sample_rate: u32,
+        rate_policy: IpcSampleRatePolicy,
+    ) -> Self {
         Self {
             is_running: Arc::new(AtomicBool::new(false)),
             writer: Arc::new(Mutex::new(writer)),
+            target_sample_rate: Arc::new(AtomicU32::new(target_sample_rate.max(8_000))),
+            rate_policy,
             active_clients: Arc::new(AtomicUsize::new(0)),
             total_packets: Arc::new(AtomicU64::new(0)),
             total_frames: Arc::new(AtomicU64::new(0)),
+            requested_frames: Arc::new(AtomicU64::new(0)),
+            dropped_frames: Arc::new(AtomicU64::new(0)),
+            rejected_packets: Arc::new(AtomicU64::new(0)),
+            sequence_gaps: Arc::new(AtomicU64::new(0)),
+            out_of_order_packets: Arc::new(AtomicU64::new(0)),
+            converted_packets: Arc::new(AtomicU64::new(0)),
+            last_sample_rate: Arc::new(AtomicU32::new(0)),
+            last_sequence: Arc::new(AtomicU32::new(0)),
+            last_start_error: Mutex::new(None),
             lifecycle: Mutex::new(()),
             listener_threads: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn set_target_sample_rate(&self, sample_rate: u32) {
+        self.target_sample_rate
+            .store(sample_rate.max(8_000), Ordering::Relaxed);
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.is_running.load(Ordering::SeqCst)
+    }
+
+    pub fn last_start_error(&self) -> Option<String> {
+        self.last_start_error.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn writer(&self) -> Arc<Mutex<ServoWriter>> {
@@ -323,21 +515,46 @@ impl IpcAudioServer {
             active_clients: self.active_clients.load(Ordering::Relaxed),
             total_packets: self.total_packets.load(Ordering::Relaxed),
             total_frames: self.total_frames.load(Ordering::Relaxed),
+            requested_frames: self.requested_frames.load(Ordering::Relaxed),
+            dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
+            rejected_packets: self.rejected_packets.load(Ordering::Relaxed),
+            sequence_gaps: self.sequence_gaps.load(Ordering::Relaxed),
+            out_of_order_packets: self.out_of_order_packets.load(Ordering::Relaxed),
+            converted_packets: self.converted_packets.load(Ordering::Relaxed),
+            last_sample_rate: self.last_sample_rate.load(Ordering::Relaxed),
+            last_sequence: self.last_sequence.load(Ordering::Relaxed),
         }
     }
 
-    /// Starts the Unix socket and TCP listeners. Calling this while already running does nothing.
+    /// Starts the Unix socket and TCP listeners. Surfaces any bind/startup error cleanly.
     pub fn start(&self) -> io::Result<()> {
         let _guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_running.load(Ordering::SeqCst) {
             return Ok(());
         }
         // Claim the shared port before touching the Unix socket of a running instance.
-        let listener = std::net::TcpListener::bind(("127.0.0.1", ORCHESTRIA_TCP_PORT))?;
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", ORCHESTRIA_TCP_PORT)) {
+            Ok(l) => l,
+            Err(e) => {
+                let msg = format!(
+                    "IPC TCP listener 127.0.0.1:{} failed to bind: {}",
+                    ORCHESTRIA_TCP_PORT, e
+                );
+                if let Ok(mut err_slot) = self.last_start_error.lock() {
+                    *err_slot = Some(msg);
+                }
+                return Err(e);
+            }
+        };
         self.is_running.store(true, Ordering::SeqCst);
         let result = self.start_listeners(listener);
-        if result.is_err() {
+        if let Err(ref e) = result {
+            if let Ok(mut err_slot) = self.last_start_error.lock() {
+                *err_slot = Some(format!("IPC listener startup failed: {}", e));
+            }
             self.stop_listeners();
+        } else if let Ok(mut err_slot) = self.last_start_error.lock() {
+            *err_slot = None;
         }
         result
     }
@@ -345,8 +562,18 @@ impl IpcAudioServer {
     fn start_listeners(&self, listener: std::net::TcpListener) -> io::Result<()> {
         let sink = FrameSink {
             writer: Arc::clone(&self.writer),
+            target_sample_rate: Arc::clone(&self.target_sample_rate),
+            rate_policy: self.rate_policy,
             packets: Arc::clone(&self.total_packets),
             frames: Arc::clone(&self.total_frames),
+            requested_frames: Arc::clone(&self.requested_frames),
+            dropped_frames: Arc::clone(&self.dropped_frames),
+            rejected_packets: Arc::clone(&self.rejected_packets),
+            sequence_gaps: Arc::clone(&self.sequence_gaps),
+            out_of_order_packets: Arc::clone(&self.out_of_order_packets),
+            converted_packets: Arc::clone(&self.converted_packets),
+            last_sample_rate: Arc::clone(&self.last_sample_rate),
+            last_sequence: Arc::clone(&self.last_sequence),
         };
 
         #[cfg(unix)]
@@ -358,51 +585,55 @@ impl IpcAudioServer {
             {
                 let _ = fs::remove_file(path);
             }
-            if let Ok(listener) = UnixListener::bind(path) {
-                let original = fs::symlink_metadata(path)?;
-                listener.set_nonblocking(true)?;
-                let running = Arc::clone(&self.is_running);
-                let clients = Arc::clone(&self.active_clients);
-                let sink = sink.clone();
-                let handle = thread::Builder::new()
-                    .name("orchestria-ipc-transport".to_string())
-                    .spawn(move || {
-                        while running.load(Ordering::SeqCst) {
-                            match listener.accept() {
-                                Ok((stream, _)) => {
-                                    if !running.load(Ordering::SeqCst) {
-                                        break;
-                                    }
-                                    if clients.load(Ordering::SeqCst) >= MAX_CLIENTS {
-                                        continue; // dropping the stream refuses the client
-                                    }
-                                    let _ = stream.set_nonblocking(false);
-                                    let (running, sink) = (Arc::clone(&running), sink.clone());
-                                    spawn_client(
-                                        &clients,
-                                        "orchestria-ipc-client",
-                                        stream,
-                                        move |mut stream| {
-                                            serve_raw(&mut stream, &running, &sink);
-                                        },
-                                    );
+            let unix_listener = UnixListener::bind(path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("IPC Unix socket {} failed to bind: {}", path, e),
+                )
+            })?;
+            let original = fs::symlink_metadata(path)?;
+            unix_listener.set_nonblocking(true)?;
+            let running = Arc::clone(&self.is_running);
+            let clients = Arc::clone(&self.active_clients);
+            let sink = sink.clone();
+            let handle = thread::Builder::new()
+                .name("orchestria-ipc-transport".to_string())
+                .spawn(move || {
+                    while running.load(Ordering::SeqCst) {
+                        match unix_listener.accept() {
+                            Ok((stream, _)) => {
+                                if !running.load(Ordering::SeqCst) {
+                                    break;
                                 }
-                                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                    thread::sleep(Duration::from_millis(10));
+                                if clients.load(Ordering::SeqCst) >= MAX_CLIENTS {
+                                    continue; // dropping the stream refuses the client
                                 }
-                                Err(_) => break,
+                                let _ = stream.set_nonblocking(false);
+                                let (running, sink) = (Arc::clone(&running), sink.clone());
+                                spawn_client(
+                                    &clients,
+                                    "orchestria-ipc-client",
+                                    stream,
+                                    move |mut stream| {
+                                        serve_raw(&mut stream, &running, &sink);
+                                    },
+                                );
                             }
+                            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(_) => break,
                         }
-                        if fs::symlink_metadata(path)
-                            .is_ok_and(|m| m.dev() == original.dev() && m.ino() == original.ino())
-                        {
-                            let _ = fs::remove_file(path);
-                        }
-                    })?;
-                if let Ok(mut threads) = self.listener_threads.lock() {
-                    threads.push(handle);
-                }
+                    }
+                    if fs::symlink_metadata(path)
+                        .is_ok_and(|m| m.dev() == original.dev() && m.ino() == original.ino())
+                    {
+                        let _ = fs::remove_file(path);
+                    }
+                })?;
+            if let Ok(mut threads) = self.listener_threads.lock() {
+                threads.push(handle);
             }
         }
 
@@ -750,15 +981,66 @@ mod tests {
     }
 
     fn test_sink() -> (FrameSink, Arc<AtomicU64>, Arc<AtomicU64>) {
+        test_sink_with_policy(48_000, IpcSampleRatePolicy::ConvertToTarget)
+    }
+
+    fn test_sink_with_policy(
+        target_sr: u32,
+        rate_policy: IpcSampleRatePolicy,
+    ) -> (FrameSink, Arc<AtomicU64>, Arc<AtomicU64>) {
         let (writer, _reader) = crate::dsp::servo::create_servo_ring_buffer(4096, 256);
         let packets = Arc::new(AtomicU64::new(0));
         let frames = Arc::new(AtomicU64::new(0));
         let sink = FrameSink {
             writer: Arc::new(Mutex::new(writer)),
+            target_sample_rate: Arc::new(AtomicU32::new(target_sr)),
+            rate_policy,
             packets: Arc::clone(&packets),
             frames: Arc::clone(&frames),
+            requested_frames: Arc::new(AtomicU64::new(0)),
+            dropped_frames: Arc::new(AtomicU64::new(0)),
+            rejected_packets: Arc::new(AtomicU64::new(0)),
+            sequence_gaps: Arc::new(AtomicU64::new(0)),
+            out_of_order_packets: Arc::new(AtomicU64::new(0)),
+            converted_packets: Arc::new(AtomicU64::new(0)),
+            last_sample_rate: Arc::new(AtomicU32::new(0)),
+            last_sequence: Arc::new(AtomicU32::new(0)),
         };
         (sink, packets, frames)
+    }
+
+    #[test]
+    fn test_ipc_preserves_sample_rate_and_sequence_until_conversion_or_rejection() {
+        // 1. ConvertToTarget: 44.1 kHz packet into 48 kHz engine converts cleanly & tracks sequence gaps
+        let (sink, packets, frames) =
+            test_sink_with_policy(48_000, IpcSampleRatePolicy::ConvertToTarget);
+        let mut session = ClientSession::new();
+        let pkt1 = DecodedAudioPacket {
+            header: AudioPacketHeader::new(10, 44_100, 441),
+            frames: vec![[0.25, -0.25]; 441],
+        };
+        let pkt2 = DecodedAudioPacket {
+            header: AudioPacketHeader::new(15, 44_100, 441), // sequence jump 10 -> 15
+            frames: vec![[0.25, -0.25]; 441],
+        };
+        assert!(sink.push_packet(&pkt1, &mut session).is_ok());
+        assert!(sink.push_packet(&pkt2, &mut session).is_ok());
+        assert_eq!(packets.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.converted_packets.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.sequence_gaps.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.last_sample_rate.load(Ordering::Relaxed), 44_100);
+        assert_eq!(sink.last_sequence.load(Ordering::Relaxed), 15);
+        assert!(frames.load(Ordering::Relaxed) > 0);
+
+        // 2. RejectMismatch: 44.1 kHz packet into 48 kHz engine is explicitly rejected & counted
+        let (sink_rej, packets_rej, _) =
+            test_sink_with_policy(48_000, IpcSampleRatePolicy::RejectMismatch);
+        let mut sess2 = ClientSession::new();
+        let res = sink_rej.push_packet(&pkt1, &mut sess2);
+        assert_eq!(res, Err(PacketError::BadSampleRate(44_100)));
+        assert_eq!(packets_rej.load(Ordering::Relaxed), 0);
+        assert_eq!(sink_rej.rejected_packets.load(Ordering::Relaxed), 1);
+        assert_eq!(sink_rej.dropped_frames.load(Ordering::Relaxed), 441);
     }
 
     #[test]

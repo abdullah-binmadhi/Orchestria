@@ -41,13 +41,23 @@ impl Default for VolumeConfig {
 pub fn volume_config_path() -> PathBuf {
     #[cfg(test)]
     {
-        return std::env::temp_dir().join(format!("orchestria_test_vol_{}_{:?}.json", std::process::id(), std::thread::current().id()));
+        return std::env::temp_dir().join(format!(
+            "orchestria_test_vol_{}_{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
     }
     #[allow(unreachable_code)]
     if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".config").join("orchestria").join("volume.json")
+        PathBuf::from(home)
+            .join(".config")
+            .join("orchestria")
+            .join("volume.json")
     } else if let Ok(profile) = std::env::var("USERPROFILE") {
-        PathBuf::from(profile).join(".config").join("orchestria").join("volume.json")
+        PathBuf::from(profile)
+            .join(".config")
+            .join("orchestria")
+            .join("volume.json")
     } else {
         PathBuf::from(".config/orchestria/volume.json")
     }
@@ -182,7 +192,10 @@ mod tests {
         let json = serde_json::to_string(&default_cfg).unwrap();
         let deserialized: VolumeConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.player_volume_pct, 50);
-        assert_eq!(deserialized.dac_flavor, Some(crate::dsp::enhancer::DacHardwareFlavor::StockOemPlus));
+        assert_eq!(
+            deserialized.dac_flavor,
+            Some(crate::dsp::enhancer::DacHardwareFlavor::StockOemPlus)
+        );
         assert_eq!(deserialized.system_capture_enabled, None);
     }
 

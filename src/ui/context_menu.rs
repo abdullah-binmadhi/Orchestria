@@ -525,71 +525,271 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
         ContextTarget::DownloaderEqCanvas => (
             " EQ Lab ".to_string(),
             vec![
-                entry("Play / Pause", "Space", ContextAction::DownloaderTogglePlay, EntryTone::Primary),
-                entry("Export EQ Version...", "X", ContextAction::OpenExportModal, EntryTone::Accent),
+                entry(
+                    "Play / Pause",
+                    "Space",
+                    ContextAction::DownloaderTogglePlay,
+                    EntryTone::Primary,
+                ),
+                entry(
+                    "Export EQ Version...",
+                    "X",
+                    ContextAction::OpenExportModal,
+                    EntryTone::Accent,
+                ),
                 ContextMenuItem::Divider,
-                entry("Toggle EQ Bypass", "B", ContextAction::DownloaderEqToggleBypass, EntryTone::Normal),
-                entry("Toggle 30Hz HPF", "H", ContextAction::DownloaderEqToggleHpf, EntryTone::Normal),
-                entry("Toggle Air Boost", "A", ContextAction::DownloaderEqToggleAir, EntryTone::Normal),
+                entry(
+                    "Toggle EQ Bypass",
+                    "B",
+                    ContextAction::DownloaderEqToggleBypass,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Toggle 30Hz HPF",
+                    "H",
+                    ContextAction::DownloaderEqToggleHpf,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Toggle Air Boost",
+                    "A",
+                    ContextAction::DownloaderEqToggleAir,
+                    EntryTone::Normal,
+                ),
                 ContextMenuItem::Divider,
-                entry("Reset EQ to Flat", "R", ContextAction::DownloaderEqReset, EntryTone::Danger),
+                entry(
+                    "Reset EQ to Flat",
+                    "R",
+                    ContextAction::DownloaderEqReset,
+                    EntryTone::Danger,
+                ),
             ],
         ),
         ContextTarget::DownloaderPlayerCanvas => (
             " Audio Player ".to_string(),
             vec![
-                entry("Play / Pause", "Space", ContextAction::DownloaderTogglePlay, EntryTone::Primary),
-                entry("Restart Track", "R", ContextAction::DownloaderPlayerRestart, EntryTone::Normal),
-                entry("Previous Track", "[", ContextAction::DownloaderPlayerPrevTrack, EntryTone::Normal),
-                entry("Next Track", "]", ContextAction::DownloaderPlayerNextTrack, EntryTone::Normal),
-                entry("Mute / Unmute", "M", ContextAction::DownloaderPlayerToggleMute, EntryTone::Normal),
+                entry(
+                    "Play / Pause",
+                    "Space",
+                    ContextAction::DownloaderTogglePlay,
+                    EntryTone::Primary,
+                ),
+                entry(
+                    "Restart Track",
+                    "R",
+                    ContextAction::DownloaderPlayerRestart,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Previous Track",
+                    "[",
+                    ContextAction::DownloaderPlayerPrevTrack,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Next Track",
+                    "]",
+                    ContextAction::DownloaderPlayerNextTrack,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Mute / Unmute",
+                    "M",
+                    ContextAction::DownloaderPlayerToggleMute,
+                    EntryTone::Normal,
+                ),
                 ContextMenuItem::Divider,
-                entry("Send to EQ Lab", "", ContextAction::DownloaderPlayerSendToEq, EntryTone::Accent),
-                entry("Send to Audio Editor", "", ContextAction::DownloaderPlayerSendToEditor, EntryTone::Normal),
-                entry("Export with EQ...", "X", ContextAction::OpenExportModal, EntryTone::Primary),
+                entry(
+                    "Send to EQ Lab",
+                    "",
+                    ContextAction::DownloaderPlayerSendToEq,
+                    EntryTone::Accent,
+                ),
+                entry(
+                    "Send to Audio Editor",
+                    "",
+                    ContextAction::DownloaderPlayerSendToEditor,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Export with EQ...",
+                    "X",
+                    ContextAction::OpenExportModal,
+                    EntryTone::Primary,
+                ),
             ],
         ),
         ContextTarget::EditorWaveform(frame) => (
             " Waveform ".to_string(),
             vec![
-                entry("Set In-Point [A] Here", "", ContextAction::EditorSetInAtFrame(*frame), EntryTone::Primary),
-                entry("Set Out-Point [B] Here", "", ContextAction::EditorSetOutAtFrame(*frame), EntryTone::Accent),
+                entry(
+                    "Set In-Point [A] Here",
+                    "",
+                    ContextAction::EditorSetInAtFrame(*frame),
+                    EntryTone::Primary,
+                ),
+                entry(
+                    "Set Out-Point [B] Here",
+                    "",
+                    ContextAction::EditorSetOutAtFrame(*frame),
+                    EntryTone::Accent,
+                ),
                 ContextMenuItem::Divider,
-                entry("Next Timeline Style", "V", ContextAction::EditorNextTimelineStyle, EntryTone::Accent),
-                entry("Previous Timeline Style", "Shift+V", ContextAction::EditorPrevTimelineStyle, EntryTone::Normal),
+                entry(
+                    "Next Timeline Style",
+                    "V",
+                    ContextAction::EditorNextTimelineStyle,
+                    EntryTone::Accent,
+                ),
+                entry(
+                    "Previous Timeline Style",
+                    "Shift+V",
+                    ContextAction::EditorPrevTimelineStyle,
+                    EntryTone::Normal,
+                ),
                 ContextMenuItem::Divider,
-                entry("Trim (Keep A..B)", "T", ContextAction::EditorTrim, EntryTone::Primary),
-                entry("Cut Out (Delete A..B)", "D", ContextAction::EditorCut, EntryTone::Danger),
-                entry("Toggle A-B Loop Preview", "L", ContextAction::EditorToggleLoop, EntryTone::Accent),
-                entry("Bake Loop Selection", "O", ContextAction::EditorBakeLoop, EntryTone::Normal),
-                entry("Apply Fade In/Out", "F", ContextAction::EditorFade, EntryTone::Normal),
-                entry("Normalize to -1 dBFS", "N", ContextAction::EditorNormalize, EntryTone::Normal),
+                entry(
+                    "Trim (Keep A..B)",
+                    "T",
+                    ContextAction::EditorTrim,
+                    EntryTone::Primary,
+                ),
+                entry(
+                    "Cut Out (Delete A..B)",
+                    "D",
+                    ContextAction::EditorCut,
+                    EntryTone::Danger,
+                ),
+                entry(
+                    "Toggle A-B Loop Preview",
+                    "L",
+                    ContextAction::EditorToggleLoop,
+                    EntryTone::Accent,
+                ),
+                entry(
+                    "Bake Loop Selection",
+                    "O",
+                    ContextAction::EditorBakeLoop,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Apply Fade In/Out",
+                    "F",
+                    ContextAction::EditorFade,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Normalize to -1 dBFS",
+                    "N",
+                    ContextAction::EditorNormalize,
+                    EntryTone::Normal,
+                ),
                 ContextMenuItem::Divider,
-                entry("Bake Merge Queue", "M", ContextAction::EditorBakeMerge, EntryTone::Normal),
-                entry("Undo Last Edit", "U", ContextAction::EditorUndo, EntryTone::Normal),
-                entry("Redo Edit", "Y", ContextAction::EditorRedo, EntryTone::Normal),
+                entry(
+                    "Bake Merge Queue",
+                    "M",
+                    ContextAction::EditorBakeMerge,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Undo Last Edit",
+                    "U",
+                    ContextAction::EditorUndo,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Redo Edit",
+                    "Y",
+                    ContextAction::EditorRedo,
+                    EntryTone::Normal,
+                ),
                 ContextMenuItem::Divider,
-                entry("Export Processed Audio...", "X", ContextAction::OpenExportModal, EntryTone::Primary),
+                entry(
+                    "Export Processed Audio...",
+                    "X",
+                    ContextAction::OpenExportModal,
+                    EntryTone::Primary,
+                ),
             ],
         ),
         ContextTarget::EditorCanvas => (
             " Audio Editor ".to_string(),
             vec![
-                entry("Next Timeline Style", "V", ContextAction::EditorNextTimelineStyle, EntryTone::Accent),
-                entry("Previous Timeline Style", "Shift+V", ContextAction::EditorPrevTimelineStyle, EntryTone::Normal),
+                entry(
+                    "Next Timeline Style",
+                    "V",
+                    ContextAction::EditorNextTimelineStyle,
+                    EntryTone::Accent,
+                ),
+                entry(
+                    "Previous Timeline Style",
+                    "Shift+V",
+                    ContextAction::EditorPrevTimelineStyle,
+                    EntryTone::Normal,
+                ),
                 ContextMenuItem::Divider,
-                entry("Trim (Keep A..B)", "T", ContextAction::EditorTrim, EntryTone::Primary),
-                entry("Cut Out (Delete A..B)", "D", ContextAction::EditorCut, EntryTone::Danger),
-                entry("Toggle A-B Loop Preview", "L", ContextAction::EditorToggleLoop, EntryTone::Accent),
-                entry("Bake Loop Selection", "O", ContextAction::EditorBakeLoop, EntryTone::Normal),
-                entry("Apply Fade In/Out", "F", ContextAction::EditorFade, EntryTone::Normal),
-                entry("Normalize to -1 dBFS", "N", ContextAction::EditorNormalize, EntryTone::Normal),
+                entry(
+                    "Trim (Keep A..B)",
+                    "T",
+                    ContextAction::EditorTrim,
+                    EntryTone::Primary,
+                ),
+                entry(
+                    "Cut Out (Delete A..B)",
+                    "D",
+                    ContextAction::EditorCut,
+                    EntryTone::Danger,
+                ),
+                entry(
+                    "Toggle A-B Loop Preview",
+                    "L",
+                    ContextAction::EditorToggleLoop,
+                    EntryTone::Accent,
+                ),
+                entry(
+                    "Bake Loop Selection",
+                    "O",
+                    ContextAction::EditorBakeLoop,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Apply Fade In/Out",
+                    "F",
+                    ContextAction::EditorFade,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Normalize to -1 dBFS",
+                    "N",
+                    ContextAction::EditorNormalize,
+                    EntryTone::Normal,
+                ),
                 ContextMenuItem::Divider,
-                entry("Bake Merge Queue", "M", ContextAction::EditorBakeMerge, EntryTone::Normal),
-                entry("Undo Last Edit", "U", ContextAction::EditorUndo, EntryTone::Normal),
-                entry("Redo Edit", "Y", ContextAction::EditorRedo, EntryTone::Normal),
+                entry(
+                    "Bake Merge Queue",
+                    "M",
+                    ContextAction::EditorBakeMerge,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Undo Last Edit",
+                    "U",
+                    ContextAction::EditorUndo,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Redo Edit",
+                    "Y",
+                    ContextAction::EditorRedo,
+                    EntryTone::Normal,
+                ),
                 ContextMenuItem::Divider,
-                entry("Export Processed Audio...", "X", ContextAction::OpenExportModal, EntryTone::Primary),
+                entry(
+                    "Export Processed Audio...",
+                    "X",
+                    ContextAction::OpenExportModal,
+                    EntryTone::Primary,
+                ),
             ],
         ),
         ContextTarget::DownloaderCanvas => (
@@ -641,23 +841,23 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
             ],
         ),
         ContextTarget::HearingSafetyPanel => (
-            " Hearing Safety ".to_string(),
+            " Listening Estimate ".to_string(),
             vec![
                 entry(
-                    "Adjust Safe Limit & Gear Power...",
+                    "Adjust Level Estimate & Gear Power...",
                     "H",
                     ContextAction::OpenHearingSafety,
                     EntryTone::Primary,
                 ),
                 entry(
-                    "Lower Volume to Safe Limit",
+                    "Lower volume",
                     "L",
                     ContextAction::LowerVolumeToSafe,
                     EntryTone::Accent,
                 ),
                 ContextMenuItem::Divider,
                 entry(
-                    "Toggle Ear Safety / Digital dB View",
+                    "Toggle Level Estimate / Digital dB View",
                     "V",
                     ContextAction::ToggleHearingDigitalView,
                     EntryTone::Normal,
@@ -1012,8 +1212,9 @@ pub fn render_context_menu(
                 let inner_w = inner.width as usize;
                 let sc_len = shortcut.chars().count();
                 let prefix = if is_selected { "▸ " } else { "  " };
-                let avail_label_w = inner_w
-                    .saturating_sub(prefix.chars().count() + sc_len + if sc_len > 0 { 2 } else { 1 });
+                let avail_label_w = inner_w.saturating_sub(
+                    prefix.chars().count() + sc_len + if sc_len > 0 { 2 } else { 1 },
+                );
 
                 let trimmed_label: String = if label.chars().count() > avail_label_w {
                     label
@@ -1046,11 +1247,7 @@ pub fn render_context_menu(
                     (item_fg, Modifier::empty())
                 };
 
-                let sc_fg = if is_selected {
-                    fg
-                } else {
-                    theme.text_dim
-                };
+                let sc_fg = if is_selected { fg } else { theme.text_dim };
 
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -1060,7 +1257,11 @@ pub fn render_context_menu(
                     Span::raw(" ".repeat(gap)),
                     Span::styled(
                         format!("{} ", shortcut),
-                        Style::default().fg(sc_fg).add_modifier(if is_selected { Modifier::BOLD } else { Modifier::empty() }),
+                        Style::default().fg(sc_fg).add_modifier(if is_selected {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
                     ),
                 ]));
             }
@@ -1181,10 +1382,7 @@ mod tests {
 
         assert_eq!(menu.selected_action(), Some(ContextAction::JobPlayTrack(2)));
         menu.move_down();
-        assert_eq!(
-            menu.selected_action(),
-            Some(ContextAction::JobSendToEq(2))
-        );
+        assert_eq!(menu.selected_action(), Some(ContextAction::JobSendToEq(2)));
         menu.move_up();
         assert_eq!(menu.selected_action(), Some(ContextAction::JobPlayTrack(2)));
 
@@ -1192,6 +1390,9 @@ mod tests {
         let (third_rect, third_idx, third_action) = menu.hitboxes[2].clone();
         assert!(menu.update_hover(third_rect.x + 1, third_rect.y));
         assert_eq!(menu.cursor, third_idx);
-        assert_eq!(menu.hit_test(third_rect.x + 1, third_rect.y), Some(third_action));
+        assert_eq!(
+            menu.hit_test(third_rect.x + 1, third_rect.y),
+            Some(third_action)
+        );
     }
 }

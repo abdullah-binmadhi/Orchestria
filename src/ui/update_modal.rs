@@ -11,7 +11,7 @@
 //! Strictly uses Orchestria's transparent colored-text style (zero colored background fills).
 
 use crate::harvest::updater::{
-    self, AutoUpdateMode, UpdateInfo, UPDATE_REPO,
+    self, AutoUpdateMode, UpdateInfo, UpdatePhase, UpdateStateMachine, UPDATE_REPO,
 };
 use crate::ui::theme::ThemePalette;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -23,7 +23,7 @@ use ratatui::{
     Frame,
 };
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -116,6 +116,8 @@ pub struct UpdateModalState {
     pub auto_relaunch_at: Option<Instant>,
     /// True when an Auto-Install completed while audio/downloads/typing were active.
     pub deferred_auto_relaunch: bool,
+    /// Shared CLI/TUI update & rollback state machine.
+    pub machine: UpdateStateMachine,
     pub cancel_signal: Arc<AtomicBool>,
     pub hitboxes: UpdateModalHitboxes,
     worker_rx: Option<mpsc::Receiver<UpdateWorkerEvent>>,
@@ -129,6 +131,8 @@ impl Default for UpdateModalState {
 
 impl UpdateModalState {
     pub fn new() -> Self {
+        let machine = UpdateStateMachine::new();
+        let cancel_signal = Arc::clone(&machine.cancel_signal);
         Self {
             mode: UpdateModalMode::Hidden,
             active_tab: 0,
@@ -140,7 +144,8 @@ impl UpdateModalState {
             manual_check_in_flight: false,
             auto_relaunch_at: None,
             deferred_auto_relaunch: false,
-            cancel_signal: Arc::new(AtomicBool::new(false)),
+            machine,
+            cancel_signal,
             hitboxes: UpdateModalHitboxes::default(),
             worker_rx: None,
         }
@@ -229,9 +234,10 @@ impl UpdateModalState {
             return UpdateModalAction::None;
         }
         self.manual_check_in_flight = true;
+        let tr = self.machine.begin_check();
         self.mode = UpdateModalMode::Idle {
             checking: true,
-            status_note: Some("Checking GitHub for the latest Orchestria release...".to_string()),
+            status_note: Some(tr.user_message),
         };
         self.spawn_update_check(0);
         UpdateModalAction::StatusUpdate(
@@ -261,23 +267,25 @@ impl UpdateModalState {
         }
     }
 
-    /// Starts downloading & installing `info` (either foreground modal or quiet background).
-    pub fn start_update_install(&mut self, info: UpdateInfo, background: bool) -> UpdateModalAction {
-        self.cancel_signal.store(false, Ordering::SeqCst);
+    /// Starts downloading & installing `info` (either foreground modal or quiet background)
+    /// through the shared [`UpdateStateMachine`].
+    pub fn start_update_install(
+        &mut self,
+        info: UpdateInfo,
+        background: bool,
+    ) -> UpdateModalAction {
         self.auto_relaunch_at = None;
         self.deferred_auto_relaunch = false;
-        let cancel = Arc::clone(&self.cancel_signal);
+        let (cancel, tr) = match self.machine.begin_install(info.clone(), background) {
+            Ok(started) => started,
+            Err(rejected) => {
+                return UpdateModalAction::StatusUpdate(rejected.user_message);
+            }
+        };
         let (tx, rx) = mpsc::channel();
         self.worker_rx = Some(rx);
 
-        let initial_status = if info.is_homebrew {
-            "Upgrading Orchestria via Homebrew (`brew upgrade orchestria`)...".to_string()
-        } else {
-            format!(
-                "Downloading & verifying Orchestria {}...",
-                info.display_version()
-            )
-        };
+        let initial_status = tr.user_message;
 
         self.mode = UpdateModalMode::Downloading {
             info: info.clone(),
@@ -293,7 +301,9 @@ impl UpdateModalState {
                         pct: 35,
                         status: "Running `brew upgrade orchestria`...".to_string(),
                     });
-                    let out = Command::new("brew").args(["upgrade", "orchestria"]).output();
+                    let out = Command::new("brew")
+                        .args(["upgrade", "orchestria"])
+                        .output();
                     match out {
                         Ok(o) if o.status.success() => {
                             updater::record_pending_post_update_welcome(&info);
@@ -327,7 +337,9 @@ impl UpdateModalState {
                     &info_for_install,
                     move |downloaded, total| {
                         let pct = match total {
-                            Some(t) if t > 0 => ((downloaded.saturating_mul(100)) / t).min(99) as u16,
+                            Some(t) if t > 0 => {
+                                ((downloaded.saturating_mul(100)) / t).min(99) as u16
+                            }
                             _ => 50,
                         };
                         let mb = downloaded as f64 / (1024.0 * 1024.0);
@@ -391,21 +403,32 @@ impl UpdateModalState {
         ))
     }
 
-    /// Triggers a single-generation rollback from the Update Info & Controls tab.
-    fn trigger_rollback(&mut self) -> UpdateModalAction {
-        match updater::apply_rollback() {
-            Ok(_) => {
+    /// Applies a rollback result through the shared [`UpdateStateMachine`] so CLI and UI
+    /// report identical outcomes and errors.
+    pub fn apply_rollback_result(
+        &mut self,
+        result: Result<std::path::PathBuf, String>,
+    ) -> UpdateModalAction {
+        let tr = self.machine.on_rollback_result(result);
+        match tr.phase {
+            UpdatePhase::RolledBack { .. } => {
                 self.mode = UpdateModalMode::Hidden;
                 UpdateModalAction::RestartIntoNewBinary
             }
-            Err(e) => {
+            UpdatePhase::Failed { .. } => {
                 self.mode = UpdateModalMode::Idle {
                     checking: false,
-                    status_note: Some(format!("Rollback notice: {}", e)),
+                    status_note: Some(tr.user_message.clone()),
                 };
-                UpdateModalAction::StatusUpdate(format!("Rollback notice: {}", e))
+                UpdateModalAction::StatusUpdate(tr.user_message)
             }
+            _ => UpdateModalAction::None,
         }
+    }
+
+    /// Triggers a single-generation rollback from the Update Info & Controls tab.
+    fn trigger_rollback(&mut self) -> UpdateModalAction {
+        self.apply_rollback_result(updater::apply_rollback())
     }
 
     /// Polls background worker events, handles Auto-Install + busy deferral, and opens queued popups.
@@ -500,6 +523,7 @@ impl UpdateModalState {
                         }
                     }
                     UpdateWorkerEvent::DownloadProgress { pct, status } => {
+                        self.machine.on_progress(pct, status.clone());
                         if let UpdateModalMode::Downloading {
                             pct: cur_pct,
                             status: cur_status,
@@ -511,6 +535,7 @@ impl UpdateModalState {
                         }
                     }
                     UpdateWorkerEvent::DownloadComplete(info) => {
+                        let _ = self.machine.on_install_result(info.clone(), Ok(None));
                         let was_background = matches!(
                             self.mode,
                             UpdateModalMode::Downloading {
@@ -564,6 +589,16 @@ impl UpdateModalState {
                     UpdateWorkerEvent::DownloadFailed { info, error } => {
                         self.auto_relaunch_at = None;
                         self.deferred_auto_relaunch = false;
+                        if let Some(ref info_ref) = info {
+                            let tr = self
+                                .machine
+                                .on_install_result(info_ref.clone(), Err(error.clone()));
+                            if matches!(tr.phase, UpdatePhase::Cancelled { .. }) {
+                                self.mode = UpdateModalMode::Hidden;
+                                action = UpdateModalAction::StatusUpdate(tr.user_message);
+                                continue;
+                            }
+                        }
                         self.mode = UpdateModalMode::Failed { info, error };
                     }
                 }
@@ -605,9 +640,7 @@ impl UpdateModalState {
         }
 
         // Present queued Post-Update Welcome once Startup Mode / blocking modals close
-        if matches!(self.mode, UpdateModalMode::Hidden)
-            && !user_busy_typing
-            && !blocking_modal_open
+        if matches!(self.mode, UpdateModalMode::Hidden) && !user_busy_typing && !blocking_modal_open
         {
             if let Some((ver_label, notes)) = self.pending_welcome.take() {
                 self.open_post_update_welcome(ver_label, notes);
@@ -692,15 +725,17 @@ impl UpdateModalState {
                 match key.code {
                     KeyCode::Enter | KeyCode::Char('u') | KeyCode::Char('U') => {
                         if info_clone.is_externally_managed() && !info_clone.is_homebrew {
-                            let hint = info_clone
-                                .external_upgrade_hint()
-                                .unwrap_or_else(|| "Update via your system package manager.".to_string());
+                            let hint = info_clone.external_upgrade_hint().unwrap_or_else(|| {
+                                "Update via your system package manager.".to_string()
+                            });
                             UpdateModalAction::StatusUpdate(hint)
                         } else {
                             self.start_update_install(info_clone, false)
                         }
                     }
-                    KeyCode::Char('b') | KeyCode::Char('B') if !info_clone.is_externally_managed() => {
+                    KeyCode::Char('b') | KeyCode::Char('B')
+                        if !info_clone.is_externally_managed() =>
+                    {
                         self.start_update_install(info_clone, true)
                     }
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
@@ -730,9 +765,9 @@ impl UpdateModalState {
                     ))
                 }
                 KeyCode::Esc => {
-                    self.cancel_signal.store(true, Ordering::SeqCst);
+                    let tr = self.machine.cancel();
                     self.mode = UpdateModalMode::Hidden;
-                    UpdateModalAction::StatusUpdate("Update download canceled.".to_string())
+                    UpdateModalAction::StatusUpdate(tr.user_message)
                 }
                 _ => UpdateModalAction::None,
             },
@@ -894,18 +929,19 @@ impl UpdateModalState {
                 " ◈ DOWNLOADING ORCHESTRIA UPDATE ◈ ".to_string(),
                 theme.secondary,
             ),
-            UpdateModalMode::ReadyToRestart { .. } => (
-                " ◈ ORCHESTRIA UPDATE READY ◈ ".to_string(),
-                theme.success,
-            ),
+            UpdateModalMode::ReadyToRestart { .. } => {
+                (" ◈ ORCHESTRIA UPDATE READY ◈ ".to_string(), theme.success)
+            }
             UpdateModalMode::PostUpdateWelcome { version_label, .. } => (
-                format!(" ◈ Orchestria Just Got Better! (v{}) ◈ ", version_label.trim_start_matches(['v', 'V'])),
+                format!(
+                    " ◈ Orchestria Just Got Better! (v{}) ◈ ",
+                    version_label.trim_start_matches(['v', 'V'])
+                ),
                 theme.success,
             ),
-            UpdateModalMode::Failed { .. } => (
-                " ⚠ ORCHESTRIA UPDATE NOTICE ".to_string(),
-                theme.warning,
-            ),
+            UpdateModalMode::Failed { .. } => {
+                (" ⚠ ORCHESTRIA UPDATE NOTICE ".to_string(), theme.warning)
+            }
         };
 
         let outer = Block::default()
@@ -991,8 +1027,12 @@ impl UpdateModalState {
         let total = w0 + gap + w1;
         let start_x = area.x + area.width.saturating_sub(total) / 2;
 
-        self.hitboxes.tab_whats_new =
-            Rect::new(start_x, area.y, w0.min(area.right().saturating_sub(start_x)), 1);
+        self.hitboxes.tab_whats_new = Rect::new(
+            start_x,
+            area.y,
+            w0.min(area.right().saturating_sub(start_x)),
+            1,
+        );
         let x1 = start_x.saturating_add(w0 + gap);
         self.hitboxes.tab_controls =
             Rect::new(x1, area.y, w1.min(area.right().saturating_sub(x1)), 1);
@@ -1039,12 +1079,13 @@ impl UpdateModalState {
 
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("  Installed Version :  ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    "  Installed Version :  ",
+                    Style::default().fg(theme.text_dim),
+                ),
                 Span::styled(
                     updater::current_display_version_label(),
-                    Style::default()
-                        .fg(theme.text)
-                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                 ),
             ])),
             chunks[0],
@@ -1052,7 +1093,10 @@ impl UpdateModalState {
 
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("  Install Method    :  ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    "  Install Method    :  ",
+                    Style::default().fg(theme.text_dim),
+                ),
                 Span::styled(
                     format!("{} ({})", channel.label(), exe_path),
                     Style::default().fg(theme.text),
@@ -1063,7 +1107,10 @@ impl UpdateModalState {
 
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("  Update Status     :  ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    "  Update Status     :  ",
+                    Style::default().fg(theme.text_dim),
+                ),
                 Span::styled(
                     status_text.to_string(),
                     Style::default()
@@ -1104,7 +1151,10 @@ impl UpdateModalState {
 
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("                       ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    "                       ",
+                    Style::default().fg(theme.text_dim),
+                ),
                 Span::styled(
                     self.auto_update_mode.description(),
                     Style::default().fg(theme.text_dim),
@@ -1127,13 +1177,16 @@ impl UpdateModalState {
                 Style::default().fg(theme.text_dim),
             )));
         }
-        f.render_widget(
-            Paragraph::new(extra).wrap(Wrap { trim: false }),
-            chunks[6],
-        );
+        f.render_widget(Paragraph::new(extra).wrap(Wrap { trim: false }), chunks[6]);
     }
 
-    fn render_available(&mut self, f: &mut Frame, area: Rect, info: &UpdateInfo, theme: &ThemePalette) {
+    fn render_available(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        info: &UpdateInfo,
+        theme: &ThemePalette,
+    ) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -1150,9 +1203,7 @@ impl UpdateModalState {
             Span::styled("Current: ", Style::default().fg(theme.text_dim)),
             Span::styled(
                 info.current_display_version(),
-                Style::default()
-                    .fg(theme.text)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 "   ──►   ",
@@ -1218,7 +1269,10 @@ impl UpdateModalState {
             render_centered_buttons(
                 f,
                 chunks[3],
-                &[(&hint, theme.warning, false), (close_lbl, theme.text_dim, false)],
+                &[
+                    (&hint, theme.warning, false),
+                    (close_lbl, theme.text_dim, false),
+                ],
                 &mut [None, Some(&mut self.hitboxes.btn_tertiary)],
             );
         } else if info.is_homebrew {
@@ -1465,9 +1519,7 @@ impl UpdateModalState {
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "You are running the latest Orchestria! Here is what changed:",
-                Style::default()
-                    .fg(theme.text)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             )))
             .alignment(Alignment::Center),
             chunks[1],
@@ -1530,9 +1582,7 @@ impl UpdateModalState {
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "Orchestria could not complete the update right now:",
-                Style::default()
-                    .fg(theme.text)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             )))
             .alignment(Alignment::Center),
             chunks[0],
@@ -1554,10 +1604,7 @@ impl UpdateModalState {
                 Style::default().fg(theme.text_dim),
             )),
         ];
-        f.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }),
-            chunks[1],
-        );
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[1]);
 
         render_centered_buttons(
             f,
@@ -1708,9 +1755,7 @@ fn append_title_and_desc(spans: &mut Vec<Span<'static>>, text: &str, theme: &The
         if !title.is_empty() && title.chars().count() <= 72 {
             spans.push(Span::styled(
                 format!("{}: ", title),
-                Style::default()
-                    .fg(theme.text)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::styled(
                 rest.to_string(),
@@ -1854,7 +1899,10 @@ mod tests {
 
         // Once blocking modal closes, welcome pops cleanly
         let _ = modal.poll_worker(false, false, false);
-        assert!(matches!(modal.mode, UpdateModalMode::PostUpdateWelcome { .. }));
+        assert!(matches!(
+            modal.mode,
+            UpdateModalMode::PostUpdateWelcome { .. }
+        ));
         assert!(modal.is_visible());
 
         let act = modal.handle_key(KeyCode::Enter.into());
@@ -1906,5 +1954,44 @@ mod tests {
         let _ = modal.poll_worker(false, false, false);
         assert!(!modal.deferred_auto_relaunch);
         assert!(modal.auto_relaunch_at.is_some());
+    }
+
+    #[test]
+    fn test_cli_and_modal_share_failure_cancellation_and_rollback_behavior() {
+        // 1. Cancellation parity
+        let mut modal = UpdateModalState::new();
+        let mut cli = UpdateStateMachine::new();
+        let info = sample_info();
+
+        let _ = modal.start_update_install(info.clone(), false);
+        let _ = cli.begin_install(info.clone(), false).unwrap();
+
+        let modal_cancel_act = modal.handle_key(KeyCode::Esc.into());
+        let cli_cancel_tr = cli.cancel();
+        assert!(modal.cancel_signal.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(cli.is_cancelled());
+        assert_eq!(modal.machine.phase, cli.phase);
+        assert_eq!(
+            modal_cancel_act,
+            UpdateModalAction::StatusUpdate(cli_cancel_tr.user_message)
+        );
+
+        // 2. Rollback failure parity
+        let rb_err = Err("No previous Orchestria backup found".to_string());
+        let modal_rb_err = modal.apply_rollback_result(rb_err.clone());
+        let cli_rb_err = cli.on_rollback_result(rb_err);
+        assert_eq!(modal.machine.phase, cli.phase);
+        assert_eq!(
+            modal_rb_err,
+            UpdateModalAction::StatusUpdate(cli_rb_err.user_message)
+        );
+
+        // 3. Rollback success parity
+        let rb_ok = Ok(std::path::PathBuf::from("/usr/local/bin/orchestria"));
+        let modal_rb_ok = modal.apply_rollback_result(rb_ok.clone());
+        let cli_rb_ok = cli.on_rollback_result(rb_ok);
+        assert_eq!(modal.machine.phase, cli.phase);
+        assert_eq!(modal_rb_ok, UpdateModalAction::RestartIntoNewBinary);
+        assert!(matches!(cli_rb_ok.phase, UpdatePhase::RolledBack { .. }));
     }
 }

@@ -208,21 +208,21 @@ impl VisualGraphMode {
             VisualGraphMode::AnalogVu => "Dual Analog Stereo VU Meters",
             VisualGraphMode::EbuR128Radar => "EBU R128 Loudness Radar Scope",
             VisualGraphMode::DynamicCrestHistory => "Crest Factor & Dynamic Punch",
-            VisualGraphMode::LimiterGrScope => "True-Peak Limiter Gain Reduction (GR)",
-            VisualGraphMode::DynamicHistogram => "Dynamic Range Amplitude Histogram",
-            VisualGraphMode::InterSamplePeakGuard => "Inter-Sample Peak (ISP) Guard Scope",
-            VisualGraphMode::ZeroCrossingScope => "Zero-Crossing Triggered Oscilloscope",
-            VisualGraphMode::RadialAudioRing => "Radial Polar Audio Ring",
-            VisualGraphMode::EnvelopeRibbon => "Waveform Peak Min/Max Ribbon",
-            VisualGraphMode::PitchTracker => "Fundamental Pitch & Zero-Crossing Rate",
-            VisualGraphMode::TransientAttackDetector => "Transient Slew-Rate Attack Detector",
-            VisualGraphMode::BitActivityMatrix => "24-bit PCM Bit-Activity Matrix",
-            VisualGraphMode::BitScopeHex => "Raw Audio Hex & Entropy Scope",
-            VisualGraphMode::ClockServoDrift => "Lock-Free PI Clock Servo Drift",
-            VisualGraphMode::RingBufferTank => "CoreAudio RingBuffer Hydraulic Tank",
-            VisualGraphMode::ThdDistortionAnalyzer => "THD+N Harmonic Distortion Analyzer",
-            VisualGraphMode::DeEsserClampScope => "Dynamic De-Esser Clamping Scope",
-            VisualGraphMode::DspSignalFlow => "End-to-End DSP Signal Flow Topology",
+            VisualGraphMode::LimiterGrScope => "Brickwall Limiter Gain Reduction",
+            VisualGraphMode::DynamicHistogram => "Peak Amplitude Distribution Histogram",
+            VisualGraphMode::InterSamplePeakGuard => "ITU-R BS.1770-5 True-Peak Guard",
+            VisualGraphMode::ZeroCrossingScope => "Wave Motion Scope (Illustrative)",
+            VisualGraphMode::RadialAudioRing => "Radial Audio Ring (Illustrative)",
+            VisualGraphMode::EnvelopeRibbon => "Level Envelope Ribbon (Illustrative)",
+            VisualGraphMode::PitchTracker => "Dominant Spectral Band (Illustrative)",
+            VisualGraphMode::TransientAttackDetector => "Level Activity Bar (Illustrative)",
+            VisualGraphMode::BitActivityMatrix => "24-bit Level Scale (Peak-Derived)",
+            VisualGraphMode::BitScopeHex => "Peak Float IEEE 754 Inspector",
+            VisualGraphMode::ClockServoDrift => "Clock Servo Telemetry & Drift",
+            VisualGraphMode::RingBufferTank => "Ring Buffer Occupancy & Drops",
+            VisualGraphMode::ThdDistortionAnalyzer => "Harmonic Distortion (THD+N Test)",
+            VisualGraphMode::DeEsserClampScope => "De-Esser & Sibilance Monitor",
+            VisualGraphMode::DspSignalFlow => "DSP Signal Flow Topology",
         }
     }
 
@@ -258,19 +258,19 @@ impl VisualGraphMode {
             VisualGraphMode::EbuR128Radar => "EBU R128 Radar",
             VisualGraphMode::DynamicCrestHistory => "Crest History",
             VisualGraphMode::LimiterGrScope => "Limiter GR",
-            VisualGraphMode::DynamicHistogram => "DR Histogram",
-            VisualGraphMode::InterSamplePeakGuard => "ISP Guard",
-            VisualGraphMode::ZeroCrossingScope => "Zero-Cross Scope",
-            VisualGraphMode::RadialAudioRing => "Radial Ring",
-            VisualGraphMode::EnvelopeRibbon => "Envelope Ribbon",
-            VisualGraphMode::PitchTracker => "Pitch Tracker",
-            VisualGraphMode::TransientAttackDetector => "Transient Attack",
-            VisualGraphMode::BitActivityMatrix => "24-bit Matrix",
-            VisualGraphMode::BitScopeHex => "Raw Hex Scope",
+            VisualGraphMode::DynamicHistogram => "Peak Histogram",
+            VisualGraphMode::InterSamplePeakGuard => "True Peak Guard",
+            VisualGraphMode::ZeroCrossingScope => "Wave (Illust.)",
+            VisualGraphMode::RadialAudioRing => "Radial (Illust.)",
+            VisualGraphMode::EnvelopeRibbon => "Envelope (Illust.)",
+            VisualGraphMode::PitchTracker => "Dominant Band",
+            VisualGraphMode::TransientAttackDetector => "Level Activity",
+            VisualGraphMode::BitActivityMatrix => "Level Scale",
+            VisualGraphMode::BitScopeHex => "Peak Hex",
             VisualGraphMode::ClockServoDrift => "Clock Servo",
-            VisualGraphMode::RingBufferTank => "Buffer Tank",
-            VisualGraphMode::ThdDistortionAnalyzer => "THD+N Analyzer",
-            VisualGraphMode::DeEsserClampScope => "De-Esser Scope",
+            VisualGraphMode::RingBufferTank => "Ring Buffer",
+            VisualGraphMode::ThdDistortionAnalyzer => "THD+N (Test)",
+            VisualGraphMode::DeEsserClampScope => "De-Esser GR",
             VisualGraphMode::DspSignalFlow => "DSP Signal Flow",
         }
     }
@@ -359,19 +359,43 @@ impl VisualGraphMode {
 
     pub fn palette_summary(&self) -> &'static str {
         match self {
-            VisualGraphMode::MirrorHorizonSpectrum => "Violet -> Hot Pink -> Gold -> Emerald -> Cyan -> Ice Blue",
-            VisualGraphMode::AuroraWaveRibbon => "Emerald -> Mint -> Aurora Cyan -> Ultraviolet -> Rose",
-            VisualGraphMode::NeonMandalaBloom => "Gold Core -> Hot Pink -> Electric Violet -> Neon Cyan",
-            VisualGraphMode::CosmicWarpStarfield => "Ice White -> Neon Cyan -> Magenta Streaks -> Gold",
-            VisualGraphMode::SynthwaveSunsetGrid => "Gold -> Tangerine -> Hot Pink Sun / Cyan-Magenta Grid",
-            VisualGraphMode::ChromaticPlasmaField => "Cycling Prism: Magenta, Violet, Turquoise, Gold, Cyan",
+            VisualGraphMode::MirrorHorizonSpectrum => {
+                "Violet -> Hot Pink -> Gold -> Emerald -> Cyan -> Ice Blue"
+            }
+            VisualGraphMode::AuroraWaveRibbon => {
+                "Emerald -> Mint -> Aurora Cyan -> Ultraviolet -> Rose"
+            }
+            VisualGraphMode::NeonMandalaBloom => {
+                "Gold Core -> Hot Pink -> Electric Violet -> Neon Cyan"
+            }
+            VisualGraphMode::CosmicWarpStarfield => {
+                "Ice White -> Neon Cyan -> Magenta Streaks -> Gold"
+            }
+            VisualGraphMode::SynthwaveSunsetGrid => {
+                "Gold -> Tangerine -> Hot Pink Sun / Cyan-Magenta Grid"
+            }
+            VisualGraphMode::ChromaticPlasmaField => {
+                "Cycling Prism: Magenta, Violet, Turquoise, Gold, Cyan"
+            }
             VisualGraphMode::PrismRidge3D => "Neon Cyan & Hot Pink Peaks -> Ultraviolet -> Indigo",
-            VisualGraphMode::SolarEclipseRing => "White-Gold Core -> Amber -> Crimson-Magenta -> Violet",
-            VisualGraphMode::BioluminescentJellyWaves => "Cobalt -> Electric Aqua -> Turquoise -> Magenta & Pearl",
-            VisualGraphMode::FireflyGalaxyPulse => "Amber-Gold, Coral-Pink, Mint-Emerald & Sky-Cyan",
-            VisualGraphMode::CyberMatrixEqualizer => "Cyber Prism: Emerald, Cyan, Violet, Pink & Gold Leads",
-            VisualGraphMode::KaleidoscopePrismTunnel => "Cycling Rainbow Rings: Cyan -> Mint -> Gold -> Pink",
-            VisualGraphMode::SpectrogramWaterfall => "Thermal Ramp: Cobalt -> Cyan -> Emerald -> Gold -> Pink",
+            VisualGraphMode::SolarEclipseRing => {
+                "White-Gold Core -> Amber -> Crimson-Magenta -> Violet"
+            }
+            VisualGraphMode::BioluminescentJellyWaves => {
+                "Cobalt -> Electric Aqua -> Turquoise -> Magenta & Pearl"
+            }
+            VisualGraphMode::FireflyGalaxyPulse => {
+                "Amber-Gold, Coral-Pink, Mint-Emerald & Sky-Cyan"
+            }
+            VisualGraphMode::CyberMatrixEqualizer => {
+                "Cyber Prism: Emerald, Cyan, Violet, Pink & Gold Leads"
+            }
+            VisualGraphMode::KaleidoscopePrismTunnel => {
+                "Cycling Rainbow Rings: Cyan -> Mint -> Gold -> Pink"
+            }
+            VisualGraphMode::SpectrogramWaterfall => {
+                "Thermal Ramp: Cobalt -> Cyan -> Emerald -> Gold -> Pink"
+            }
             VisualGraphMode::PhaseLissajous => "High-Res Braille Trail with Reference Rings",
             VisualGraphMode::AnalogVu => "Dual Meters + Peak Hold + Braille Loudness Ribbon",
             _ => "Adaptive Theme Palette (Transparent RGB)",

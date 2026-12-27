@@ -37,48 +37,61 @@ impl VisualsDashboard {
         };
         let bar_w = w.saturating_sub(bar_overhead).max(4);
 
-        let build_meter_line = |prefix: &str, db: f32, hold_db: f32, base_col: Color| -> Line<'static> {
-            let norm = ((db + 48.0) / 48.0).clamp(0.0, 1.0);
-            let hold_norm = ((hold_db + 48.0) / 48.0).clamp(0.0, 1.0);
-            let filled = (norm * bar_w as f32).round() as usize;
-            let hold_col = ((hold_norm * bar_w as f32).round() as usize)
-                .min(bar_w.saturating_sub(1));
+        let build_meter_line =
+            |prefix: &str, db: f32, hold_db: f32, base_col: Color| -> Line<'static> {
+                let norm = ((db + 48.0) / 48.0).clamp(0.0, 1.0);
+                let hold_norm = ((hold_db + 48.0) / 48.0).clamp(0.0, 1.0);
+                let filled = (norm * bar_w as f32).round() as usize;
+                let hold_col =
+                    ((hold_norm * bar_w as f32).round() as usize).min(bar_w.saturating_sub(1));
 
-            let mut spans = Vec::with_capacity(bar_w + 4);
-            spans.push(Span::styled(
-                prefix.to_string(),
-                Style::default().fg(base_col).add_modifier(Modifier::BOLD),
-            ));
-            for i in 0..bar_w {
-                if i < filled {
-                    let t = i as f32 / bar_w.max(1) as f32;
-                    let c = if t > 0.88 {
-                        Color::Rgb(255, 64, 110)
-                    } else if t > 0.72 {
-                        theme.accent
+                let mut spans = Vec::with_capacity(bar_w + 4);
+                spans.push(Span::styled(
+                    prefix.to_string(),
+                    Style::default().fg(base_col).add_modifier(Modifier::BOLD),
+                ));
+                for i in 0..bar_w {
+                    if i < filled {
+                        let t = i as f32 / bar_w.max(1) as f32;
+                        let c = if t > 0.88 {
+                            Color::Rgb(255, 64, 110)
+                        } else if t > 0.72 {
+                            theme.accent
+                        } else {
+                            base_col
+                        };
+                        spans.push(Span::styled("█", Style::default().fg(c)));
+                    } else if hold_norm > 0.05 && i == hold_col {
+                        spans.push(Span::styled(
+                            "│",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ));
                     } else {
-                        base_col
-                    };
-                    spans.push(Span::styled("█", Style::default().fg(c)));
-                } else if hold_norm > 0.05 && i == hold_col {
-                    spans.push(Span::styled(
-                        "│",
-                        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                    ));
-                } else {
-                    spans.push(Span::styled("·", Style::default().fg(Color::Rgb(60, 66, 86))));
+                        spans.push(Span::styled(
+                            "·",
+                            Style::default().fg(Color::Rgb(60, 66, 86)),
+                        ));
+                    }
                 }
-            }
-            let db_text = format!("] {:>5.1}dB", db.clamp(-99.9, 9.9));
-            spans.push(Span::styled(db_text, Style::default().fg(theme.text)));
-            Line::from(spans)
-        };
+                let db_text = format!("] {:>5.1}dB", db.clamp(-99.9, 9.9));
+                spans.push(Span::styled(db_text, Style::default().fg(theme.text)));
+                Line::from(spans)
+            };
 
         // Responsive scale line that never clips -6dB to -6d
         let label_start = if use_short_label { 4 } else { 8 };
         let mut scale_chars = vec![' '; w];
         let marks: &[(&str, f32)] = if bar_w >= 34 {
-            &[("-48", 0.0), ("-36", 0.25), ("-24", 0.50), ("-12", 0.75), ("-6", 0.875), ("0dB", 1.0)]
+            &[
+                ("-48", 0.0),
+                ("-36", 0.25),
+                ("-24", 0.50),
+                ("-12", 0.75),
+                ("-6", 0.875),
+                ("0dB", 1.0),
+            ]
         } else if bar_w >= 18 {
             &[("-48", 0.0), ("-24", 0.50), ("-12", 0.75), ("0dB", 1.0)]
         } else {
@@ -88,7 +101,9 @@ impl VisualsDashboard {
         for &(lbl, frac) in marks {
             let center = label_start + (frac * (bar_w.saturating_sub(1)) as f32).round() as usize;
             let start = if (frac - 1.0).abs() < f32::EPSILON {
-                (label_start + bar_w).saturating_sub(lbl.len()).max(last_end)
+                (label_start + bar_w)
+                    .saturating_sub(lbl.len())
+                    .max(last_end)
             } else {
                 center.saturating_sub(lbl.len() / 2)
             };
@@ -115,12 +130,17 @@ impl VisualsDashboard {
             if i == bal_pos {
                 bal_spans.push(Span::styled(
                     "◆",
-                    Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
                 ));
             } else if i == bal_w / 2 {
                 bal_spans.push(Span::styled("┼", Style::default().fg(theme.text_dim)));
             } else {
-                bal_spans.push(Span::styled("─", Style::default().fg(Color::Rgb(68, 76, 102))));
+                bal_spans.push(Span::styled(
+                    "─",
+                    Style::default().fg(Color::Rgb(68, 76, 102)),
+                ));
             }
         }
         bal_spans.push(Span::styled(" R", Style::default().fg(theme.secondary)));
@@ -144,14 +164,11 @@ impl VisualsDashboard {
         let rem_h = area.height.saturating_sub(top_h);
         if rem_h >= 2 {
             let ribbon_area = Rect::new(area.x, area.y + top_h, area.width, rem_h);
-            let mut canvas = BrailleCanvas::new(ribbon_area.width as usize, ribbon_area.height as usize);
+            let mut canvas =
+                BrailleCanvas::new(ribbon_area.width as usize, ribbon_area.height as usize);
             let pw = canvas.pixel_width();
             let ph = canvas.pixel_height() as f32;
-            const RIBBON_STOPS: &[(u8, u8, u8)] = &[
-                (0, 240, 255),
-                (255, 0, 127),
-                (255, 214, 102),
-            ];
+            const RIBBON_STOPS: &[(u8, u8, u8)] = &[(0, 240, 255), (255, 0, 127), (255, 214, 102)];
             let hist_len = self.loudness_history.len();
             for px in 0..pw {
                 let norm_x = px as f32 / pw.max(1) as f32;
@@ -178,31 +195,93 @@ impl VisualsDashboard {
         f: &mut ratatui::Frame,
         area: Rect,
         theme: &ThemePalette,
-        peak_l: f32,
-        peak_r: f32,
+        _peak_l: f32,
+        _peak_r: f32,
     ) {
         if area.height < 2 || area.width < 8 {
             return;
         }
-        let momentary = peak_l.max(peak_r) * 0.7;
-        let short_term = momentary * 0.9;
-        let integrated = -14.2f32;
+        let Some(diag) = self.fresh_diag() else {
+            let lines = vec![
+                Line::from(Span::styled(
+                    " EBU R128 / ITU-R BS.1770-5 Loudness",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    " Status: Unavailable (stale or no active stream)",
+                    Style::default().fg(theme.text_dim),
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines), area);
+            return;
+        };
+
+        let a = &diag.audio;
+        let fmt_lufs = |v: f32| {
+            if v <= -90.0 {
+                "  --.- LUFS".to_string()
+            } else {
+                format!("{:>+6.1} LUFS", v)
+            }
+        };
+        let loc_lbl = match a.measurement_location {
+            crate::dsp::LoudnessMeasurementLocation::PostProcessingOutput => "Post-DSP",
+            crate::dsp::LoudnessMeasurementLocation::BypassInput => "Bypass In",
+        };
         let lines = vec![
             Line::from(vec![
-                Span::styled(" EBU R128: ", Style::default().fg(theme.text_dim)),
-                Span::styled("Target -14.0 LUFS", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " EBU R128 / BS.1770-5 ",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("({})", loc_lbl),
+                    Style::default().fg(theme.text_dim),
+                ),
             ]),
             Line::from(vec![
-                Span::styled(" Momentary:  ", Style::default().fg(theme.text)),
-                Span::styled(format!("{:>+5.1} LUFS", momentary), Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(" Momentary (400ms): ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    fmt_lufs(a.lufs_momentary),
+                    Style::default()
+                        .fg(theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
-                Span::styled(" Short-Term: ", Style::default().fg(theme.text)),
-                Span::styled(format!("{:>+5.1} LUFS", short_term), Style::default().fg(theme.secondary)),
+                Span::styled(" Short-Term (3.0s): ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    fmt_lufs(a.lufs_short_term),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
             Line::from(vec![
-                Span::styled(" Integrated: ", Style::default().fg(theme.text)),
-                Span::styled(format!("{:>+5.1} LUFS", integrated), Style::default().fg(theme.success)),
+                Span::styled(" Integrated (Gate): ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    fmt_lufs(a.lufs_integrated),
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(" True Peak:         ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    format!("{:>+6.2} dBTP", a.true_peak_db),
+                    Style::default()
+                        .fg(if a.true_peak_db > -0.2 {
+                            theme.warning
+                        } else {
+                            theme.text
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
             ]),
         ];
         f.render_widget(Paragraph::new(lines), area);
@@ -213,51 +292,111 @@ impl VisualsDashboard {
         f: &mut ratatui::Frame,
         area: Rect,
         theme: &ThemePalette,
-        peak_l: f32,
-        peak_r: f32,
+        _peak_l: f32,
+        _peak_r: f32,
     ) {
         if area.height < 2 || area.width < 8 {
             return;
         }
-        let crest = (peak_l.max(peak_r) - (-14.0)).abs().clamp(0.0, 24.0);
-        let verdict = if crest > 14.0 {
-            "[DYNAMIC]"
-        } else if crest > 8.0 {
-            "[PUNCHY]"
-        } else {
-            "[COMPRESSED]"
+        let Some(diag) = self.fresh_diag() else {
+            let lines = vec![
+                Line::from(Span::styled(
+                    " Crest Factor & Dynamics",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    " Measurement: Unavailable (stale or no active stream)",
+                    Style::default().fg(theme.text_dim),
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines), area);
+            return;
         };
+
+        let a = &diag.audio;
+        let peak = a.peak_left_db.max(a.peak_right_db);
         let w = (area.width as usize).saturating_sub(2);
         let hist_len = w.min(self.crest_history.len());
         let mut strip = String::new();
         for i in 0..hist_len {
             let c = self.crest_history[i];
-            strip.push(if c > 12.0 {
+            strip.push(if c >= 14.0 {
                 '█'
-            } else if c > 8.0 {
+            } else if c >= 10.0 {
                 '▆'
-            } else if c > 4.0 {
+            } else if c >= 6.0 {
                 '▄'
-            } else {
+            } else if c >= 2.0 {
                 '▂'
+            } else {
+                '·'
             });
         }
         let lines = vec![
             Line::from(vec![
-                Span::styled(" Crest: ", Style::default().fg(theme.text_dim)),
-                Span::styled(format!("{:.1} dB ", crest), Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
-                Span::styled(verdict, Style::default().fg(theme.accent)),
+                Span::styled(" Measured Crest: ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    format!("{:>4.1} dB", a.crest_factor_db),
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  (Peak {:+.1} dBFS)", peak),
+                    Style::default().fg(theme.text_dim),
+                ),
             ]),
-            Line::from(""),
+            Line::from(vec![
+                Span::styled(" Integrated LUFS: ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    if a.lufs_integrated <= -90.0 {
+                        "Unavailable (silent)".to_string()
+                    } else {
+                        format!("{:+.1} LUFS", a.lufs_integrated)
+                    },
+                    Style::default().fg(theme.secondary),
+                ),
+            ]),
             Line::from(Span::styled(strip, Style::default().fg(theme.primary))),
         ];
         f.render_widget(Paragraph::new(lines), area);
     }
 
-    pub(super) fn render_limiter_gr_scope(&self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+    pub(super) fn render_limiter_gr_scope(
+        &self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        theme: &ThemePalette,
+    ) {
         if area.height < 2 || area.width < 8 {
             return;
         }
+        let Some(diag) = self.fresh_diag() else {
+            let lines = vec![
+                Line::from(Span::styled(
+                    " Brickwall Limiter Gain Reduction",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    " Measured GR: Unavailable (stale or no active stream)",
+                    Style::default().fg(theme.text_dim),
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines), area);
+            return;
+        };
+
+        let a = &diag.audio;
+        let mode_lbl = match a.limiter_mode {
+            crate::dsp::LimiterMode::TruePeak => {
+                format!("True-Peak ({:.1}ms lookahead)", a.limiter_lookahead_ms)
+            }
+            crate::dsp::LimiterMode::SamplePeak => "Sample-Peak (0ms)".to_string(),
+        };
         let w = (area.width as usize).saturating_sub(2);
         let hist_len = w.min(self.gr_history.len());
         let mut strip = String::new();
@@ -275,15 +414,28 @@ impl VisualsDashboard {
         }
         let lines = vec![
             Line::from(Span::styled(
-                " True-Peak Limiter (-0.2 dBFS Ceiling)",
-                Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+                format!(
+                    " Limiter: {} · Ceiling {:+.1} dB",
+                    mode_lbl, a.limiter_ceiling_db
+                ),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
             )),
-            Line::from(""),
+            Line::from(vec![
+                Span::styled(" Measured GR: ", Style::default().fg(theme.text_dim)),
+                Span::styled(
+                    format!("{:>5.2} dB", a.limiter_gr_db),
+                    Style::default()
+                        .fg(if a.limiter_gr_db < -0.5 {
+                            theme.warning
+                        } else {
+                            theme.success
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
             Line::from(Span::styled(strip, Style::default().fg(theme.warning))),
-            Line::from(Span::styled(
-                " Clean Headroom | +0.20 dBFS Safe Margin",
-                Style::default().fg(theme.text_dim),
-            )),
         ];
         f.render_widget(Paragraph::new(lines), area);
     }
@@ -301,23 +453,63 @@ impl VisualsDashboard {
         }
         let mut lines = Vec::new();
         lines.push(Line::from(Span::styled(
-            " Amplitude Distribution (dBFS)",
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            " Peak Amplitude Distribution (Rolling dBFS)",
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
         )));
         let w = (area.width as usize).saturating_sub(17).max(4);
-        let bins = [
-            (" 0 to -6 dB  ", (peak_l.max(peak_r) > -6.0) as usize * 70),
-            ("-6 to -12 dB ", 85),
-            ("-12 to -24 dB", 95),
-            ("-24 to -48 dB", 60),
-            ("< -48 dBFS   ", 25),
+        let mut counts = [0usize; 5];
+        let total = if self.loudness_history.is_empty() {
+            let p = peak_l.max(peak_r);
+            let idx = if p > -6.0 {
+                0
+            } else if p > -12.0 {
+                1
+            } else if p > -24.0 {
+                2
+            } else if p > -48.0 {
+                3
+            } else {
+                4
+            };
+            counts[idx] = 1;
+            1usize
+        } else {
+            for &db in &self.loudness_history {
+                let idx = if db > -6.0 {
+                    0
+                } else if db > -12.0 {
+                    1
+                } else if db > -24.0 {
+                    2
+                } else if db > -48.0 {
+                    3
+                } else {
+                    4
+                };
+                counts[idx] += 1;
+            }
+            self.loudness_history.len()
+        };
+        let labels = [
+            " 0 to -6 dB  ",
+            "-6 to -12 dB ",
+            "-12 to -24 dB",
+            "-24 to -48 dB",
+            "< -48 dBFS   ",
         ];
-        for (label, pct) in &bins {
+        for (label, count) in labels.iter().zip(counts.iter()) {
+            let pct = (*count * 100) / total.max(1);
             let filled = (pct * w / 100).min(w);
             lines.push(Line::from(vec![
                 Span::styled(*label, Style::default().fg(theme.text)),
                 Span::styled(
-                    format!(" [{}{}]", "█".repeat(filled), " ".repeat(w.saturating_sub(filled))),
+                    format!(
+                        " [{}{}]",
+                        "█".repeat(filled),
+                        " ".repeat(w.saturating_sub(filled))
+                    ),
                     Style::default().fg(theme.secondary),
                 ),
             ]));
@@ -330,33 +522,75 @@ impl VisualsDashboard {
         f: &mut ratatui::Frame,
         area: Rect,
         theme: &ThemePalette,
-        peak_l: f32,
-        peak_r: f32,
+        _peak_l: f32,
+        _peak_r: f32,
     ) {
         if area.height < 2 || area.width < 8 {
             return;
         }
-        let isp = peak_l.max(peak_r) + 0.15;
+        let Some(diag) = self.fresh_diag() else {
+            let lines = vec![
+                Line::from(Span::styled(
+                    " True-Peak & Inter-Sample Guard",
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    " True Peak: Unavailable (stale or no active stream)",
+                    Style::default().fg(theme.text_dim),
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines), area);
+            return;
+        };
+
+        let a = &diag.audio;
+        let sample_peak = a.peak_left_db.max(a.peak_right_db);
+        let tp = a.true_peak_db;
+        let over_ceil = tp > a.limiter_ceiling_db + 0.05;
         let lines = vec![
             Line::from(vec![
-                Span::styled(" 4x ISP Guard: ", Style::default().fg(theme.text_dim)),
                 Span::styled(
-                    format!("{:>+5.2} dBFS", isp),
+                    " True Peak (BS.1770-5): ",
+                    Style::default().fg(theme.text_dim),
+                ),
+                Span::styled(
+                    format!("{:>+6.2} dBTP", tp),
                     Style::default()
-                        .fg(if isp > -0.01 { theme.warning } else { theme.success })
+                        .fg(if over_ceil {
+                            theme.warning
+                        } else {
+                            theme.success
+                        })
                         .add_modifier(Modifier::BOLD),
                 ),
             ]),
-            Line::from(""),
             Line::from(vec![
-                Span::styled(" Status: ", Style::default().fg(theme.text_dim)),
                 Span::styled(
-                    if isp > 0.0 {
-                        "Clip Risk (Limiter Engaging)"
+                    " Sample Peak:           ",
+                    Style::default().fg(theme.text_dim),
+                ),
+                Span::styled(
+                    format!("{:>+6.2} dBFS", sample_peak),
+                    Style::default().fg(theme.secondary),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    " Limiter GR / Ceiling:  ",
+                    Style::default().fg(theme.text_dim),
+                ),
+                Span::styled(
+                    format!(
+                        "{:>+5.2} dB / {:+.1} dBTP",
+                        a.limiter_gr_db, a.limiter_ceiling_db
+                    ),
+                    Style::default().fg(if a.limiter_gr_db < -0.5 {
+                        theme.warning
                     } else {
-                        "Zero Overshoot (Protected)"
-                    },
-                    Style::default().fg(theme.success),
+                        theme.success
+                    }),
                 ),
             ]),
         ];

@@ -77,7 +77,9 @@ impl PlaylistParser {
             {
                 if resp.status().is_success() {
                     if let Ok(root) = resp.json::<serde_json::Value>().await {
-                        if let Ok(parsed) = parse_youtube_initial_data_json(&root, "YouTube Playlist") {
+                        if let Ok(parsed) =
+                            parse_youtube_initial_data_json(&root, "YouTube Playlist")
+                        {
                             if !parsed.tracks.is_empty() {
                                 return Ok(parsed);
                             }
@@ -91,7 +93,6 @@ impl PlaylistParser {
             "No public tracks found on this YouTube playlist. If it is Private, set it to 'Unlisted' or 'Public' in YouTube and paste again (no login needed!).".to_string(),
         )
     }
-
 }
 
 /// Normalizes YouTube / YouTube Music playlist URLs (`watch?v=...&list=...`, `youtu.be/...?list=...`,
@@ -109,7 +110,11 @@ pub fn normalize_youtube_playlist_url(url: &str) -> String {
         }
     }
     if let Some((_, after_vl)) = trimmed.split_once("/browse/VL") {
-        let clean_id = after_vl.split(['?', '#', '/']).next().unwrap_or(after_vl).trim();
+        let clean_id = after_vl
+            .split(['?', '#', '/'])
+            .next()
+            .unwrap_or(after_vl)
+            .trim();
         if !clean_id.is_empty() {
             return format!("https://www.youtube.com/playlist?list={}", clean_id);
         }
@@ -172,7 +177,10 @@ pub fn parse_youtube_initial_data_html(html: &str) -> Result<ParsedPlaylist, Str
     ];
     let json_slice = markers
         .iter()
-        .find_map(|m| html.split_once(m).and_then(|(_, rest)| extract_balanced_json_object(rest)))
+        .find_map(|m| {
+            html.split_once(m)
+                .and_then(|(_, rest)| extract_balanced_json_object(rest))
+        })
         .ok_or_else(|| "No ytInitialData payload found in YouTube page".to_string())?;
 
     let root: serde_json::Value =
@@ -253,10 +261,16 @@ pub fn parse_youtube_initial_data_json(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Unknown Artist");
-                (art.trim_end_matches(" - Topic").to_string(), raw_title.to_string())
+                (
+                    art.trim_end_matches(" - Topic").to_string(),
+                    raw_title.to_string(),
+                )
             }
         } else if let Some(art) = explicit_artist.map(str::trim).filter(|s| !s.is_empty()) {
-            (art.trim_end_matches(" - Topic").to_string(), raw_title.to_string())
+            (
+                art.trim_end_matches(" - Topic").to_string(),
+                raw_title.to_string(),
+            )
         } else if let Some((a, t)) = raw_title.split_once(" - ") {
             (a.trim().to_string(), t.trim().to_string())
         } else {
@@ -296,7 +310,10 @@ pub fn parse_youtube_initial_data_json(
                     .get("playlistVideoRenderer")
                     .or_else(|| map.get("playlistPanelVideoRenderer"))
                 {
-                    let video_id = pvr_val.get("videoId").and_then(|v| v.as_str()).unwrap_or("");
+                    let video_id = pvr_val
+                        .get("videoId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let raw_title = pvr_val
                         .pointer("/title/runs/0/text")
                         .or_else(|| pvr_val.pointer("/title/simpleText"))
@@ -308,7 +325,11 @@ pub fn parse_youtube_initial_data_json(
                         .and_then(|v| v.as_str());
                     let duration_secs = pvr_val
                         .get("lengthSeconds")
-                        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                        .and_then(|v| {
+                            v.as_str()
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .or_else(|| v.as_u64())
+                        })
                         .or_else(|| {
                             pvr_val
                                 .pointer("/lengthText/simpleText")
@@ -382,7 +403,8 @@ pub fn parse_youtube_initial_data_json(
 
 /// Parse yt-dlp JSON dump for a playlist or album.
 pub fn parse_yt_dlp_json(json_str: &str) -> Result<ParsedPlaylist, String> {
-    let v: serde_json::Value = serde_json::from_str(json_str).map_err(|e| format!("yt-dlp JSON parse error: {}", e))?;
+    let v: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("yt-dlp JSON parse error: {}", e))?;
 
     let name = v
         .get("title")
@@ -390,12 +412,18 @@ pub fn parse_yt_dlp_json(json_str: &str) -> Result<ParsedPlaylist, String> {
         .unwrap_or("YouTube Playlist")
         .to_string();
 
-    let description = v.get("description").and_then(|s| s.as_str()).map(|s| s.to_string());
+    let description = v
+        .get("description")
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string());
 
     let mut tracks = Vec::new();
     if let Some(entries) = v.get("entries").and_then(|e| e.as_array()) {
         for (i, entry) in entries.iter().enumerate() {
-            let full_title = entry.get("title").and_then(|s| s.as_str()).unwrap_or("Unknown Title");
+            let full_title = entry
+                .get("title")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Unknown Title");
             let uploader = entry
                 .get("uploader")
                 .or_else(|| entry.get("channel"))
@@ -410,7 +438,11 @@ pub fn parse_yt_dlp_json(json_str: &str) -> Result<ParsedPlaylist, String> {
             };
 
             let duration_secs = entry.get("duration").and_then(|d| d.as_u64());
-            let source_url = entry.get("url").or_else(|| entry.get("webpage_url")).and_then(|s| s.as_str()).map(|s| s.to_string());
+            let source_url = entry
+                .get("url")
+                .or_else(|| entry.get("webpage_url"))
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string());
 
             tracks.push(ParsedTrack {
                 title,
@@ -432,4 +464,3 @@ pub fn parse_yt_dlp_json(json_str: &str) -> Result<ParsedPlaylist, String> {
         tracks,
     })
 }
-

@@ -76,11 +76,19 @@ impl PresetModalState {
     pub fn paste_text(&mut self, text: &str) {
         match self {
             PresetModalState::Hidden => {}
-            PresetModalState::SaveCurrent { name_input, error_msg } => {
+            PresetModalState::SaveCurrent {
+                name_input,
+                error_msg,
+            } => {
                 name_input.push_str(text.trim());
                 *error_msg = None;
             }
-            PresetModalState::ImportSquiglink { name_input, text_input, focus_index, error_msg } => {
+            PresetModalState::ImportSquiglink {
+                name_input,
+                text_input,
+                focus_index,
+                error_msg,
+            } => {
                 if *focus_index == 0 {
                     name_input.push_str(text.trim());
                 } else {
@@ -88,7 +96,13 @@ impl PresetModalState {
                 }
                 *error_msg = None;
             }
-            PresetModalState::DownloadUrl { name_input, url_input, focus_index, status_msg, .. } => {
+            PresetModalState::DownloadUrl {
+                name_input,
+                url_input,
+                focus_index,
+                status_msg,
+                ..
+            } => {
                 if *focus_index == 0 {
                     name_input.push_str(text.trim());
                 } else {
@@ -102,38 +116,39 @@ impl PresetModalState {
     pub fn handle_key(&mut self, key: KeyEvent) -> ModalKeyAction {
         match self {
             PresetModalState::Hidden => ModalKeyAction::None,
-            PresetModalState::SaveCurrent { name_input, error_msg } => {
-                match key.code {
-                    KeyCode::Esc => {
-                        *self = PresetModalState::Hidden;
-                        ModalKeyAction::Close
-                    }
-                    KeyCode::Enter => {
-                        let trimmed = name_input.trim();
-                        if trimmed.is_empty() {
-                            *error_msg = Some("Preset name cannot be empty".to_string());
-                            ModalKeyAction::None
-                        } else {
-                            ModalKeyAction::SubmitSaveCurrent {
-                                name: trimmed.to_string(),
-                            }
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        name_input.pop();
-                        *error_msg = None;
-                        ModalKeyAction::None
-                    }
-                    KeyCode::Char(c) => {
-                        if !key.modifiers.contains(KeyModifiers::CONTROL) {
-                            name_input.push(c);
-                            *error_msg = None;
-                        }
-                        ModalKeyAction::None
-                    }
-                    _ => ModalKeyAction::None,
+            PresetModalState::SaveCurrent {
+                name_input,
+                error_msg,
+            } => match key.code {
+                KeyCode::Esc => {
+                    *self = PresetModalState::Hidden;
+                    ModalKeyAction::Close
                 }
-            }
+                KeyCode::Enter => {
+                    let trimmed = name_input.trim();
+                    if trimmed.is_empty() {
+                        *error_msg = Some("Preset name cannot be empty".to_string());
+                        ModalKeyAction::None
+                    } else {
+                        ModalKeyAction::SubmitSaveCurrent {
+                            name: trimmed.to_string(),
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    name_input.pop();
+                    *error_msg = None;
+                    ModalKeyAction::None
+                }
+                KeyCode::Char(c) => {
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                        name_input.push(c);
+                        *error_msg = None;
+                    }
+                    ModalKeyAction::None
+                }
+                _ => ModalKeyAction::None,
+            },
             PresetModalState::ImportSquiglink {
                 name_input,
                 text_input,
@@ -163,7 +178,8 @@ impl PresetModalState {
                                 *focus_index = 0;
                                 ModalKeyAction::None
                             } else if trimmed_text.is_empty() {
-                                *error_msg = Some("EqualizerAPO text buffer cannot be empty".to_string());
+                                *error_msg =
+                                    Some("EqualizerAPO text buffer cannot be empty".to_string());
                                 ModalKeyAction::None
                             } else {
                                 ModalKeyAction::SubmitImportSquiglink {
@@ -291,7 +307,10 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) {
     match state {
         PresetModalState::Hidden => {}
-        PresetModalState::SaveCurrent { name_input, error_msg } => {
+        PresetModalState::SaveCurrent {
+            name_input,
+            error_msg,
+        } => {
             let modal_area = centered_rect(60, 32, area);
             f.render_widget(Clear, modal_area);
 
@@ -300,7 +319,11 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 .title_alignment(Alignment::Center)
                 .borders(Borders::ALL)
                 .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
+                .border_style(
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                );
             f.render_widget(block, modal_area);
 
             let inner = Layout::default()
@@ -314,9 +337,9 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 ])
                 .split(modal_area);
 
-            let subtitle = Paragraph::new(Line::from(vec![
-                Span::raw("Captures current 10-Band EQ, Preamp, Tube Warmth, Spatial Width & Volume Boost:"),
-            ]))
+            let subtitle = Paragraph::new(Line::from(vec![Span::raw(
+                "Captures current 10-Band EQ, Preamp, Tube Warmth, Spatial Width & Volume Boost:",
+            )]))
             .style(Style::default().fg(Color::Gray));
             f.render_widget(subtitle, inner[0]);
 
@@ -328,22 +351,34 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                         .title(" Preset Name ")
                         .border_style(Style::default().fg(Color::Yellow)),
                 )
-                .style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD));
+                .style(
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                );
             f.render_widget(input_box, inner[1]);
 
             if let Some(err) = error_msg {
-                let err_widget = Paragraph::new(Line::from(vec![
-                    Span::styled(format!("Error: {}", err), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
-                ]));
+                let err_widget = Paragraph::new(Line::from(vec![Span::styled(
+                    format!("Error: {}", err),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )]));
                 f.render_widget(err_widget, inner[2]);
             } else {
-                let hint = Paragraph::new("Stored to ~/.config/orchestria/presets/ and loaded to AutoEQ profiles.")
-                    .style(Style::default().fg(Color::DarkGray));
+                let hint = Paragraph::new(
+                    "Stored to ~/.config/orchestria/presets/ and loaded to AutoEQ profiles.",
+                )
+                .style(Style::default().fg(Color::DarkGray));
                 f.render_widget(hint, inner[2]);
             }
 
             let controls = Paragraph::new(Line::from(vec![
-                Span::styled("[ Enter: Save Preset ]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[ Enter: Save Preset ]",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("    "),
                 Span::styled("[ Esc: Cancel ]", Style::default().fg(Color::Gray)),
             ]))
@@ -365,7 +400,11 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 .title_alignment(Alignment::Center)
                 .borders(Borders::ALL)
                 .border_type(BorderType::Double)
-                .border_style(Style::default().fg(Color::Green).add_modifier(Modifier::BOLD));
+                .border_style(
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                );
             f.render_widget(block, modal_area);
 
             let inner = Layout::default()
@@ -380,8 +419,10 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 ])
                 .split(modal_area);
 
-            let subtitle = Paragraph::new("Paste raw EqualizerAPO / Squiglink parametric text directly below:")
-                .style(Style::default().fg(Color::Gray));
+            let subtitle = Paragraph::new(
+                "Paste raw EqualizerAPO / Squiglink parametric text directly below:",
+            )
+            .style(Style::default().fg(Color::Gray));
             f.render_widget(subtitle, inner[0]);
 
             // Name field
@@ -396,7 +437,12 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 name_input.clone()
             };
             let name_box = Paragraph::new(name_display)
-                .block(Block::default().borders(Borders::ALL).title(" Profile / IEM Name ").border_style(name_style))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Profile / IEM Name ")
+                        .border_style(name_style),
+                )
                 .style(Style::default().fg(Color::White));
             f.render_widget(name_box, inner[1]);
 
@@ -426,18 +472,25 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
             f.render_widget(text_box, inner[2]);
 
             if let Some(err) = error_msg {
-                let err_widget = Paragraph::new(Line::from(vec![
-                    Span::styled(format!("Error: {}", err), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
-                ]));
+                let err_widget = Paragraph::new(Line::from(vec![Span::styled(
+                    format!("Error: {}", err),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )]));
                 f.render_widget(err_widget, inner[3]);
             } else {
-                let hint = Paragraph::new("Press Tab to toggle focus between Name and Parametric Buffer.")
-                    .style(Style::default().fg(Color::DarkGray));
+                let hint =
+                    Paragraph::new("Press Tab to toggle focus between Name and Parametric Buffer.")
+                        .style(Style::default().fg(Color::DarkGray));
                 f.render_widget(hint, inner[3]);
             }
 
             let controls = Paragraph::new(Line::from(vec![
-                Span::styled("[ Enter: Import & Activate ]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[ Enter: Import & Activate ]",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("    "),
                 Span::styled("[ Tab: Switch Field ]", Style::default().fg(Color::Yellow)),
                 Span::raw("    "),
@@ -457,13 +510,21 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
             let modal_area = centered_rect(65, 42, area);
             f.render_widget(Clear, modal_area);
 
-            let border_color = if *is_loading { Color::Yellow } else { Color::Magenta };
+            let border_color = if *is_loading {
+                Color::Yellow
+            } else {
+                Color::Magenta
+            };
             let block = Block::default()
                 .title(" DOWNLOAD PARAMETRIC PRESET FROM URL [Shift+U] ")
                 .title_alignment(Alignment::Center)
                 .borders(Borders::ALL)
                 .border_type(BorderType::Double)
-                .border_style(Style::default().fg(border_color).add_modifier(Modifier::BOLD));
+                .border_style(
+                    Style::default()
+                        .fg(border_color)
+                        .add_modifier(Modifier::BOLD),
+                );
             f.render_widget(block, modal_area);
 
             let inner = Layout::default()
@@ -478,8 +539,10 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 ])
                 .split(modal_area);
 
-            let subtitle = Paragraph::new("Fetch raw parametric EqualizerAPO text from direct URL (5s timeout, 1MB limit):")
-                .style(Style::default().fg(Color::Gray));
+            let subtitle = Paragraph::new(
+                "Fetch raw parametric EqualizerAPO text from direct URL (5s timeout, 1MB limit):",
+            )
+            .style(Style::default().fg(Color::Gray));
             f.render_widget(subtitle, inner[0]);
 
             let name_style = if *focus_index == 0 {
@@ -493,7 +556,12 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 name_input.clone()
             };
             let name_box = Paragraph::new(name_display)
-                .block(Block::default().borders(Borders::ALL).title(" Preset Name (Optional) ").border_style(name_style))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Preset Name (Optional) ")
+                        .border_style(name_style),
+                )
                 .style(Style::default().fg(Color::White));
             f.render_widget(name_box, inner[1]);
 
@@ -508,33 +576,52 @@ pub fn render_preset_modal(f: &mut Frame, area: Rect, state: &PresetModalState) 
                 url_input.clone()
             };
             let url_box = Paragraph::new(url_display)
-                .block(Block::default().borders(Borders::ALL).title(" Raw Preset URL (HTTP / HTTPS) ").border_style(url_style))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Raw Preset URL (HTTP / HTTPS) ")
+                        .border_style(url_style),
+                )
                 .style(Style::default().fg(Color::White));
             f.render_widget(url_box, inner[2]);
 
             if *is_loading {
-                let loading_msg = Paragraph::new(Line::from(vec![
-                    Span::styled("Fetching preset over network...", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-                ]));
+                let loading_msg = Paragraph::new(Line::from(vec![Span::styled(
+                    "Fetching preset over network...",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )]));
                 f.render_widget(loading_msg, inner[3]);
             } else if let Some(status) = status_msg {
-                let status_color = if status.to_lowercase().contains("error") || status.to_lowercase().contains("failed") {
+                let status_color = if status.to_lowercase().contains("error")
+                    || status.to_lowercase().contains("failed")
+                {
                     Color::Red
                 } else {
                     Color::Green
                 };
-                let status_widget = Paragraph::new(Line::from(vec![
-                    Span::styled(status.clone(), Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
-                ]));
+                let status_widget = Paragraph::new(Line::from(vec![Span::styled(
+                    status.clone(),
+                    Style::default()
+                        .fg(status_color)
+                        .add_modifier(Modifier::BOLD),
+                )]));
                 f.render_widget(status_widget, inner[3]);
             } else {
-                let hint = Paragraph::new("Press Tab to cycle fields. Enter to initiate safe download.")
-                    .style(Style::default().fg(Color::DarkGray));
+                let hint =
+                    Paragraph::new("Press Tab to cycle fields. Enter to initiate safe download.")
+                        .style(Style::default().fg(Color::DarkGray));
                 f.render_widget(hint, inner[3]);
             }
 
             let controls = Paragraph::new(Line::from(vec![
-                Span::styled("[ Enter: Download & Apply ]", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    "[ Enter: Download & Apply ]",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("    "),
                 Span::styled("[ Tab: Switch Field ]", Style::default().fg(Color::Yellow)),
                 Span::raw("    "),

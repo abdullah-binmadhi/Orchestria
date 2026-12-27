@@ -19,25 +19,40 @@ impl PlaylistParser {
         let embed_url = to_spotify_embed_url(&resolved_url)?;
         let resp = self
             .get(&embed_url)
-            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
             .header("Accept-Language", "en-US,en;q=0.9")
             .send()
             .await
             .map_err(|e| format!("Spotify embed request failed: {}", e))?;
 
         if !resp.status().is_success() {
-            return Err(format!("Spotify returned HTTP error status {}", resp.status()));
+            return Err(format!(
+                "Spotify returned HTTP error status {}",
+                resp.status()
+            ));
         }
 
-        let html = resp.text().await.map_err(|e| format!("Failed to read Spotify response: {}", e))?;
+        let html = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read Spotify response: {}", e))?;
         let (mut playlist, access_token) = parse_spotify_embed_html_with_token(&html)?;
 
         // For playlists, paginate via Web API first (most reliable), then Pathfinder fallback.
         // Always keep whichever source returns more tracks so embed tracks are never lost.
-        if let (Some(token), Some((etype, eid))) = (access_token.as_deref(), extract_spotify_id_and_type(&resolved_url)) {
+        if let (Some(token), Some((etype, eid))) = (
+            access_token.as_deref(),
+            extract_spotify_id_and_type(&resolved_url),
+        ) {
             if etype == "playlist" {
                 let mut best_tracks = playlist.tracks.clone();
-                if let Ok(web_tracks) = self.fetch_spotify_web_api_tracks(&eid, token, &playlist.name).await {
+                if let Ok(web_tracks) = self
+                    .fetch_spotify_web_api_tracks(&eid, token, &playlist.name)
+                    .await
+                {
                     if web_tracks.len() > best_tracks.len() {
                         best_tracks = web_tracks;
                     }
@@ -54,7 +69,10 @@ impl PlaylistParser {
         }
 
         if playlist.tracks.is_empty() {
-            return Err("No tracks found in this Spotify link. Make sure the playlist is Public.".to_string());
+            return Err(
+                "No tracks found in this Spotify link. Make sure the playlist is Public."
+                    .to_string(),
+            );
         }
 
         Ok(playlist)
@@ -146,7 +164,10 @@ impl PlaylistParser {
                 .map_err(|e| format!("Spotify Pathfinder request failed: {}", e))?;
 
             if !resp.status().is_success() {
-                return Err(format!("Spotify Pathfinder returned HTTP {}", resp.status()));
+                return Err(format!(
+                    "Spotify Pathfinder returned HTTP {}",
+                    resp.status()
+                ));
             }
 
             let json_val: serde_json::Value = resp
@@ -174,13 +195,21 @@ impl PlaylistParser {
 
             for item in items {
                 if let Some(t) = item.pointer("/itemV2/data") {
-                    let title = t.get("name").and_then(|s| s.as_str()).unwrap_or("Unknown Title").to_string();
+                    let title = t
+                        .get("name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("Unknown Title")
+                        .to_string();
                     let artist = t
                         .pointer("/artists/items")
                         .and_then(|a| a.as_array())
                         .map(|arr| {
                             arr.iter()
-                                .filter_map(|artist_item| artist_item.pointer("/profile/name").and_then(|n| n.as_str()))
+                                .filter_map(|artist_item| {
+                                    artist_item
+                                        .pointer("/profile/name")
+                                        .and_then(|n| n.as_str())
+                                })
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         })
@@ -198,7 +227,10 @@ impl PlaylistParser {
                         .and_then(|d| d.as_u64())
                         .map(|ms| ms / 1000);
 
-                    let track_number = t.get("trackNumber").and_then(|n| n.as_u64()).map(|n| n as u32);
+                    let track_number = t
+                        .get("trackNumber")
+                        .and_then(|n| n.as_u64())
+                        .map(|n| n as u32);
                     let cover_art_url = t
                         .pointer("/albumOfTrack/coverArt/sources/0/url")
                         .and_then(|s| s.as_str())
@@ -239,7 +271,15 @@ pub fn extract_spotify_id_and_type(url: &str) -> Option<(String, String)> {
     }
     if let Some((_, rest)) = clean.split_once("spotify.com/") {
         let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
-        let offset = if parts.first().map(|p| p.starts_with("intl-")).unwrap_or(false) { 1 } else { 0 };
+        let offset = if parts
+            .first()
+            .map(|p| p.starts_with("intl-"))
+            .unwrap_or(false)
+        {
+            1
+        } else {
+            0
+        };
         if parts.len() >= offset + 2 {
             return Some((parts[offset].to_string(), parts[offset + 1].to_string()));
         }
@@ -250,7 +290,10 @@ pub fn extract_spotify_id_and_type(url: &str) -> Option<(String, String)> {
 /// Helper to convert standard Spotify playlist/album URLs into embed URLs.
 pub fn to_spotify_embed_url(url: &str) -> Result<String, String> {
     if let Some((entity_type, id)) = extract_spotify_id_and_type(url) {
-        return Ok(format!("https://open.spotify.com/embed/{}/{}", entity_type, id));
+        return Ok(format!(
+            "https://open.spotify.com/embed/{}/{}",
+            entity_type, id
+        ));
     }
 
     let clean = url.split('?').next().unwrap_or(url).trim();
@@ -258,7 +301,10 @@ pub fn to_spotify_embed_url(url: &str) -> Result<String, String> {
         return Ok(clean.to_string());
     }
 
-    Err(format!("Could not extract Spotify entity ID from URL: {}", url))
+    Err(format!(
+        "Could not extract Spotify entity ID from URL: {}",
+        url
+    ))
 }
 
 /// Minimal zero-dependency RFC 4648 base64 decoder (used for Spotify `initial-state` embed fallback).
@@ -286,9 +332,10 @@ fn decode_base64_str(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-
 /// returning both the parsed playlist and the anonymous session access token (if available).
-pub fn parse_spotify_embed_html_with_token(html: &str) -> Result<(ParsedPlaylist, Option<String>), String> {
+pub fn parse_spotify_embed_html_with_token(
+    html: &str,
+) -> Result<(ParsedPlaylist, Option<String>), String> {
     if let Some(json_str) = extract_script_by_id(html, "__NEXT_DATA__") {
         let playlist = parse_spotify_embed_json(json_str)?;
         let token = serde_json::from_str::<serde_json::Value>(json_str)
@@ -407,7 +454,8 @@ pub fn parse_spotify_web_api_tracks_json(
 
 /// Parse Spotify JSON payload from embed script (`__NEXT_DATA__` or `initial-state`).
 pub fn parse_spotify_embed_json(json_str: &str) -> Result<ParsedPlaylist, String> {
-    let v: serde_json::Value = serde_json::from_str(json_str).map_err(|e| format!("Spotify JSON parse error: {}", e))?;
+    let v: serde_json::Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Spotify JSON parse error: {}", e))?;
 
     let entity = v
         .pointer("/props/pageProps/state/data/entity")
@@ -423,16 +471,30 @@ pub fn parse_spotify_embed_json(json_str: &str) -> Result<ParsedPlaylist, String
         .unwrap_or("Spotify Playlist")
         .to_string();
 
-    let description = entity.get("description").and_then(|s| s.as_str()).map(|s| s.to_string());
+    let description = entity
+        .get("description")
+        .and_then(|s| s.as_str())
+        .map(|s| s.to_string());
 
     let mut tracks = Vec::new();
     if let Some(track_list) = entity.get("trackList").and_then(|t| t.as_array()) {
         for (i, item) in track_list.iter().enumerate() {
-            let raw_title = item.get("title").and_then(|s| s.as_str()).unwrap_or("Unknown Title").trim();
+            let raw_title = item
+                .get("title")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Unknown Title")
+                .trim();
 
-            let artist_from_arr = item.get("artists").and_then(|arr| arr.as_array()).map(|arr| {
-                arr.iter().filter_map(|a| a.get("name").and_then(|n| n.as_str())).collect::<Vec<_>>().join(", ")
-            }).filter(|s| !s.is_empty());
+            let artist_from_arr = item
+                .get("artists")
+                .and_then(|arr| arr.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty());
 
             let artist_from_str = item
                 .get("subtitle")
@@ -459,9 +521,18 @@ pub fn parse_spotify_embed_json(json_str: &str) -> Result<ParsedPlaylist, String
                 .unwrap_or(&name)
                 .to_string();
 
-            let duration_secs = item.get("duration").and_then(|d| d.as_u64()).map(|ms| ms / 1000);
-            let isrc = item.get("isrc").and_then(|s| s.as_str()).map(|s| s.to_string());
-            let source_url = item.get("uri").and_then(|s| s.as_str()).map(|s| s.to_string());
+            let duration_secs = item
+                .get("duration")
+                .and_then(|d| d.as_u64())
+                .map(|ms| ms / 1000);
+            let isrc = item
+                .get("isrc")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string());
+            let source_url = item
+                .get("uri")
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string());
 
             tracks.push(ParsedTrack {
                 title,
@@ -486,10 +557,21 @@ pub fn parse_spotify_embed_json(json_str: &str) -> Result<ParsedPlaylist, String
                     .join(", ")
             })
             .filter(|s| !s.is_empty())
-            .or_else(|| entity.get("subtitle").and_then(|s| s.as_str()).map(|s| s.to_string()))
+            .or_else(|| {
+                entity
+                    .get("subtitle")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string())
+            })
             .unwrap_or_else(|| "Unknown Artist".to_string());
-        let duration_secs = entity.get("duration").and_then(|d| d.as_u64()).map(|ms| ms / 1000);
-        let source_url = entity.get("uri").and_then(|s| s.as_str()).map(|s| s.to_string());
+        let duration_secs = entity
+            .get("duration")
+            .and_then(|d| d.as_u64())
+            .map(|ms| ms / 1000);
+        let source_url = entity
+            .get("uri")
+            .and_then(|s| s.as_str())
+            .map(|s| s.to_string());
         tracks.push(ParsedTrack {
             title: name.clone(),
             artist,
@@ -509,4 +591,3 @@ pub fn parse_spotify_embed_json(json_str: &str) -> Result<ParsedPlaylist, String
         tracks,
     })
 }
-

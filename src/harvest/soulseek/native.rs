@@ -188,9 +188,9 @@ impl NativeSoulseekBackend {
                 .cmd_tx
                 .lock()
                 .map_err(|_| SoulseekError::ProtocolFault("Native actor lock poisoned".into()))?;
-            guard
-                .send(make(reply_tx))
-                .map_err(|_| SoulseekError::ProtocolFault("Native Soulseek actor stopped".into()))?;
+            guard.send(make(reply_tx)).map_err(|_| {
+                SoulseekError::ProtocolFault("Native Soulseek actor stopped".into())
+            })?;
         }
         reply_rx
             .await
@@ -215,10 +215,7 @@ pub fn safe_remote_leaf(remote_filename: &str) -> Result<String, SoulseekError> 
             "Rejected remote filename containing NUL byte".to_string(),
         ));
     }
-    let leaf = remote_filename
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("");
+    let leaf = remote_filename.rsplit(['\\', '/']).next().unwrap_or("");
     if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains(':') {
         return Err(SoulseekError::ProtocolFault(format!(
             "Rejected unsafe remote filename leaf: '{}'",
@@ -268,7 +265,8 @@ fn find_part_file(
             if name_str.starts_with(&prefix) && name_str.ends_with(".part") {
                 if let Ok(meta) = entry.metadata() {
                     let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                    if mtime >= min_mtime && best.as_ref().map(|(b, _)| mtime > *b).unwrap_or(true) {
+                    if mtime >= min_mtime && best.as_ref().map(|(b, _)| mtime > *b).unwrap_or(true)
+                    {
                         best = Some((mtime, entry.path()));
                     }
                 }
@@ -300,9 +298,7 @@ fn map_login_error(err: SoulseekRs) -> SoulseekError {
         SoulseekRs::LoginRejected { reason, detail } => {
             let upper = reason.to_ascii_uppercase();
             let friendly = match upper.as_str() {
-                "INVALIDPASS" => {
-                    "Invalid Soulseek password (server rejected login)".to_string()
-                }
+                "INVALIDPASS" => "Invalid Soulseek password (server rejected login)".to_string(),
                 "INVALIDUSERNAME" => match detail.as_deref() {
                     Some(d) if !d.is_empty() => format!("Invalid Soulseek username ({})", d),
                     _ => "Invalid Soulseek username".to_string(),
@@ -323,9 +319,9 @@ fn map_login_error(err: SoulseekRs) -> SoulseekError {
         SoulseekRs::Timeout => {
             SoulseekError::Timeout("Timed out waiting for Soulseek server handshake".to_string())
         }
-        SoulseekRs::ConnectionClosed | SoulseekRs::NotConnected => {
-            SoulseekError::ProtocolFault("Native Soulseek connection closed unexpectedly".to_string())
-        }
+        SoulseekRs::ConnectionClosed | SoulseekRs::NotConnected => SoulseekError::ProtocolFault(
+            "Native Soulseek connection closed unexpectedly".to_string(),
+        ),
         SoulseekRs::NetworkError(e) => {
             SoulseekError::ProtocolFault(format!("Native Soulseek network error: {}", e))
         }
@@ -391,316 +387,314 @@ fn handle_native_cmd(
     online_flag: &Arc<AtomicBool>,
 ) {
     match cmd {
-            ActorCmd::Connect {
-                username,
-                password,
-                share_policy,
-                downloads_dir: dl_dir,
-                on_progress,
-                reply,
-            } => {
-                // Cleanly disconnect any prior session BEFORE opening a new one (prevents Relogged).
-                if let Some(mut old) = client.take() {
-                    old.disconnect();
+        ActorCmd::Connect {
+            username,
+            password,
+            share_policy,
+            downloads_dir: dl_dir,
+            on_progress,
+            reply,
+        } => {
+            // Cleanly disconnect any prior session BEFORE opening a new one (prevents Relogged).
+            if let Some(mut old) = client.take() {
+                old.disconnect();
+            }
+            online_flag.store(false, Ordering::SeqCst);
+            active_searches.clear();
+            tracked_downloads.clear();
+            downloads_dir.clear();
+            downloads_dir.push(&dl_dir);
+            let _ = std::fs::create_dir_all(&downloads_dir);
+            *current_share_policy = share_policy.clone();
+
+            on_progress(format!("Connecting to Soulseek as '{}'...", username));
+
+            let (shared_dirs, max_slots) = share_dirs_for_policy(&share_policy);
+
+            let build_client = |port: u16| {
+                let mut settings = ClientSettings::new(username.clone(), password.clone());
+                settings.enable_listen = true;
+                settings.listen_port = port;
+                settings.shared_directories = shared_dirs.clone();
+                settings.accept_children = false;
+                let c = Client::with_settings(settings);
+                c.set_upload_slots(max_slots);
+                c
+            };
+
+            // Prefer port 2234; if already in use (e.g. Nicotine+ running), fall back to OS ephemeral port (0).
+            let mut candidate = build_client(2234);
+            let connect_res = match candidate.connect() {
+                Ok(()) => Ok(()),
+                Err(SoulseekRs::NetworkError(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::AddrInUse =>
+                {
+                    candidate = build_client(0);
+                    candidate.connect()
                 }
-                online_flag.store(false, Ordering::SeqCst);
-                active_searches.clear();
-                tracked_downloads.clear();
-                downloads_dir.clear();
-                downloads_dir.push(&dl_dir);
-                let _ = std::fs::create_dir_all(&downloads_dir);
-                *current_share_policy = share_policy.clone();
+                Err(e) => Err(e),
+            };
 
-                on_progress(format!("Connecting to Soulseek as '{}'...", username));
+            if let Err(e) = connect_res {
+                let _ = reply.send(Err(map_login_error(e)));
+                return;
+            }
 
-                let (shared_dirs, max_slots) = share_dirs_for_policy(&share_policy);
-
-                let build_client = |port: u16| {
-                    let mut settings = ClientSettings::new(username.clone(), password.clone());
-                    settings.enable_listen = true;
-                    settings.listen_port = port;
-                    settings.shared_directories = shared_dirs.clone();
-                    settings.accept_children = false;
-                    let c = Client::with_settings(settings);
-                    c.set_upload_slots(max_slots);
-                    c
-                };
-
-                // Prefer port 2234; if already in use (e.g. Nicotine+ running), fall back to OS ephemeral port (0).
-                let mut candidate = build_client(2234);
-                let connect_res = match candidate.connect() {
-                    Ok(()) => Ok(()),
-                    Err(SoulseekRs::NetworkError(ref io_err))
-                        if io_err.kind() == std::io::ErrorKind::AddrInUse =>
-                    {
-                        candidate = build_client(0);
-                        candidate.connect()
-                    }
-                    Err(e) => Err(e),
-                };
-
-                if let Err(e) = connect_res {
+            on_progress(format!("Verifying '{}' with Soulseek server...", username));
+            match candidate.login() {
+                Ok(true) => {
+                    online_flag.store(true, Ordering::SeqCst);
+                    *client = Some(candidate);
+                    on_progress(format!("Verified & connected as '{}'!", username));
+                    let _ = reply.send(Ok(()));
+                }
+                Ok(false) => {
+                    candidate.disconnect();
+                    let _ = reply.send(Err(SoulseekError::InvalidCredentials(
+                        "Invalid Soulseek username or password".to_string(),
+                    )));
+                }
+                Err(e) => {
+                    candidate.disconnect();
                     let _ = reply.send(Err(map_login_error(e)));
-                    return;
-                }
-
-                on_progress(format!("Verifying '{}' with Soulseek server...", username));
-                match candidate.login() {
-                    Ok(true) => {
-                        online_flag.store(true, Ordering::SeqCst);
-                        *client = Some(candidate);
-                        on_progress(format!("Verified & connected as '{}'!", username));
-                        let _ = reply.send(Ok(()));
-                    }
-                    Ok(false) => {
-                        candidate.disconnect();
-                        let _ = reply.send(Err(SoulseekError::InvalidCredentials(
-                            "Invalid Soulseek username or password".to_string(),
-                        )));
-                    }
-                    Err(e) => {
-                        candidate.disconnect();
-                        let _ = reply.send(Err(map_login_error(e)));
-                    }
                 }
             }
+        }
 
-            ActorCmd::Disconnect { reply } => {
-                if let Some(mut c) = client.take() {
-                    c.disconnect();
-                }
-                online_flag.store(false, Ordering::SeqCst);
-                active_searches.clear();
-                tracked_downloads.clear();
-                let _ = reply.send(());
+        ActorCmd::Disconnect { reply } => {
+            if let Some(mut c) = client.take() {
+                c.disconnect();
             }
+            online_flag.store(false, Ordering::SeqCst);
+            active_searches.clear();
+            tracked_downloads.clear();
+            let _ = reply.send(());
+        }
 
-            ActorCmd::CheckHealth { reply } => {
-                let res = match client.as_ref() {
+        ActorCmd::CheckHealth { reply } => {
+            let res = match client.as_ref() {
+                None => Ok(SlskdServerStatus {
+                    address: Some("server.slsknet.org".to_string()),
+                    ip_end_point: None,
+                    state: Some("Disconnected".to_string()),
+                    is_connected: false,
+                    is_connecting: false,
+                    is_logged_in: false,
+                    is_logging_in: false,
+                }),
+                Some(c) => match c.session_loss() {
+                    Some(SessionLoss::Displaced) => {
+                        online_flag.store(false, Ordering::SeqCst);
+                        Err(SoulseekError::SessionRelogged(
+                            "Another client logged into this Soulseek account".to_string(),
+                        ))
+                    }
+                    Some(SessionLoss::Disconnected) => {
+                        online_flag.store(false, Ordering::SeqCst);
+                        Ok(SlskdServerStatus {
+                            address: Some("server.slsknet.org".to_string()),
+                            ip_end_point: None,
+                            state: Some("Disconnected".to_string()),
+                            is_connected: false,
+                            is_connecting: false,
+                            is_logged_in: false,
+                            is_logging_in: false,
+                        })
+                    }
                     None => Ok(SlskdServerStatus {
                         address: Some("server.slsknet.org".to_string()),
-                        ip_end_point: None,
-                        state: Some("Disconnected".to_string()),
-                        is_connected: false,
+                        ip_end_point: c.listen_port().map(|p| format!("0.0.0.0:{}", p)),
+                        state: Some("Connected, LoggedIn".to_string()),
+                        is_connected: true,
                         is_connecting: false,
-                        is_logged_in: false,
+                        is_logged_in: true,
                         is_logging_in: false,
                     }),
-                    Some(c) => match c.session_loss() {
-                        Some(SessionLoss::Displaced) => {
-                            online_flag.store(false, Ordering::SeqCst);
-                            Err(SoulseekError::SessionRelogged(
-                                "Another client logged into this Soulseek account".to_string(),
-                            ))
-                        }
-                        Some(SessionLoss::Disconnected) => {
-                            online_flag.store(false, Ordering::SeqCst);
-                            Ok(SlskdServerStatus {
-                                address: Some("server.slsknet.org".to_string()),
-                                ip_end_point: None,
-                                state: Some("Disconnected".to_string()),
-                                is_connected: false,
-                                is_connecting: false,
-                                is_logged_in: false,
-                                is_logging_in: false,
-                            })
-                        }
-                        None => Ok(SlskdServerStatus {
-                            address: Some("server.slsknet.org".to_string()),
-                            ip_end_point: c
-                                .listen_port()
-                                .map(|p| format!("0.0.0.0:{}", p)),
-                            state: Some("Connected, LoggedIn".to_string()),
-                            is_connected: true,
-                            is_connecting: false,
-                            is_logged_in: true,
-                            is_logging_in: false,
-                        }),
-                    },
-                };
-                let _ = reply.send(res);
-            }
+                },
+            };
+            let _ = reply.send(res);
+        }
 
-            ActorCmd::CheckLoginStatus { reply } => {
-                let res = match client.as_ref() {
-                    None => Ok(SoulseekLoginStatus::Offline),
-                    Some(c) => match c.session_loss() {
-                        Some(SessionLoss::Displaced) => {
-                            online_flag.store(false, Ordering::SeqCst);
-                            Err(SoulseekError::SessionRelogged(
-                                "Signed in elsewhere".to_string(),
-                            ))
-                        }
-                        Some(SessionLoss::Disconnected) => {
-                            online_flag.store(false, Ordering::SeqCst);
-                            Ok(SoulseekLoginStatus::Offline)
-                        }
-                        None => Ok(SoulseekLoginStatus::Valid),
-                    },
-                };
-                let _ = reply.send(res);
-            }
-
-            ActorCmd::StartSearch { query, reply } => {
-                let res = match client.as_ref() {
-                    None => Err(SoulseekError::NotConnected(
-                        "Not connected to Soulseek".to_string(),
-                    )),
-                    Some(c) => {
-                        if let Some(SessionLoss::Displaced) = c.session_loss() {
-                            online_flag.store(false, Ordering::SeqCst);
-                            Err(SoulseekError::SessionRelogged(
-                                "Signed in elsewhere".to_string(),
-                            ))
-                        } else if let Some(SessionLoss::Disconnected) = c.session_loss() {
-                            online_flag.store(false, Ordering::SeqCst);
-                            Err(SoulseekError::ProtocolFault(
-                                "Native Soulseek session disconnected".to_string(),
-                            ))
-                        } else {
-                            // Duration::ZERO dispatches the FileSearch packet immediately and
-                            // lets peer replies accumulate asynchronously in `c.get_search_results`.
-                            match c.search_with_cancel(&query, Duration::ZERO, None) {
-                                Ok(_) => {
-                                    *search_seq += 1;
-                                    let id = format!("native-{}", *search_seq);
-                                    active_searches.insert(id.clone(), query);
-                                    Ok(id)
-                                }
-                                Err(e) => Err(map_login_error(e)),
-                            }
-                        }
+        ActorCmd::CheckLoginStatus { reply } => {
+            let res = match client.as_ref() {
+                None => Ok(SoulseekLoginStatus::Offline),
+                Some(c) => match c.session_loss() {
+                    Some(SessionLoss::Displaced) => {
+                        online_flag.store(false, Ordering::SeqCst);
+                        Err(SoulseekError::SessionRelogged(
+                            "Signed in elsewhere".to_string(),
+                        ))
                     }
-                };
-                let _ = reply.send(res);
-            }
-
-            ActorCmd::GetSearchResults { search_id, reply } => {
-                let res = match client.as_ref() {
-                    None => Err(SoulseekError::NotConnected(
-                        "Not connected to Soulseek".to_string(),
-                    )),
-                    Some(c) => {
-                        if let Some(SessionLoss::Displaced) = c.session_loss() {
-                            online_flag.store(false, Ordering::SeqCst);
-                            Err(SoulseekError::SessionRelogged(
-                                "Account signed in from another Soulseek client".to_string(),
-                            ))
-                        } else {
-                            let query = active_searches
-                                .get(&search_id)
-                                .cloned()
-                                .unwrap_or_else(|| search_id.clone());
-                            let raw_results = c.get_search_results(&query);
-                            let mut out = Vec::new();
-                            for sr in raw_results {
-                                // `soulseek-rs-lib` already parses only public unlocked files;
-                                // preserve `file.name` verbatim (keeping raw `\` path separators).
-                                let upload_speed = Some(sr.speed as u64);
-                                let queue_length = if sr.slots > 0 { 0 } else { 1 };
-                                for f in sr.files {
-                                    let bitrate = f.attribs.get(&0).copied();
-                                    let sample_rate = f.attribs.get(&4).copied();
-                                    let bit_depth = f.attribs.get(&5).copied();
-                                    out.push(SlskdFileResult {
-                                        username: sr.username.clone(),
-                                        filename: f.name,
-                                        size: f.size,
-                                        bitrate,
-                                        sample_rate,
-                                        bit_depth,
-                                        upload_speed,
-                                        queue_length,
-                                        probed_verdict: None,
-                                    });
-                                }
-                            }
-                            Ok(out)
-                        }
+                    Some(SessionLoss::Disconnected) => {
+                        online_flag.store(false, Ordering::SeqCst);
+                        Ok(SoulseekLoginStatus::Offline)
                     }
-                };
-                let _ = reply.send(res);
-            }
+                    None => Ok(SoulseekLoginStatus::Valid),
+                },
+            };
+            let _ = reply.send(res);
+        }
 
-            ActorCmd::DeleteSearch { search_id, reply } => {
-                if let Some(query) = active_searches.remove(&search_id) {
-                    if let Some(c) = client.as_ref() {
-                        let _ = c.forget_search(&query);
+        ActorCmd::StartSearch { query, reply } => {
+            let res = match client.as_ref() {
+                None => Err(SoulseekError::NotConnected(
+                    "Not connected to Soulseek".to_string(),
+                )),
+                Some(c) => {
+                    if let Some(SessionLoss::Displaced) = c.session_loss() {
+                        online_flag.store(false, Ordering::SeqCst);
+                        Err(SoulseekError::SessionRelogged(
+                            "Signed in elsewhere".to_string(),
+                        ))
+                    } else if let Some(SessionLoss::Disconnected) = c.session_loss() {
+                        online_flag.store(false, Ordering::SeqCst);
+                        Err(SoulseekError::ProtocolFault(
+                            "Native Soulseek session disconnected".to_string(),
+                        ))
+                    } else {
+                        // Duration::ZERO dispatches the FileSearch packet immediately and
+                        // lets peer replies accumulate asynchronously in `c.get_search_results`.
+                        match c.search_with_cancel(&query, Duration::ZERO, None) {
+                            Ok(_) => {
+                                *search_seq += 1;
+                                let id = format!("native-{}", *search_seq);
+                                active_searches.insert(id.clone(), query);
+                                Ok(id)
+                            }
+                            Err(e) => Err(map_login_error(e)),
+                        }
                     }
                 }
-                let _ = reply.send(Ok(()));
-            }
+            };
+            let _ = reply.send(res);
+        }
 
-            ActorCmd::QueueDownload {
-                username,
-                filename,
-                size,
-                reply,
-            } => {
-                let res = match client.as_ref() {
-                    None => Err(SoulseekError::NotConnected(
-                        "Not connected to Soulseek".to_string(),
-                    )),
-                    Some(c) => {
-                        if let Some(SessionLoss::Displaced) = c.session_loss() {
-                            online_flag.store(false, Ordering::SeqCst);
-                            Err(SoulseekError::SessionRelogged(
-                                "Account signed in from another Soulseek client".to_string(),
-                            ))
-                        } else if let Err(e) = safe_remote_leaf(&filename) {
-                            Err(e)
-                        } else {
-                            let _ = std::fs::create_dir_all(&downloads_dir);
-                            let dl_dir_str = downloads_dir.to_string_lossy().into_owned();
-                            // Cancel any active transfer BEFORE removing stale record so two peers never share a `.part`.
-                            let _ = c.cancel_download(&username, &filename);
-                            let _ = c.remove_download(&username, &filename);
-                            match c.download(filename.clone(), username.clone(), size, dl_dir_str) {
-                                Ok((_dl, _rx)) => {
-                                    tracked_downloads.insert(
-                                        (username.clone(), filename.clone()),
-                                        TrackedDownload {
-                                            username,
-                                            filename,
-                                            downloads_dir: downloads_dir.clone(),
-                                            started_at: std::time::SystemTime::now(),
-                                            probe_stage: ProbeStage::Pending,
-                                            abort_reason: None,
-                                            last_probe: None,
-                                        },
-                                    );
-                                    Ok(())
-                                }
-                                Err(e) => Err(map_login_error(e)),
+        ActorCmd::GetSearchResults { search_id, reply } => {
+            let res = match client.as_ref() {
+                None => Err(SoulseekError::NotConnected(
+                    "Not connected to Soulseek".to_string(),
+                )),
+                Some(c) => {
+                    if let Some(SessionLoss::Displaced) = c.session_loss() {
+                        online_flag.store(false, Ordering::SeqCst);
+                        Err(SoulseekError::SessionRelogged(
+                            "Account signed in from another Soulseek client".to_string(),
+                        ))
+                    } else {
+                        let query = active_searches
+                            .get(&search_id)
+                            .cloned()
+                            .unwrap_or_else(|| search_id.clone());
+                        let raw_results = c.get_search_results(&query);
+                        let mut out = Vec::new();
+                        for sr in raw_results {
+                            // `soulseek-rs-lib` already parses only public unlocked files;
+                            // preserve `file.name` verbatim (keeping raw `\` path separators).
+                            let upload_speed = Some(sr.speed as u64);
+                            let queue_length = if sr.slots > 0 { 0 } else { 1 };
+                            for f in sr.files {
+                                let bitrate = f.attribs.get(&0).copied();
+                                let sample_rate = f.attribs.get(&4).copied();
+                                let bit_depth = f.attribs.get(&5).copied();
+                                out.push(SlskdFileResult {
+                                    username: sr.username.clone(),
+                                    filename: f.name,
+                                    size: f.size,
+                                    bitrate,
+                                    sample_rate,
+                                    bit_depth,
+                                    upload_speed,
+                                    queue_length,
+                                    probed_verdict: None,
+                                });
                             }
                         }
+                        Ok(out)
                     }
-                };
-                let _ = reply.send(res);
-            }
+                }
+            };
+            let _ = reply.send(res);
+        }
 
-            ActorCmd::CancelDownload {
-                username,
-                filename,
-                reply,
-            } => {
+        ActorCmd::DeleteSearch { search_id, reply } => {
+            if let Some(query) = active_searches.remove(&search_id) {
                 if let Some(c) = client.as_ref() {
-                    let _ = c.cancel_download(&username, &filename);
+                    let _ = c.forget_search(&query);
                 }
-                tracked_downloads.remove(&(username, filename));
-                let _ = reply.send(Ok(()));
             }
+            let _ = reply.send(Ok(()));
+        }
 
-            ActorCmd::GetActiveTransfers { reply } => {
-                let res = match client.as_ref() {
-                    None => Ok(Vec::new()),
-                    Some(c) => {
-                        if let Some(SessionLoss::Displaced) = c.session_loss() {
-                            online_flag.store(false, Ordering::SeqCst);
-                            Err(SoulseekError::SessionRelogged(
-                                "Account signed in from another Soulseek client".to_string(),
-                            ))
-                        } else {
+        ActorCmd::QueueDownload {
+            username,
+            filename,
+            size,
+            reply,
+        } => {
+            let res = match client.as_ref() {
+                None => Err(SoulseekError::NotConnected(
+                    "Not connected to Soulseek".to_string(),
+                )),
+                Some(c) => {
+                    if let Some(SessionLoss::Displaced) = c.session_loss() {
+                        online_flag.store(false, Ordering::SeqCst);
+                        Err(SoulseekError::SessionRelogged(
+                            "Account signed in from another Soulseek client".to_string(),
+                        ))
+                    } else if let Err(e) = safe_remote_leaf(&filename) {
+                        Err(e)
+                    } else {
+                        let _ = std::fs::create_dir_all(&downloads_dir);
+                        let dl_dir_str = downloads_dir.to_string_lossy().into_owned();
+                        // Cancel any active transfer BEFORE removing stale record so two peers never share a `.part`.
+                        let _ = c.cancel_download(&username, &filename);
+                        let _ = c.remove_download(&username, &filename);
+                        match c.download(filename.clone(), username.clone(), size, dl_dir_str) {
+                            Ok((_dl, _rx)) => {
+                                tracked_downloads.insert(
+                                    (username.clone(), filename.clone()),
+                                    TrackedDownload {
+                                        username,
+                                        filename,
+                                        downloads_dir: downloads_dir.clone(),
+                                        started_at: std::time::SystemTime::now(),
+                                        probe_stage: ProbeStage::Pending,
+                                        abort_reason: None,
+                                        last_probe: None,
+                                    },
+                                );
+                                Ok(())
+                            }
+                            Err(e) => Err(map_login_error(e)),
+                        }
+                    }
+                }
+            };
+            let _ = reply.send(res);
+        }
+
+        ActorCmd::CancelDownload {
+            username,
+            filename,
+            reply,
+        } => {
+            if let Some(c) = client.as_ref() {
+                let _ = c.cancel_download(&username, &filename);
+            }
+            tracked_downloads.remove(&(username, filename));
+            let _ = reply.send(Ok(()));
+        }
+
+        ActorCmd::GetActiveTransfers { reply } => {
+            let res = match client.as_ref() {
+                None => Ok(Vec::new()),
+                Some(c) => {
+                    if let Some(SessionLoss::Displaced) = c.session_loss() {
+                        online_flag.store(false, Ordering::SeqCst);
+                        Err(SoulseekError::SessionRelogged(
+                            "Account signed in from another Soulseek client".to_string(),
+                        ))
+                    } else {
                         let downloads = c.get_all_downloads();
                         let mut out = Vec::with_capacity(downloads.len());
 
@@ -736,9 +730,11 @@ fn handle_native_cmd(
                                     };
 
                                     if let Some(stage) = trigger_stage {
-                                        if let Some(part_path) =
-                                            find_part_file(&track.downloads_dir, &track.filename, track.started_at)
-                                        {
+                                        if let Some(part_path) = find_part_file(
+                                            &track.downloads_dir,
+                                            &track.filename,
+                                            track.started_at,
+                                        ) {
                                             let tx_cb = self_tx.clone();
                                             let u = track.username.clone();
                                             let f = track.filename.clone();
@@ -777,12 +773,8 @@ fn handle_native_cmd(
                                     },
                                     DownloadStatus::InProgress { .. } => "InProgress".to_string(),
                                     DownloadStatus::Paused { .. } => "Paused".to_string(),
-                                    DownloadStatus::Completed => {
-                                        "Completed, Succeeded".to_string()
-                                    }
-                                    DownloadStatus::Cancelled => {
-                                        "Completed, Cancelled".to_string()
-                                    }
+                                    DownloadStatus::Completed => "Completed, Succeeded".to_string(),
+                                    DownloadStatus::Cancelled => "Completed, Cancelled".to_string(),
                                     DownloadStatus::Failed(Some(r)) => {
                                         format!("Completed, Rejected: {}", r)
                                     }
@@ -806,102 +798,100 @@ fn handle_native_cmd(
                         }
 
                         Ok(out)
-                        }
                     }
-                };
-                let _ = reply.send(res);
-            }
+                }
+            };
+            let _ = reply.send(res);
+        }
 
-            ActorCmd::ProbeFinished {
-                username,
-                filename,
-                stage,
-                result,
-            } => {
-                let key = (username.clone(), filename.clone());
-                if let Some(track) = tracked_downloads.get_mut(&key) {
-                    match result {
-                        Ok(analysis) => {
-                            let cutoff_u32 = analysis.cutoff_freq_hz.round() as u32;
-                            track.last_probe = Some(analysis.clone());
-                            match analysis.confidence {
-                                SpectralConfidence::ConfirmedFake => {
-                                    // Abort mid-stream immediately and remove `.part` (or completed fake file on race)!
-                                    if let Some(c) = client.as_ref() {
-                                        let _ = c.cancel_download(&username, &filename);
+        ActorCmd::ProbeFinished {
+            username,
+            filename,
+            stage,
+            result,
+        } => {
+            let key = (username.clone(), filename.clone());
+            if let Some(track) = tracked_downloads.get_mut(&key) {
+                match result {
+                    Ok(analysis) => {
+                        let cutoff_u32 = analysis.cutoff_freq_hz.round() as u32;
+                        track.last_probe = Some(analysis.clone());
+                        match analysis.confidence {
+                            SpectralConfidence::ConfirmedFake => {
+                                // Abort mid-stream immediately and remove `.part` (or completed fake file on race)!
+                                if let Some(c) = client.as_ref() {
+                                    let _ = c.cancel_download(&username, &filename);
+                                }
+                                if let Ok(leaf) = safe_remote_leaf(&filename) {
+                                    let finished_fake = track.downloads_dir.join(&leaf);
+                                    if finished_fake.is_file() {
+                                        let _ = std::fs::remove_file(&finished_fake);
                                     }
-                                    if let Ok(leaf) = safe_remote_leaf(&filename) {
-                                        let finished_fake = track.downloads_dir.join(&leaf);
-                                        if finished_fake.is_file() {
-                                            let _ = std::fs::remove_file(&finished_fake);
-                                        }
-                                    }
-                                    if let Some(part_path) = find_part_file(
-                                        &track.downloads_dir,
-                                        &track.filename,
-                                        track.started_at,
-                                    ) {
-                                        let _ = std::fs::remove_file(part_path);
-                                    }
-                                    track.probe_stage = ProbeStage::AbortedFake(cutoff_u32);
-                                    track.abort_reason = Some(format!(
+                                }
+                                if let Some(part_path) = find_part_file(
+                                    &track.downloads_dir,
+                                    &track.filename,
+                                    track.started_at,
+                                ) {
+                                    let _ = std::fs::remove_file(part_path);
+                                }
+                                track.probe_stage = ProbeStage::AbortedFake(cutoff_u32);
+                                track.abort_reason = Some(format!(
                                         "Completed, Rejected: Fake lossless aborted mid-stream (~{:.1} kHz cliff)",
                                         analysis.cutoff_freq_hz / 1000.0
                                     ));
-                                }
-                                SpectralConfidence::ConfirmedAuthentic => {
-                                    track.probe_stage = ProbeStage::DoneAuthentic;
-                                }
-                                SpectralConfidence::Inconclusive => {
-                                    track.probe_stage = if stage == 1 {
-                                        ProbeStage::WaitingStage2
-                                    } else {
-                                        ProbeStage::DoneInconclusive
-                                    };
-                                }
+                            }
+                            SpectralConfidence::ConfirmedAuthentic => {
+                                track.probe_stage = ProbeStage::DoneAuthentic;
+                            }
+                            SpectralConfidence::Inconclusive => {
+                                track.probe_stage = if stage == 1 {
+                                    ProbeStage::WaitingStage2
+                                } else {
+                                    ProbeStage::DoneInconclusive
+                                };
                             }
                         }
-                        Err(_) => {
-                            // Partial header wasn't decodable yet; defer to Stage 2 or post-download check.
-                            track.probe_stage = if stage == 1 {
-                                ProbeStage::WaitingStage2
-                            } else {
-                                ProbeStage::DoneInconclusive
-                            };
-                        }
+                    }
+                    Err(_) => {
+                        // Partial header wasn't decodable yet; defer to Stage 2 or post-download check.
+                        track.probe_stage = if stage == 1 {
+                            ProbeStage::WaitingStage2
+                        } else {
+                            ProbeStage::DoneInconclusive
+                        };
                     }
                 }
             }
-
-            ActorCmd::GetDownloadsDir { reply } => {
-                let _ = reply.send(Ok(downloads_dir.to_string_lossy().into_owned()));
-            }
-
-            ActorCmd::SetSharePolicy { policy, reply } => {
-                *current_share_policy = policy.clone();
-                let (dirs, max_slots) = share_dirs_for_policy(&policy);
-                let res = if let Some(c) = client.as_ref() {
-                    c.set_upload_slots(max_slots);
-                    c.set_shared_directories(dirs)
-                        .map_err(map_login_error)
-                } else {
-                    Ok(())
-                };
-                let _ = reply.send(res);
-            }
-
-            ActorCmd::TriggerSharesScan { reply } => {
-                let (dirs, max_slots) = share_dirs_for_policy(current_share_policy);
-                let res = if let Some(c) = client.as_ref() {
-                    c.set_upload_slots(max_slots);
-                    c.set_shared_directories(dirs)
-                        .map_err(map_login_error)
-                } else {
-                    Ok(())
-                };
-                let _ = reply.send(res);
-            }
         }
+
+        ActorCmd::GetDownloadsDir { reply } => {
+            let _ = reply.send(Ok(downloads_dir.to_string_lossy().into_owned()));
+        }
+
+        ActorCmd::SetSharePolicy { policy, reply } => {
+            *current_share_policy = policy.clone();
+            let (dirs, max_slots) = share_dirs_for_policy(&policy);
+            let res = if let Some(c) = client.as_ref() {
+                c.set_upload_slots(max_slots);
+                c.set_shared_directories(dirs).map_err(map_login_error)
+            } else {
+                Ok(())
+            };
+            let _ = reply.send(res);
+        }
+
+        ActorCmd::TriggerSharesScan { reply } => {
+            let (dirs, max_slots) = share_dirs_for_policy(current_share_policy);
+            let res = if let Some(c) = client.as_ref() {
+                c.set_upload_slots(max_slots);
+                c.set_shared_directories(dirs).map_err(map_login_error)
+            } else {
+                Ok(())
+            };
+            let _ = reply.send(res);
+        }
+    }
 }
 
 impl SoulseekBackend for NativeSoulseekBackend {
@@ -934,9 +924,7 @@ impl SoulseekBackend for NativeSoulseekBackend {
 
     fn disconnect<'a>(&'a self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let _ = self
-                .send_cmd(|reply| ActorCmd::Disconnect { reply })
-                .await;
+            let _ = self.send_cmd(|reply| ActorCmd::Disconnect { reply }).await;
         })
     }
 
@@ -944,7 +932,9 @@ impl SoulseekBackend for NativeSoulseekBackend {
         self.online.load(Ordering::SeqCst)
     }
 
-    fn check_server_health<'a>(&'a self) -> BoxFuture<'a, Result<SlskdServerStatus, SoulseekError>> {
+    fn check_server_health<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<SlskdServerStatus, SoulseekError>> {
         Box::pin(async move {
             self.send_cmd(|reply| ActorCmd::CheckHealth { reply })
                 .await?

@@ -79,7 +79,9 @@ impl LinkBankStore {
         if let Ok(home) = std::env::var("HOME") {
             PathBuf::from(home).join(".config").join("orchestria")
         } else if let Ok(user_profile) = std::env::var("USERPROFILE") {
-            PathBuf::from(user_profile).join(".config").join("orchestria")
+            PathBuf::from(user_profile)
+                .join(".config")
+                .join("orchestria")
         } else {
             PathBuf::from(".config/orchestria")
         }
@@ -109,7 +111,9 @@ impl LinkBankStore {
                         continue;
                     }
                     if !store.contains_url(trimmed) {
-                        store.entries.push(LinkBankEntry::new(trimmed, Some("Imported from links.txt")));
+                        store
+                            .entries
+                            .push(LinkBankEntry::new(trimmed, Some("Imported from links.txt")));
                         changed = true;
                     }
                 }
@@ -143,7 +147,8 @@ impl LinkBankStore {
         if !dir.exists() {
             let _ = fs::create_dir_all(&dir);
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         fs::write(Self::json_path(), json)
     }
 
@@ -151,7 +156,12 @@ impl LinkBankStore {
         *self = Self::load();
     }
 
-    pub fn add_link(&mut self, url: &str, curator: Option<&str>, _note: Option<&str>) -> LinkBankEntry {
+    pub fn add_link(
+        &mut self,
+        url: &str,
+        curator: Option<&str>,
+        _note: Option<&str>,
+    ) -> LinkBankEntry {
         let clean = url.trim();
         if let Some(existing) = self
             .entries
@@ -188,7 +198,9 @@ impl LinkBankStore {
 
     pub fn contains_url(&self, url: &str) -> bool {
         let clean = url.trim().to_lowercase();
-        self.entries.iter().any(|e| e.url.trim().to_lowercase() == clean)
+        self.entries
+            .iter()
+            .any(|e| e.url.trim().to_lowercase() == clean)
     }
 
     pub fn add_url(&mut self, url: &str, curator: Option<&str>) -> Result<String, String> {
@@ -287,7 +299,10 @@ mod tests {
 
     #[test]
     fn test_link_bank_entry_creation_and_service_detect() {
-        let entry = LinkBankEntry::new("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=123", Some("Friend: Alex"));
+        let entry = LinkBankEntry::new(
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=123",
+            Some("Friend: Alex"),
+        );
         assert_eq!(entry.service, StreamingService::Spotify);
         assert_eq!(entry.curator, "Friend: Alex");
         assert!(entry.enabled);
@@ -299,7 +314,10 @@ mod tests {
         let mut store = LinkBankStore::default();
         assert_eq!(store.entries.len(), 0);
 
-        let res = store.add_url("https://music.youtube.com/playlist?list=PL123", Some("Sarah's Mix"));
+        let res = store.add_url(
+            "https://music.youtube.com/playlist?list=PL123",
+            Some("Sarah's Mix"),
+        );
         assert!(res.is_ok());
         assert_eq!(store.entries.len(), 1);
         assert_eq!(store.entries[0].curator, "Sarah's Mix");

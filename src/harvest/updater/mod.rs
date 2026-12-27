@@ -1,11 +1,13 @@
 mod install;
 mod notes;
+pub mod state_machine;
 
 #[cfg(test)]
 mod tests;
 
 pub use install::*;
 pub use notes::*;
+pub use state_machine::*;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -85,7 +87,9 @@ impl InstallChannel {
             Self::Dnf => Some("sudo dnf upgrade orchestria"),
             Self::Scoop => Some("scoop update orchestria"),
             Self::Nix => Some("nix profile upgrade orchestria"),
-            Self::SystemReadOnly => Some("Update via your system package manager or install script"),
+            Self::SystemReadOnly => {
+                Some("Update via your system package manager or install script")
+            }
             Self::Standalone | Self::Cargo => None,
         }
     }

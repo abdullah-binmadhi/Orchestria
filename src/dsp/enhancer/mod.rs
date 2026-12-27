@@ -15,7 +15,6 @@
 //! Also provides 20 handcrafted audiophile and mood presets with integrated 10-band EQ
 //! and dynamic acoustic gear adaptation.
 
-
 mod dac_mimicker;
 mod gear;
 mod presets;
@@ -26,8 +25,8 @@ mod tests;
 
 pub use dac_mimicker::{DacHardwareFlavor, DacMimickerEngine};
 pub use gear::{
-    AcousticGearProfile, CrossfeedMode, GearCoupling, GearEnclosure, GearFormFactor,
-    GearSourceAmp, GearTonalBalance, SpeakerCalibrationTarget, SpeakerPlacement,
+    AcousticGearProfile, CrossfeedMode, GearCoupling, GearEnclosure, GearFormFactor, GearSourceAmp,
+    GearTonalBalance, SpeakerCalibrationTarget, SpeakerPlacement,
 };
 pub use presets::{MasteringPreset, SavedMasteringPreset};
-pub use processor::{AudiophileEnhancer, EnhancerParams};
+pub use processor::{AudiophileEnhancer, EnhancerParams, PreparedEnhancerBank};

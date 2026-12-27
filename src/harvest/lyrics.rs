@@ -21,10 +21,7 @@ pub async fn fetch_lyrics_lrclib(
     let client = crate::harvest::http::shared_client();
 
     // 1. Try exact match query
-    let mut query_params = vec![
-        ("artist_name", artist.trim()),
-        ("track_name", title.trim()),
-    ];
+    let mut query_params = vec![("artist_name", artist.trim()), ("track_name", title.trim())];
     if let Some(alb) = album {
         if !alb.trim().is_empty() {
             query_params.push(("album_name", alb.trim()));
@@ -37,7 +34,11 @@ pub async fn fetch_lyrics_lrclib(
         .timeout(std::time::Duration::from_secs(8))
         .header(
             USER_AGENT,
-            concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
+            concat!(
+                "Orchestria/",
+                env!("CARGO_PKG_VERSION"),
+                " ( https://github.com/abdullah-binmadhi/Orchestria )"
+            ),
         )
         .header(ACCEPT, "application/json")
         .query(&query_params)
@@ -68,7 +69,11 @@ pub async fn fetch_lyrics_lrclib(
         .timeout(std::time::Duration::from_secs(8))
         .header(
             USER_AGENT,
-            concat!("Orchestria/", env!("CARGO_PKG_VERSION"), " ( https://github.com/abdullah-binmadhi/Orchestria )"),
+            concat!(
+                "Orchestria/",
+                env!("CARGO_PKG_VERSION"),
+                " ( https://github.com/abdullah-binmadhi/Orchestria )"
+            ),
         )
         .header(ACCEPT, "application/json")
         .query(&[("q", q.as_str())])
@@ -134,7 +139,10 @@ pub fn extract_lyrics_from_text(text: &str) -> Option<String> {
 }
 
 /// Writes synchronized LRC content to a companion `<track_stem>.lrc` file.
-pub fn save_lrc_file<P: AsRef<Path>>(audio_path: P, synced_lyrics: &str) -> Result<PathBuf, String> {
+pub fn save_lrc_file<P: AsRef<Path>>(
+    audio_path: P,
+    synced_lyrics: &str,
+) -> Result<PathBuf, String> {
     let lrc_path = audio_path.as_ref().with_extension("lrc");
     std::fs::write(&lrc_path, synced_lyrics)
         .map_err(|e| format!("Failed to write LRC file to {}: {}", lrc_path.display(), e))?;

@@ -9,12 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 /// Unicode Braille dot bitmasks for a 2-column x 4-row sub-pixel cell.
-const BRAILLE_BITS: [[u8; 2]; 4] = [
-    [0x01, 0x08],
-    [0x02, 0x10],
-    [0x04, 0x20],
-    [0x40, 0x80],
-];
+const BRAILLE_BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
 /// Sub-pixel drawing canvas using Unicode Braille characters (2x4 dots per cell)
 /// with per-cell foreground RGB color and strictly transparent (`Color::Reset`) background.
@@ -159,7 +154,10 @@ impl BrailleCanvas {
                 let (ch, col) = if mask == 0 {
                     (' ', None)
                 } else {
-                    (char::from_u32(0x2800 + mask as u32).unwrap_or(' '), self.colors[idx])
+                    (
+                        char::from_u32(0x2800 + mask as u32).unwrap_or(' '),
+                        self.colors[idx],
+                    )
                 };
                 if col == run_color {
                     run_text.push(ch);
@@ -196,9 +194,15 @@ impl BrailleCanvas {
 #[inline]
 pub fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     let t = t.clamp(0.0, 1.0);
-    let r = (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t).round().clamp(0.0, 255.0) as u8;
-    let g = (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t).round().clamp(0.0, 255.0) as u8;
-    let bl = (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t).round().clamp(0.0, 255.0) as u8;
+    let r = (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let g = (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let bl = (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8;
     (r, g, bl)
 }
 

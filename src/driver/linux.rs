@@ -51,9 +51,9 @@ fn command_exists_in_path(name: &str) -> bool {
     let Ok(path_var) = std::env::var("PATH") else {
         return false;
     };
-    path_var.split(':').any(|dir| {
-        !dir.is_empty() && is_executable_file(&Path::new(dir).join(name))
-    })
+    path_var
+        .split(':')
+        .any(|dir| !dir.is_empty() && is_executable_file(&Path::new(dir).join(name)))
 }
 
 /// Pure helper mapping `/etc/os-release` contents to the exact 1-line package install command
@@ -64,9 +64,15 @@ pub fn distro_audio_install_hint(os_release: &str) -> &'static str {
     for line in os_release.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("ID=") {
-            id = rest.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+            id = rest
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
         } else if let Some(rest) = trimmed.strip_prefix("ID_LIKE=") {
-            id_like = rest.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+            id_like = rest
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
         }
     }
     let combined = format!("{} {}", id, id_like);
@@ -232,8 +238,7 @@ pub fn rescue_stranded_virtual_sink() -> Option<String> {
 
 fn pactl_cmd() -> Command {
     let mut cmd = Command::new("pactl");
-    cmd.env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null());
+    cmd.env("LC_ALL", "C").stdin(std::process::Stdio::null());
     cmd
 }
 
@@ -565,14 +570,26 @@ pub fn ensure_virtual_sink() -> Result<Option<u32>, String> {
             "sink_properties=device.description=Orchestria_Audio",
         ])
         .output()
-        .map_err(|e| format!("Failed to execute pactl (install pipewire-pulse or pulseaudio-utils): {}", e))?;
+        .map_err(|e| {
+            format!(
+                "Failed to execute pactl (install pipewire-pulse or pulseaudio-utils): {}",
+                e
+            )
+        })?;
 
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("Failed to create virtual sink {}: {}", ORCHESTRIA_LINUX_SINK, err.trim()));
+        return Err(format!(
+            "Failed to create virtual sink {}: {}",
+            ORCHESTRIA_LINUX_SINK,
+            err.trim()
+        ));
     }
 
-    let mod_id = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok();
+    let mod_id = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok();
     Ok(mod_id)
 }
 
@@ -777,7 +794,10 @@ pub fn install_driver_gui() -> Result<DriverInstallOutcome, String> {
         let missing = if stack.missing_tools.is_empty() {
             "PipeWire/PulseAudio daemon is not running".to_string()
         } else {
-            format!("Missing Linux audio tool(s): {}", stack.missing_tools.join(", "))
+            format!(
+                "Missing Linux audio tool(s): {}",
+                stack.missing_tools.join(", ")
+            )
         };
         let hint = stack
             .install_hint
@@ -811,7 +831,9 @@ mod tests {
         );
         assert!(!is_virtual_linux_sink(&sinks[0]));
         assert!(is_virtual_linux_sink(&sinks[1]));
-        assert!(is_internal_raw_linux_sink("alsa_output.platform-sound.RawSpeakers"));
+        assert!(is_internal_raw_linux_sink(
+            "alsa_output.platform-sound.RawSpeakers"
+        ));
         assert!(!is_internal_raw_linux_sink("audio_effect.j413-convolver"));
     }
 
@@ -955,7 +977,8 @@ Sink Input #19030
         let stereo = "Volume: front-left: 42598 /  65% / -11.24 dB,   front-right: 42598 /  65% / -11.24 dB\n        balance 0.00";
         assert!((parse_pactl_sink_volume_scalar(stereo).unwrap() - 0.65).abs() < 1e-4);
 
-        let asymmetric = "Volume: front-left: 39321 /  60% / -13.31 dB,   front-right: 52428 /  80% / -5.81 dB";
+        let asymmetric =
+            "Volume: front-left: 39321 /  60% / -13.31 dB,   front-right: 52428 /  80% / -5.81 dB";
         assert!((parse_pactl_sink_volume_scalar(asymmetric).unwrap() - 0.70).abs() < 1e-4);
 
         let mono = "Volume: mono: 65536 / 100% / 0.00 dB";

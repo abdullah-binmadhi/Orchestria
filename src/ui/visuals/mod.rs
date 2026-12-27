@@ -27,8 +27,16 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders};
 
+use crate::dsp::DiagnosticSnapshot;
 use crate::ui::keybinds_modal::rect_contains;
 use crate::ui::theme::ThemePalette;
+
+pub(super) fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub use layouts::{DashboardLayout, VisualShowcase, ALL_LAYOUTS, ALL_SHOWCASES};
 pub use modes::{TileFit, VisualFamily, VisualGraphMode, ALL_FAMILIES, ALL_MODES};
@@ -75,6 +83,8 @@ pub struct VisualsDashboard {
     crest_history: Vec<f32>,
     correlation_history: Vec<f32>,
     gr_history: Vec<f32>,
+    /// Latest unified timestamped diagnostic snapshot supplied by `AudioStreamer`.
+    pub(super) last_diag: Option<DiagnosticSnapshot>,
 }
 
 impl Default for VisualsDashboard {
@@ -88,14 +98,30 @@ impl VisualsDashboard {
         let showcase = VisualShowcase::NeonStage;
         let mode_arr = showcase.tile_modes();
         let tiles = [
-            TileSlot { visual: mode_arr[0] },
-            TileSlot { visual: mode_arr[1] },
-            TileSlot { visual: mode_arr[2] },
-            TileSlot { visual: mode_arr[3] },
-            TileSlot { visual: mode_arr[4] },
-            TileSlot { visual: mode_arr[5] },
-            TileSlot { visual: mode_arr[6] },
-            TileSlot { visual: mode_arr[7] },
+            TileSlot {
+                visual: mode_arr[0],
+            },
+            TileSlot {
+                visual: mode_arr[1],
+            },
+            TileSlot {
+                visual: mode_arr[2],
+            },
+            TileSlot {
+                visual: mode_arr[3],
+            },
+            TileSlot {
+                visual: mode_arr[4],
+            },
+            TileSlot {
+                visual: mode_arr[5],
+            },
+            TileSlot {
+                visual: mode_arr[6],
+            },
+            TileSlot {
+                visual: mode_arr[7],
+            },
         ];
         Self {
             layout: showcase.layout(),
@@ -120,7 +146,14 @@ impl VisualsDashboard {
             crest_history: Vec::new(),
             correlation_history: Vec::new(),
             gr_history: Vec::new(),
+            last_diag: None,
         }
+    }
+
+    /// Returns the latest diagnostic snapshot ONLY if present and not stale (`<= TELEMETRY_STALE_MS`).
+    pub(super) fn fresh_diag(&self) -> Option<&DiagnosticSnapshot> {
+        let now = now_epoch_ms();
+        self.last_diag.as_ref().filter(|d| !d.is_stale(now))
     }
 
     pub fn tile_modes(&self) -> [VisualGraphMode; 8] {
@@ -180,7 +213,9 @@ impl VisualsDashboard {
     }
 
     pub fn open_picker_layouts(&mut self) {
-        let idx = self.focused_tile.min(self.layout.tile_count().saturating_sub(1));
+        let idx = self
+            .focused_tile
+            .min(self.layout.tile_count().saturating_sub(1));
         let cur = self.tiles[idx].visual;
         self.picker
             .open_layouts(idx, cur, self.layout, self.tile_modes());
@@ -314,15 +349,12 @@ impl VisualsDashboard {
         (sum / (end - start) as f32).clamp(0.0, 1.0)
     }
 
-    fn update_telemetry(
-        &mut self,
-        spectrum: &[f32; 32],
-        peak_l: f32,
-        peak_r: f32,
-        phase: f32,
-    ) {
+    fn update_telemetry(&mut self, spectrum: &[f32; 32], peak_l: f32, peak_r: f32, phase: f32) {
         let now = Instant::now();
-        let dt = now.saturating_duration_since(self.last_tick).as_secs_f32().min(0.25);
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f32()
+            .min(0.25);
         self.last_tick = now;
         self.anim_phase = (self.anim_phase + dt as f64 * 1.45) % (std::f64::consts::TAU * 500.0);
 
@@ -347,11 +379,24 @@ impl VisualsDashboard {
         }
         let pl = peak_l.clamp(-60.0, 6.0);
         let pr = peak_r.clamp(-60.0, 6.0);
-        self.peak_l_hold = if pl >= self.peak_l_hold { pl } else { (self.peak_l_hold - 14.0 * dt).max(pl) };
-        self.peak_r_hold = if pr >= self.peak_r_hold { pr } else { (self.peak_r_hold - 14.0 * dt).max(pr) };
+        self.peak_l_hold = if pl >= self.peak_l_hold {
+            pl
+        } else {
+            (self.peak_l_hold - 14.0 * dt).max(pl)
+        };
+        self.peak_r_hold = if pr >= self.peak_r_hold {
+            pr
+        } else {
+            (self.peak_r_hold - 14.0 * dt).max(pr)
+        };
 
         // Bass onset beat detector for shockwave ripples & blooms
-        let bass_energy = spectrum[0..6].iter().copied().map(|d| self.agc_norm_db(d)).sum::<f32>() / 6.0;
+        let bass_energy = spectrum[0..6]
+            .iter()
+            .copied()
+            .map(|d| self.agc_norm_db(d))
+            .sum::<f32>()
+            / 6.0;
         let onset = bass_energy - self.prev_bass_energy;
         if onset > 0.14 && bass_energy > 0.32 && self.beat_pulse < 0.45 {
             self.beat_pulse = 1.0;
@@ -385,13 +430,19 @@ impl VisualsDashboard {
             self.waterfall_history.truncate(96);
         }
 
-        let current_lufs = (peak_l.max(peak_r) * 0.7).clamp(-70.0, 0.0);
-        self.loudness_history.insert(0, current_lufs);
+        let current_level_db = self
+            .fresh_diag()
+            .map(|d| d.audio.lufs_momentary.clamp(-70.0, 0.0))
+            .unwrap_or_else(|| peak_l.max(peak_r).clamp(-70.0, 0.0));
+        self.loudness_history.insert(0, current_level_db);
         if self.loudness_history.len() > 140 {
             self.loudness_history.pop();
         }
 
-        let crest = (peak_l.max(peak_r) - current_lufs).abs().clamp(0.0, 24.0);
+        let crest = self
+            .fresh_diag()
+            .map(|d| d.audio.crest_factor_db.clamp(0.0, 30.0))
+            .unwrap_or(0.0);
         self.crest_history.insert(0, crest);
         if self.crest_history.len() > 100 {
             self.crest_history.pop();
@@ -402,18 +453,55 @@ impl VisualsDashboard {
             self.correlation_history.pop();
         }
 
-        let gr = if peak_l.max(peak_r) > -0.2 {
-            (peak_l.max(peak_r) - (-0.2)).abs()
-        } else {
-            0.0
-        };
+        let gr = self
+            .fresh_diag()
+            .map(|d| d.audio.limiter_gr_db.abs())
+            .unwrap_or(0.0);
         self.gr_history.insert(0, gr);
         if self.gr_history.len() > 100 {
             self.gr_history.pop();
         }
     }
 
+    /// Renders the Visuals Studio driven by the single unified timestamped `DiagnosticSnapshot`.
+    pub fn render_with_diagnostic(
+        &mut self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        theme: &ThemePalette,
+        diag: &DiagnosticSnapshot,
+        eq_gains: &[f32; 10],
+    ) {
+        self.last_diag = Some(*diag);
+        self.render_inner(
+            f,
+            area,
+            theme,
+            &diag.audio.spectrum_32,
+            diag.audio.peak_left_db,
+            diag.audio.peak_right_db,
+            diag.audio.phase_correlation,
+            eq_gains,
+        );
+    }
+
     pub fn render(
+        &mut self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        theme: &ThemePalette,
+        spectrum: &[f32; 32],
+        peak_l: f32,
+        peak_r: f32,
+        phase: f32,
+        eq_gains: &[f32; 10],
+    ) {
+        self.last_diag = None;
+        self.render_inner(f, area, theme, spectrum, peak_l, peak_r, phase, eq_gains);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_inner(
         &mut self,
         f: &mut ratatui::Frame,
         area: Rect,
@@ -451,7 +539,11 @@ impl VisualsDashboard {
                 ))
                 .title_alignment(Alignment::Center)
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD));
+                .border_style(
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                );
             let inner = block.inner(area);
             f.render_widget(block, area);
             self.render_tile_content(f, inner, visual, &frame);
@@ -464,7 +556,11 @@ impl VisualsDashboard {
             self.last_tile_rects.push((rect, idx));
             let is_focus = idx == self.focused_tile;
             let visual = self.tiles[idx].visual;
-            let border_color = if is_focus { theme.primary } else { theme.border };
+            let border_color = if is_focus {
+                theme.primary
+            } else {
+                theme.border
+            };
             let title_str = format!(
                 " [{}:{}{}] ",
                 idx + 1,
@@ -474,15 +570,11 @@ impl VisualsDashboard {
             let block = Block::default()
                 .title(title_str)
                 .borders(Borders::ALL)
-                .border_style(
-                    Style::default()
-                        .fg(border_color)
-                        .add_modifier(if is_focus {
-                            Modifier::BOLD
-                        } else {
-                            Modifier::empty()
-                        }),
-                );
+                .border_style(Style::default().fg(border_color).add_modifier(if is_focus {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }));
             let inner = block.inner(rect);
             f.render_widget(block, rect);
             self.render_tile_content(f, inner, visual, &frame);
@@ -508,56 +600,114 @@ impl VisualsDashboard {
         let eq_gains = frame.eq_gains;
         match visual {
             // Visual Art Showcase (12)
-            VisualGraphMode::MirrorHorizonSpectrum => self.render_mirror_horizon_spectrum(f, area, spectrum),
+            VisualGraphMode::MirrorHorizonSpectrum => {
+                self.render_mirror_horizon_spectrum(f, area, spectrum)
+            }
             VisualGraphMode::AuroraWaveRibbon => self.render_aurora_wave_ribbon(f, area, spectrum),
             VisualGraphMode::NeonMandalaBloom => self.render_neon_mandala_bloom(f, area, spectrum),
-            VisualGraphMode::CosmicWarpStarfield => self.render_cosmic_warp_starfield(f, area, spectrum),
-            VisualGraphMode::SynthwaveSunsetGrid => self.render_synthwave_sunset_grid(f, area, spectrum),
-            VisualGraphMode::ChromaticPlasmaField => self.render_chromatic_plasma_field(f, area, spectrum),
+            VisualGraphMode::CosmicWarpStarfield => {
+                self.render_cosmic_warp_starfield(f, area, spectrum)
+            }
+            VisualGraphMode::SynthwaveSunsetGrid => {
+                self.render_synthwave_sunset_grid(f, area, spectrum)
+            }
+            VisualGraphMode::ChromaticPlasmaField => {
+                self.render_chromatic_plasma_field(f, area, spectrum)
+            }
             VisualGraphMode::PrismRidge3D => self.render_prism_ridge_3d(f, area, spectrum),
             VisualGraphMode::SolarEclipseRing => self.render_solar_eclipse_ring(f, area, spectrum),
             VisualGraphMode::BioluminescentJellyWaves => {
                 self.render_bioluminescent_jelly_waves(f, area, spectrum, peak_l, peak_r)
             }
-            VisualGraphMode::FireflyGalaxyPulse => self.render_firefly_galaxy_pulse(f, area, spectrum),
-            VisualGraphMode::CyberMatrixEqualizer => self.render_cyber_matrix_equalizer(f, area, spectrum),
-            VisualGraphMode::KaleidoscopePrismTunnel => self.render_kaleidoscope_prism_tunnel(f, area, spectrum),
+            VisualGraphMode::FireflyGalaxyPulse => {
+                self.render_firefly_galaxy_pulse(f, area, spectrum)
+            }
+            VisualGraphMode::CyberMatrixEqualizer => {
+                self.render_cyber_matrix_equalizer(f, area, spectrum)
+            }
+            VisualGraphMode::KaleidoscopePrismTunnel => {
+                self.render_kaleidoscope_prism_tunnel(f, area, spectrum)
+            }
             // Spectral (8)
             VisualGraphMode::Spectrum32 => self.render_spectrum_32(f, area, theme, spectrum),
             VisualGraphMode::Spectrum64 => self.render_spectrum_64(f, area, theme, spectrum),
             VisualGraphMode::Spectrum128 => self.render_spectrum_128(f, area, theme, spectrum),
-            VisualGraphMode::SpectrogramWaterfall => self.render_waterfall(f, area, theme, spectrum),
-            VisualGraphMode::IsometricWaterfall => self.render_isometric_waterfall(f, area, theme, spectrum),
-            VisualGraphMode::SpectralCentroid => self.render_spectral_centroid(f, area, theme, spectrum),
+            VisualGraphMode::SpectrogramWaterfall => {
+                self.render_waterfall(f, area, theme, spectrum)
+            }
+            VisualGraphMode::IsometricWaterfall => {
+                self.render_isometric_waterfall(f, area, theme, spectrum)
+            }
+            VisualGraphMode::SpectralCentroid => {
+                self.render_spectral_centroid(f, area, theme, spectrum)
+            }
             VisualGraphMode::OctaveBands => self.render_octave_bands(f, area, theme, spectrum),
-            VisualGraphMode::SpectralFlatness => self.render_spectral_flatness(f, area, theme, spectrum),
+            VisualGraphMode::SpectralFlatness => {
+                self.render_spectral_flatness(f, area, theme, spectrum)
+            }
             // Spatial (6)
-            VisualGraphMode::PhaseLissajous => self.render_phase_scope(f, area, theme, phase, peak_l, peak_r),
-            VisualGraphMode::PolarSoundstage => self.render_polar_soundstage(f, area, theme, peak_l, peak_r, phase),
-            VisualGraphMode::StereoCorrelation => self.render_stereo_correlation(f, area, theme, phase),
-            VisualGraphMode::MidSideRatio => self.render_mid_side_ratio(f, area, theme, peak_l, peak_r),
-            VisualGraphMode::BinauralAperture => self.render_binaural_aperture(f, area, theme, phase),
-            VisualGraphMode::DiamondVectorScope => self.render_diamond_vectorscope(f, area, theme, peak_l, peak_r, phase),
+            VisualGraphMode::PhaseLissajous => {
+                self.render_phase_scope(f, area, theme, phase, peak_l, peak_r)
+            }
+            VisualGraphMode::PolarSoundstage => {
+                self.render_polar_soundstage(f, area, theme, peak_l, peak_r, phase)
+            }
+            VisualGraphMode::StereoCorrelation => {
+                self.render_stereo_correlation(f, area, theme, phase)
+            }
+            VisualGraphMode::MidSideRatio => {
+                self.render_mid_side_ratio(f, area, theme, peak_l, peak_r)
+            }
+            VisualGraphMode::BinauralAperture => {
+                self.render_binaural_aperture(f, area, theme, phase)
+            }
+            VisualGraphMode::DiamondVectorScope => {
+                self.render_diamond_vectorscope(f, area, theme, peak_l, peak_r, phase)
+            }
             // Dynamics (6)
             VisualGraphMode::AnalogVu => self.render_analog_vu(f, area, theme, peak_l, peak_r),
-            VisualGraphMode::EbuR128Radar => self.render_ebu_r128_radar(f, area, theme, peak_l, peak_r),
-            VisualGraphMode::DynamicCrestHistory => self.render_dynamic_crest_history(f, area, theme, peak_l, peak_r),
+            VisualGraphMode::EbuR128Radar => {
+                self.render_ebu_r128_radar(f, area, theme, peak_l, peak_r)
+            }
+            VisualGraphMode::DynamicCrestHistory => {
+                self.render_dynamic_crest_history(f, area, theme, peak_l, peak_r)
+            }
             VisualGraphMode::LimiterGrScope => self.render_limiter_gr_scope(f, area, theme),
-            VisualGraphMode::DynamicHistogram => self.render_dynamic_histogram(f, area, theme, peak_l, peak_r),
-            VisualGraphMode::InterSamplePeakGuard => self.render_isp_guard(f, area, theme, peak_l, peak_r),
+            VisualGraphMode::DynamicHistogram => {
+                self.render_dynamic_histogram(f, area, theme, peak_l, peak_r)
+            }
+            VisualGraphMode::InterSamplePeakGuard => {
+                self.render_isp_guard(f, area, theme, peak_l, peak_r)
+            }
             // Waveform (5)
-            VisualGraphMode::ZeroCrossingScope => self.render_zero_crossing_scope(f, area, theme, peak_l, peak_r),
-            VisualGraphMode::RadialAudioRing => self.render_radial_audio_ring(f, area, theme, peak_l, peak_r),
-            VisualGraphMode::EnvelopeRibbon => self.render_envelope_ribbon(f, area, theme, peak_l, peak_r),
+            VisualGraphMode::ZeroCrossingScope => {
+                self.render_zero_crossing_scope(f, area, theme, peak_l, peak_r)
+            }
+            VisualGraphMode::RadialAudioRing => {
+                self.render_radial_audio_ring(f, area, theme, peak_l, peak_r)
+            }
+            VisualGraphMode::EnvelopeRibbon => {
+                self.render_envelope_ribbon(f, area, theme, peak_l, peak_r)
+            }
             VisualGraphMode::PitchTracker => self.render_pitch_tracker(f, area, theme, spectrum),
-            VisualGraphMode::TransientAttackDetector => self.render_transient_attack(f, area, theme, peak_l, peak_r),
+            VisualGraphMode::TransientAttackDetector => {
+                self.render_transient_attack(f, area, theme, peak_l, peak_r)
+            }
             // Hardware (7)
-            VisualGraphMode::BitActivityMatrix => self.render_bit_activity_matrix(f, area, theme, peak_l, peak_r),
-            VisualGraphMode::BitScopeHex => self.render_bit_scope_hex(f, area, theme, peak_l, peak_r),
+            VisualGraphMode::BitActivityMatrix => {
+                self.render_bit_activity_matrix(f, area, theme, peak_l, peak_r)
+            }
+            VisualGraphMode::BitScopeHex => {
+                self.render_bit_scope_hex(f, area, theme, peak_l, peak_r)
+            }
             VisualGraphMode::ClockServoDrift => self.render_clock_servo_drift(f, area, theme),
             VisualGraphMode::RingBufferTank => self.render_ring_buffer_tank(f, area, theme),
-            VisualGraphMode::ThdDistortionAnalyzer => self.render_thd_distortion(f, area, theme, peak_l, peak_r),
-            VisualGraphMode::DeEsserClampScope => self.render_deesser_clamp_scope(f, area, theme, spectrum),
+            VisualGraphMode::ThdDistortionAnalyzer => {
+                self.render_thd_distortion(f, area, theme, peak_l, peak_r)
+            }
+            VisualGraphMode::DeEsserClampScope => {
+                self.render_deesser_clamp_scope(f, area, theme, spectrum)
+            }
             VisualGraphMode::DspSignalFlow => self.render_dsp_signal_flow(f, area, theme, eq_gains),
         }
     }

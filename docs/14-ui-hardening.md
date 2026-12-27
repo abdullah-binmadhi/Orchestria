@@ -1,5 +1,8 @@
 # 14 — UI Hardening & Product Polish
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 > **Partly superseded by docs/01 D35 (guided Repair, M18).** Per-track state, hosted-run isolation, confirmations and diagnostics remain; layer-terminal, lane-filter, dirty-edit and cache-repair sections describe removed UI. Kept for history.
 
 

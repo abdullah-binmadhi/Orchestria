@@ -1,36 +1,187 @@
 //! Digital Signal Processing (DSP) and Audio Pipeline module.
 
+pub mod analysis_worker;
 pub mod biquad;
+pub mod callback_metrics;
 pub mod editor_dsp;
 pub mod enhancer;
 pub mod hardware_detect;
 pub mod hearing_safety;
 pub mod limiter;
 pub mod player;
+pub mod resampler;
 pub mod restoration;
 pub mod rt_priority;
 pub mod servo;
 pub mod shm_capture;
 pub mod streamer;
 pub mod telemetry;
+pub mod test_signals;
 pub mod transport;
 pub mod volume_storage;
 
-pub use biquad::{BiquadFilter, BiquadFilterType, DualEngineCrossfader, FastSosFilter};
+pub use analysis_worker::{AnalysisBlock, AnalysisProducer, AnalysisSnapshot, AnalysisWorker};
+pub use biquad::{
+    BiquadFilter, BiquadFilterType, DualEngineCrossfader, FastSosFilter, PreparedMiniSosBank,
+    PreparedSosBank, MAX_SOS_SECTIONS,
+};
+pub use callback_metrics::{
+    CallbackMetrics, CallbackMetricsSnapshot, LatencyBreakdown, LockFreeSnapshot,
+};
 pub use enhancer::{
     AcousticGearProfile, AudiophileEnhancer, CrossfeedMode, DacHardwareFlavor, DacMimickerEngine,
     EnhancerParams, GearCoupling, GearEnclosure, GearFormFactor, GearSourceAmp, GearTonalBalance,
-    MasteringPreset,
+    MasteringPreset, PreparedEnhancerBank,
 };
 pub use hardware_detect::{
     ChassisAcousticTier, HardwareChipProfile, SoundChipArchitecture, TransducerType,
 };
-pub use limiter::BrickwallLimiter;
+pub use limiter::{BrickwallLimiter, LimiterMode};
 pub use player::{TrackInfo, TrackPlayer};
+pub use resampler::{
+    resample_stereo_hq, AntiAliasSincBank, FixedRateConverter, RateConversionSpec,
+    SUPPORTED_SAMPLE_RATES,
+};
 pub use servo::{create_servo_ring_buffer, ServoControl, ServoReader, ServoWriter};
 pub use streamer::{AudioHealthState, AudioStreamer, SyncMode};
-pub use telemetry::{TelemetryEngine, TelemetrySnapshot};
+pub use telemetry::{
+    DiagnosticSnapshot, LoudnessMeasurementLocation, TelemetryEngine, TelemetrySnapshot,
+    TELEMETRY_STALE_MS,
+};
+pub use test_signals::TestSignalGenerator;
 pub use transport::{AudioPacketHeader, IpcAudioServer, ORCHESTRIA_SOCKET_PATH};
+
+/// Off-thread prepared, zero-heap DSP parameter bank exchanged over preallocated slots.
+///
+/// All biquad and enhancer filter coefficients are computed on the control thread so the
+/// real-time audio callback applies updates with zero allocations, zero frees, and zero trig.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreparedPipelineBank {
+    pub generation: u64,
+    pub sample_rate: f32,
+    pub preamp_db: f32,
+    pub volume_boost_db: f32,
+    pub balance: f32,
+    pub bypass: bool,
+    pub dac_flavor: DacHardwareFlavor,
+    pub limiter_enabled: bool,
+    pub limiter_threshold: f32,
+    pub limiter_mode: LimiterMode,
+    pub eq_bank: PreparedSosBank,
+    pub enhancer_bank: PreparedEnhancerBank,
+}
+
+/// Control-thread side of a preallocated parameter slot channel.
+/// Reclaims retired `Box<PreparedPipelineBank>` slots from the audio thread and reuses them
+/// so the real-time audio callback never allocates or drops heap memory.
+pub struct ParamSlotProducer {
+    to_audio: rtrb::Producer<Box<PreparedPipelineBank>>,
+    reclaim_rx: rtrb::Consumer<Box<PreparedPipelineBank>>,
+    free_slots: Vec<Box<PreparedPipelineBank>>,
+    generation: u64,
+}
+
+/// Audio-thread side of a preallocated parameter slot channel.
+/// Never allocates and never frees: every retired slot is returned to `reclaim_tx`.
+pub struct ParamSlotConsumer {
+    from_control: rtrb::Consumer<Box<PreparedPipelineBank>>,
+    reclaim_tx: rtrb::Producer<Box<PreparedPipelineBank>>,
+    active_slot: Option<Box<PreparedPipelineBank>>,
+}
+
+/// Creates a paired preallocated parameter slot channel with `pool_size` slots.
+pub fn create_param_slot_channel(
+    pool_size: usize,
+    initial: PreparedPipelineBank,
+) -> (ParamSlotProducer, ParamSlotConsumer) {
+    let cap = pool_size.max(8);
+    let (to_audio, from_control) = rtrb::RingBuffer::new(cap);
+    let (reclaim_tx, reclaim_rx) = rtrb::RingBuffer::new(cap + 2);
+    let mut free_slots = Vec::with_capacity(cap);
+    for _ in 0..cap {
+        free_slots.push(Box::new(initial));
+    }
+    (
+        ParamSlotProducer {
+            to_audio,
+            reclaim_rx,
+            free_slots,
+            generation: 0,
+        },
+        ParamSlotConsumer {
+            from_control,
+            reclaim_tx,
+            active_slot: Some(Box::new(initial)),
+        },
+    )
+}
+
+impl ParamSlotProducer {
+    /// Reclaims any retired slots returned by the audio thread back into the control-thread pool.
+    pub fn reclaim(&mut self) -> usize {
+        let mut count = 0;
+        while let Ok(slot) = self.reclaim_rx.pop() {
+            self.free_slots.push(slot);
+            count += 1;
+        }
+        count
+    }
+
+    pub fn next_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Writes `bank` into a preallocated slot and publishes it lock-free to the audio thread.
+    /// Returns `Ok(())` on success or `Err(())` if the audio thread hasn't drained yet.
+    pub fn publish(&mut self, bank: PreparedPipelineBank) -> Result<(), ()> {
+        self.reclaim();
+        let mut slot = match self.free_slots.pop() {
+            Some(s) => s,
+            None => {
+                // Control thread fallback (off audio thread): allocate one extra slot if pool was momentarily exhausted.
+                Box::new(bank)
+            }
+        };
+        *slot = bank;
+        match self.to_audio.push(slot) {
+            Ok(()) => Ok(()),
+            Err(rtrb::PushError::Full(returned)) => {
+                self.free_slots.push(returned);
+                Err(())
+            }
+        }
+    }
+}
+
+impl ParamSlotConsumer {
+    /// Drains all queued parameter slots on the real-time audio thread, retiring superseded slots
+    /// back to the control thread without ever calling `drop` on the audio thread.
+    /// Returns `Some(&PreparedPipelineBank)` if a new bank was received.
+    #[inline]
+    pub fn drain_latest(&mut self) -> Option<&PreparedPipelineBank> {
+        let mut updated = false;
+        while let Ok(new_slot) = self.from_control.pop() {
+            if let Some(old_slot) = self.active_slot.replace(new_slot) {
+                if let Err(rtrb::PushError::Full(unsent)) = self.reclaim_tx.push(old_slot) {
+                    // Should never happen because reclaim ring capacity > pool_size;
+                    // swap back so we still avoid dropping on the RT thread.
+                    let cur = self.active_slot.replace(unsent);
+                    if let Some(c) = cur {
+                        let _ = self.reclaim_tx.push(c);
+                    }
+                    break;
+                }
+            }
+            updated = true;
+        }
+        if updated {
+            self.active_slot.as_deref()
+        } else {
+            None
+        }
+    }
+}
 
 /// Lightweight snapshot of audio configuration pushed over a lock-free ring
 /// from the UI shadow `AudioPipeline` to the audio-thread-owned `AudioPipeline`.
@@ -44,6 +195,7 @@ pub struct PipelineParams {
     pub dac_flavor: DacHardwareFlavor,
     pub limiter_enabled: bool,
     pub limiter_threshold: f32,
+    pub limiter_mode: LimiterMode,
     pub eq_filters: Vec<BiquadFilter>,
     pub enhancer: EnhancerParams,
 }
@@ -104,7 +256,12 @@ impl AudioPipeline {
             let idle_threshold = (self.sample_rate.max(8000.0) * 0.5) as usize;
             self.silent_frames = self.silent_frames.saturating_add(buffer.len());
             if self.silent_frames >= idle_threshold {
-                self.telemetry.update_silent();
+                self.telemetry.measurement_location = if self.bypass {
+                    LoudnessMeasurementLocation::BypassInput
+                } else {
+                    LoudnessMeasurementLocation::PostProcessingOutput
+                };
+                self.telemetry.update_silent_frames(buffer.len());
                 return;
             }
         } else {
@@ -112,6 +269,9 @@ impl AudioPipeline {
         }
 
         if self.bypass {
+            self.telemetry.measurement_location = LoudnessMeasurementLocation::BypassInput;
+            self.telemetry
+                .set_limiter_metrics(limiter::TruePeakDetector::measure_buffer_dbtp(buffer), 0.0);
             self.telemetry.update(buffer);
             return;
         }
@@ -148,10 +308,26 @@ impl AudioPipeline {
         // 5. Studio Audiophile Enhancer Suite
         self.enhancer.process(buffer);
 
-        // 6. Brickwall Peak Limiter (-0.2 dBFS ceiling)
+        // 6. Brickwall Limiter (True-Peak lookahead default, or selectable zero-latency Sample-Peak)
         self.limiter.process(buffer);
 
-        // 7. Live Telemetry
+        // 7. Live Telemetry (Post-processing output)
+        self.telemetry.measurement_location = LoudnessMeasurementLocation::PostProcessingOutput;
+        let lim_ceiling_db = if self.limiter.threshold > 1e-6 {
+            20.0 * self.limiter.threshold.log10()
+        } else {
+            -96.0
+        };
+        self.telemetry.set_dynamics_metrics(
+            self.limiter.mode,
+            self.limiter.lookahead_ms(),
+            lim_ceiling_db,
+            self.enhancer.deesser_reduction_db,
+            self.enhancer.deharsh_reduction_db,
+            self.enhancer.comp_reduction_db,
+        );
+        self.telemetry
+            .set_limiter_metrics(self.limiter.true_peak_db(), self.limiter.last_block_gr_db());
         self.telemetry.update(buffer);
     }
 
@@ -173,6 +349,44 @@ impl AudioPipeline {
         }
     }
 
+    /// Prepares an off-thread `PreparedPipelineBank` with all biquad & enhancer coefficients
+    /// precomputed so the audio thread can apply it with zero allocations, zero frees, and zero trig.
+    pub fn prepare_param_bank(&self, generation: u64) -> PreparedPipelineBank {
+        PreparedPipelineBank {
+            generation,
+            sample_rate: self.sample_rate,
+            preamp_db: self.preamp_db,
+            volume_boost_db: self.volume_boost_db,
+            balance: self.balance,
+            bypass: self.bypass,
+            dac_flavor: self.dac_mimicker.target_flavor,
+            limiter_enabled: self.limiter.enabled,
+            limiter_threshold: self.limiter.threshold,
+            limiter_mode: self.limiter.mode,
+            eq_bank: self.crossfader.prepare_bank(self.sample_rate),
+            enhancer_bank: self.enhancer.prepare_bank(),
+        }
+    }
+
+    /// Real-time safe parameter application: zero heap allocations, zero frees, zero trig.
+    /// Note: sample-rate transitions require stream reconfiguration on the control thread;
+    /// steady-state updates at the active device sample rate never resize buffers.
+    #[inline]
+    pub fn apply_prepared_bank(&mut self, bank: &PreparedPipelineBank) {
+        self.preamp_db = bank.preamp_db;
+        self.volume_boost_db = bank.volume_boost_db;
+        self.balance = bank.balance;
+        self.bypass = bank.bypass;
+        self.limiter.enabled = bank.limiter_enabled;
+        self.limiter.threshold = bank.limiter_threshold;
+        self.limiter.set_mode(bank.limiter_mode);
+        if self.dac_mimicker.target_flavor != bank.dac_flavor {
+            self.dac_mimicker.set_flavor(bank.dac_flavor);
+        }
+        self.crossfader.apply_prepared(&bank.eq_bank);
+        self.enhancer.apply_prepared(&bank.enhancer_bank);
+    }
+
     pub fn snapshot_params(&self) -> PipelineParams {
         PipelineParams {
             sample_rate: self.sample_rate,
@@ -183,6 +397,7 @@ impl AudioPipeline {
             dac_flavor: self.dac_mimicker.target_flavor,
             limiter_enabled: self.limiter.enabled,
             limiter_threshold: self.limiter.threshold,
+            limiter_mode: self.limiter.mode,
             eq_filters: self.crossfader.last_filters().to_vec(),
             enhancer: self.enhancer.snapshot_params(),
         }
@@ -194,19 +409,23 @@ impl AudioPipeline {
         if p.sample_rate > 0.0 && (self.sample_rate - p.sample_rate).abs() > 1.0 {
             self.set_sample_rate(p.sample_rate);
         }
-        self.preamp_db = p.preamp_db;
-        self.volume_boost_db = p.volume_boost_db;
-        self.balance = p.balance;
-        self.bypass = p.bypass;
-        self.limiter.enabled = p.limiter_enabled;
-        self.limiter.threshold = p.limiter_threshold;
-        if self.dac_mimicker.target_flavor != p.dac_flavor {
-            self.dac_mimicker.set_flavor(p.dac_flavor);
-        }
-        if self.crossfader.last_filters() != p.eq_filters.as_slice() {
-            self.crossfader.update_filters(&p.eq_filters, self.sample_rate);
-        }
-        self.enhancer.apply_params(&p.enhancer);
+        let eq_bank = PreparedSosBank::from_filters(&p.eq_filters, self.sample_rate);
+        let enhancer_bank = PreparedEnhancerBank::build(p.enhancer, self.sample_rate);
+        let bank = PreparedPipelineBank {
+            generation: 0,
+            sample_rate: self.sample_rate,
+            preamp_db: p.preamp_db,
+            volume_boost_db: p.volume_boost_db,
+            balance: p.balance,
+            bypass: p.bypass,
+            dac_flavor: p.dac_flavor,
+            limiter_enabled: p.limiter_enabled,
+            limiter_threshold: p.limiter_threshold,
+            limiter_mode: p.limiter_mode,
+            eq_bank,
+            enhancer_bank,
+        };
+        self.apply_prepared_bank(&bank);
     }
 
     /// Set the DAC/Amp mimicker flavor.
@@ -259,13 +478,18 @@ mod tests {
         }
 
         let input_clone = audio.clone();
+        let latency = pipeline.limiter.latency_samples();
         pipeline.process(&mut audio);
 
         assert_eq!(audio.len(), 512);
         assert!(!audio[0][0].is_nan());
-        // Passthrough with flat EQ should preserve signal within 0.05
-        let diff = (audio[100][0] - input_clone[100][0]).abs();
-        assert!(diff < 0.05);
+        // Passthrough with flat EQ should preserve signal within 0.05 (aligned for documented limiter lookahead)
+        let diff = (audio[100 + latency][0] - input_clone[100][0]).abs();
+        assert!(
+            diff < 0.05,
+            "Expected passthrough diff < 0.05, got {}",
+            diff
+        );
     }
 
     #[test]
@@ -280,11 +504,19 @@ mod tests {
 
         // Preset 21 (Esports Tactical) must have significant negative preamp headroom to prevent clipping
         pipeline.apply_mastering_preset(&presets[20]);
-        assert!(pipeline.preamp_db <= -3.0, "Expected preamp_db <= -3.0, got {}", pipeline.preamp_db);
+        assert!(
+            pipeline.preamp_db <= -3.0,
+            "Expected preamp_db <= -3.0, got {}",
+            pipeline.preamp_db
+        );
 
         // Preset 22 (Hip-Hop Sub-Bass Precision) must have safe negative preamp headroom
         pipeline.apply_mastering_preset(&presets[21]);
-        assert!(pipeline.preamp_db <= -2.5, "Expected preamp_db <= -2.5, got {}", pipeline.preamp_db);
+        assert!(
+            pipeline.preamp_db <= -2.5,
+            "Expected preamp_db <= -2.5, got {}",
+            pipeline.preamp_db
+        );
     }
 
     #[test]
@@ -363,7 +595,11 @@ mod tests {
             .collect();
         pipeline.process(&mut buf);
         for (i, frame) in buf.iter().enumerate() {
-            assert!(frame[0].is_finite() && frame[1].is_finite(), "Non-finite sample at {}", i);
+            assert!(
+                frame[0].is_finite() && frame[1].is_finite(),
+                "Non-finite sample at {}",
+                i
+            );
         }
     }
 

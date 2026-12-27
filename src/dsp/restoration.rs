@@ -2,11 +2,11 @@
 //!
 //! Restores lost high-frequency acoustic information above lossy MP3 cutoff,
 //! synthesizes synthetic harmonic air band (16kHz - 22kHz), applies analog tube warmth,
-//! stereo soundstage widener, user 10-band graphic EQ rails, and true-peak brickwall limiting.
+//! stereo soundstage widener, user 10-band graphic EQ rails, and sample-peak brickwall limiting.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::io::{Read, Write};
 
 use super::biquad::{BiquadFilter, BiquadFilterType, FastSosFilter};
 use super::enhancer::AudiophileEnhancer;
@@ -55,21 +55,33 @@ impl LosslessRestorer {
         restorer.hf_bandpass.update_filters(&bp_filters);
 
         // High-frequency air isolation (>16kHz HighPass)
-        let air_filters = vec![
-            BiquadFilter::new(BiquadFilterType::HighPass, 16000.0, 0.0, 0.707, sample_rate),
-        ];
+        let air_filters = vec![BiquadFilter::new(
+            BiquadFilterType::HighPass,
+            16000.0,
+            0.0,
+            0.707,
+            sample_rate,
+        )];
         restorer.hf_air_shelf.update_filters(&air_filters);
 
         // 30Hz Subsonic HPF
-        let hpf = vec![
-            BiquadFilter::new(BiquadFilterType::HighPass, 30.0, 0.0, 0.707, sample_rate),
-        ];
+        let hpf = vec![BiquadFilter::new(
+            BiquadFilterType::HighPass,
+            30.0,
+            0.0,
+            0.707,
+            sample_rate,
+        )];
         restorer.hpf_filter.update_filters(&hpf);
 
         // 16kHz +3dB Air Boost Shelf
-        let air_boost = vec![
-            BiquadFilter::new(BiquadFilterType::HighShelf, 16000.0, 3.0, 0.707, sample_rate),
-        ];
+        let air_boost = vec![BiquadFilter::new(
+            BiquadFilterType::HighShelf,
+            16000.0,
+            3.0,
+            0.707,
+            sample_rate,
+        )];
         restorer.air_boost_filter.update_filters(&air_boost);
 
         restorer.update_eq(&[0.0; 10], false, false);
@@ -96,14 +108,26 @@ impl LosslessRestorer {
                 } else {
                     BiquadFilterType::Peaking
                 };
-                filters.push(BiquadFilter::new(filter_type, freq, gain, 1.414, self.sample_rate));
+                filters.push(BiquadFilter::new(
+                    filter_type,
+                    freq,
+                    gain,
+                    1.414,
+                    self.sample_rate,
+                ));
             }
         }
         self.eq_filters.update_filters(&filters);
     }
 
     /// Process an interleaved stereo buffer `[[left, right]; N]`.
-    pub fn process_stereo_buffer(&mut self, buffer: &mut [[f32; 2]], gains: &[f32; 10], hpf: bool, air: bool) {
+    pub fn process_stereo_buffer(
+        &mut self,
+        buffer: &mut [[f32; 2]],
+        gains: &[f32; 10],
+        hpf: bool,
+        air: bool,
+    ) {
         if buffer.is_empty() {
             return;
         }
@@ -137,8 +161,8 @@ impl LosslessRestorer {
             self.air_boost_filter.process(buffer);
         }
 
-        // 3. True-Peak Brickwall Limiter to guarantee zero digital clipping
-        self.limiter.process(buffer);
+        // 3. Latency-compensated True-Peak Brickwall Limiter to prevent digital and inter-sample clipping
+        self.limiter.process_offline_compensated(buffer);
     }
 }
 
@@ -160,12 +184,18 @@ pub fn enhance_audio_file(
     let mut decode_proc = Command::new("ffmpeg")
         .args([
             "-nostdin",
-            "-v", "error",
-            "-i", input_path.to_str().unwrap(),
-            "-f", "f32le",
-            "-acodec", "pcm_f32le",
-            "-ar", "48000",
-            "-ac", "2",
+            "-v",
+            "error",
+            "-i",
+            input_path.to_str().unwrap(),
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
             "pipe:1",
         ])
         .stdin(Stdio::null())
@@ -218,22 +248,27 @@ pub fn enhance_audio_file(
     let is_flac = output_path.extension().and_then(|e| e.to_str()) == Some("flac");
     let mut encode_cmd = Command::new("ffmpeg");
     encode_cmd.args([
-        "-v", "error",
-        "-y",
-        "-f", "f32le",
-        "-ar", "48000",
-        "-ac", "2",
-        "-i", "pipe:0",
+        "-v", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
     ]);
 
     if is_flac {
-        encode_cmd.args(["-c:a", "flac", "-sample_fmt", "s32", "-compression_level", "8"]);
+        encode_cmd.args([
+            "-c:a",
+            "flac",
+            "-sample_fmt",
+            "s32",
+            "-compression_level",
+            "8",
+        ]);
     } else {
         encode_cmd.args(["-c:a", "libmp3lame", "-b:a", "320k"]);
     }
 
     encode_cmd.arg(output_path.to_str().unwrap());
-    encode_cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    encode_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
     let mut encode_proc = encode_cmd
         .spawn()

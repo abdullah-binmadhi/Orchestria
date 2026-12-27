@@ -275,37 +275,52 @@ impl DacMimickerEngine {
 
         // 1. iFi Zen DAC V2 (Burr-Brown True Native)
         // - TrueBass: 75 Hz analog low shelf, +4.2 dB, Q = 0.8
-        self.ifi_bass_c = BiquadFilter::new(BiquadFilterType::LowShelf, 75.0, 4.2, 0.8, sr).compute_coefficients();
+        self.ifi_bass_c = BiquadFilter::new(BiquadFilterType::LowShelf, 75.0, 4.2, 0.8, sr)
+            .compute_coefficients();
         // - Analog Mid Body: 500 Hz peaking, +2.0 dB, Q = 0.6
-        self.ifi_mid_c = BiquadFilter::new(BiquadFilterType::Peaking, 500.0, 2.0, 0.6, sr).compute_coefficients();
+        self.ifi_mid_c = BiquadFilter::new(BiquadFilterType::Peaking, 500.0, 2.0, 0.6, sr)
+            .compute_coefficients();
         // - Silky High-End Smoothing: 13.0 kHz high shelf, -1.8 dB, Q = 0.707
-        self.ifi_high_c = BiquadFilter::new(BiquadFilterType::HighShelf, 13000.0, -1.8, 0.707, sr).compute_coefficients();
+        self.ifi_high_c = BiquadFilter::new(BiquadFilterType::HighShelf, 13000.0, -1.8, 0.707, sr)
+            .compute_coefficients();
 
         // 2. iBasso DC03 Pro (Dual Cirrus CS43131)
         // - Treble Air & Sparkle: 8.5 kHz high shelf, +3.0 dB, Q = 0.75
-        self.ibasso_treble_c = BiquadFilter::new(BiquadFilterType::HighShelf, 8500.0, 3.0, 0.75, sr).compute_coefficients();
+        self.ibasso_treble_c =
+            BiquadFilter::new(BiquadFilterType::HighShelf, 8500.0, 3.0, 0.75, sr)
+                .compute_coefficients();
         // - Forward Vocal & Snare Articulation: 2.8 kHz peaking, +1.6 dB, Q = 1.1
-        self.ibasso_mid_c = BiquadFilter::new(BiquadFilterType::Peaking, 2800.0, 1.6, 1.1, sr).compute_coefficients();
+        self.ibasso_mid_c = BiquadFilter::new(BiquadFilterType::Peaking, 2800.0, 1.6, 1.1, sr)
+            .compute_coefficients();
         // - Fast Snappy Bass: 90 Hz peaking, +1.8 dB, Q = 1.2
-        self.ibasso_bass_c = BiquadFilter::new(BiquadFilterType::Peaking, 90.0, 1.8, 1.2, sr).compute_coefficients();
+        self.ibasso_bass_c =
+            BiquadFilter::new(BiquadFilterType::Peaking, 90.0, 1.8, 1.2, sr).compute_coefficients();
 
         // 3. Schiit Multibit (True Multibit R2R Ladder)
         // - "Schiit Slam": 80 Hz low shelf, +3.6 dB, Q = 0.75
-        self.schiit_slam_c = BiquadFilter::new(BiquadFilterType::LowShelf, 80.0, 3.6, 0.75, sr).compute_coefficients();
+        self.schiit_slam_c = BiquadFilter::new(BiquadFilterType::LowShelf, 80.0, 3.6, 0.75, sr)
+            .compute_coefficients();
         // - Organic R2R Vocal Midrange: 1.4 kHz peaking, +1.8 dB, Q = 0.85
-        self.schiit_mid_c = BiquadFilter::new(BiquadFilterType::Peaking, 1400.0, 1.8, 0.85, sr).compute_coefficients();
+        self.schiit_mid_c = BiquadFilter::new(BiquadFilterType::Peaking, 1400.0, 1.8, 0.85, sr)
+            .compute_coefficients();
         // - Supercomb De-Glare Rolloff: 12.5 kHz high shelf, -2.5 dB, Q = 0.707
-        self.schiit_roll_c = BiquadFilter::new(BiquadFilterType::HighShelf, 12500.0, -2.5, 0.707, sr).compute_coefficients();
+        self.schiit_roll_c =
+            BiquadFilter::new(BiquadFilterType::HighShelf, 12500.0, -2.5, 0.707, sr)
+                .compute_coefficients();
 
         // 4. Chord Mojo 2 (FPGA Pulse Array & WTA Timing)
         // - Deep Subterranean Sub-Bass: 32 Hz peaking, +2.8 dB, Q = 1.0
-        self.chord_sub_c = BiquadFilter::new(BiquadFilterType::Peaking, 32.0, 2.8, 1.0, sr).compute_coefficients();
+        self.chord_sub_c =
+            BiquadFilter::new(BiquadFilterType::Peaking, 32.0, 2.8, 1.0, sr).compute_coefficients();
         // - WTA Transient Pluck & Edge: 5.5 kHz peaking, +2.5 dB, Q = 1.2
-        self.chord_pres_c = BiquadFilter::new(BiquadFilterType::Peaking, 5500.0, 2.5, 1.2, sr).compute_coefficients();
+        self.chord_pres_c = BiquadFilter::new(BiquadFilterType::Peaking, 5500.0, 2.5, 1.2, sr)
+            .compute_coefficients();
         // - Micro-Detail Air: 14.0 kHz high shelf, +2.0 dB, Q = 0.707
-        self.chord_air_c = BiquadFilter::new(BiquadFilterType::HighShelf, 14000.0, 2.0, 0.707, sr).compute_coefficients();
+        self.chord_air_c = BiquadFilter::new(BiquadFilterType::HighShelf, 14000.0, 2.0, 0.707, sr)
+            .compute_coefficients();
         // - Crossfeed LPF: 650 Hz low-pass for acoustic ear-to-ear delay blending
-        self.chord_lpf_c = BiquadFilter::new(BiquadFilterType::LowPass, 650.0, 0.0, 0.65, sr).compute_coefficients();
+        self.chord_lpf_c = BiquadFilter::new(BiquadFilterType::LowPass, 650.0, 0.0, 0.65, sr)
+            .compute_coefficients();
 
         // 0.35ms delay line length (at 48 kHz = ~17 samples; clamped to ring buffer size)
         self.crossfeed_delay_samples = ((sr * 0.00035).round() as usize).clamp(1, 120);
@@ -334,8 +349,12 @@ impl DacMimickerEngine {
             }
             DacHardwareFlavor::IbassoDcPro => {
                 // Dual Cirrus CS43131: sparkling treble air + articulate vocal presence + snappy bass + MS stereo expansion
-                let l_t = self.ibasso_treble_l.process(frame[0], &self.ibasso_treble_c);
-                let r_t = self.ibasso_treble_r.process(frame[1], &self.ibasso_treble_c);
+                let l_t = self
+                    .ibasso_treble_l
+                    .process(frame[0], &self.ibasso_treble_c);
+                let r_t = self
+                    .ibasso_treble_r
+                    .process(frame[1], &self.ibasso_treble_c);
                 let l_m = self.ibasso_mid_l.process(l_t, &self.ibasso_mid_c);
                 let r_m = self.ibasso_mid_r.process(r_t, &self.ibasso_mid_c);
                 let l_b = self.ibasso_bass_l.process(l_m, &self.ibasso_bass_c);
@@ -390,8 +409,12 @@ impl DacMimickerEngine {
                 let r_roll = self.schiit_roll_r.process(r_mid, &self.schiit_roll_c);
 
                 // Class-A push-pull discrete stage saturation (even-order dynamic warmth + subtle odd-order compression)
-                let l_sat = (l_roll + 0.080 * l_roll.powi(2) * l_roll.signum() - 0.035 * l_roll.powi(3)) * 0.90;
-                let r_sat = (r_roll + 0.080 * r_roll.powi(2) * r_roll.signum() - 0.035 * r_roll.powi(3)) * 0.90;
+                let l_sat = (l_roll + 0.080 * l_roll.powi(2) * l_roll.signum()
+                    - 0.035 * l_roll.powi(3))
+                    * 0.90;
+                let r_sat = (r_roll + 0.080 * r_roll.powi(2) * r_roll.signum()
+                    - 0.035 * r_roll.powi(3))
+                    * 0.90;
                 [l_sat.clamp(-1.0, 1.0), r_sat.clamp(-1.0, 1.0)]
             }
         }
@@ -412,7 +435,8 @@ impl DacMimickerEngine {
                     let old_sample = self.process_single_flavor(self.active_flavor, orig);
                     let new_sample = self.process_single_flavor(self.target_flavor, orig);
 
-                    let progress = (self.crossfade_pos as f32 / self.crossfade_len as f32).clamp(0.0, 1.0);
+                    let progress =
+                        (self.crossfade_pos as f32 / self.crossfade_len as f32).clamp(0.0, 1.0);
                     let out_l = (1.0 - progress) * old_sample[0] + progress * new_sample[0];
                     let out_r = (1.0 - progress) * old_sample[1] + progress * new_sample[1];
                     *frame = [out_l, out_r];

@@ -12,7 +12,9 @@ impl AudioStreamer {
         self.input_capture_enabled.store(true, Ordering::SeqCst);
         self.restart()?;
         if !self.is_input_capture_enabled() {
-            return Err("System-Wide EQ capture could not activate after driver install.".to_string());
+            return Err(
+                "System-Wide EQ capture could not activate after driver install.".to_string(),
+            );
         }
         let out_name = self.active_output_name();
         Ok(format!(
@@ -27,9 +29,11 @@ impl AudioStreamer {
         platform::heal_routing_platform(self);
     }
 
-    /// Polls audio stream health, retries transient OS audio resets, and watches for USB/Bluetooth hot-plugs.
+    /// Polls audio stream health, retries transient OS audio resets, reclaims retired slots,
+    /// and watches for USB/Bluetooth hot-plugs.
     pub fn poll_health(&mut self) -> bool {
         let now_ms = now_epoch_ms();
+        self.reclaim_retired_resources();
 
         if self.param_sync_dirty.swap(false, Ordering::AcqRel) {
             self.publish_pipeline_params();
@@ -68,7 +72,9 @@ impl AudioStreamer {
 
         // 2. Poll for newly plugged or unplugged DACs / headphones every 2.5s without restarting the app.
         // Skipped on Linux because cpal ALSA enumeration opens every PCM device and hammers PipeWire/WirePlumber.
-        if platform::should_probe_hotplug() && now_ms.saturating_sub(self.last_hotplug_probe_ms) >= 2500 {
+        if platform::should_probe_hotplug()
+            && now_ms.saturating_sub(self.last_hotplug_probe_ms) >= 2500
+        {
             self.last_hotplug_probe_ms = now_ms;
             let (_, changed) = self.rescan_output_devices(false);
             if changed {
@@ -166,7 +172,8 @@ impl AudioStreamer {
                 let current_count = ctrl.underrun_count();
                 let avail_frames = ctrl.pll_telemetry().0;
                 let streamed_now = self.total_streamed_frames();
-                let playback_active = avail_frames > 0 || streamed_now > self.last_streamed_frames_sample;
+                let playback_active =
+                    avail_frames > 0 || streamed_now > self.last_streamed_frames_sample;
                 let in_grace = ctrl.is_in_grace_window(now_ms);
                 let mut window_delta: Option<u64> = None;
                 if in_grace {
@@ -261,9 +268,7 @@ impl AudioStreamer {
             mode.recommended_resampler()
         };
 
-        let effective_target = mode
-            .target_frames()
-            .max(platform::min_safe_target_frames());
+        let effective_target = mode.target_frames().max(platform::min_safe_target_frames());
         let max_auto = if self.is_game_mode_enabled() {
             512.max(effective_target)
         } else {
@@ -336,10 +341,7 @@ impl AudioStreamer {
     /// Returns `(hw_ms, ring_ms, total_ms, hw_frames, underruns)` for live Routing UI telemetry.
     pub fn effective_latency_breakdown(&self) -> (f32, f32, f32, usize, u64) {
         let sr = self.active_sample_rate().max(8000.0);
-        let hw_frames = self
-            .active_hw_buffer_frames
-            .load(Ordering::Relaxed)
-            .max(64);
+        let hw_frames = self.active_hw_buffer_frames.load(Ordering::Relaxed).max(64);
         let now_ms = now_epoch_ms();
         let (ring_frames, underruns) = self
             .servo_control
@@ -394,7 +396,8 @@ impl AudioStreamer {
         }
         self.reset_underrun_window();
         let msg = if enabled {
-            "Low-Latency Esports Gaming Mode: [ON] (256f cushion, Fast Hermite resampler active)".to_string()
+            "Low-Latency Esports Gaming Mode: [ON] (256f cushion, Fast Hermite resampler active)"
+                .to_string()
         } else {
             format!(
                 "Low-Latency Esports Gaming Mode: [OFF] (Restored {} preset)",
@@ -417,8 +420,17 @@ impl AudioStreamer {
         }
     }
 
-    pub fn telemetry(&self) -> (crate::dsp::transport::IpcServerTelemetry, Option<(usize, usize, f32)>) {
-        let ipc = self.ipc_server.as_ref().map(|s| s.telemetry()).unwrap_or_default();
+    pub fn telemetry(
+        &self,
+    ) -> (
+        crate::dsp::transport::IpcServerTelemetry,
+        Option<(usize, usize, f32)>,
+    ) {
+        let ipc = self
+            .ipc_server
+            .as_ref()
+            .map(|s| s.telemetry())
+            .unwrap_or_default();
         let pll = self.servo_control.as_ref().map(|c| c.pll_telemetry());
         (ipc, pll)
     }
@@ -436,11 +448,32 @@ impl AudioStreamer {
         }
     }
 
+    pub fn callback_metrics_snapshot(&self) -> crate::dsp::CallbackMetricsSnapshot {
+        self.callback_metrics.snapshot()
+    }
+
+    /// Explicitly distinguishes measured callback compute time, configured buffer targets,
+    /// and measured physical DAC/OS latency (`None` until hardware loopback calibrated).
+    pub fn latency_breakdown(&self) -> crate::dsp::LatencyBreakdown {
+        let (hw_ms, ring_ms, total_ms, _, _) = self.effective_latency_breakdown();
+        let cb = self.callback_metrics.snapshot();
+        crate::dsp::LatencyBreakdown {
+            compute_last_ms: cb.last_us / 1000.0,
+            compute_p99_ms: cb.p99_us / 1000.0,
+            compute_max_ms: cb.max_us / 1000.0,
+            hw_buffer_target_ms: hw_ms,
+            ring_buffer_target_ms: ring_ms,
+            total_buffer_target_ms: total_ms,
+            measured_physical_latency_ms: None,
+        }
+    }
+
     pub fn dsp_load_percent(&self) -> f32 {
         if !self.is_running.load(Ordering::SeqCst) || self.is_paused.load(Ordering::SeqCst) {
             return 0.0;
         }
-        (self.dsp_load_per_mille.load(Ordering::Relaxed) as f32 / 10.0).clamp(0.1, 100.0)
+        let raw = self.dsp_load_per_mille.load(Ordering::Relaxed) as f32 / 10.0;
+        raw.max(0.1)
     }
 
     pub fn total_streamed_frames(&self) -> u64 {

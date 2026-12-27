@@ -1,5 +1,8 @@
 # 13 — Lane Expansion: Presets, Provenance, Credits & 6-Source Extras
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 > **Superseded by docs/01 D35 (guided Repair, M18).** The lane grid, provenance rows and per-second editing are removed from the app; credits, CLAP tags, speaker measurement and hosted MVSEP survive inside Track Info and the Repair engine. This document is kept as the historical detail for D21–D27.
 
 

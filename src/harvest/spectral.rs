@@ -83,7 +83,10 @@ impl QualityVerdict {
                 "NEAR-LOSSLESS (High-Bitrate MP3/AAC: Sharp brickwall ~20 kHz)".to_string()
             }
             QualityVerdict::LossyCutoff(hz) => {
-                format!("COMPRESSED LOSSY (Cutoff at ~{} Hz, ~128-192 kbps quality)", hz)
+                format!(
+                    "COMPRESSED LOSSY (Cutoff at ~{} Hz, ~128-192 kbps quality)",
+                    hz
+                )
             }
             QualityVerdict::FakeLossless(hz) => {
                 format!(
@@ -142,6 +145,44 @@ impl SpectralAnalysisResult {
     /// Returns `true` strictly when this analysis has enough evidence to abort a FLAC mid-stream.
     pub fn should_abort_mid_stream(&self) -> bool {
         self.confidence == SpectralConfidence::ConfirmedFake
+    }
+
+    /// Plain-English confidence label suitable for user-facing inspection views.
+    pub fn confidence_label(&self) -> &'static str {
+        if self.active_seconds <= 0.0 {
+            "Metadata heuristic only (not spectrally measured)"
+        } else {
+            match self.confidence {
+                SpectralConfidence::ConfirmedFake => "High confidence (possible transcode)",
+                SpectralConfidence::ConfirmedAuthentic => "High confidence (no brickwall cutoff)",
+                SpectralConfidence::Inconclusive => "Inconclusive",
+            }
+        }
+    }
+
+    /// Supporting numerical evidence for the verdict & confidence tier.
+    pub fn evidence_summary(&self) -> String {
+        if self.active_seconds <= 0.0 {
+            return format!(
+                "{} — estimate from file metadata (~{:.1} kHz expected); press [V] after download to measure spectrum",
+                self.confidence_label(),
+                self.cutoff_freq_hz / 1000.0
+            );
+        }
+        let hires_note = if self.is_upsampled_hires {
+            " · dead ultrasonic band above 22.5 kHz"
+        } else {
+            ""
+        };
+        format!(
+            "{} — cutoff ~{:.1} kHz · cliff {:.1} dB · floor {:.1} dB · {:.1}s active{}",
+            self.confidence_label(),
+            self.cutoff_freq_hz / 1000.0,
+            self.cliff_drop_db,
+            self.dead_zone_db,
+            self.active_seconds,
+            hires_note
+        )
     }
 }
 
@@ -210,7 +251,11 @@ fn compute_normalized_spectrum_db_channels(
                 }
                 fft.process(&mut buffer);
 
-                if buffer.iter().take(num_bins).all(|c| c.norm_sqr().is_finite()) {
+                if buffer
+                    .iter()
+                    .take(num_bins)
+                    .all(|c| c.norm_sqr().is_finite())
+                {
                     for (b, acc) in power_accum.iter_mut().enumerate() {
                         *acc += buffer[b].norm_sqr() as f64;
                     }
@@ -330,9 +375,14 @@ fn analyze_channels(
         let mut cutoff_hz = floor_hz;
         let mut probe_f = (nyquist - 200.0).max(floor_hz);
         while probe_f >= floor_hz {
-            let is_active = band_mean_db(&power_db, bin_hz, (probe_f - 150.0).max(bin_hz), probe_f + 150.0)
-                .map(|db| db >= -62.0)
-                .unwrap_or(false);
+            let is_active = band_mean_db(
+                &power_db,
+                bin_hz,
+                (probe_f - 150.0).max(bin_hz),
+                probe_f + 150.0,
+            )
+            .map(|db| db >= -62.0)
+            .unwrap_or(false);
             if is_active {
                 cutoff_hz = probe_f.min(nyquist);
                 break;
@@ -418,25 +468,32 @@ fn analyze_channels(
     //    aliasing blips near 20 kHz cannot hide a 16 kHz / 18 kHz MP3 transcode.
     let cliff_dead_low = cliff_freq_hz + 1_000.0;
     let dead_high = (nyquist - 500.0).max(cliff_dead_low);
-    let cliff_dead_zone_db = if max_cliff_db >= BRICKWALL_CLIFF_MIN_DB && dead_high - cliff_dead_low >= 400.0 {
-        band_median_db(&power_db, bin_hz, cliff_dead_low, dead_high).unwrap_or(-20.0)
-    } else {
-        0.0
-    };
-
-    let dead_zone_db = if max_cliff_db >= BRICKWALL_CLIFF_MIN_DB && cliff_dead_zone_db <= DEAD_ZONE_MAX_DB {
-        cutoff_hz = cutoff_hz.min(cliff_freq_hz);
-        cliff_dead_zone_db
-    } else {
-        let dead_low = cutoff_hz + 1_200.0;
-        let dh = (nyquist - 500.0).max(dead_low);
-        if dh - dead_low >= 400.0 {
-            band_median_db(&power_db, bin_hz, dead_low, dh).unwrap_or(-20.0)
+    let cliff_dead_zone_db =
+        if max_cliff_db >= BRICKWALL_CLIFF_MIN_DB && dead_high - cliff_dead_low >= 400.0 {
+            band_median_db(&power_db, bin_hz, cliff_dead_low, dead_high).unwrap_or(-20.0)
         } else {
-            band_median_db(&power_db, bin_hz, (nyquist - 1_500.0).max(10_000.0), nyquist - 200.0)
+            0.0
+        };
+
+    let dead_zone_db =
+        if max_cliff_db >= BRICKWALL_CLIFF_MIN_DB && cliff_dead_zone_db <= DEAD_ZONE_MAX_DB {
+            cutoff_hz = cutoff_hz.min(cliff_freq_hz);
+            cliff_dead_zone_db
+        } else {
+            let dead_low = cutoff_hz + 1_200.0;
+            let dh = (nyquist - 500.0).max(dead_low);
+            if dh - dead_low >= 400.0 {
+                band_median_db(&power_db, bin_hz, dead_low, dh).unwrap_or(-20.0)
+            } else {
+                band_median_db(
+                    &power_db,
+                    bin_hz,
+                    (nyquist - 1_500.0).max(10_000.0),
+                    nyquist - 200.0,
+                )
                 .unwrap_or(-20.0)
-        }
-    };
+            }
+        };
 
     // 4. Hi-Res upsample check: container claims >= 88.2 kHz, yet 22.5 kHz..(Nyquist-1k) is dead.
     let is_upsampled_hires = if sample_rate >= 88_200 && active_seconds >= 1.5 {
@@ -479,10 +536,12 @@ fn analyze_channels(
     //    `ConfirmedFake` is strictly gated on lossless container + >=5.0s active audio +
     //    sharp brickwall cliff + deep digital dead zone + cutoff < 18.8 kHz.
     let confidence = if active_seconds < MIN_ACTIVE_SECONDS_FOR_CONFIRMED_FAKE {
-        if matches!(
-            verdict,
-            QualityVerdict::TrueLosslessHiRes | QualityVerdict::TrueLosslessCD
-        ) && cutoff_hz >= 20_200.0
+        if !is_upsampled_hires
+            && matches!(
+                verdict,
+                QualityVerdict::TrueLosslessHiRes | QualityVerdict::TrueLosslessCD
+            )
+            && cutoff_hz >= 20_200.0
             && active_seconds >= 1.5
         {
             SpectralConfidence::ConfirmedAuthentic
@@ -494,13 +553,15 @@ fn analyze_channels(
         && cutoff_hz < MID_STREAM_FAKE_CUTOFF_MAX_HZ
     {
         SpectralConfidence::ConfirmedFake
-    } else if matches!(
-        verdict,
-        QualityVerdict::TrueLosslessHiRes | QualityVerdict::TrueLosslessCD
-    ) {
+    } else if !is_upsampled_hires
+        && matches!(
+            verdict,
+            QualityVerdict::TrueLosslessHiRes | QualityVerdict::TrueLosslessCD
+        )
+    {
         SpectralConfidence::ConfirmedAuthentic
     } else {
-        // Borderline 18.8-20.2 kHz (e.g. 256k/320k MP3) or lossy container: do not mid-stream abort.
+        // Borderline 18.8-20.2 kHz (e.g. 256k/320k MP3), upsampled Hi-Res, or lossy container.
         SpectralConfidence::Inconclusive
     };
 
@@ -538,9 +599,7 @@ fn decode_window(
                 reset_retries = 0;
                 p
             }
-            Err(Error::IoError(ref e))
-                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
+            Err(Error::IoError(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
             }
             Err(Error::IoError(_)) if graceful_partial => break,
@@ -623,7 +682,12 @@ fn analyze_media_source_inner(
     graceful_partial: bool,
 ) -> Result<SpectralAnalysisResult, String> {
     let probed = symphonia::default::get_probe()
-        .format(hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| format!("Unsupported container format: {}", e))?;
 
     let mut format = probed.format;
@@ -636,7 +700,10 @@ fn analyze_media_source_inner(
     let track_id = track.id;
     let sample_rate = track.codec_params.sample_rate.unwrap_or(44100);
     if sample_rate == 0 || sample_rate > 768_000 {
-        return Err(format!("Unsupported or corrupt sample rate: {} Hz", sample_rate));
+        return Err(format!(
+            "Unsupported or corrupt sample rate: {} Hz",
+            sample_rate
+        ));
     }
     let total_frames = track.codec_params.n_frames;
 
@@ -703,7 +770,9 @@ fn analyze_media_source_inner(
         }
         // Sequential decode: up to 35s for full files, up to 25s for `.part` streams.
         let max_secs = if graceful_partial { 25 } else { 35 };
-        let max_samples = (sample_rate as usize).saturating_mul(max_secs).min(3_000_000);
+        let max_samples = (sample_rate as usize)
+            .saturating_mul(max_secs)
+            .min(3_000_000);
         decode_window(
             &mut format,
             &mut decoder,
@@ -716,7 +785,11 @@ fn analyze_media_source_inner(
     }
 
     if samples_r.len() == samples_l.len() && !samples_r.is_empty() {
-        Ok(analyze_channels(&[&samples_l, &samples_r], sample_rate, is_lossless))
+        Ok(analyze_channels(
+            &[&samples_l, &samples_r],
+            sample_rate,
+            is_lossless,
+        ))
     } else {
         Ok(analyze_channels(&[&samples_l], sample_rate, is_lossless))
     }
@@ -937,7 +1010,10 @@ mod tests {
         let (power_db, active_secs, frames) = compute_normalized_spectrum_db(&samples, 44100);
         assert!(frames > 100);
         assert!(active_secs >= 5.0);
-        let peak_db = power_db[1..].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let peak_db = power_db[1..]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
         assert!(
             peak_db.abs() < 1e-3,
             "Peak normalized bin must be 0.0 dB (v1 bug dropped it by -23 dB), got {} dB",
@@ -1190,7 +1266,9 @@ mod tests {
 
         // Verify truncated mid-stream `.part` prefix of fake 128k FLAC is caught mid-download!
         let full_bytes = std::fs::read(&fake_128_flac).unwrap();
-        let part_len = (full_bytes.len() * 60 / 100).max(200_000).min(full_bytes.len());
+        let part_len = (full_bytes.len() * 60 / 100)
+            .max(200_000)
+            .min(full_bytes.len());
         let part_path = tmp.join("fake128.flac.deadbeef.part");
         std::fs::write(&part_path, &full_bytes[..part_len]).unwrap();
 

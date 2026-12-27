@@ -7,7 +7,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-
 mod apple_music;
 mod spotify;
 mod youtube;
@@ -45,7 +44,8 @@ impl StreamingService {
         } else if trimmed.contains("music.youtube.com/playlist")
             || trimmed.contains("music.youtube.com/browse/vl")
             || trimmed.contains("youtube.com/playlist")
-            || ((trimmed.contains("youtube.com/watch") || trimmed.contains("music.youtube.com/watch"))
+            || ((trimmed.contains("youtube.com/watch")
+                || trimmed.contains("music.youtube.com/watch"))
                 && trimmed.contains("list="))
             || (trimmed.contains("youtu.be/") && trimmed.contains("list="))
             || trimmed.contains("youtu.be/")
@@ -68,7 +68,9 @@ impl StreamingService {
             return false;
         }
         match Self::detect(url) {
-            StreamingService::Spotify | StreamingService::AppleMusic | StreamingService::LocalM3u => true,
+            StreamingService::Spotify
+            | StreamingService::AppleMusic
+            | StreamingService::LocalM3u => true,
             StreamingService::YouTubeMusic => {
                 trimmed.contains("list=")
                     || trimmed.contains("/playlist")
@@ -161,30 +163,40 @@ impl PlaylistParser {
         }
     }
 
-
     /// Parse local M3U / M3U8 or CSV file.
     pub fn parse_local_file(&self, path_or_content: &str) -> Result<ParsedPlaylist, String> {
         let path = Path::new(path_or_content.trim());
         let content = if path.exists() {
-            std::fs::read_to_string(path).map_err(|e| format!("Failed to read local playlist file: {}", e))?
+            std::fs::read_to_string(path)
+                .map_err(|e| format!("Failed to read local playlist file: {}", e))?
         } else {
             path_or_content.to_string()
         };
 
-        if content.contains("#EXTM3U") || path_or_content.ends_with(".m3u") || path_or_content.ends_with(".m3u8") {
-            parse_m3u_text(&content, path.file_stem().and_then(|s| s.to_str()).unwrap_or("Local Playlist"))
+        if content.contains("#EXTM3U")
+            || path_or_content.ends_with(".m3u")
+            || path_or_content.ends_with(".m3u8")
+        {
+            parse_m3u_text(
+                &content,
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Local Playlist"),
+            )
         } else {
-            parse_csv_text(&content, path.file_stem().and_then(|s| s.to_str()).unwrap_or("CSV Playlist"))
+            parse_csv_text(
+                &content,
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("CSV Playlist"),
+            )
         }
     }
 }
 
 /// Extract inner text of a `<script ... id="...">...</script>` block.
 pub(super) fn extract_script_by_id<'a>(html: &'a str, id_val: &str) -> Option<&'a str> {
-    let patterns = [
-        format!("id=\"{}\"", id_val),
-        format!("id='{}'", id_val),
-    ];
+    let patterns = [format!("id=\"{}\"", id_val), format!("id='{}'", id_val)];
     for pat in &patterns {
         if let Some((_, post)) = html.split_once(pat.as_str()) {
             if let Some((_, after_gt)) = post.split_once('>') {
@@ -196,8 +208,6 @@ pub(super) fn extract_script_by_id<'a>(html: &'a str, id_val: &str) -> Option<&'
     }
     None
 }
-
-/// Parse Spotify embed HTML looking for `__NEXT_DATA__` or base64 `initial-state` payload,
 
 /// Decodes basic HTML entities returned in page titles & metadata.
 pub(super) fn decode_html_entities(s: &str) -> String {
@@ -243,7 +253,12 @@ pub fn parse_m3u_text(content: &str, playlist_name: &str) -> Result<ParsedPlayli
 
         if let Some(rest) = trimmed.strip_prefix("#EXTINF:") {
             if let Some((dur_str, meta)) = rest.split_once(',') {
-                current_duration = dur_str.trim().parse::<i64>().ok().filter(|&d| d > 0).map(|d| d as u64);
+                current_duration = dur_str
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&d| d > 0)
+                    .map(|d| d as u64);
                 if let Some((artist, title)) = meta.split_once(" - ") {
                     current_artist = artist.trim().to_string();
                     current_title = title.trim().to_string();
@@ -255,7 +270,11 @@ pub fn parse_m3u_text(content: &str, playlist_name: &str) -> Result<ParsedPlayli
         } else if !trimmed.starts_with('#') {
             // File line
             let title = if current_title.is_empty() {
-                Path::new(trimmed).file_stem().and_then(|s| s.to_str()).unwrap_or(trimmed).to_string()
+                Path::new(trimmed)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(trimmed)
+                    .to_string()
             } else {
                 current_title.clone()
             };
@@ -301,7 +320,8 @@ pub fn parse_csv_text(content: &str, playlist_name: &str) -> Result<ParsedPlayli
 
     // Check header
     let first_line = lines.next().unwrap_or("");
-    let is_header = first_line.to_lowercase().contains("title") || first_line.to_lowercase().contains("artist");
+    let is_header =
+        first_line.to_lowercase().contains("title") || first_line.to_lowercase().contains("artist");
 
     let data_lines: Box<dyn Iterator<Item = &str>> = if is_header {
         Box::new(lines)
@@ -315,15 +335,30 @@ pub fn parse_csv_text(content: &str, playlist_name: &str) -> Result<ParsedPlayli
             continue;
         }
 
-        let parts: Vec<&str> = trimmed.split(',').map(|s| s.trim().trim_matches('"')).collect();
+        let parts: Vec<&str> = trimmed
+            .split(',')
+            .map(|s| s.trim().trim_matches('"'))
+            .collect();
         if parts.is_empty() {
             continue;
         }
 
         let (title, artist, album) = match parts.len() {
-            1 => (parts[0].to_string(), "Unknown Artist".to_string(), playlist_name.to_string()),
-            2 => (parts[0].to_string(), parts[1].to_string(), playlist_name.to_string()),
-            _ => (parts[0].to_string(), parts[1].to_string(), parts[2].to_string()),
+            1 => (
+                parts[0].to_string(),
+                "Unknown Artist".to_string(),
+                playlist_name.to_string(),
+            ),
+            2 => (
+                parts[0].to_string(),
+                parts[1].to_string(),
+                playlist_name.to_string(),
+            ),
+            _ => (
+                parts[0].to_string(),
+                parts[1].to_string(),
+                parts[2].to_string(),
+            ),
         };
 
         tracks.push(ParsedTrack {

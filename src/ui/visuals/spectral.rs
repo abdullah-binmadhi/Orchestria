@@ -125,8 +125,17 @@ impl VisualsDashboard {
                 let peak_row = (peak_norm * (graph_h as f32)).floor() as usize;
                 let (ch, cell_style) = if step_in_row > 0 {
                     (blocks[step_in_row], Style::default().fg(color))
-                } else if peak_norm > 0.08 && peak_norm > norm + 0.02 && row_idx == peak_row && peak_row < graph_h {
-                    ("▔", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+                } else if peak_norm > 0.08
+                    && peak_norm > norm + 0.02
+                    && row_idx == peak_row
+                    && peak_row < graph_h
+                {
+                    (
+                        "▔",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else if row_idx > 0 && row_idx % (graph_h / 3).max(2) == 0 && col % 4 == 0 {
                     ("·", Style::default().fg(Color::Rgb(60, 66, 86)))
                 } else {
@@ -145,7 +154,9 @@ impl VisualsDashboard {
             let freq_line = build_dynamic_x_axis(graph_w, num_bars, bar_pitch);
             f_spans.push(Span::styled(
                 freq_line,
-                Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM),
             ));
             lines.push(Line::from(f_spans));
         }
@@ -226,8 +237,17 @@ impl VisualsDashboard {
                 let peak_row = (peak_norm * (graph_h as f32)).floor() as usize;
                 let (ch, cell_style) = if step_in_row > 0 {
                     (blocks[step_in_row], Style::default().fg(color))
-                } else if peak_norm > 0.08 && peak_norm > norm + 0.02 && row_idx == peak_row && peak_row < graph_h {
-                    ("▔", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+                } else if peak_norm > 0.08
+                    && peak_norm > norm + 0.02
+                    && row_idx == peak_row
+                    && peak_row < graph_h
+                {
+                    (
+                        "▔",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else {
                     (" ", Style::default())
                 };
@@ -244,7 +264,9 @@ impl VisualsDashboard {
             let freq_line = build_dynamic_x_axis(graph_w, 32, graph_w as f32 / 32.0);
             f_spans.push(Span::styled(
                 freq_line,
-                Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM),
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::DIM),
             ));
             lines.push(Line::from(f_spans));
         }
@@ -297,8 +319,17 @@ impl VisualsDashboard {
                 let peak_row = (peak_norm * (h as f32)).floor() as usize;
                 let (ch, cell_style) = if step_in_row > 0 {
                     (blocks[step_in_row], Style::default().fg(color))
-                } else if peak_norm > 0.08 && peak_norm > norm + 0.02 && row_idx == peak_row && peak_row < h {
-                    ("▔", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+                } else if peak_norm > 0.08
+                    && peak_norm > norm + 0.02
+                    && row_idx == peak_row
+                    && peak_row < h
+                {
+                    (
+                        "▔",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )
                 } else {
                     (" ", Style::default())
                 };
@@ -437,7 +468,9 @@ impl VisualsDashboard {
         let hdr = format!(" CENTROID: {:.0} Hz ({})", centroid_hz, tilt_desc);
         lines.push(Line::from(Span::styled(
             hdr.chars().take(w).collect::<String>(),
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
         )));
 
         let needle_pos = ((centroid_bin / 31.0) * (w.saturating_sub(1) as f32)).round() as usize;
@@ -447,7 +480,9 @@ impl VisualsDashboard {
         }
         lines.push(Line::from(Span::styled(
             needle_line,
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
         )));
 
         let mut ruler_spans = Vec::with_capacity(w);
@@ -508,16 +543,76 @@ impl VisualsDashboard {
             return;
         }
         let bands = [
-            ("31.5Hz", spectrum[1].max(spectrum[2]).max(spectrum[3]).clamp(-60.0, 0.0)),
-            ("63 Hz ", spectrum[4].max(spectrum[5]).max(spectrum[6]).clamp(-60.0, 0.0)),
-            ("125 Hz", spectrum[7].max(spectrum[8]).max(spectrum[9]).clamp(-60.0, 0.0)),
-            ("250 Hz", spectrum[10].max(spectrum[11]).max(spectrum[12]).clamp(-60.0, 0.0)),
-            ("500 Hz", spectrum[13].max(spectrum[14]).max(spectrum[15]).clamp(-60.0, 0.0)),
-            ("1.0kHz", spectrum[16].max(spectrum[17]).max(spectrum[18]).clamp(-60.0, 0.0)),
-            ("2.0kHz", spectrum[19].max(spectrum[20]).max(spectrum[21]).clamp(-60.0, 0.0)),
-            ("4.0kHz", spectrum[22].max(spectrum[23]).max(spectrum[24]).clamp(-60.0, 0.0)),
-            ("8.0kHz", spectrum[25].max(spectrum[26]).max(spectrum[27]).clamp(-60.0, 0.0)),
-            ("16 kHz", spectrum[28].max(spectrum[29]).max(spectrum[30]).clamp(-60.0, 0.0)),
+            (
+                "31.5Hz",
+                spectrum[1]
+                    .max(spectrum[2])
+                    .max(spectrum[3])
+                    .clamp(-60.0, 0.0),
+            ),
+            (
+                "63 Hz ",
+                spectrum[4]
+                    .max(spectrum[5])
+                    .max(spectrum[6])
+                    .clamp(-60.0, 0.0),
+            ),
+            (
+                "125 Hz",
+                spectrum[7]
+                    .max(spectrum[8])
+                    .max(spectrum[9])
+                    .clamp(-60.0, 0.0),
+            ),
+            (
+                "250 Hz",
+                spectrum[10]
+                    .max(spectrum[11])
+                    .max(spectrum[12])
+                    .clamp(-60.0, 0.0),
+            ),
+            (
+                "500 Hz",
+                spectrum[13]
+                    .max(spectrum[14])
+                    .max(spectrum[15])
+                    .clamp(-60.0, 0.0),
+            ),
+            (
+                "1.0kHz",
+                spectrum[16]
+                    .max(spectrum[17])
+                    .max(spectrum[18])
+                    .clamp(-60.0, 0.0),
+            ),
+            (
+                "2.0kHz",
+                spectrum[19]
+                    .max(spectrum[20])
+                    .max(spectrum[21])
+                    .clamp(-60.0, 0.0),
+            ),
+            (
+                "4.0kHz",
+                spectrum[22]
+                    .max(spectrum[23])
+                    .max(spectrum[24])
+                    .clamp(-60.0, 0.0),
+            ),
+            (
+                "8.0kHz",
+                spectrum[25]
+                    .max(spectrum[26])
+                    .max(spectrum[27])
+                    .clamp(-60.0, 0.0),
+            ),
+            (
+                "16 kHz",
+                spectrum[28]
+                    .max(spectrum[29])
+                    .max(spectrum[30])
+                    .clamp(-60.0, 0.0),
+            ),
         ];
 
         let w = area.width as usize;
@@ -579,10 +674,16 @@ impl VisualsDashboard {
         let h = area.height as usize;
         let mut lines = Vec::with_capacity(h);
 
-        let hdr = format!(" FLATNESS: {:.3} (Tonal {:.0}%)", flatness, tonality * 100.0);
+        let hdr = format!(
+            " FLATNESS: {:.3} (Tonal {:.0}%)",
+            flatness,
+            tonality * 100.0
+        );
         lines.push(Line::from(Span::styled(
             hdr.chars().take(w).collect::<String>(),
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD),
         )));
 
         let bar_w = w.saturating_sub(16).max(6);

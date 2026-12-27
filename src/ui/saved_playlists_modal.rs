@@ -122,9 +122,8 @@ impl SavedPlaylistsModal {
         self.is_filtering = false;
         self.focused_pane = 0;
         if !self.collections.is_empty() {
-            self.selected_collection_idx = self
-                .selected_collection_idx
-                .min(self.collections.len() - 1);
+            self.selected_collection_idx =
+                self.selected_collection_idx.min(self.collections.len() - 1);
             self.collection_list_state
                 .select(Some(self.selected_collection_idx));
             self.load_tracks_for_selected();
@@ -205,7 +204,11 @@ impl SavedPlaylistsModal {
             LibrarySyncEngine::sort_track_items(&mut self.current_tracks, self.sort_mode);
             self.selected_track_idx = 0;
             self.track_list_state
-                .select(if self.current_tracks.is_empty() { None } else { Some(0) });
+                .select(if self.current_tracks.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                });
             return;
         }
         self.current_tracks.clear();
@@ -311,9 +314,8 @@ impl SavedPlaylistsModal {
             self.collection_list_state.select(None);
             self.current_tracks.clear();
         } else {
-            self.selected_collection_idx = self
-                .selected_collection_idx
-                .min(self.collections.len() - 1);
+            self.selected_collection_idx =
+                self.selected_collection_idx.min(self.collections.len() - 1);
             self.collection_list_state
                 .select(Some(self.selected_collection_idx));
             self.load_tracks_for_selected();
@@ -343,7 +345,12 @@ impl SavedPlaylistsModal {
                 }
             }
         } else {
-            out.extend(self.current_tracks.iter().filter(|t| t.is_selected).cloned());
+            out.extend(
+                self.current_tracks
+                    .iter()
+                    .filter(|t| t.is_selected)
+                    .cloned(),
+            );
         }
         out
     }
@@ -423,7 +430,11 @@ impl SavedPlaylistsModal {
                     LibrarySyncEngine::sort_track_items(&mut self.current_tracks, self.sort_mode);
                     self.selected_track_idx = 0;
                     self.track_list_state
-                        .select(if self.current_tracks.is_empty() { None } else { Some(0) });
+                        .select(if self.current_tracks.is_empty() {
+                            None
+                        } else {
+                            Some(0)
+                        });
                 }
             }
         }
@@ -433,12 +444,16 @@ impl SavedPlaylistsModal {
             if !tracks.is_empty() {
                 self.is_open = false;
                 return Some(match kind {
-                    PendingPlaylistAction::PlayNow => {
-                        SavedPlaylistsAction::PlayTracksNow(tracks, self.deduplicate, self.sort_mode)
-                    }
-                    PendingPlaylistAction::AddToQueue => {
-                        SavedPlaylistsAction::AddTracksToQueue(tracks, self.deduplicate, self.sort_mode)
-                    }
+                    PendingPlaylistAction::PlayNow => SavedPlaylistsAction::PlayTracksNow(
+                        tracks,
+                        self.deduplicate,
+                        self.sort_mode,
+                    ),
+                    PendingPlaylistAction::AddToQueue => SavedPlaylistsAction::AddTracksToQueue(
+                        tracks,
+                        self.deduplicate,
+                        self.sort_mode,
+                    ),
                 });
             }
         }
@@ -662,7 +677,9 @@ impl SavedPlaylistsModal {
         let block = Block::default()
             .title(Span::styled(
                 format!(" Saved Playlists ({}) ", self.collections.len()),
-                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -691,7 +708,10 @@ impl SavedPlaylistsModal {
                     Style::default().fg(theme.text_dim),
                 )),
             ];
-            f.render_widget(Paragraph::new(msg).alignment(Alignment::Center), empty_chunks[1]);
+            f.render_widget(
+                Paragraph::new(msg).alignment(Alignment::Center),
+                empty_chunks[1],
+            );
 
             let btn_lbl = "[ + Import Playlist ]";
             let bw = btn_lbl.chars().count() as u16;
@@ -700,7 +720,9 @@ impl SavedPlaylistsModal {
             f.render_widget(
                 Paragraph::new(Span::styled(
                     btn_lbl,
-                    Style::default().fg(theme.success).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD),
                 ))
                 .alignment(Alignment::Center),
                 empty_chunks[2],
@@ -732,7 +754,8 @@ impl SavedPlaylistsModal {
         let mut tx = sections[0].x + 1;
         let max_tx = sections[0].x + sections[0].width;
         let fw = filter_disp.chars().count() as u16;
-        self.hitboxes.filter_bar = Rect::new(tx, sections[0].y, fw.min(max_tx.saturating_sub(tx)), 1);
+        self.hitboxes.filter_bar =
+            Rect::new(tx, sections[0].y, fw.min(max_tx.saturating_sub(tx)), 1);
         tx = tx.saturating_add(fw + 2);
         let aw = all_lbl.chars().count() as u16;
         if tx + aw <= max_tx {
@@ -758,16 +781,35 @@ impl SavedPlaylistsModal {
             Span::raw(" "),
             Span::styled(
                 filter_disp,
-                Style::default().fg(if self.is_filtering { theme.accent } else { theme.text_dim }),
+                Style::default().fg(if self.is_filtering {
+                    theme.accent
+                } else {
+                    theme.text_dim
+                }),
             ),
             Span::raw("  "),
-            Span::styled(all_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                all_lbl,
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" "),
             Span::styled(none_lbl, Style::default().fg(theme.text_dim)),
             Span::raw(" "),
-            Span::styled(ref_lbl, Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                ref_lbl,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::raw(" "),
-            Span::styled(rm_lbl, Style::default().fg(theme.error).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                rm_lbl,
+                Style::default()
+                    .fg(theme.error)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]);
         f.render_widget(Paragraph::new(top_line), sections[0]);
 
@@ -781,7 +823,11 @@ impl SavedPlaylistsModal {
             .title(Span::styled(
                 " Library ",
                 Style::default()
-                    .fg(if self.focused_pane == 0 { theme.accent } else { theme.secondary })
+                    .fg(if self.focused_pane == 0 {
+                        theme.accent
+                    } else {
+                        theme.secondary
+                    })
                     .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
@@ -814,18 +860,27 @@ impl SavedPlaylistsModal {
                 let name_w = lw.saturating_sub(13 + count_s.len());
                 let name = pad_display_str(&col.title, name_w);
                 ListItem::new(Line::from(vec![
-                    Span::styled(if is_sel { "> " } else { "  " }, Style::default().fg(theme.accent)),
+                    Span::styled(
+                        if is_sel { "> " } else { "  " },
+                        Style::default().fg(theme.accent),
+                    ),
                     Span::styled(
                         format!("{} ", chk),
                         Style::default()
-                            .fg(if col.is_selected { theme.success } else { theme.text_dim })
+                            .fg(if col.is_selected {
+                                theme.success
+                            } else {
+                                theme.text_dim
+                            })
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(format!("{} ", badge), Style::default().fg(theme.primary)),
                     Span::styled(
                         name,
                         if is_sel {
-                            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD)
                         } else {
                             Style::default().fg(theme.text)
                         },
@@ -834,14 +889,25 @@ impl SavedPlaylistsModal {
                 ]))
             })
             .collect();
-        f.render_stateful_widget(List::new(items), left_inner, &mut self.collection_list_state);
+        f.render_stateful_widget(
+            List::new(items),
+            left_inner,
+            &mut self.collection_list_state,
+        );
         let post_off = self.collection_list_state.offset();
         for row_i in 0..(left_inner.height as usize) {
             if let Some(&real_idx) = filtered.get(post_off + row_i) {
-                let row_rect = Rect::new(left_inner.x, left_inner.y + row_i as u16, left_inner.width, 1);
+                let row_rect = Rect::new(
+                    left_inner.x,
+                    left_inner.y + row_i as u16,
+                    left_inner.width,
+                    1,
+                );
                 let chk_rect = Rect::new(left_inner.x + 2, left_inner.y + row_i as u16, 4, 1);
                 self.hitboxes.playlist_rows.push((row_rect, real_idx));
-                self.hitboxes.playlist_checkbox_rects.push((chk_rect, real_idx));
+                self.hitboxes
+                    .playlist_checkbox_rects
+                    .push((chk_rect, real_idx));
             }
         }
 
@@ -855,7 +921,11 @@ impl SavedPlaylistsModal {
             .title(Span::styled(
                 format!(" {} ({} songs) ", active_title, self.current_tracks.len()),
                 Style::default()
-                    .fg(if self.focused_pane == 1 { theme.accent } else { theme.secondary })
+                    .fg(if self.focused_pane == 1 {
+                        theme.accent
+                    } else {
+                        theme.secondary
+                    })
                     .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
@@ -911,20 +981,37 @@ impl SavedPlaylistsModal {
                         .map(|d| format!("{:02}:{:02}", d / 60, d % 60))
                         .unwrap_or_else(|| "--:--".to_string());
                     ListItem::new(Line::from(vec![
-                        Span::styled(if is_sel { "> " } else { "  " }, Style::default().fg(theme.accent)),
+                        Span::styled(
+                            if is_sel { "> " } else { "  " },
+                            Style::default().fg(theme.accent),
+                        ),
                         Span::styled(
                             format!("{} ", chk),
-                            Style::default().fg(if t.is_selected { theme.success } else { theme.text_dim }),
+                            Style::default().fg(if t.is_selected {
+                                theme.success
+                            } else {
+                                theme.text_dim
+                            }),
                         ),
-                        Span::styled(pad_display_str(&t.title, t_w), Style::default().fg(theme.text)),
+                        Span::styled(
+                            pad_display_str(&t.title, t_w),
+                            Style::default().fg(theme.text),
+                        ),
                         Span::raw("  "),
-                        Span::styled(pad_display_str(&t.artist, a_w), Style::default().fg(theme.text_dim)),
+                        Span::styled(
+                            pad_display_str(&t.artist, a_w),
+                            Style::default().fg(theme.text_dim),
+                        ),
                         Span::raw("  "),
                         Span::styled(dur, Style::default().fg(theme.primary)),
                     ]))
                 })
                 .collect();
-            f.render_stateful_widget(List::new(track_items), right_chunks[0], &mut self.track_list_state);
+            f.render_stateful_widget(
+                List::new(track_items),
+                right_chunks[0],
+                &mut self.track_list_state,
+            );
             let t_off = self.track_list_state.offset();
             for row_i in 0..(right_chunks[0].height as usize) {
                 let real_idx = t_off + row_i;
@@ -1005,11 +1092,26 @@ impl SavedPlaylistsModal {
         let footer = vec![
             Line::from(vec![
                 Span::raw(" "),
-                Span::styled(play_lbl, Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    play_lbl,
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("  "),
-                Span::styled(q_lbl, Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    q_lbl,
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("  "),
-                Span::styled(imp_lbl, Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    imp_lbl,
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Span::raw("  "),
                 Span::styled(cls_lbl, Style::default().fg(theme.text_dim)),
             ]),
@@ -1018,7 +1120,10 @@ impl SavedPlaylistsModal {
                     " {} selected ({} songs)  |  {}",
                     chk_cnt,
                     chk_songs,
-                    truncate_display_str(&self.status_message, (inner.width as usize).saturating_sub(28))
+                    truncate_display_str(
+                        &self.status_message,
+                        (inner.width as usize).saturating_sub(28)
+                    )
                 ),
                 Style::default().fg(theme.text_dim),
             )),
@@ -1062,7 +1167,12 @@ mod tests {
         assert!(text.contains("[ + Import Playlist ]"));
         let btn = modal.hitboxes.btn_empty_import;
         assert!(btn.width > 0);
-        let act = modal.handle_mouse(btn.x + 1, btn.y, MouseEventKind::Down(MouseButton::Left), false);
+        let act = modal.handle_mouse(
+            btn.x + 1,
+            btn.y,
+            MouseEventKind::Down(MouseButton::Left),
+            false,
+        );
         assert_eq!(act, Some(SavedPlaylistsAction::OpenImportPlaylist));
     }
 

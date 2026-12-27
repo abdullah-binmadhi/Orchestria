@@ -135,7 +135,10 @@ mod tests {
             })
         }
 
-        fn start_search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<String, SoulseekError>> {
+        fn start_search<'a>(
+            &'a self,
+            query: &'a str,
+        ) -> BoxFuture<'a, Result<String, SoulseekError>> {
             let q = query.to_string();
             Box::pin(async move { Ok(format!("mock-search-{}", q)) })
         }
@@ -147,7 +150,10 @@ mod tests {
             Box::pin(async move { Ok(self.search_results.lock().unwrap().clone()) })
         }
 
-        fn delete_search<'a>(&'a self, _search_id: &'a str) -> BoxFuture<'a, Result<(), SoulseekError>> {
+        fn delete_search<'a>(
+            &'a self,
+            _search_id: &'a str,
+        ) -> BoxFuture<'a, Result<(), SoulseekError>> {
             Box::pin(async move { Ok(()) })
         }
 
@@ -284,8 +290,14 @@ mod tests {
         assert_eq!(pacer.check_delay(t0 + Duration::from_millis(2500)), None);
 
         // Max 3 concurrent: 4th search evicts oldest ("s1")
-        assert_eq!(pacer.record_dispatch("s2".into(), t0 + Duration::from_secs(3)), None);
-        assert_eq!(pacer.record_dispatch("s3".into(), t0 + Duration::from_secs(6)), None);
+        assert_eq!(
+            pacer.record_dispatch("s2".into(), t0 + Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(
+            pacer.record_dispatch("s3".into(), t0 + Duration::from_secs(6)),
+            None
+        );
         assert_eq!(
             pacer.record_dispatch("s4".into(), t0 + Duration::from_secs(9)),
             Some("s1".to_string())
@@ -390,7 +402,10 @@ mod tests {
         };
 
         // Queued at 0 B/s for 60s MUST NEVER be marked stalled!
-        assert_eq!(tracker.observe(&queued, false, t0), StallObservation::Healthy);
+        assert_eq!(
+            tracker.observe(&queued, false, t0),
+            StallObservation::Healthy
+        );
         assert_eq!(
             tracker.observe(&queued, false, t0 + Duration::from_secs(60)),
             StallObservation::Healthy
@@ -401,7 +416,10 @@ mod tests {
         active.state = "InProgress".into();
         active.bytes_transferred = 1_000_000;
         let t1 = t0 + Duration::from_secs(61);
-        assert_eq!(tracker.observe(&active, false, t1), StallObservation::Healthy);
+        assert_eq!(
+            tracker.observe(&active, false, t1),
+            StallObservation::Healthy
+        );
 
         // 36s with 0 byte delta -> 1st stall triggers single Resume attempt
         assert_eq!(
@@ -431,7 +449,10 @@ mod tests {
             remaining_time: None,
         };
 
-        assert_eq!(tracker.observe(&queued, false, t0), StallObservation::Healthy);
+        assert_eq!(
+            tracker.observe(&queued, false, t0),
+            StallObservation::Healthy
+        );
         // >90s queued, NO Q:0 alternative -> stays Healthy (no useless pivot)
         assert_eq!(
             tracker.observe(&queued, false, t0 + Duration::from_secs(95)),
@@ -571,10 +592,19 @@ mod tests {
         }
 
         let current = std::fs::read_to_string(&tmp).unwrap();
-        assert!(!current.contains("SuperSecretPass99"), "Password leaked into journal!");
-        assert!(!current.contains(secret_key), "API key leaked into journal!");
+        assert!(
+            !current.contains("SuperSecretPass99"),
+            "Password leaked into journal!"
+        );
+        assert!(
+            !current.contains(secret_key),
+            "API key leaked into journal!"
+        );
         assert!(current.contains("[REDACTED]"));
-        assert!(rotated.exists(), "Journal should auto-rotate past max_bytes");
+        assert!(
+            rotated.exists(),
+            "Journal should auto-rotate past max_bytes"
+        );
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&rotated);

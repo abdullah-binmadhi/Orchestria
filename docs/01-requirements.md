@@ -1,5 +1,8 @@
 # 01 — Requirements
 
+> **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
+
+
 ## 1. Vision
 
 A single-operator desktop application (TUI) that upgrades a music library toward the best

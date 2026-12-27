@@ -20,7 +20,8 @@ pub use editor::{
 };
 pub use library::{LibraryAlbum, LibraryRow, LibraryState, LibraryTrack, TrackOrigin};
 pub use state::{
-    AdvancedSearchState, BatchQueueState, DownloadEqState, DownloaderState,
-    LosslessPickerState, SeedExpansionState,
+    AdvancedSearchState, BatchQueueState, DownloadEqState, DownloaderState, LosslessPickerState,
+    SeedExpansionState,
 };
 pub use types::*;
+pub use worker::policy::{DownloadJobPolicy, JobPolicyError, JobRunToken};

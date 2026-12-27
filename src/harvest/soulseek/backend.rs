@@ -231,10 +231,16 @@ impl fmt::Display for SoulseekError {
             Self::SessionRelogged(m) => write!(f, "Signed in elsewhere: {}", m),
             Self::NotConnected(m) => write!(f, "Soulseek not connected: {}", m),
             Self::ProtocolFault(m) => write!(f, "Soulseek protocol fault: {}", m),
-            Self::DaemonError { status: Some(s), message } => {
+            Self::DaemonError {
+                status: Some(s),
+                message,
+            } => {
                 write!(f, "slskd error (HTTP {}): {}", s, message)
             }
-            Self::DaemonError { status: None, message } => write!(f, "slskd error: {}", message),
+            Self::DaemonError {
+                status: None,
+                message,
+            } => write!(f, "slskd error: {}", message),
             Self::PeerRejected { username, reason } => {
                 write!(f, "Peer '{}' rejected transfer: {}", username, reason)
             }
@@ -269,10 +275,13 @@ pub trait SoulseekBackend: Send + Sync {
     fn is_online(&self) -> bool;
 
     /// Queries the current server connection/login status.
-    fn check_server_health<'a>(&'a self) -> BoxFuture<'a, Result<SlskdServerStatus, SoulseekError>>;
+    fn check_server_health<'a>(&'a self)
+        -> BoxFuture<'a, Result<SlskdServerStatus, SoulseekError>>;
 
     /// Returns high-level login status (Valid, InvalidCredentials, Connecting, Offline).
-    fn check_login_status<'a>(&'a self) -> BoxFuture<'a, Result<SoulseekLoginStatus, SoulseekError>>;
+    fn check_login_status<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<SoulseekLoginStatus, SoulseekError>>;
 
     /// Starts a Soulseek network search and returns an opaque search ID.
     fn start_search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Result<String, SoulseekError>>;

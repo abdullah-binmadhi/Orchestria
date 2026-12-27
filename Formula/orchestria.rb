@@ -1,7 +1,7 @@
 class Orchestria < Formula
-  desc "Audiophile Studio System EQ, Mastering Suite & Lossless Music Harvester"
+  desc "Tune your headphones across apps. Play and organize your music from the terminal."
   homepage "https://github.com/abdullah-binmadhi/Orchestria"
-  version "1.3.6"
+  version "1.5.0"
   license "MIT"
 
   on_macos do
