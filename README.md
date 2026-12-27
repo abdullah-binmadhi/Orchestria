@@ -19,9 +19,15 @@
 
 Works with **mouse & keyboard** · Runs on **macOS, Windows & Linux** · **Updates itself** automatically
 
-[Install](#install-in-seconds) · [The 3 Workspaces](#the-3-workspaces-at-a-glance) · [Sound Flavors](#pick-a-sound-flavor-ctrld) · [Shortcuts](#handy-keyboard-shortcuts)
+[Demo](#demo) · [Install](#install-in-seconds) · [The 3 Workspaces](#the-3-workspaces-at-a-glance) · [Sound Flavors](#pick-a-sound-flavor-ctrld) · [Shortcuts](#handy-keyboard-shortcuts)
 
 </div>
+
+---
+
+## Demo
+
+https://github.com/user-attachments/assets/5bcc4f2d-a4f2-4175-82a8-b670b1b48e86
 
 ---
 
