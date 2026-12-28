@@ -272,7 +272,18 @@ fn build_release_archive(sandbox: &Path, archive_name: &str, binary_bytes: &[u8]
 
     let archive_path = sandbox.join(archive_name);
     if archive_name.ends_with(".zip") {
-        let status = Command::new("tar")
+        #[cfg(windows)]
+        let tar_bin = std::env::var_os("SystemRoot")
+            .map(|root| {
+                std::path::PathBuf::from(root)
+                    .join("System32")
+                    .join("tar.exe")
+            })
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| std::path::PathBuf::from("tar"));
+        #[cfg(not(windows))]
+        let tar_bin = std::path::PathBuf::from("tar");
+        let status = Command::new(&tar_bin)
             .args(["-a", "-cf"])
             .arg(&archive_path)
             .arg("-C")

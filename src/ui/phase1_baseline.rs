@@ -56,6 +56,7 @@ fn phase1_b1_superseded_results() {
     for (case, path) in [("success", a), ("error", dir.0.join("missing.wav"))] {
         let mut ui = DownloaderState::new();
         ui.player = Arc::new(TrackPlayer::new(48_000.0));
+        ui.player.set_volume(1.0);
         let generation = ui.player.start_streaming_file(path, true);
         let queued = wait_for_result(&ui.player, generation);
         assert_eq!(queued.result.is_ok(), case == "success");

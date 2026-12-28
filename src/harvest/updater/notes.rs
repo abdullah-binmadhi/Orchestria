@@ -1,6 +1,7 @@
 /// Curated, jargon-free release highlights for the current Orchestria build.
 /// Also read by `.github/workflows/release.yml` to publish clean GitHub Release notes.
 pub const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[FIXED] v1.5.3 — Seamless Device Switching & Smarter Error Handling: Kept active music playing cleanly through output device switches, USB DAC/headphone hotplugs, and macOS/Windows audio delay preset changes; accurately reported corrupt WAV, FLAC, and MP3 files even when FFmpeg is not installed; and tightened cross-platform release checks.",
     "[FIXED] v1.5.2 — Rock-Solid Audio Buffer & Sample-Rate Switching: Rebuilt the audio buffer cushion and resampler switching so Instant, Fast, Balanced, and Extra Smooth presets, large hardware block sizes, and sample-rate changes stay glitch-free with zero audio-thread pauses or memory growth.",
     "[FIXED] Smooth UI & Clean Track Switching Across Stream, Library & Editor: Moved all track loading, probing, and decoding off the interface thread so rapid track switching, seeking, and queue changes never stall the screen, mix up tracks, or misfire auto-advance.",
     "[IMPROVED] Safer Background Decoding, Cache Protection & Reliability Checks: Bounded streaming memory and worker pools, cleaned up cancelled decoder processes automatically, protected personal music files from cache cleanup, and hardened automated cross-platform real-time and stress tests.",

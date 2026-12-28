@@ -138,10 +138,10 @@ Run `bash scripts/hardware_qualify.sh --mode quick` (or `load-2h` / `overnight`)
 
 ---
 
-## 5. `v1.5.2` Candidate Addendum (`linux/aarch64`)
+## 5. `v1.5.3` Candidate Addendum (`linux/aarch64` + GitHub Actions Coverage)
 
-See [ORCHESTRIA_V1.5.2_PHASE7.md](ORCHESTRIA_V1.5.2_PHASE7.md) for both audit rounds, CI workflow gates, and raw callback tables.
+See [ORCHESTRIA_V1.5.2_PHASE7.md](ORCHESTRIA_V1.5.2_PHASE7.md) for all audit rounds, CI workflow gates, and raw callback tables.
 
-- **Verified locally (offline):** `check_architecture.sh` **PASS**, `check_clippy_baseline.sh` **`146 / 147`**, strict Clippy **PASS**, `rustfmt --check --config skip_children=true` **PASS** on touched files, isolated `scripts/install.sh` smoke test **PASS (`orchestria 1.5.2`)**, full debug suite with `ORCHESTRIA_REQUIRE_FFMPEG=1` **`550 passed, 0 failed, 2 ignored`** (including `3` A3 `compile_fail` doctests), CI 26-scenario & RT JSON gate **PASS**, isolated release `realtime_callback` **`8/8` (`0/0/0` heap ops, `0` misses, max p99.9 `120.0 µs` on 512f Preset 22, max `137.7 µs` on 512f Preset 01)**, extended release `nightly_stress` **`4/4` (`2,400,064` frames, `10,000` queue ops, `2,000` DSP steps)**.
-- **Unavailable locally:** `cargo-llvm-cov` was absent from `PATH`/`~/.cargo/bin` (`llvm-tools` installed); compare against the clean `v1.5.1` baseline (`docs/ORCHESTRIA_V1.5.2_BASELINE.md`) via the CI `coverage` job.
-- **Skipped / Pending:** 2-hour active and 8-hour uninterrupted physical hardware sessions and physical exit/relaunch route checks were skipped by user request for this pass and remain **Pending** across all five targets; rolling 5-archive verification, CI coverage delta, and post-tag checks run on GitHub Actions.
+- **Verified locally (offline):** `check_architecture.sh` **PASS**, `check_clippy_baseline.sh` **`146 / 147`**, strict Clippy **PASS**, `rustfmt --check --config skip_children=true` **PASS** on touched files, isolated `scripts/install.sh` smoke test **PASS (`orchestria 1.5.3`)**, full debug suite with `ORCHESTRIA_REQUIRE_FFMPEG=1` **`552 passed, 0 failed, 2 ignored`** (including `3` A3 `compile_fail` doctests), CI 26-scenario & RT JSON gate **PASS**, isolated release `realtime_callback` **`8/8` (`0/0/0` heap ops, `0` misses, max p99.9 `120.0 µs` on 512f Preset 22, max `137.7 µs` on 512f Preset 01)**, extended release `nightly_stress` **`4/4` (`2,400,064` frames, `10,000` queue ops, `2,000` DSP steps)**.
+- **Verified in GitHub Actions `coverage (ubuntu-latest)` (run `52359010283`, `rustc 1.101.0`):** Every tracked module improved over the clean `v1.5.1` baseline (`docs/ORCHESTRIA_V1.5.2_BASELINE.md`): App `63.87%` (was `62.46%`), DSP `79.84%` (was `78.91%`), Audio callback `59.86%` (was `44.03%`), Download worker `32.77%` (was `32.16%`), Queue `72.18%`, Updater `58.64%`.
+- **Skipped / Pending:** 2-hour active and 8-hour uninterrupted physical hardware sessions and physical exit/relaunch route checks were skipped by user request for this pass and remain **Pending** across all five targets; rolling 5-archive verification and post-tag checks run on GitHub Actions.

@@ -822,8 +822,13 @@ impl TrackPlayer {
     pub fn cancel_decode(&self) -> u64 {
         let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
         self.is_loading.store(false, Ordering::Release);
-        self.advance_session_locked(&mut state, None, Some(false))
-            .generation
+        let gen = self
+            .advance_session_locked(&mut state, None, Some(false))
+            .generation;
+        if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING {
+            state.streaming_needs_reopen = true;
+        }
+        gen
     }
 
     /// Reclaims retired in-memory PCM slots on the control thread (never called from RT callback).
@@ -1210,12 +1215,19 @@ impl TrackPlayer {
                         &shared.active_children,
                     )
                     .map_err(|(kind, ff_err)| {
-                        let msg = if kind == PlaybackErrorKind::MissingDecoder {
+                        let effective_kind = if kind == PlaybackErrorKind::MissingDecoder
+                            && Self::is_symphonia_native_extension(&path)
+                        {
+                            PlaybackErrorKind::DecoderFailed
+                        } else {
+                            kind
+                        };
+                        let msg = if effective_kind == PlaybackErrorKind::MissingDecoder {
                             format!("Missing decoder ({}) | Symphonia: {}", ff_err, sym_err)
                         } else {
                             format!("Decoder error: Symphonia: {} | ffmpeg: {}", sym_err, ff_err)
                         };
-                        (kind, msg)
+                        (effective_kind, msg)
                     })
                 } else {
                     Err((PlaybackErrorKind::DecoderFailed, sym_err))
@@ -1297,6 +1309,21 @@ impl TrackPlayer {
             }
         }
         true
+    }
+
+    /// Formats whose standard codecs are natively decoded by Symphonia (`features = ["all"]`).
+    /// When Symphonia fails on one of these and `ffmpeg` is absent, the file itself is corrupt or
+    /// truncated (`DecoderFailed`) rather than waiting on an external decoder (`MissingDecoder`).
+    fn is_symphonia_native_extension(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "wav" | "flac" | "mp3" | "aiff" | "aif" | "caf"
+                )
+            })
+            .unwrap_or(false)
     }
 
     fn stream_with_symphonia(
@@ -2708,14 +2735,15 @@ impl TrackPlayer {
         if out.is_empty() {
             return 0;
         }
-        if (self.session_play_state.load(Ordering::Acquire) & 1) == 0 {
+        let play_state = self.session_play_state.load(Ordering::Acquire);
+        if (play_state & 1) == 0 {
             return 0;
         }
+        let play_gen = play_state >> 1;
 
-        let session = self.active_session_rx.load();
         let mark_eof = || {
-            let expected = Self::encode_play_state(session.generation, true);
-            let cleared = Self::encode_play_state(session.generation, false);
+            let expected = Self::encode_play_state(play_gen, true);
+            let cleared = Self::encode_play_state(play_gen, false);
             if self
                 .session_play_state
                 .compare_exchange(expected, cleared, Ordering::SeqCst, Ordering::Acquire)
@@ -2723,13 +2751,13 @@ impl TrackPlayer {
             {
                 self.has_finished.store(true, Ordering::SeqCst);
                 self.pending_completion_gen
-                    .fetch_max(session.generation.saturating_add(1), Ordering::SeqCst);
+                    .fetch_max(play_gen.saturating_add(1), Ordering::SeqCst);
             }
         };
 
         let count = if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING {
             let (written, eof) = self.stream_ring.pop_realtime(out);
-            if written > 0 && self.decode_generation.load(Ordering::Acquire) == session.generation {
+            if written > 0 && self.decode_generation.load(Ordering::Acquire) == play_gen {
                 self.position.fetch_add(written, Ordering::Relaxed);
             }
             if eof {
@@ -2769,7 +2797,7 @@ impl TrackPlayer {
                             cur = l_start;
                         }
                     }
-                    if self.decode_generation.load(Ordering::Acquire) == session.generation {
+                    if self.decode_generation.load(Ordering::Acquire) == play_gen {
                         let _ = self.position.compare_exchange(
                             orig_cur,
                             cur,
@@ -2789,7 +2817,7 @@ impl TrackPlayer {
 
                     let count = needed.min(available);
                     out[..count].copy_from_slice(&samples[cur..cur + count]);
-                    if self.decode_generation.load(Ordering::Acquire) == session.generation {
+                    if self.decode_generation.load(Ordering::Acquire) == play_gen {
                         let _ = self.position.compare_exchange(
                             orig_cur,
                             cur + count,
@@ -2964,6 +2992,9 @@ mod tests {
         player.seek_by(-1.0);
         player.read_frames(&mut mute_buf);
         assert_eq!(mute_buf[0], [0.0, 0.0]);
+
+        // Restore audible volume so filtered test runs do not inherit 0.0 from temp volume.json.
+        player.set_volume(1.0);
     }
 
     #[test]
@@ -3403,5 +3434,120 @@ mod tests {
         );
         assert!(player.is_playing());
         assert_eq!(player.read_frames(&mut buf), 256);
+    }
+
+    #[test]
+    fn test_native_format_decode_failure_without_ffmpeg_reports_decoder_failed() {
+        let dir = std::env::temp_dir().join(format!(
+            "orchestria_native_decode_err_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let corrupt_flac = dir.join("corrupt.flac");
+        let trunc_wav = dir.join("truncated.wav");
+        let opus_file = dir.join("external.opus");
+        std::fs::write(&corrupt_flac, b"NOT_A_REAL_FLAC_HEADER_BYTES").unwrap();
+        std::fs::write(&trunc_wav, b"RIFF\x10\x00\x00\x00WAVEfmt ").unwrap();
+        std::fs::write(&opus_file, b"OggS\x00\x02fake_opus_payload").unwrap();
+
+        let player = TrackPlayer::new(48_000.0);
+        *player.ffmpeg_bin_override.lock().unwrap() = Some(std::ffi::OsString::from(
+            "orchestria-nonexistent-ffmpeg-bin",
+        ));
+
+        let wait_err = |path: PathBuf| -> Option<PlaybackErrorKind> {
+            let gen = player.start_streaming_file(path, true);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if let Some(res) = player.poll_async_load() {
+                    if res.generation == gen {
+                        return res.error_kind;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for decode result for gen {gen}");
+        };
+
+        assert_eq!(
+            wait_err(corrupt_flac),
+            Some(PlaybackErrorKind::DecoderFailed),
+            "corrupt native FLAC must report DecoderFailed even when ffmpeg is missing"
+        );
+        assert_eq!(
+            wait_err(trunc_wav),
+            Some(PlaybackErrorKind::DecoderFailed),
+            "truncated native WAV must report DecoderFailed even when ffmpeg is missing"
+        );
+        assert_eq!(
+            wait_err(opus_file),
+            Some(PlaybackErrorKind::MissingDecoder),
+            "external-decoder format (.opus) must still report MissingDecoder when ffmpeg is missing"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cancel_decode_streaming_reopens_cleanly_on_play() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orchestria_cancel_reopen_test_{}.wav",
+            std::process::id()
+        ));
+        let samples: Vec<i16> = (0..24_000)
+            .map(|i| {
+                ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() * 14_000.0) as i16
+            })
+            .collect();
+        test_support::write_wav(&tmp, 48_000, &samples);
+
+        let player = TrackPlayer::new(48_000.0);
+        player.set_volume(1.0);
+        let gen1 = player.start_streaming_file(tmp.clone(), true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(res) = player.poll_async_load() {
+                if res.generation == gen1 {
+                    assert!(res.result.is_ok());
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for gen1"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let _ = player.cancel_decode();
+        assert!(!player.is_playing());
+
+        // Resuming after cancel_decode() must reopen the streaming decoder cleanly.
+        player.play();
+        let gen2 = player.current_generation();
+        assert!(gen2 > gen1, "play() after cancel_decode must reopen stream");
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(res) = player.poll_async_load() {
+                if res.generation == gen2 {
+                    assert!(res.result.is_ok());
+                    break;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline2,
+                "timed out waiting for gen2"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(player.is_playing());
+        let mut block = [[0.0f32; 2]; 256];
+        assert_eq!(player.read_frames(&mut block), 256);
+        assert!(block.iter().any(|f| f[0].abs() > 0.05));
+
+        let _ = player.cancel_decode();
+        let _ = std::fs::remove_file(&tmp);
     }
 }

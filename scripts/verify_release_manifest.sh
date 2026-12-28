@@ -28,15 +28,17 @@ verify_single_archive() {
     if [[ "$base" == *.zip ]]; then
         if command -v unzip >/dev/null 2>&1; then
             unzip -q "$archive" -d "$tmpdir" || ret=$?
-        elif command -v python >/dev/null 2>&1; then
+        elif command -v python3 >/dev/null 2>&1 && python3 -c "import zipfile" >/dev/null 2>&1; then
+            python3 -m zipfile -e "$archive" "$tmpdir" || ret=$?
+        elif command -v python >/dev/null 2>&1 && python -c "import zipfile" >/dev/null 2>&1; then
             # Git Bash on Windows ships GNU tar, which cannot read ZIP archives.
             python -m zipfile -e "$archive" "$tmpdir" || ret=$?
-        elif command -v python3 >/dev/null 2>&1; then
-            python3 -m zipfile -e "$archive" "$tmpdir" || ret=$?
         elif command -v bsdtar >/dev/null 2>&1; then
             bsdtar -xf "$archive" -C "$tmpdir" || ret=$?
+        elif command -v powershell >/dev/null 2>&1; then
+            powershell -NoProfile -Command "Expand-Archive -LiteralPath '$archive' -DestinationPath '$tmpdir' -Force" || ret=$?
         else
-            echo "[MANIFEST FAIL] ZIP verification requires unzip, Python or bsdtar." >&2
+            echo "[MANIFEST FAIL] ZIP verification requires unzip, Python, bsdtar, or PowerShell." >&2
             ret=1
         fi
     else

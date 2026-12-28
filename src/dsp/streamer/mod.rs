@@ -1203,12 +1203,12 @@ impl AudioStreamer {
 
     pub fn stop(&mut self) {
         self.want_running.store(false, Ordering::SeqCst);
+        let _ = self.player.cancel_decode();
         self.stop_internal();
     }
 
     fn stop_internal(&mut self) {
         self.is_running.store(false, Ordering::SeqCst);
-        let _ = self.player.cancel_decode();
         if let Some(mut shm) = self.shm_capture.take() {
             shm.stop();
         }
