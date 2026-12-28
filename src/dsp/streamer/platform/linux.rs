@@ -436,8 +436,20 @@ pub(crate) fn live_os_default_output_name() -> Option<String> {
     }
 }
 
+pub(crate) fn resolved_output_name(streamer: &AudioStreamer) -> Option<String> {
+    streamer
+        .platform
+        .active_linux_sink
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+}
+
 pub(crate) fn before_start() {
-    crate::driver::linux::ensure_valid_default_sink_before_open();
+    // Do NOT flip the OS default sink away from `Orchestria_Audio` here: on Linux PipeWire,
+    // `pacat` connects directly to the resolved physical sink (`--device`), and restoring the
+    // default sink before `start()` + re-setting `Orchestria_Audio` inside `activate_capture()`
+    // caused an automatic ping-pong loop between the hardware interface and `Orchestria_Audio`.
+    // The raw ALSA `cpal` fallback in `open_output_stream()` handles default-sink rescue itself.
 }
 
 pub(crate) fn prepare_output_device(_streamer: &AudioStreamer, _out_dev: &Device) {}
@@ -458,17 +470,29 @@ where
 {
     let available_sinks = crate::driver::linux::list_physical_sinks();
     let live_default = crate::driver::linux::get_default_sink();
-    // Prefer the live OS default if it is an available physical sink; otherwise prefer
-    // the highest-priority plugged-in output (USB DAC/dongle > headphone jack > speakers).
-    let target_sink = crate::driver::linux::select_preferred_linux_sink(
-        &available_sinks,
-        live_default.as_deref(),
-        streamer.platform.saved_linux_sink.as_deref(),
-    );
+    let explicit_sink = streamer.selected_output_name.as_deref().filter(|s| {
+        let low = s.trim().to_ascii_lowercase();
+        !low.is_empty()
+            && low != "pipewire"
+            && low != "default"
+            && low != "pulse"
+            && available_sinks.iter().any(|cand| cand == s)
+    });
+    // Prefer an explicitly pinned physical sink; otherwise honor the live OS default if physical,
+    // or pick the highest-priority plugged-in output (USB DAC/interface > headphones > speakers).
+    let target_sink = explicit_sink.map(ToOwned::to_owned).or_else(|| {
+        crate::driver::linux::select_preferred_linux_sink(
+            &available_sinks,
+            live_default.as_deref(),
+            streamer.platform.saved_linux_sink.as_deref(),
+        )
+    });
 
     if let Some(ref sink) = target_sink {
         streamer.platform.saved_linux_sink = Some(sink.clone());
         streamer.platform.active_linux_sink = Some(sink.clone());
+        let detected = crate::dsp::hardware_detect::HardwareChipProfile::detect(Some(sink));
+        streamer.update_chip_profile(detected);
     }
 
     let mut local_config = config.clone();
@@ -487,20 +511,24 @@ where
                     .store(256, Ordering::Relaxed);
                 out
             }
-            Err(_) => LinuxOutputStream::open_with_timeout(
-                std::time::Duration::from_millis(1500),
-                move || {
-                    open_cpal_output_stream(
-                        &out_dev,
-                        &mut local_config,
-                        requested_hw_frames,
-                        needs_rebuild_out,
-                        make_pcm_cb,
-                    )
-                },
-            )?,
+            Err(_) => {
+                crate::driver::linux::ensure_valid_default_sink_before_open();
+                LinuxOutputStream::open_with_timeout(
+                    std::time::Duration::from_millis(1500),
+                    move || {
+                        open_cpal_output_stream(
+                            &out_dev,
+                            &mut local_config,
+                            requested_hw_frames,
+                            needs_rebuild_out,
+                            make_pcm_cb,
+                        )
+                    },
+                )?
+            }
         }
     } else {
+        crate::driver::linux::ensure_valid_default_sink_before_open();
         LinuxOutputStream::open_with_timeout(std::time::Duration::from_millis(1500), move || {
             open_cpal_output_stream(
                 &out_dev,
@@ -641,14 +669,25 @@ fn reconcile_active_linux_sink(streamer: &mut AudioStreamer) {
         if changed {
             crate::driver::linux::route_pid_sink_inputs(std::process::id(), &new_sink);
             streamer.platform.active_linux_sink = Some(new_sink.clone());
-            streamer.platform.saved_linux_sink = Some(new_sink);
+            streamer.platform.saved_linux_sink = Some(new_sink.clone());
+            let detected =
+                crate::dsp::hardware_detect::HardwareChipProfile::detect(Some(&new_sink));
+            streamer.update_chip_profile(detected);
+        } else {
+            // Even when the selected sink name did not change, WirePlumber/pipewire-pulse can
+            // initially land `pacat` on `Orchestria_Audio` (default sink) instead of `target.object`
+            // (notably on `pro-audio` interfaces with `aux0..auxN` maps), causing a feedback loop.
+            let _ =
+                crate::driver::linux::ensure_pid_sink_inputs_routed(std::process::id(), &new_sink);
         }
-        // If WirePlumber flipped the OS default sink away from `Orchestria_Audio` on hot-plug,
-        // pull it right back so system-wide EQ stays routed through the newly plugged output.
-        if streamer.platform.linux_capture.is_some()
-            && !live_default
+        // Only pull the OS default sink back to `Orchestria_Audio` when system-wide capture
+        // is actively enabled AND the virtual sink is actually present in PipeWire.
+        if streamer.is_input_capture_enabled()
+            && streamer.platform.linux_capture.is_some()
+            && crate::driver::linux::is_virtual_sink_ready()
+            && live_default
                 .as_deref()
-                .map(crate::driver::linux::is_virtual_linux_sink)
+                .map(|s| !crate::driver::linux::is_virtual_linux_sink(s))
                 .unwrap_or(false)
         {
             let _ =

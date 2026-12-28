@@ -91,6 +91,10 @@ pub(crate) fn live_os_default_output_name() -> Option<String> {
     }
 }
 
+pub(crate) fn resolved_output_name(_streamer: &AudioStreamer) -> Option<String> {
+    None
+}
+
 pub(crate) fn before_start() {
     if !crate::driver::windows::is_headless_windows_ci() {
         let _ = crate::driver::windows::rescue_stranded_virtual_output();

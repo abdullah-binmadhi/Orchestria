@@ -86,6 +86,8 @@ pub struct AudioStreamer {
     recent_underrun_buckets: [(u64, u64); 5],
     recent_underrun_cursor: usize,
     recent_underruns_10s: u64,
+    last_overflow_sample: (u64, u64),
+    recent_overflows_4s: u64,
     last_streamed_frames_sample: u64,
     pub(super) shm_capture: Option<ShmCaptureHandle>,
     pub(super) active_capture_backend: CaptureBackendKind,
@@ -157,6 +159,8 @@ impl AudioStreamer {
             recent_underrun_buckets: [(0, 0); 5],
             recent_underrun_cursor: 0,
             recent_underruns_10s: 0,
+            last_overflow_sample: (0, 0),
+            recent_overflows_4s: 0,
             last_streamed_frames_sample: 0,
             shm_capture: None,
             active_capture_backend: CaptureBackendKind::None,
@@ -535,10 +539,17 @@ impl AudioStreamer {
 
     pub fn active_output_name(&self) -> String {
         if let Some(ref name) = self.selected_output_name {
-            let live = Self::available_output_names();
-            if live.is_empty() || live.iter().any(|n| n == name) {
-                return name.clone();
+            let low = name.trim().to_ascii_lowercase();
+            let is_generic = low == "pipewire" || low == "default" || low == "pulse";
+            if !is_generic {
+                let live = Self::available_output_names();
+                if live.is_empty() || live.iter().any(|n| n == name) {
+                    return name.clone();
+                }
             }
+        }
+        if let Some(resolved) = platform::resolved_output_name(self) {
+            return resolved;
         }
         let (_, out_dev) = self.find_devices();
         out_dev

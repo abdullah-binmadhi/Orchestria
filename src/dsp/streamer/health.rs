@@ -196,6 +196,8 @@ impl AudioStreamer {
                 }
                 let (prev_ms, prev_count) = self.last_underrun_sample;
                 let current_count = ctrl.underrun_count();
+                let acct = ctrl.frame_accounting();
+                let (prev_ov_ms, prev_ov_count) = self.last_overflow_sample;
                 let avail_frames = ctrl.pll_telemetry().0;
                 let streamed_now = self.total_streamed_frames();
                 let playback_active =
@@ -206,26 +208,44 @@ impl AudioStreamer {
                     // Advance baseline silently during startup, preset-switch, or Re-Sync grace
                     // windows so transient re-priming never triggers false hiccup banners.
                     self.last_underrun_sample = (now_ms, current_count);
+                    self.last_overflow_sample = (now_ms, acct.overflow_events);
+                    self.recent_overflows_4s = 0;
                     self.last_streamed_frames_sample = streamed_now;
                 } else if prev_ms == 0 {
                     self.last_underrun_sample = (now_ms, current_count);
+                    self.last_overflow_sample = (now_ms, acct.overflow_events);
+                    self.recent_overflows_4s = 0;
                     self.last_streamed_frames_sample = streamed_now;
-                } else if now_ms.saturating_sub(prev_ms) >= 2000 {
-                    let delta = if playback_active {
-                        current_count.saturating_sub(prev_count)
-                    } else {
-                        0
-                    };
-                    self.last_underrun_sample = (now_ms, current_count);
-                    self.last_streamed_frames_sample = streamed_now;
-                    window_delta = Some(delta);
-                    if delta >= 3 {
-                        if let Some(_next_frames) = ctrl.maybe_step_up_cushion(now_ms, delta) {
-                            self.health_state = AudioHealthState::SmoothExtraCushion;
-                            self.push_health_notice(
+                } else {
+                    if prev_ov_ms == 0 || now_ms.saturating_sub(prev_ov_ms) >= 4_000 {
+                        let ov_delta = if playback_active {
+                            acct.overflow_events.saturating_sub(prev_ov_count)
+                        } else {
+                            0
+                        };
+                        self.last_overflow_sample = (now_ms, acct.overflow_events);
+                        self.recent_overflows_4s = ov_delta;
+                    } else if acct.overflow_events > prev_ov_count && playback_active {
+                        self.recent_overflows_4s =
+                            acct.overflow_events.saturating_sub(prev_ov_count);
+                    }
+                    if now_ms.saturating_sub(prev_ms) >= 2000 {
+                        let delta = if playback_active {
+                            current_count.saturating_sub(prev_count)
+                        } else {
+                            0
+                        };
+                        self.last_underrun_sample = (now_ms, current_count);
+                        self.last_streamed_frames_sample = streamed_now;
+                        window_delta = Some(delta);
+                        if delta >= 3 {
+                            if let Some(_next_frames) = ctrl.maybe_step_up_cushion(now_ms, delta) {
+                                self.health_state = AudioHealthState::SmoothExtraCushion;
+                                self.push_health_notice(
                                 "Added a tiny extra cushion to keep audio crackle-free on this device. (Press R or D to change.)"
                                     .to_string(),
                             );
+                            }
                         }
                     }
                 }
@@ -244,6 +264,28 @@ impl AudioStreamer {
 
     pub fn recent_underruns_10s(&self) -> u64 {
         self.recent_underruns_10s
+    }
+
+    pub fn recent_overflow_events(&self) -> u64 {
+        // Before `poll_health()` establishes a sliding-window baseline, surface any live
+        // overflow count directly so immediate drops (and direct render tests) are visible.
+        if self.last_overflow_sample.0 == 0 {
+            return self
+                .servo_control
+                .as_ref()
+                .map(|c| {
+                    let acct = c.frame_accounting();
+                    if acct.overflow_events > 0 {
+                        acct.overflow_events
+                    } else if acct.dropped_frames > 0 {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+        }
+        self.recent_overflows_4s
     }
 
     pub fn record_underrun_window(&mut self, now_ms: u64, delta: u64) {
@@ -278,6 +320,8 @@ impl AudioStreamer {
         self.recent_underrun_buckets = [(0, 0); 5];
         self.recent_underrun_cursor = 0;
         self.recent_underruns_10s = 0;
+        self.last_overflow_sample = (0, 0);
+        self.recent_overflows_4s = 0;
         self.last_streamed_frames_sample = self.total_streamed_frames();
         if let Some(ctrl) = &self.servo_control {
             ctrl.reset_underrun_counter();

@@ -27,8 +27,8 @@ pub const SAFE_LIMIT_PRESETS: [u8; 5] = [70, 75, 80, 85, 90];
 
 /// Target SPL anchored by the 1-click "This Feels Normal" calibration button.
 pub const CALIBRATION_NORMAL_TARGET_DB: f32 = 70.0;
-pub const MIN_PERSONAL_OFFSET_DB: f32 = -18.0;
-pub const MAX_PERSONAL_OFFSET_DB: f32 = 18.0;
+pub const MIN_PERSONAL_OFFSET_DB: f32 = -36.0;
+pub const MAX_PERSONAL_OFFSET_DB: f32 = 24.0;
 
 /// Seconds sustained above the safe limit before escalating from Getting Loud to Too Loud.
 pub const SUSTAINED_WARNING_SECS: f32 = 3.0;
@@ -129,6 +129,22 @@ impl GearDriveProfile {
         {
             return Self::HardToDrive;
         }
+        // Studio USB audio interfaces have external hardware gain knobs, so avoid inheriting
+        // an unrelated IEM/EasyToDrive profile before the user runs ear-match calibration.
+        if low.contains("focusrite")
+            || low.contains("scarlett")
+            || low.contains("motu")
+            || low.contains("rme")
+            || low.contains("audient")
+            || low.contains("apollo")
+            || low.contains("universal audio")
+            || low.contains("presonus")
+            || low.contains("steinberg")
+            || low.contains("behringer")
+            || low.contains("pro-output")
+        {
+            return Self::Standard;
+        }
 
         match gear.form_factor {
             GearFormFactor::InEar | GearFormFactor::Earbuds => Self::EasyToDrive,
@@ -165,6 +181,10 @@ impl DeviceHearingCalibration {
             .personal_offset_db
             .clamp(MIN_PERSONAL_OFFSET_DB, MAX_PERSONAL_OFFSET_DB);
         self
+    }
+
+    pub fn is_calibrated(&self) -> bool {
+        self.personal_offset_db.abs() > 0.01
     }
 }
 
@@ -745,6 +765,13 @@ mod tests {
         let offset = tracker.calibrate_normal_70db("My IEM", &gear).unwrap();
         assert!((MIN_PERSONAL_OFFSET_DB..=MAX_PERSONAL_OFFSET_DB).contains(&offset));
         assert_eq!(tracker.smoothed_spl_db, Some(70.0));
+        assert!(tracker.active_calibration("My IEM", &gear).is_calibrated());
+        let scarlett = "alsa_output.usb-Focusrite_Scarlett_18i6_USB_00006B46-00.pro-output-0";
+        assert!(!tracker.active_calibration(scarlett, &gear).is_calibrated());
+        assert_eq!(
+            GearDriveProfile::infer_from_device(scarlett, &gear),
+            GearDriveProfile::Standard
+        );
 
         tracker.set_device_drive_profile("HD 600", &gear, GearDriveProfile::HardToDrive);
         tracker.set_safe_limit(80);

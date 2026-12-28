@@ -716,6 +716,21 @@ pub fn parse_orchestria_sink_input_ids(text: &str, pid: u32) -> Vec<String> {
         .collect()
 }
 
+/// Pure parser selecting Orchestria's own sink-input IDs that landed on any sink other than
+/// `target_sink_idx` (for example, when PipeWire/WirePlumber overrides `pacat --device` and
+/// routes Orchestria back into `Orchestria_Audio`, causing a silent feedback loop).
+pub fn parse_misrouted_orchestria_sink_input_ids(
+    text: &str,
+    pid: u32,
+    target_sink_idx: &str,
+) -> Vec<String> {
+    parse_sink_inputs(text, pid)
+        .into_iter()
+        .filter(|s| !s.id.is_empty() && s.is_orchestria && s.sink_field != target_sink_idx)
+        .map(|s| s.id)
+        .collect()
+}
+
 /// Pure parser selecting normal desktop app sink-input IDs (e.g. Firefox, Chrome, mpv) while
 /// strictly excluding Orchestria's own output and PipeWire internal filter/convolver nodes
 /// (such as Asahi Linux's `effect_output.j413-convolver` speaker safety chain).
@@ -747,6 +762,37 @@ pub fn route_pid_sink_inputs(pid: u32, target_sink: &str) {
             .args(["move-sink-input", &id, target_sink])
             .output();
     }
+}
+
+/// Verifies that Orchestria's own sink-input is actually attached to `target_sink` (not
+/// stranded on `Orchestria_Audio` or another sink by WirePlumber stream-restore / pro-audio
+/// channel-map mismatch) and moves it only when misrouted. Returns the number of streams moved.
+pub fn ensure_pid_sink_inputs_routed(pid: u32, target_sink: &str) -> usize {
+    if target_sink.is_empty() || is_virtual_linux_sink(target_sink) {
+        return 0;
+    }
+    let Some(target_idx) = find_sink_index(target_sink) else {
+        return 0;
+    };
+    let Ok(out) = pactl_cmd().args(["list", "sink-inputs"]).output() else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut moved = 0;
+    for id in parse_misrouted_orchestria_sink_input_ids(&text, pid, &target_idx) {
+        if pactl_cmd()
+            .args(["move-sink-input", &id, target_sink])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            moved += 1;
+        }
+    }
+    moved
 }
 
 /// Moves active user desktop app playback streams (e.g. already-playing browser/mpv videos)
@@ -1048,5 +1094,35 @@ update: id:0 key:'clock.max-quantum' value:'2048' type:''
 ";
         assert_eq!(parse_pipewire_min_quantum(sample), Some(512));
         assert_eq!(parse_pipewire_min_quantum("no metadata"), None);
+    }
+
+    #[test]
+    fn detects_misrouted_orchestria_pacat_stream_on_virtual_sink() {
+        let sample = "\
+Sink Input #64589
+\tSink: 59346
+\tProperties:
+\t\tapplication.name = \"Orchestria\"
+\t\tmedia.name = \"Orchestria DSP Output\"
+\t\tapplication.process.id = \"605213\"
+\t\tapplication.process.binary = \"pacat\"
+\t\ttarget.object = \"alsa_output.usb-Focusrite_Scarlett_18i6_USB_00006B46-00.pro-output-0\"
+\t\tnode.name = \"Orchestria\"
+
+Sink Input #64590
+\tSink: 61969
+\tProperties:
+\t\tapplication.name = \"Orchestria\"
+\t\tmedia.name = \"Orchestria DSP Output\"
+\t\tapplication.process.id = \"605214\"
+";
+        assert_eq!(
+            parse_misrouted_orchestria_sink_input_ids(sample, 581944, "61969"),
+            vec!["64589".to_string()]
+        );
+        assert!(
+            parse_misrouted_orchestria_sink_input_ids(sample, 581944, "59346")
+                .contains(&"64590".to_string())
+        );
     }
 }

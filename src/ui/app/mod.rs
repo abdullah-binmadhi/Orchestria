@@ -42,6 +42,7 @@ mod modals;
 mod presets;
 mod render_eq;
 mod render_header;
+pub(crate) use render_header::friendly_device_name;
 mod render_routing;
 
 #[cfg(test)]

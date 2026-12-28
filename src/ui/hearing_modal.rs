@@ -265,7 +265,18 @@ impl HearingSafetyModal {
         self.hitboxes.btn_close = Rect::new(close_x, rows[0].y, close_w, 1);
 
         let dev_max = rows[0].width.saturating_sub(28).max(12) as usize;
-        let dev_short: String = device_name.chars().take(dev_max).collect();
+        let dev_friendly = super::app::friendly_device_name(device_name);
+        let dev_short: String = if dev_friendly.chars().count() > dev_max {
+            format!(
+                "{}…",
+                dev_friendly
+                    .chars()
+                    .take(dev_max.saturating_sub(1))
+                    .collect::<String>()
+            )
+        } else {
+            dev_friendly
+        };
         let mut status_spans = vec![
             Span::styled("  Estimated Level: ", Style::default().fg(theme.text_dim)),
             Span::styled(
@@ -300,11 +311,16 @@ impl HearingSafetyModal {
         }
 
         let top_gap = close_x.saturating_sub(rows[0].x + 17 + dev_short.chars().count() as u16);
+        let cal_tag = if active_cal.is_calibrated() {
+            format!("Calibrated {:+.0} dB", active_cal.personal_offset_db)
+        } else {
+            "Uncalibrated · estimated".to_string()
+        };
         let assumption_note = format!(
-            "  Advisory only: assumes {} ({:.0} dB SPL @ 0 LUFS, 100% OS vol, {:+.0} dB offset)",
+            "  {} · {} ({:.0} dB SPL @ 0 LUFS, 100% OS vol)",
+            cal_tag,
             active_cal.drive_profile.short_label(),
             active_cal.drive_profile.full_scale_spl_db(),
-            active_cal.personal_offset_db
         );
         let top_lines = vec![
             Line::from(vec![

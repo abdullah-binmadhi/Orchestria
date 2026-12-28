@@ -61,6 +61,10 @@ pub(crate) fn live_os_default_output_name() -> Option<String> {
     None
 }
 
+pub(crate) fn resolved_output_name(_streamer: &AudioStreamer) -> Option<String> {
+    None
+}
+
 pub(crate) fn before_start() {}
 
 pub(crate) fn prepare_output_device(_streamer: &AudioStreamer, _out_dev: &Device) {}

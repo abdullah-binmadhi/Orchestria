@@ -199,6 +199,22 @@ impl HardwareChipProfile {
                     recommended_flavor: DacHardwareFlavor::SchiitMultibit,
                 };
             }
+            if lower.contains("focusrite") || lower.contains("scarlett") {
+                return Self {
+                    chip_name: "Focusrite Scarlett USB Audio Interface".to_string(),
+                    vendor: "Focusrite".to_string(),
+                    hardware_model: machine_model,
+                    chassis_tier: ChassisAcousticTier::DesktopReference,
+                    architecture: SoundChipArchitecture::GenericReference,
+                    transducer: TransducerType::UsbDacLineOut,
+                    max_sample_rate_khz: 96,
+                    bit_depth: 24,
+                    high_impedance_amp_sensing: false,
+                    smart_amp_excursion_protection: false,
+                    optimal_buffer_frames: 512,
+                    recommended_flavor: DacHardwareFlavor::StockOemPlus,
+                };
+            }
             if matches!(transducer, TransducerType::UsbDacLineOut) {
                 return Self {
                     chip_name: format!("{} (USB Audio Class 2.0 DAC)", dev_name.trim()),

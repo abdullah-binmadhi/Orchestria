@@ -368,7 +368,7 @@ pub(super) fn truncate_text(s: &str, max_chars: usize) -> String {
     }
 }
 
-pub(super) fn friendly_device_name(raw: &str) -> String {
+pub(crate) fn friendly_device_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "Default Output".to_string();
@@ -377,6 +377,35 @@ pub(super) fn friendly_device_name(raw: &str) -> String {
         "pipewire" => "PipeWire System Output".to_string(),
         "pulse" => "PulseAudio System Output".to_string(),
         "default" => "System Default Output".to_string(),
-        _ => trimmed.to_string(),
+        _ => {
+            // Format verbose PipeWire ALSA sink IDs into clean hardware names while keeping
+            // raw IDs intact for exact matching and per-device calibration storage.
+            if let Some(rest) = trimmed.strip_prefix("alsa_output.") {
+                let (card_part, profile_part) = rest.split_once('.').unwrap_or((rest, ""));
+                let mut clean = card_part
+                    .strip_prefix("usb-")
+                    .or_else(|| card_part.strip_prefix("pci-"))
+                    .unwrap_or(card_part)
+                    .to_string();
+                if let Some(idx) = clean.rfind("-00") {
+                    clean.truncate(idx);
+                }
+                // Strip trailing serial hex token (e.g. `_00006B46`).
+                if let Some((head, tail)) = clean.rsplit_once('_') {
+                    if tail.len() >= 6 && tail.chars().all(|c| c.is_ascii_hexdigit()) {
+                        clean = head.to_string();
+                    }
+                }
+                let readable = clean.replace('_', " ");
+                if !readable.is_empty() && !readable.starts_with("platform-") {
+                    return if profile_part.starts_with("pro-output") {
+                        format!("{} (Pro Audio)", readable)
+                    } else {
+                        readable
+                    };
+                }
+            }
+            trimmed.to_string()
+        }
     }
 }

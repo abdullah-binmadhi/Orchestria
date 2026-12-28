@@ -89,8 +89,6 @@ impl App {
         let is_running = self.streamer.is_running.load(Ordering::SeqCst);
         let is_paused = self.streamer.is_paused();
         let dsp_load_pct = self.streamer.dsp_load_percent();
-        let chip_prof = self.streamer.hardware_chip_profile();
-
         let (peak_l, peak_r, phase_corr) = (
             diag.audio.peak_left_db,
             diag.audio.peak_right_db,
@@ -113,6 +111,7 @@ impl App {
             .as_ref()
             .map(|(_, o, d, a)| (o.clone(), d.clone(), a.clone()))
             .unwrap_or_default();
+        let chip_prof = crate::dsp::hardware_detect::HardwareChipProfile::detect(Some(&out_name));
 
         // =========================================================================
         // 1. TOP CARD: Audio Path (Clickable Mode Pills + Visual Flow + Status)
@@ -463,16 +462,16 @@ impl App {
             }
         }
 
+        let recent_overflows = self.streamer.recent_overflow_events();
         let health_label_buf: String;
         let (health_word, health_col) = if !is_running {
             ("◌ Reconnecting audio...", self.theme.warning)
         } else if is_paused {
             ("○ Paused (Click Resume to play)", self.theme.warning)
-        } else if diag.ring_overflow_events > 0 || diag.frames_dropped > 0 {
+        } else if recent_overflows > 0 {
             health_label_buf = format!(
-                "▲ Ring overflow: {} drop(s) ({} frames)",
-                diag.ring_overflow_events.max(1),
-                diag.frames_dropped
+                "▲ Ring overflow: {} drop(s) in last 4s ({} frames total)",
+                recent_overflows, diag.frames_dropped
             );
             (health_label_buf.as_str(), self.theme.warning)
         } else if !diag.ipc_listener_ok {
@@ -706,21 +705,35 @@ impl App {
                         excess > 0.5,
                     ),
                     (HearingLevelZone::Safe, Some(spl)) => (
-                        format!(
-                            "* Advisory ~{:.0} dB est. (assumes {}, {:.0}dB@0dBFS)",
-                            spl.round(),
-                            cal.drive_profile.short_label(),
-                            cal.drive_profile.full_scale_spl_db()
-                        ),
+                        if cal.is_calibrated() {
+                            format!(
+                                "* Advisory ~{:.0} dB est. ({:+.0} dB · {})",
+                                spl.round(),
+                                cal.personal_offset_db,
+                                cal.drive_profile.short_label(),
+                            )
+                        } else {
+                            format!(
+                                "* Advisory ~{:.0} dB est. (Uncalibrated · press H)",
+                                spl.round(),
+                            )
+                        },
                         self.theme.success,
                         false,
                     ),
                     _ => (
-                        format!(
-                            "* Advisory Quiet · assumes {} ({:.0} dB @ 0 LUFS)",
-                            cal.drive_profile.short_label(),
-                            cal.drive_profile.full_scale_spl_db()
-                        ),
+                        if cal.is_calibrated() {
+                            format!(
+                                "* Advisory Quiet · cal ({:+.0} dB · {})",
+                                cal.personal_offset_db,
+                                cal.drive_profile.short_label(),
+                            )
+                        } else {
+                            format!(
+                                "* Advisory Quiet · uncal ({} · press H)",
+                                cal.drive_profile.short_label(),
+                            )
+                        },
                         self.theme.text_dim,
                         false,
                     ),
