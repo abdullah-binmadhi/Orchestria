@@ -113,15 +113,15 @@ jobs:
         run: |
           set -euo pipefail
           HOST_ARCH="$(uname -m)"
-          SMOKE_ARGS=()
-          case "${{ matrix.target }}" in
-            aarch64-*) [[ "$HOST_ARCH" == "arm64" || "$HOST_ARCH" == "aarch64" ]] && SMOKE_ARGS=(--smoke-run) ;;
-            x86_64-*)  [[ "$HOST_ARCH" == "x86_64" || "$HOST_ARCH" == "AMD64" ]] && SMOKE_ARGS=(--smoke-run) ;;
+          # Bash 3.2 on macOS treats empty arrays as unbound under nounset.
+          VERIFY_ARGS=(--archive "dist/${{ matrix.artifact_name }}")
+          case "${{ matrix.target }}:$HOST_ARCH" in
+            aarch64-*:arm64|aarch64-*:aarch64|x86_64-*:x86_64|x86_64-*:AMD64)
+              VERIFY_ARGS+=(--smoke-run) ;;
+            *)
+              echo "Notice: cross-arch target ${{ matrix.target }} on host ${HOST_ARCH}; skipping runtime --version smoke run." ;;
           esac
-          if [[ "${#SMOKE_ARGS[@]}" -eq 0 ]]; then
-            echo "Notice: cross-arch target ${{ matrix.target }} on host ${HOST_ARCH}; skipping runtime --version smoke run."
-          fi
-          bash scripts/verify_release_manifest.sh --archive "dist/${{ matrix.artifact_name }}" "${SMOKE_ARGS[@]}"
+          bash scripts/verify_release_manifest.sh "${VERIFY_ARGS[@]}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -147,6 +147,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: release_artifacts
+          pattern: orchestria-*
           merge-multiple: true
 
       - name: Compute release tag, provenance markers, and plain-English What's New notes
@@ -276,11 +277,11 @@ jobs:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           set -euo pipefail
-          VERIFY_ARGS=()
+          VERIFY_ARGS=(release_artifacts)
           if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then
             VERIFY_ARGS+=(--require-minisig)
           fi
-          bash scripts/verify_release_manifest.sh release_artifacts "${VERIFY_ARGS[@]}"
+          bash scripts/verify_release_manifest.sh "${VERIFY_ARGS[@]}"
 
       - name: Create or update GitHub release
         uses: softprops/action-gh-release@v2

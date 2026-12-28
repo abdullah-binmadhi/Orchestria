@@ -12,7 +12,7 @@
 
 ### Tune your headphones across apps. Play and organize your music from the terminal.
 
-![Version](https://img.shields.io/badge/version-v1.5.0-6366f1?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.5.1-6366f1?style=flat-square)
 ![CI](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/ci.yml/badge.svg)
 ![Nightly](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/nightly.yml/badge.svg)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square)

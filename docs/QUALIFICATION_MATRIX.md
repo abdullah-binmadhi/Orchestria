@@ -70,18 +70,33 @@ Conditions: Presets 01 & 22, 10 active EQ bands, concurrent rapid off-thread par
 
 ### 2.4 Coverage Targets vs Current Status
 
-Local host lacks `cargo-llvm-cov` (explicitly reported as `UNAVAILABLE` by `scripts/report_coverage.sh`). CI's dedicated `coverage` job (`.github/workflows/ci.yml`) installs `llvm-tools-preview` + `cargo-llvm-cov` and enforces `ORCHESTRIA_REQUIRE_COVERAGE=1`.
+The [v1.5.0 Linux coverage job](https://github.com/abdullah-binmadhi/Orchestria/actions/runs/52169855095/job/161322169706) completed on commit `ea2aa06`. The job requires a report. Its success does not enforce the percentage targets. These are whole-module line counts from `scripts/report_coverage.sh`. They include inline tests and use broader groupings than the original audit, particularly for the updater and UI. Use this run as the baseline for future comparisons with the same script.
 
-| Area | v1.3.6 Audit Baseline | Milestone Goal | Current Local Measurement |
-|---|---:|---:|---|
-| Counted application source (`src/`) | 57.5% | 85% | `UNAVAILABLE` (collect via CI `coverage-report-ubuntu-latest`) |
-| DSP subsystem (`src/dsp/`) | 74.0% | 95% | `UNAVAILABLE` (collect via CI) |
-| Audio callback (`src/dsp/streamer/callback.rs`) | 37.3% | 95% | `UNAVAILABLE` (collect via CI) |
-| Updater installation (`src/harvest/updater/`) | 14.9% | 90% | `UNAVAILABLE` (collect via CI) |
-| Acquisition (`src/harvest/`) | — | 85% | `UNAVAILABLE` (collect via CI) |
-| Download worker (`src/ui/downloader/worker/`) | 24.6% | 85% | `UNAVAILABLE` (collect via CI) |
-| Media tagging (`src/harvest/tagger.rs`) | 0.0% | 85% | `UNAVAILABLE` (collect via CI) |
-| UI & modals (`src/ui/`) | 11.1–19.0% | 80% | `UNAVAILABLE` (collect via CI) |
+| Area | Covered / counted lines | Measured | Goal |
+|---|---:|---:|---:|
+| Application source | 41,761 / 67,253 | 62.10% | 85% |
+| DSP | 10,837 / 13,965 | 77.60% | 95% |
+| Audio callback | 153 / 268 | 57.09% | 95% |
+| Updater module | 984 / 1,678 | 58.64% | 90% |
+| Acquisition and harvest | 8,337 / 14,380 | 57.98% | 85% |
+| Download worker | 624 / 1,940 | 32.16% | 85% |
+| Media tagging | 103 / 129 | 79.84% | 85% |
+| Queue | 467 / 647 | 72.18% | 90% |
+| Drivers and routing | 1,102 / 1,767 | 62.37% | 85% |
+| UI and modals | 20,190 / 35,388 | 57.05% | 80% |
+
+### 2.5 Implementation review of ea2aa06
+
+Review scope includes the [implementation plan](ORCHESTRIA_IMPLEMENTATION_PLAN.md), its regression suites and the failed [release run](https://github.com/abdullah-binmadhi/Orchestria/actions/runs/52169855095). The v1.5.1 packaging patch leaves playback behavior unchanged.
+
+| Plan area | Evidence | Remaining work |
+|---|---|---|
+| Playback and data integrity | The callback explicitly fills partial tails. Queue completion checks entry ID, generation and operation ID. Media tests compare decoded properties with FFprobe. | Apply the same freshness rule to asynchronous player completions. [Downloader event polling](../src/ui/downloader/worker/events.rs) applies queued results without checking their generation. Test loading A, switching to B before polling, then delivering A's completion. |
+| Audio accuracy | [Audio accuracy tests](../tests/audio_accuracy.rs) exercise conversion, loudness, spectrum, peaks, test signals and transitions. | Retain evidence from the official EBU reference vectors separately from generated scenarios. FFmpeg comparisons can be absent when the tool or its output is unavailable. |
+| Real-time playback | [Callback tests](../tests/realtime_callback.rs) check allocation counts, timing and diagnostics. The downloader uses a bounded decode worker. | Both cache hits and resolved tracks in the [streaming hub](../src/ui/streaming_hub/worker.rs) still call synchronous whole-file `load_file`. Move these calls off UI polling and route completions to the owning workspace. Test rapid switches with long files and a slow decoder. |
+| Application boundaries | The queue module, shared update state machine and architecture checks are in place. | Review playback ownership when switching workspaces. [App polling](../src/ui/app/mod.rs) can consume the shared finished flag for a library album before the streaming hub polls. Test album → stream → end of track. |
+| Release qualification | All three OS test jobs passed before packaging failed. Intel macOS hit empty-array expansion in Bash. Windows attempted to read ZIP with GNU tar. | Verify all five payloads and native smoke runs where architectures match. The physical and clean-machine checks below remain separate. |
+| Product validation | The repository includes onboarding and a [study protocol](USABILITY_STUDY_KIT.md). | All 15 participant records are pending. Record observed task completion and restoration before claiming the usability target. |
 
 ---
 
