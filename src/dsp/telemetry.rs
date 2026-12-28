@@ -247,8 +247,9 @@ pub struct DiagnosticSnapshot {
     /// Measured THD+N in dB (`Some` ONLY when the 1 kHz test stimulus is active).
     pub thd_n_db: Option<f32>,
     pub thd_n_stimulus_active: bool,
-    /// Live servo ring buffer occupancy & clock drift.
+    /// Ring fill at the last control sample, in input frames.
     pub servo_available_frames: usize,
+    /// Effective pre-read cushion in input frames.
     pub servo_target_frames: usize,
     pub servo_capacity_frames: usize,
     pub drift_ppm: f32,

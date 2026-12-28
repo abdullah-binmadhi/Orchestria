@@ -30,7 +30,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, Stream, StreamConfig};
 
 use super::analysis_worker::AnalysisWorker;
-use super::callback_metrics::{CallbackMetrics, LockFreeSnapshot};
+use super::callback_metrics::{create_snapshot_channel, CallbackMetrics, SnapshotReader};
 use super::servo::{create_servo_ring_buffer, ServoControl, ServoWriter};
 use super::shm_capture::ShmCaptureHandle;
 use super::{
@@ -75,7 +75,7 @@ pub struct AudioStreamer {
     writer_handle: Option<Arc<Mutex<ServoWriter>>>,
     param_tx: Mutex<Option<ParamSlotProducer>>,
     param_sync_dirty: AtomicBool,
-    telemetry_snapshot: Arc<LockFreeSnapshot<TelemetrySnapshot>>,
+    telemetry_reader: SnapshotReader<TelemetrySnapshot>,
     callback_metrics: Arc<CallbackMetrics>,
     analysis_worker: Option<AnalysisWorker>,
     health_state: AudioHealthState,
@@ -146,7 +146,7 @@ impl AudioStreamer {
             writer_handle: None,
             param_tx: Mutex::new(None),
             param_sync_dirty: AtomicBool::new(false),
-            telemetry_snapshot: Arc::new(LockFreeSnapshot::new(TelemetrySnapshot::default())),
+            telemetry_reader: create_snapshot_channel(TelemetrySnapshot::default()).1,
             callback_metrics: Arc::new(CallbackMetrics::new()),
             analysis_worker: None,
             health_state: AudioHealthState::Connecting,
@@ -233,7 +233,7 @@ impl AudioStreamer {
 
     /// Returns the unified, timestamped diagnostic snapshot for all UI views.
     pub fn diagnostic_snapshot(&self) -> DiagnosticSnapshot {
-        let mut audio = self.telemetry_snapshot.load();
+        let mut audio = self.telemetry_reader.load();
         let mut thd_n_percent = None;
         let mut thd_n_db = None;
         let mut thd_n_stimulus_active = false;
@@ -1126,13 +1126,14 @@ impl AudioStreamer {
         let callback_sr = sample_rate.max(8000) as f64;
         let needs_rebuild_out = Arc::clone(&self.needs_rebuild);
 
+        let (telemetry_tx, telemetry_rx) = create_snapshot_channel(TelemetrySnapshot::default());
         let factory = callback::OutputCallbackFactory {
             reader_handoff: Arc::new(Mutex::new(Some(reader))),
             pipe_handoff: Arc::new(Mutex::new(Some(audio_pipe))),
             param_rx_handoff: Arc::new(Mutex::new(Some(param_rx))),
             analysis_tx_handoff: Arc::new(Mutex::new(Some(analysis_tx))),
             servo_control: Some(servo_ctrl),
-            telemetry_out: Arc::clone(&self.telemetry_snapshot),
+            telemetry_tx_handoff: Arc::new(Mutex::new(Some(telemetry_tx))),
             callback_metrics: Arc::clone(&self.callback_metrics),
             test_active: Arc::clone(&self.test_tone_active),
             test_mode_atomic: Arc::clone(&self.test_tone_mode),
@@ -1159,6 +1160,7 @@ impl AudioStreamer {
             needs_rebuild_out,
             make_pcm_cb,
         )?;
+        self.telemetry_reader = telemetry_rx;
 
         self.negotiated_format = NegotiatedFormat {
             output_sample_rate: sample_rate,
@@ -1206,6 +1208,7 @@ impl AudioStreamer {
 
     fn stop_internal(&mut self) {
         self.is_running.store(false, Ordering::SeqCst);
+        let _ = self.player.cancel_decode();
         if let Some(mut shm) = self.shm_capture.take() {
             shm.stop();
         }
@@ -1223,8 +1226,10 @@ impl AudioStreamer {
         if let Some(s) = self.input_stream.take() {
             let _ = s.pause();
         }
+        if let Some(ctrl) = self.servo_control.take() {
+            ctrl.shutdown_resampler_worker();
+        }
         self.active_capture_backend = CaptureBackendKind::None;
-        self.servo_control = None;
         self.writer_handle = None;
         if let Ok(mut tx_guard) = self.param_tx.lock() {
             *tx_guard = None;

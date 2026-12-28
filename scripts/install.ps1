@@ -195,7 +195,7 @@ if (-not $NoShortcut) {
                 $Shortcut.TargetPath = $BinaryPath
             }
             $Shortcut.WorkingDirectory = $env:USERPROFILE
-            $Shortcut.Description = "Orchestria - Audiophile Studio System EQ & Music Harvester"
+            $Shortcut.Description = "Orchestria — Tune your headphones across apps. Play and organize your music from the terminal."
             $Shortcut.Save()
         }
     } catch {

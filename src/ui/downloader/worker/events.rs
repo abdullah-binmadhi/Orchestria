@@ -57,8 +57,15 @@ impl DownloadEventReporter {
 
 impl DownloaderState {
     pub fn poll_updates(&mut self) {
-        // -2. Drain non-blocking background streaming TrackPlayer decode results
-        while let Some(res) = self.player.poll_async_load() {
+        // -2. Drain bounded background streaming TrackPlayer decode results for Library
+        const MAX_ASYNC_RESULTS_PER_TICK: usize = 16;
+        for _ in 0..MAX_ASYNC_RESULTS_PER_TICK {
+            let Some(res) = self
+                .player
+                .poll_async_load_for_owner(crate::dsp::PlaybackOwner::Library)
+            else {
+                break;
+            };
             match res.result {
                 Ok(info) => {
                     self.active_lab_track = Some(res.path.clone());

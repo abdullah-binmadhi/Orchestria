@@ -85,7 +85,6 @@ impl App {
         let diag = self.streamer.diagnostic_snapshot();
         let sample_rate_hz = self.streamer.active_sample_rate().max(8000.0);
         let avail_frames = diag.servo_available_frames;
-        let target_pll = diag.servo_target_frames;
         let system_wide_active = self.streamer.is_input_capture_enabled();
         let is_running = self.streamer.is_running.load(Ordering::SeqCst);
         let is_paused = self.streamer.is_paused();
@@ -385,8 +384,7 @@ impl App {
         let health_inner = health_block.inner(mid_chunks[1]);
         f.render_widget(health_block, mid_chunks[1]);
 
-        let (hw_ms, ring_ms, total_ms, _hw_frames, _underruns_total) =
-            self.streamer.effective_latency_breakdown();
+        let total_ms = diag.latency.total_buffer_target_ms;
         let recent_underruns = self.streamer.recent_underruns_10s();
         let speed_presets: [(SyncMode, &str, &str, &str); 4] = [
             (
@@ -427,7 +425,7 @@ impl App {
         for (idx, (mode, full_lbl, ms_lbl, desc)) in speed_presets.iter().enumerate() {
             let is_act = self.streamer.sync_mode == *mode;
             if is_act {
-                let latency_lbl = if is_running && !is_paused && (hw_ms + ring_ms) > 0.0 {
+                let latency_lbl = if is_running && !is_paused && total_ms > 0.0 {
                     format!("~{:.0} ms target (phys. unmeasured)", total_ms)
                 } else {
                     format!("{} target", ms_lbl)
@@ -927,7 +925,7 @@ impl App {
             format!(
                 "Stability: {:.0}% Smooth · Delay: {:.0} ms ({})",
                 avg_smooth.clamp(0.0, 100.0),
-                total_ms.max(target_pll as f32 * 1000.0 / sample_rate_hz),
+                total_ms,
                 active_desc.0
             )
         };
@@ -940,5 +938,4 @@ impl App {
         ]));
         f.render_widget(Paragraph::new(smooth_lines), smooth_inner);
     }
-
 }

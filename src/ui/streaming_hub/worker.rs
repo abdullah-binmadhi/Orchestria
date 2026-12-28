@@ -1,13 +1,277 @@
 use super::{
-    next_queue_entry_id, LoopMode, StreamItemStatus, StreamOperationKind, StreamQueueItem,
-    StreamWorkerEvent, StreamingHubState,
+    next_queue_entry_id, LoopMode, PendingResolveRequest, StreamItemStatus, StreamOperationKind,
+    StreamQueueItem, StreamWorkerEvent, StreamingHubState, MAX_PREFETCH_WORKERS,
+    MAX_RESOLVE_WORKERS,
 };
+use crate::dsp::{PlaybackErrorKind, PlaybackOwner, TrackCompletion};
 use crate::harvest::library_sync::{LibrarySyncEngine, TrackSortMode};
 use crate::harvest::playlist_parser::{PlaylistParser, StreamingService};
-use crate::harvest::stream_resolver::{AudioQualityTier, StreamResolver};
+use crate::harvest::stream_resolver::{
+    is_app_owned_cache_file, is_app_owned_cache_path, AudioQualityTier, StreamResolver,
+};
+#[cfg(test)]
+use crate::harvest::stream_resolver::{is_app_owned_cache_file_in, is_app_owned_cache_path_in};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
+fn try_acquire_worker_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+struct WorkerSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct AsyncPlayRequest {
+    idx: usize,
+    entry_id: u64,
+    queue_gen: u64,
+    op_id: u64,
+    path: PathBuf,
+    fmt_label: String,
+    from_cache: bool,
+}
+
 impl StreamingHubState {
+    pub(super) fn clear_active_playback_tracking(&mut self) {
+        self.active_playback_gen = None;
+        self.active_playback_entry_id = None;
+        self.active_playback_path = None;
+        self.active_playback_fmt_label = None;
+        self.active_playback_from_cache = false;
+    }
+
+    fn is_removable_cache_file(&self, path: &Path) -> bool {
+        #[cfg(test)]
+        if let Some(ref override_dir) = self.cache_dir_override {
+            return is_app_owned_cache_file_in(path, override_dir);
+        }
+        is_app_owned_cache_file(path)
+    }
+
+    fn is_removable_cache_path(&self, path: &Path) -> bool {
+        #[cfg(test)]
+        if let Some(ref override_dir) = self.cache_dir_override {
+            return is_app_owned_cache_path_in(path, override_dir);
+        }
+        is_app_owned_cache_path(path)
+    }
+
+    pub(super) fn clear_pending_play_resolve(&self) {
+        if let Ok(mut pool) = self.resolve_pool.lock() {
+            pool.pending = None;
+        }
+    }
+
+    pub fn seek_active_track_by(&mut self, delta_secs: f32) {
+        let Some(ref p) = self.player else {
+            return;
+        };
+        p.seek_by(delta_secs);
+        if p.is_streaming_mode() {
+            let new_gen = p.current_generation();
+            self.active_playback_gen = Some(new_gen);
+            if let Some(idx) = self.currently_playing_idx {
+                if let Some(item) = self.queue.get(idx) {
+                    self.active_playback_entry_id = Some(item.entry_id);
+                    self.active_playback_path = item.audio_file_path.clone();
+                    self.active_playback_fmt_label = Some(
+                        item.media_info
+                            .as_ref()
+                            .map(|m| m.format_label())
+                            .unwrap_or_else(|| "Audio".to_string()),
+                    );
+                    self.active_playback_from_cache = true;
+                }
+            }
+        }
+        let (cur, total) = p.position();
+        let sign = if delta_secs >= 0.0 { "+" } else { "" };
+        self.status_message = format!(
+            "Seek {sign}{:.0}s [{:.0}s / {:.0}s]",
+            delta_secs, cur, total
+        );
+    }
+
+    pub fn active_resolve_workers(&self) -> usize {
+        self.resolve_pool
+            .lock()
+            .map(|p| p.active_workers)
+            .unwrap_or(0)
+    }
+
+    pub fn active_prefetch_workers(&self) -> usize {
+        self.active_prefetch_workers.load(Ordering::Acquire)
+    }
+
+    fn spawn_play_resolve(&mut self, req: PendingResolveRequest) {
+        let req_op_id = req.op_id;
+        let req_entry_id = req.entry_id;
+        {
+            let mut pool = self.resolve_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.active_workers < MAX_RESOLVE_WORKERS {
+                pool.active_workers += 1;
+            } else {
+                // Coalesce superseded play-resolve requests under the same lock as worker exit
+                // so a pending request can never hit a lost-wakeup window.
+                pool.pending = Some(req);
+                return;
+            }
+        }
+        struct ResolvePoolGuard {
+            pool: Arc<Mutex<super::ResolvePoolState>>,
+            completed: bool,
+        }
+        impl Drop for ResolvePoolGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.active_workers = pool.active_workers.saturating_sub(1);
+                    if pool.active_workers == 0 {
+                        pool.pending = None;
+                    }
+                }
+            }
+        }
+
+        let pool_arc = Arc::clone(&self.resolve_pool);
+        let tx = self.stream_tx.clone();
+        let spawn_res = thread::Builder::new()
+            .name(format!("orchestria-resolve-{}", req_op_id))
+            .spawn(move || {
+                let mut guard = ResolvePoolGuard {
+                    pool: Arc::clone(&pool_arc),
+                    completed: false,
+                };
+                let mut next_req = Some(req);
+                while let Some(cur) = next_req {
+                    let outcome = if let Some(url) = cur.direct_url {
+                        StreamResolver::resolve_and_fetch_direct_url(&url, &cur.artist, &cur.title)
+                    } else if let Some(hit) =
+                        StreamResolver::find_cached_audio_file(&cur.query, &cur.artist, &cur.title)
+                    {
+                        Ok(hit)
+                    } else {
+                        StreamResolver::resolve_and_fetch_audio(&cur.query, &cur.artist, &cur.title)
+                    };
+                    let _ = tx.send(StreamWorkerEvent {
+                        operation_id: cur.op_id,
+                        queue_generation: cur.queue_gen,
+                        entry_id: cur.entry_id,
+                        kind: StreamOperationKind::Play,
+                        outcome,
+                    });
+                    let mut pool = pool_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    next_req = pool.pending.take();
+                    if next_req.is_none() {
+                        pool.active_workers = pool.active_workers.saturating_sub(1);
+                        guard.completed = true;
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            {
+                let mut pool = self.resolve_pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.active_workers = pool.active_workers.saturating_sub(1);
+                if pool.active_workers == 0 {
+                    pool.pending = None;
+                }
+            }
+            if self.active_play_op_id == Some(req_op_id) {
+                self.active_play_op_id = None;
+            }
+            let msg = format!("Resolve worker spawn failed: {}", err);
+            if let Some(idx) = self.find_index_by_entry_id(req_entry_id) {
+                if self.queue[idx].active_op_id == Some(req_op_id) {
+                    self.queue[idx].active_op_id = None;
+                    self.queue[idx].status = StreamItemStatus::Failed(msg.clone());
+                }
+            }
+            self.status_message = msg;
+        }
+    }
+
+    /// Unified asynchronous playback request path shared by cached and newly resolved tracks.
+    /// Keeps the queue item in `Resolving` (loading) state until `TrackPlayer` publishes a
+    /// matching `AsyncLoadResult` accepted in `poll_stream_worker()`.
+    fn start_async_playback(&mut self, req: AsyncPlayRequest) {
+        let AsyncPlayRequest {
+            idx,
+            entry_id,
+            queue_gen,
+            op_id,
+            path,
+            fmt_label,
+            from_cache,
+        } = req;
+        let (query, artist, title) = match self.queue.get(idx) {
+            Some(item) => (
+                item.source_query.clone(),
+                item.artist.clone(),
+                item.title.clone(),
+            ),
+            None => return,
+        };
+        let (playback_source, matched_recording) =
+            crate::harvest::stream_resolver::describe_playback_source(&query, &path, from_cache);
+        self.match_metadata
+            .entry(entry_id)
+            .and_modify(|m| {
+                m.playback_source = playback_source.clone();
+                m.from_cache = from_cache;
+            })
+            .or_insert(super::StreamMatchMeta {
+                playback_source,
+                matched_recording,
+                from_cache,
+            });
+
+        if let Some(ref p) = self.player {
+            let gen = p.start_streaming_session(
+                path.clone(),
+                0.0,
+                true,
+                PlaybackOwner::StreamingHub,
+                entry_id,
+                queue_gen,
+            );
+            // Ownership transferred to the player's bounded async decode session.
+            self.active_play_op_id = None;
+            if let Some(item) = self.queue.get_mut(idx) {
+                item.status = StreamItemStatus::Resolving;
+                item.active_op_id = None;
+            }
+            self.currently_playing_idx = Some(idx);
+            self.active_playback_gen = Some(gen);
+            self.active_playback_entry_id = Some(entry_id);
+            self.active_playback_path = Some(path);
+            self.active_playback_fmt_label = Some(fmt_label.clone());
+            self.active_playback_from_cache = from_cache;
+            self.status_message = format!("Loading: {} - {} [{}]", artist, title, fmt_label);
+        } else {
+            self.active_play_op_id = Some(op_id);
+            if let Some(item) = self.queue.get_mut(idx) {
+                item.status = StreamItemStatus::Resolving;
+                item.active_op_id = Some(op_id);
+            }
+            self.status_message = format!("Loading: {} - {} [{}]", artist, title, fmt_label);
+        }
+    }
     pub(super) fn discovered_tracks_to_queue_items(
         tracks: Vec<crate::harvest::library_sync::DiscoveredTrackItem>,
     ) -> Vec<StreamQueueItem> {
@@ -52,6 +316,8 @@ impl StreamingHubState {
             }
             self.queue_generation = self.queue_generation.wrapping_add(1);
             self.active_play_op_id = None;
+            self.clear_pending_play_resolve();
+            self.clear_active_playback_tracking();
             self.shuffle_history.clear();
             self.queue = organized;
             self.ensure_unique_entry_ids();
@@ -288,12 +554,13 @@ impl StreamingHubState {
                     )
                 };
 
-                // Skip if an operation is already in flight for this entry or audio is cached on disk
-                if has_pending_op
-                    || is_resolving
-                    || existing_path.as_ref().map(|p| p.exists()).unwrap_or(false)
-                    || StreamResolver::find_cached_audio_file(&query, &artist, &title).is_some()
-                {
+                // Skip if an operation is already in flight for this entry, audio path is already
+                // known, or the single prefetch worker slot is already occupied.
+                // Disk cache checks run strictly on the background prefetch worker, never on UI.
+                if has_pending_op || is_resolving || existing_path.is_some() {
+                    return;
+                }
+                if !try_acquire_worker_slot(&self.active_prefetch_workers, MAX_PREFETCH_WORKERS) {
                     return;
                 }
 
@@ -301,17 +568,35 @@ impl StreamingHubState {
                 let queue_gen = self.queue_generation;
                 self.queue[next_idx].active_op_id = Some(op_id);
 
+                let workers = Arc::clone(&self.active_prefetch_workers);
                 let tx = self.stream_tx.clone();
-                thread::spawn(move || {
-                    let outcome = StreamResolver::resolve_and_fetch_audio(&query, &artist, &title);
-                    let _ = tx.send(StreamWorkerEvent {
-                        operation_id: op_id,
-                        queue_generation: queue_gen,
-                        entry_id,
-                        kind: StreamOperationKind::Prefetch,
-                        outcome,
+                let spawn_res = thread::Builder::new()
+                    .name(format!("orchestria-prefetch-{}", op_id))
+                    .spawn(move || {
+                        let _guard = WorkerSlotGuard(workers);
+                        let outcome = if let Some(hit) =
+                            StreamResolver::find_cached_audio_file(&query, &artist, &title)
+                        {
+                            Ok(hit)
+                        } else {
+                            StreamResolver::resolve_and_fetch_audio(&query, &artist, &title)
+                        };
+                        let _ = tx.send(StreamWorkerEvent {
+                            operation_id: op_id,
+                            queue_generation: queue_gen,
+                            entry_id,
+                            kind: StreamOperationKind::Prefetch,
+                            outcome,
+                        });
                     });
-                });
+                if spawn_res.is_err() {
+                    self.active_prefetch_workers.fetch_sub(1, Ordering::Release);
+                    if let Some(item) = self.queue.get_mut(next_idx) {
+                        if item.active_op_id == Some(op_id) {
+                            item.active_op_id = None;
+                        }
+                    }
+                }
             }
         }
     }
@@ -329,6 +614,7 @@ impl StreamingHubState {
 
         // 2. Cancel any prior active play operation and update status of previous track
         self.active_play_op_id = None;
+        self.clear_active_playback_tracking();
         if let Some(prev) = self.currently_playing_idx {
             if prev != idx {
                 if let Some(item) = self.queue.get_mut(prev) {
@@ -343,82 +629,47 @@ impl StreamingHubState {
             }
         }
 
-        // 3. Immediately mark current track as active in UI state
+        // 3. Immediately mark current track as active and loading in UI state
         self.currently_playing_idx = Some(idx);
         self.selected_idx = idx;
         self.queue_list_state.select(Some(idx));
 
-        let (entry_id, artist, title, query, existing_path) = {
+        let (entry_id, artist, title, query, existing_path, cached_fmt_label) = {
             let item = &self.queue[idx];
+            let fmt_label = item
+                .media_info
+                .as_ref()
+                .map(|m| m.format_label())
+                .unwrap_or_else(|| "Audio".to_string());
             (
                 item.entry_id,
                 item.artist.clone(),
                 item.title.clone(),
                 item.source_query.clone(),
                 item.audio_file_path.clone(),
+                fmt_label,
             )
         };
 
-        // Instant Cache Fast-Path: Check if audio is already present on disk
-        let cached_hit = existing_path
-            .filter(|p| p.exists())
-            .and_then(|p| {
-                let props = self.queue[idx]
-                    .media_info
-                    .clone()
-                    .or_else(|| crate::harvest::stream_resolver::probe_media(&p));
-                let (tier, label) = match props {
-                    Some(ref m) => (m.quality_tier(), m.format_label()),
-                    None => (AudioQualityTier::Unknown, "Unknown".to_string()),
-                };
-                if let Some(item) = self.queue.get_mut(idx) {
-                    item.media_info = props.clone();
-                    item.quality_tier = tier;
-                }
-                Some((p, tier, label))
-            })
-            .or_else(|| {
-                StreamResolver::find_cached_audio_file(&query, &artist, &title).map(
-                    |(p, props, tier, label)| {
-                        if let Some(item) = self.queue.get_mut(idx) {
-                            item.audio_file_path = Some(p.clone());
-                            item.media_info = Some(props);
-                            item.quality_tier = tier;
-                        }
-                        (p, tier, label)
-                    },
-                )
-            });
-
-        if let Some((path, _, fmt_label)) = cached_hit {
-            let (playback_source, matched_recording) =
-                crate::harvest::stream_resolver::describe_playback_source(&query, &path, true);
-            self.match_metadata
-                .entry(entry_id)
-                .or_insert_with(|| super::StreamMatchMeta {
-                    playback_source,
-                    matched_recording,
-                    from_cache: true,
-                });
-            if let Some(ref p) = self.player {
-                if p.load_file(&path).is_ok() {
-                    p.play();
-                    if let Some(item) = self.queue.get_mut(idx) {
-                        item.status = StreamItemStatus::Playing;
-                        item.active_op_id = None;
-                    }
-                    self.status_message = format!(
-                        "Instant Playback: {} - {} [{} | Active DSP]",
-                        artist, title, fmt_label
-                    );
-                    self.prefetch_next_track();
-                    return;
-                }
-            }
-        }
-
         let op_id = self.allocate_operation_id();
         let queue_gen = self.queue_generation;
+
+        // Route both known-path (cache hit) and unresolved tracks through the same async path.
+        // Never call `probe_media`, `find_cached_audio_file`, or synchronous decode on the UI thread.
+        if let Some(path) = existing_path {
+            self.clear_pending_play_resolve();
+            self.start_async_playback(AsyncPlayRequest {
+                idx,
+                entry_id,
+                queue_gen,
+                op_id,
+                path,
+                fmt_label: cached_fmt_label,
+                from_cache: true,
+            });
+            return;
+        }
+
         self.active_play_op_id = Some(op_id);
         if let Some(item) = self.queue.get_mut(idx) {
             item.status = StreamItemStatus::Resolving;
@@ -429,16 +680,14 @@ impl StreamingHubState {
             artist, title
         );
 
-        let tx = self.stream_tx.clone();
-        thread::spawn(move || {
-            let outcome = StreamResolver::resolve_and_fetch_audio(&query, &artist, &title);
-            let _ = tx.send(StreamWorkerEvent {
-                operation_id: op_id,
-                queue_generation: queue_gen,
-                entry_id,
-                kind: StreamOperationKind::Play,
-                outcome,
-            });
+        self.spawn_play_resolve(PendingResolveRequest {
+            op_id,
+            queue_gen,
+            entry_id,
+            query,
+            artist,
+            title,
+            direct_url: None,
         });
     }
 
@@ -588,7 +837,15 @@ impl StreamingHubState {
             }
         }
 
-        while let Ok(ev) = self.stream_rx.try_recv() {
+        const MAX_STREAM_SCAN_PER_TICK: usize = 512;
+        const MAX_STREAM_HANDLED_PER_TICK: usize = 64;
+        let mut scanned = 0usize;
+        let mut handled = 0usize;
+        while scanned < MAX_STREAM_SCAN_PER_TICK && handled < MAX_STREAM_HANDLED_PER_TICK {
+            let Ok(ev) = self.stream_rx.try_recv() else {
+                break;
+            };
+            scanned += 1;
             // Reject any event belonging to an invalidated queue generation (e.g. after clear/refill).
             if ev.queue_generation != self.queue_generation {
                 continue;
@@ -607,6 +864,7 @@ impl StreamingHubState {
             {
                 continue;
             }
+            handled += 1;
 
             // Consume the operation token before mutating item state.
             self.queue[idx].active_op_id = None;
@@ -639,26 +897,16 @@ impl StreamingHubState {
                         });
 
                     // Prefetch results cache path/format only and must NEVER initiate playback.
-                    if ev.kind == StreamOperationKind::Play {
-                        if let Some(ref p) = self.player {
-                            match p.load_file(&path) {
-                                Ok(_) => {
-                                    p.play();
-                                    self.currently_playing_idx = Some(idx);
-                                    self.queue[idx].status = StreamItemStatus::Playing;
-                                    self.status_message = format!(
-                                        "Now Streaming: {} - {} [{} | DSP Rack Active]",
-                                        self.queue[idx].artist, self.queue[idx].title, fmt_label
-                                    );
-                                    self.prefetch_next_track();
-                                }
-                                Err(err) => {
-                                    self.queue[idx].status = StreamItemStatus::Failed(err.clone());
-                                    self.status_message = format!("Playback error: {}", err);
-                                    let _ = std::fs::remove_file(&path);
-                                }
-                            }
-                        }
+                    if ev.kind == StreamOperationKind::Play && self.player.is_some() {
+                        self.start_async_playback(AsyncPlayRequest {
+                            idx,
+                            entry_id: ev.entry_id,
+                            queue_gen: ev.queue_generation,
+                            op_id: ev.operation_id,
+                            path,
+                            fmt_label,
+                            from_cache: false,
+                        });
                     }
                 }
                 Err(err) => {
@@ -671,34 +919,207 @@ impl StreamingHubState {
             }
         }
 
-        // Autoplay & Loop handling: When current track finishes playing
-        if let Some(ref p) = self.player {
-            if p.consume_finished() {
-                if let Some(curr) = self.currently_playing_idx {
-                    if self.loop_mode == LoopMode::Single {
-                        // Rewind directly in memory with zero network delay and replay
-                        p.restart();
-                        if let Some(item) = self.queue.get(curr) {
-                            self.status_message = format!(
-                                "Looping Track: {} - {} [Single Repeat Active]",
-                                item.artist, item.title
-                            );
+        // Drain bounded async decode completion reports strictly for StreamingHub.
+        const MAX_ASYNC_RESULTS_PER_TICK: usize = 16;
+        for _ in 0..MAX_ASYNC_RESULTS_PER_TICK {
+            let Some(res) = self
+                .player
+                .as_ref()
+                .and_then(|p| p.poll_async_load_for_owner(PlaybackOwner::StreamingHub))
+            else {
+                break;
+            };
+            if res.owner != PlaybackOwner::StreamingHub
+                || res.owner_context_id != self.queue_generation
+            {
+                continue;
+            }
+            let current_gen_matches = self
+                .player
+                .as_ref()
+                .map(|p| p.current_generation() == res.generation)
+                .unwrap_or(false);
+            if !current_gen_matches {
+                continue;
+            }
+            let active_entry_matches = self
+                .currently_playing_idx
+                .and_then(|i| self.queue.get(i))
+                .map(|item| item.entry_id == res.owner_entry_id)
+                .unwrap_or(false);
+            let tracked_matches = self.active_playback_gen == Some(res.generation)
+                && self.active_playback_entry_id == Some(res.owner_entry_id);
+            if !tracked_matches && !active_entry_matches {
+                continue;
+            }
+            let Some(idx) = self.find_index_by_entry_id(res.owner_entry_id) else {
+                self.clear_active_playback_tracking();
+                continue;
+            };
+            if self.currently_playing_idx != Some(idx) {
+                self.clear_active_playback_tracking();
+                continue;
+            }
+            let fmt_label = self
+                .active_playback_fmt_label
+                .clone()
+                .or_else(|| {
+                    self.queue[idx]
+                        .media_info
+                        .as_ref()
+                        .map(|m| m.format_label())
+                })
+                .unwrap_or_else(|| "Audio".to_string());
+            let from_cache = self.active_playback_from_cache;
+            let expected_path = self
+                .active_playback_path
+                .clone()
+                .or_else(|| self.queue[idx].audio_file_path.clone());
+            self.clear_active_playback_tracking();
+
+            match res.result {
+                Ok(_info) => {
+                    let (artist, title) = {
+                        let item = &mut self.queue[idx];
+                        item.status = if res.autoplay {
+                            StreamItemStatus::Playing
+                        } else {
+                            StreamItemStatus::Paused
+                        };
+                        (item.artist.clone(), item.title.clone())
+                    };
+                    if res.autoplay {
+                        let keep_loop_banner = self.loop_mode == LoopMode::Single
+                            && self.status_message.starts_with("Looping Track:");
+                        if !keep_loop_banner {
+                            self.status_message = if from_cache {
+                                format!(
+                                    "Instant Playback: {} - {} [{} | Active DSP]",
+                                    artist, title, fmt_label
+                                )
+                            } else {
+                                format!(
+                                    "Now Streaming: {} - {} [{} | DSP Rack Active]",
+                                    artist, title, fmt_label
+                                )
+                            };
+                            self.prefetch_next_track();
                         }
                     } else {
-                        if let Some(item) = self.queue.get_mut(curr) {
-                            item.status = StreamItemStatus::Completed;
+                        self.status_message = format!("Loaded: {} - {} (Paused)", artist, title);
+                    }
+                }
+                Err(err) => {
+                    let kind = res.error_kind.unwrap_or(PlaybackErrorKind::DecoderFailed);
+                    match kind {
+                        PlaybackErrorKind::Cancelled => {}
+                        PlaybackErrorKind::MissingFile => {
+                            if expected_path.as_deref() == Some(res.path.as_path())
+                                && self.is_removable_cache_path(&res.path)
+                            {
+                                self.queue[idx].audio_file_path = None;
+                                self.queue[idx].media_info = None;
+                                self.queue[idx].quality_tier = AudioQualityTier::Unknown;
+                            }
+                            let msg = format!("Missing file: {}", err);
+                            self.queue[idx].status = StreamItemStatus::Failed(msg.clone());
+                            self.status_message =
+                                format!("Missing file '{}': {}", res.path.display(), err);
                         }
-                        if self.shuffle
-                            || curr + 1 < self.queue.len()
-                            || self.loop_mode == LoopMode::All
-                        {
-                            self.play_next();
-                        } else {
-                            p.stop();
-                            self.status_message = "Queue finished. Autoplay idle. Press [R] to Loop or [Z] to Shuffle.".to_string();
+                        PlaybackErrorKind::MissingDecoder => {
+                            let msg = format!("Missing decoder: {}", err);
+                            self.queue[idx].status = StreamItemStatus::Failed(msg.clone());
+                            self.status_message = msg;
+                        }
+                        PlaybackErrorKind::CorruptCache | PlaybackErrorKind::DecoderFailed => {
+                            let matches_active_path =
+                                expected_path.as_deref() == Some(res.path.as_path());
+                            if matches_active_path && self.is_removable_cache_file(&res.path) {
+                                let _ = std::fs::remove_file(&res.path);
+                                self.queue[idx].audio_file_path = None;
+                                self.queue[idx].media_info = None;
+                                self.queue[idx].quality_tier = AudioQualityTier::Unknown;
+                                let msg = format!("Corrupt cache removed: {}", err);
+                                self.queue[idx].status = StreamItemStatus::Failed(msg.clone());
+                                self.status_message = msg;
+                            } else {
+                                let msg = format!("Decoder error: {}", err);
+                                self.queue[idx].status = StreamItemStatus::Failed(msg.clone());
+                                self.status_message = msg;
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        // Autoplay & Loop handling: consume completion only when StreamingHub owns the session.
+        let completion = self
+            .player
+            .as_ref()
+            .and_then(|p| p.consume_completion_if_owner(PlaybackOwner::StreamingHub));
+        if let Some(completion) = completion {
+            self.handle_track_completion(completion);
+        }
+    }
+
+    /// Handles a verified end-of-track event belonging strictly to `PlaybackOwner::StreamingHub`.
+    pub(crate) fn handle_track_completion(&mut self, completion: TrackCompletion) {
+        let session = completion.session;
+        if session.owner != PlaybackOwner::StreamingHub {
+            return;
+        }
+        if session.owner_context_id != self.queue_generation {
+            return;
+        }
+        let Some(curr) = self.find_index_by_entry_id(session.owner_entry_id) else {
+            return;
+        };
+        if self.currently_playing_idx != Some(curr) {
+            return;
+        }
+        let Some(ref p) = self.player else {
+            return;
+        };
+        if self.loop_mode == LoopMode::Single {
+            // Rewind via the active session (async reopen in streaming mode) and track generation.
+            p.restart();
+            let restarted_gen = p.current_generation();
+            let (entry_id, path, fmt_label) = match self.queue.get(curr) {
+                Some(item) => (
+                    item.entry_id,
+                    item.audio_file_path.clone(),
+                    item.media_info
+                        .as_ref()
+                        .map(|m| m.format_label())
+                        .unwrap_or_else(|| "Audio".to_string()),
+                ),
+                None => (session.owner_entry_id, None, "Audio".to_string()),
+            };
+            if p.is_streaming_mode() {
+                self.active_playback_gen = Some(restarted_gen);
+                self.active_playback_entry_id = Some(entry_id);
+                self.active_playback_path = path;
+                self.active_playback_fmt_label = Some(fmt_label);
+                self.active_playback_from_cache = true;
+            }
+            if let Some(item) = self.queue.get(curr) {
+                self.status_message = format!(
+                    "Looping Track: {} - {} [Single Repeat Active]",
+                    item.artist, item.title
+                );
+            }
+        } else {
+            if let Some(item) = self.queue.get_mut(curr) {
+                item.status = StreamItemStatus::Completed;
+            }
+            if self.shuffle || curr + 1 < self.queue.len() || self.loop_mode == LoopMode::All {
+                self.play_next();
+            } else {
+                p.stop();
+                self.status_message =
+                    "Queue finished. Autoplay idle. Press [R] to Loop or [Z] to Shuffle."
+                        .to_string();
             }
         }
     }
@@ -763,23 +1184,22 @@ impl StreamingHubState {
         }
         let op_id = self.allocate_operation_id();
         let queue_gen = self.queue_generation;
+        self.clear_active_playback_tracking();
         self.currently_playing_idx = Some(idx);
         self.active_play_op_id = Some(op_id);
         self.queue[idx].status = StreamItemStatus::Resolving;
         self.queue[idx].active_op_id = Some(op_id);
         self.status_message = format!("Switching playback match to '{}'...", candidate.title);
 
-        let url = candidate.url;
-        let tx = self.stream_tx.clone();
-        thread::spawn(move || {
-            let outcome = StreamResolver::resolve_and_fetch_direct_url(&url, &artist, &title);
-            let _ = tx.send(StreamWorkerEvent {
-                operation_id: op_id,
-                queue_generation: queue_gen,
-                entry_id,
-                kind: StreamOperationKind::Play,
-                outcome,
-            });
+        let query = self.queue[idx].source_query.clone();
+        self.spawn_play_resolve(PendingResolveRequest {
+            op_id,
+            queue_gen,
+            entry_id,
+            query,
+            artist,
+            title,
+            direct_url: Some(candidate.url),
         });
     }
 }

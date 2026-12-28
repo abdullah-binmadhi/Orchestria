@@ -243,6 +243,31 @@ pub struct App {
     pub last_click: Option<(Instant, u16, u16)>,
 }
 
+/// Single authoritative dispatch point for end-of-track completions across workspaces.
+///
+/// Consumes at most one verified completion from the shared `TrackPlayer` and delivers it
+/// exclusively to the session owner captured when playback began, independent of UI focus
+/// or stale album context.
+pub(crate) fn dispatch_playback_completion(
+    downloader: &mut DownloaderState,
+    streaming_hub: &mut crate::ui::StreamingHubState,
+) {
+    let Some(completion) = downloader.player.consume_completion() else {
+        return;
+    };
+    match completion.session.owner {
+        crate::dsp::PlaybackOwner::Library => {
+            if !downloader.editor.loop_preview && downloader.active_album_context.is_some() {
+                let _ = downloader.play_adjacent_library_track(1);
+            }
+        }
+        crate::dsp::PlaybackOwner::StreamingHub => {
+            streaming_hub.handle_track_completion(completion);
+        }
+        crate::dsp::PlaybackOwner::Editor | crate::dsp::PlaybackOwner::None => {}
+    }
+}
+
 /// Puts the terminal into TUI mode and restores it on drop, so every exit path (including early `?`
 /// returns from the event loop) leaves the shell usable.
 ///
@@ -745,13 +770,8 @@ impl App {
             // Poll any background downloader worker updates
             self.downloader.poll_updates();
 
-            // Auto-advance to the next track when playing an album from Library
-            if !self.downloader.editor.loop_preview
-                && self.downloader.active_album_context.is_some()
-                && self.downloader.player.consume_finished()
-            {
-                let _ = self.downloader.play_adjacent_library_track(1);
-            }
+            // Single authoritative dispatch point for end-of-track completions.
+            dispatch_playback_completion(&mut self.downloader, &mut self.streaming_hub);
 
             // Poll background streaming hub worker updates
             self.streaming_hub.poll_stream_worker();

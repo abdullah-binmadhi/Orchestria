@@ -421,6 +421,11 @@ fn test_autoplay_queue_advancement() {
     });
 
     state.currently_playing_idx = Some(0);
+    player.set_session_owner_for_test(
+        crate::dsp::PlaybackOwner::StreamingHub,
+        state.queue[0].entry_id,
+        state.queue_generation,
+    );
 
     // Simulate player finishing first song
     player.set_finished(true);
@@ -550,6 +555,11 @@ fn test_loop_mode_cycling_and_single_track_rewind() {
     state.currently_playing_idx = Some(0);
     state.selected_idx = 0;
     state.queue[0].status = StreamItemStatus::Playing;
+    player.set_session_owner_for_test(
+        crate::dsp::PlaybackOwner::StreamingHub,
+        state.queue[0].entry_id,
+        state.queue_generation,
+    );
 
     // Simulate track finish
     player.set_finished(true);

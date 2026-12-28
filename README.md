@@ -12,11 +12,11 @@
 
 ### Tune your headphones across apps. Play and organize your music from the terminal.
 
-![Version](https://img.shields.io/badge/version-v1.5.1-6366f1?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.5.2-6366f1?style=flat-square)
 ![CI](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/ci.yml/badge.svg)
 ![Nightly](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/nightly.yml/badge.svg)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-522%20passing-10b981?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-550%20passing-10b981?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square)
 
 Works with **mouse & keyboard** · Runs on **macOS, Windows & Linux** · **Updates itself** automatically
@@ -279,7 +279,7 @@ sequenceDiagram
 
 ```text
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────╮
-│  ORCHESTRIA v1.3.0                                   [VOL: 65%]  [PRESET: Balanced]  [OEM+ Pure]  │
+│  ORCHESTRIA v1.5.2                                   [VOL: 65%]  [PRESET: Balanced]  [OEM+ Pure]  │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────┤
 │  Search or paste link: [ https://music.youtube.com/playlist?list=...                       ]      │
 ├────────────────────────────────────────────────────────────────┬──────────────────────────────────┤

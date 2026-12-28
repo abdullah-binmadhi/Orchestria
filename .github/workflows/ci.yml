@@ -89,9 +89,11 @@ jobs:
         shell: bash
         env:
           RUST_BACKTRACE: 1
+          ORCHESTRIA_COMMIT_SHA: ${{ github.sha }}
           ORCHESTRIA_ACCURACY_REPORT_DIR: target/accuracy-reports
           ORCHESTRIA_RT_REPORT_DIR: target/rt-reports
           ORCHESTRIA_QUALIFICATION_REPORT_DIR: target/qualification-reports
+          ORCHESTRIA_SPECTRAL_REPORT_DIR: target/spectral-reports
           ORCHESTRIA_STRESS_REPORT_DIR: target/stress-reports
           ORCHESTRIA_REQUIRE_FFMPEG: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: |
@@ -99,11 +101,142 @@ jobs:
           mkdir -p target
           cargo test --locked -- --test-threads=1 | tee target/test_output.log
 
+      - name: Release real-time callback & A2 allocation gate (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          RUST_BACKTRACE: 1
+          ORCHESTRIA_COMMIT_SHA: ${{ github.sha }}
+          ORCHESTRIA_RT_REPORT_DIR: target/rt-reports-release
+        run: |
+          set -euo pipefail
+          mkdir -p target/rt-reports-release
+          {
+            echo "load_before=$(cat /proc/loadavg)"
+            cargo test --release --locked --test realtime_callback -- --test-threads=1 --nocapture
+            echo "load_after=$(cat /proc/loadavg)"
+          } | tee target/rt_release_output.log
+
+      - name: Verify required A1-A3, B1-B3 scenarios and reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=""
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+              PY="$cand"
+              break
+            fi
+          done
+          if [[ -z "$PY" ]]; then
+            echo "Missing executable python3/python interpreter" >&2
+            exit 1
+          fi
+          RUNNER_OS_VAL="${{ runner.os }}" "$PY" - <<'PY'
+          import json, os, re, sys
+
+          log_path = "target/test_output.log"
+          if not os.path.exists(log_path):
+              sys.exit("Missing target/test_output.log")
+          text = open(log_path, encoding="utf-8", errors="replace").read()
+
+          passed_tests = set(re.findall(r"^test (\S+) \.\.\. ok$", text, re.M))
+          ignored_tests = set(re.findall(r"^test (\S+) \.\.\. ignored$", text, re.M))
+
+          required_substrings = [
+              "a1_capacity_limits_are_reachable",
+              "a1_trim_reset_and_automatic_target_changes_preserve_input",
+              "a1_latency_uses_input_rate_for_both_cushion_targets",
+              "a1_steady_input",
+              "a1_clock_drift_and_variable_blocks",
+              "a1_starvation_recovery",
+              "a2_coalesces_superseded_requests_while_worker_is_gated",
+              "a2_stall_retains_same_format_and_fades_on_format_change",
+              "a2_full_ready_and_retire_queues_stay_bounded_and_recover",
+              "a2_invalid_ratios_shutdown_and_last_bank_destruction",
+              "a2_invalid_ratio_does_not_clobber_inflight_valid_request",
+              "a2_reader_drop_exits_worker_without_leaking_arc_or_thread",
+              "a2_rate_transitions_zero_alloc_and_spectrum",
+              "a3_callback_factory_refuses_duplicate_writer_handoff",
+              "a3_all_spare_slots_busy_skips_bounded_and_recovers",
+              "a3_model_checker_verifies_seqcst_and_catches_baseline_races",
+              "phase1_b1_superseded_results",
+              "phase1_b2_shared_completion",
+              "phase1_b3_decode_thread",
+              "b1_ten_thousand_seeded_switches_and_stale_guards",
+              "b2_all_completion_sequences_both_poll_orders",
+              "b2_stale_play_state_cas_cannot_pause_restarted_session",
+              "b2_in_memory_seek_preserves_playing_and_post_eof_toggle_resumes",
+              "b3_large_96khz_flac_truncated_corrupt_and_missing_decoder",
+              "b3_hung_ffmpeg_reaped_off_ui_and_prefetch_policy",
+              "phase3_exit_gate_80k_zero_alloc_callback_baseline",
+          ]
+
+          missing = []
+          skipped = []
+          for req in required_substrings:
+              if any(req in t for t in ignored_tests):
+                  skipped.append(req)
+              elif not any(req in t for t in passed_tests):
+                  missing.append(req)
+          if missing or skipped:
+              sys.exit(f"Required scenarios failed gate: missing={missing} skipped={skipped}")
+
+          required_reports = [
+              "target/accuracy-reports/audio_accuracy_report.json",
+              "target/rt-reports/realtime_callback_report.json",
+              "target/qualification-reports/release_qualification_report.json",
+          ]
+          if os.environ.get("RUNNER_OS_VAL") == "Linux":
+              required_reports.append("target/rt-reports-release/realtime_callback_report.json")
+              required_reports.append("target/spectral-reports/spectral_validation_report.json")
+
+          for path in required_reports:
+              if not os.path.exists(path):
+                  sys.exit(f"Missing required report: {path}")
+
+          rt_paths = ["target/rt-reports/realtime_callback_report.json"]
+          if os.environ.get("RUNNER_OS_VAL") == "Linux":
+              rt_paths.append("target/rt-reports-release/realtime_callback_report.json")
+
+          for rt_path in rt_paths:
+              data = json.load(open(rt_path, encoding="utf-8"))
+              scenarios = data.get("scenarios", [])
+              if len(scenarios) != 8:
+                  sys.exit(f"{rt_path}: expected 8 scenarios, got {len(scenarios)}")
+              for row in scenarios:
+                  for key in (
+                      "effective_target_frames",
+                      "accepted_frames",
+                      "dropped_frames",
+                      "underruns",
+                      "injection_ranges",
+                      "depletion_calls",
+                      "refill_calls",
+                  ):
+                      if key not in row:
+                          sys.exit(f"{rt_path}: missing {key} in row {row}")
+                  if row["allocs"] != 0 or row["deallocs"] != 0 or row["reallocs"] != 0:
+                      sys.exit(f"{rt_path}: non-zero callback heap activity in {row}")
+                  if row["dropped_frames"] != 0 or row["underruns"] != 2:
+                      sys.exit(f"{rt_path}: unexpected frame/underrun counts in {row}")
+                  if len(row["depletion_calls"]) != 2 or any(d is None for d in row["depletion_calls"]):
+                      sys.exit(f"{rt_path}: missing depletion telemetry in {row}")
+
+          print(f"[GATE OK] Verified {len(required_substrings)} required scenarios and {len(required_reports)} reports.")
+          PY
+
       - name: Summarize passed / failed / ignored / unavailable checks
         if: always()
         shell: bash
         run: |
-          PY="$(command -v python3 || command -v python || true)"
+          PY=""
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+              PY="$cand"
+              break
+            fi
+          done
           if [[ -z "$PY" ]]; then
             echo "Python unavailable; skipping test summary parser." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -139,9 +272,12 @@ jobs:
           path: |
             target/accuracy-reports/
             target/rt-reports/
+            target/rt-reports-release/
             target/qualification-reports/
+            target/spectral-reports/
             target/stress-reports/
             target/test_output.log
+            target/rt_release_output.log
           if-no-files-found: warn
 
   coverage:

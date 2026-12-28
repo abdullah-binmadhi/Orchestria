@@ -50,15 +50,26 @@ jobs:
       - name: Run randomized stress & fuzzing suite
         env:
           RUST_BACKTRACE: 1
+          ORCHESTRIA_REQUIRE_FFMPEG: "1"
           ORCHESTRIA_STRESS_SEED: ${{ inputs.seed || 'random' }}
           ORCHESTRIA_STRESS_FRAMES: ${{ inputs.stress_frames || '2400000' }}
+          ORCHESTRIA_STRESS_QUEUE_OPS: "10000"
+          ORCHESTRIA_STRESS_DSP_STEPS: "2000"
           ORCHESTRIA_STRESS_REPORT_DIR: target/stress-reports
         run: cargo test --locked --test nightly_stress -- --test-threads=1 --nocapture
 
       - name: Run release-mode 80,000-callback allocation & latency gate
         env:
+          ORCHESTRIA_COMMIT_SHA: ${{ github.sha }}
           ORCHESTRIA_RT_REPORT_DIR: target/rt-reports
-        run: cargo test --release --locked --test realtime_callback -- --nocapture
+        run: |
+          set -euo pipefail
+          mkdir -p target/rt-reports
+          echo "load_before=$(cat /proc/loadavg)"
+          cargo test --release --locked --test realtime_callback -- --test-threads=1 --nocapture
+          echo "load_after=$(cat /proc/loadavg)"
+          test -f target/stress-reports/nightly_stress_report.md
+          test -f target/rt-reports/realtime_callback_report.json
 
       - name: Publish nightly summary and failing seed (if any)
         if: always()

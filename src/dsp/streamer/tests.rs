@@ -675,6 +675,22 @@ fn test_underrun_window_fast_clears_after_two_clean_windows() {
 }
 
 #[test]
+fn a1_latency_uses_input_rate_for_both_cushion_targets() {
+    let _audio_guard = lock_audio_hw();
+    let mut streamer = AudioStreamer::new(AudioPipeline::new(48_000.0));
+    let (_, mut reader) = create_servo_ring_buffer(4096, 256);
+    reader.set_nominal_ratio(2.0);
+    assert_eq!(reader.read(&mut [[0.0; 2]; 256]), 0);
+    streamer.servo_control = Some(reader.control());
+    let diag = streamer.diagnostic_snapshot();
+    assert_eq!(diag.servo_target_frames, 533);
+    assert!((diag.latency.ring_buffer_requested_ms - 256.0 / 96.0).abs() < 0.001);
+    assert!((diag.latency.ring_buffer_target_ms - 533.0 / 96.0).abs() < 0.001);
+    assert!((diag.latency.hw_buffer_target_ms - 512.0 / 48.0).abs() < 0.001);
+    assert!((diag.latency.total_buffer_target_ms - (512.0 / 48.0 + 533.0 / 96.0)).abs() < 0.001);
+}
+
+#[test]
 fn test_force_resync_sets_grace_window_and_clears_hiccups() {
     let pipe = AudioPipeline::new(48000.0);
     let mut streamer = AudioStreamer::new(pipe);
@@ -718,6 +734,7 @@ fn test_grace_window_suppresses_transition_underruns_in_poll_health() {
     let mut out = vec![[0.0f32; 2]; 512];
     for _ in 0..4 {
         writer.write(&sine);
+        assert_eq!(reader.read(&mut out[..128]), 128);
         reader.read(&mut out);
     }
     assert!(ctrl.underrun_count() >= 4);
@@ -765,6 +782,8 @@ fn build_test_output_callback(
 ) -> impl FnMut(&mut [f32]) + Send + 'static {
     let initial_bank = pipe.prepare_param_bank(0);
     let (_param_tx, param_rx) = crate::dsp::create_param_slot_channel(8, initial_bank);
+    let (telemetry_tx, _telemetry_rx) =
+        crate::dsp::create_snapshot_channel(TelemetrySnapshot::default());
     let servo_control = reader.as_ref().map(|r| r.control());
     let factory = super::callback::OutputCallbackFactory {
         reader_handoff: Arc::new(Mutex::new(reader)),
@@ -772,9 +791,7 @@ fn build_test_output_callback(
         param_rx_handoff: Arc::new(Mutex::new(Some(param_rx))),
         analysis_tx_handoff: Arc::new(Mutex::new(None)),
         servo_control,
-        telemetry_out: Arc::new(crate::dsp::LockFreeSnapshot::new(
-            TelemetrySnapshot::default(),
-        )),
+        telemetry_tx_handoff: Arc::new(Mutex::new(Some(telemetry_tx))),
         callback_metrics: Arc::new(crate::dsp::CallbackMetrics::new()),
         test_active: Arc::new(AtomicBool::new(false)),
         test_mode_atomic: Arc::new(std::sync::atomic::AtomicU8::new(
@@ -792,6 +809,68 @@ fn build_test_output_callback(
         promote_rt_thread: false,
     };
     factory.build_cb()
+}
+
+#[test]
+fn a3_callback_factory_refuses_duplicate_writer_handoff() {
+    let mut pipe = AudioPipeline::new(48_000.0);
+    pipe.bypass = true;
+    let initial_bank = pipe.prepare_param_bank(0);
+    let (_param_tx, param_rx) = crate::dsp::create_param_slot_channel(8, initial_bank);
+    let (telemetry_tx, telemetry_rx) =
+        crate::dsp::create_snapshot_channel(TelemetrySnapshot::default());
+    let factory = super::callback::OutputCallbackFactory {
+        reader_handoff: Arc::new(Mutex::new(None)),
+        pipe_handoff: Arc::new(Mutex::new(Some(pipe))),
+        param_rx_handoff: Arc::new(Mutex::new(Some(param_rx))),
+        analysis_tx_handoff: Arc::new(Mutex::new(None)),
+        servo_control: None,
+        telemetry_tx_handoff: Arc::new(Mutex::new(Some(telemetry_tx))),
+        callback_metrics: Arc::new(crate::dsp::CallbackMetrics::new()),
+        test_active: Arc::new(AtomicBool::new(false)),
+        test_mode_atomic: Arc::new(std::sync::atomic::AtomicU8::new(
+            TestToneMode::AcousticHarmonics.to_u8(),
+        )),
+        is_paused_out: Arc::new(AtomicBool::new(false)),
+        player_arc: Arc::new(TrackPlayer::new(48_000.0)),
+        last_cb_arc: Arc::new(AtomicU64::new(0)),
+        dsp_load_arc: Arc::new(AtomicU32::new(0)),
+        hw_buf_arc: Arc::new(AtomicUsize::new(0)),
+        rendered_frames_arc: Arc::new(AtomicU64::new(0)),
+        sys_vol_arc: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        out_is_external_dac: false,
+        callback_sr: 48_000.0,
+        promote_rt_thread: false,
+    };
+
+    // An unused callback dropped before callback #0 (e.g., Fixed -> Default buffer retry)
+    // returns the unique SnapshotWriter to the factory.
+    {
+        let _cb_failed = factory.build_cb();
+    }
+    let mut cb1 = factory.build_cb();
+    assert!(
+        factory.telemetry_tx_handoff.lock().unwrap().is_none(),
+        "live callback must hold the sole SnapshotWriter"
+    );
+    // A second callback built while cb1 is live receives no writer and cannot alias cb1.
+    let mut cb2 = factory.build_cb();
+    let mut buf = vec![0.0f32; 128 * 2];
+    cb1(&mut buf);
+    assert_eq!(telemetry_rx.load().monotonic_seq, 1);
+    cb2(&mut buf);
+    assert_eq!(
+        telemetry_rx.load().monotonic_seq,
+        1,
+        "secondary callback must not share or publish to cb1's SnapshotWriter"
+    );
+    cb1(&mut buf);
+    assert_eq!(telemetry_rx.load().monotonic_seq, 2);
+
+    // Dropping an already-active callback retires its writer permanently rather than
+    // handing it to another stream closure.
+    drop(cb1);
+    assert!(factory.telemetry_tx_handoff.lock().unwrap().is_none());
 }
 
 #[test]

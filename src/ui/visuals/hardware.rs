@@ -453,10 +453,11 @@ impl VisualsDashboard {
             )),
             Line::from(Span::styled(
                 format!(
-                    " Buffer Target: {:.1}ms (HW {:.1} + Ring {:.1}) · Physical: {}",
+                    " Buffer Target: {:.1}ms (HW {:.1} + Ring {:.1}, requested {:.1}) · Physical: {}",
                     diag.latency.total_buffer_target_ms,
                     diag.latency.hw_buffer_target_ms,
                     diag.latency.ring_buffer_target_ms,
+                    diag.latency.ring_buffer_requested_ms,
                     phys_lbl
                 ),
                 Style::default().fg(theme.text_dim),

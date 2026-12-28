@@ -20,18 +20,18 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 use orchestria::dsp::analysis_worker::AnalysisWorker;
 use orchestria::dsp::biquad::{BiquadFilter, BiquadFilterType};
-use orchestria::dsp::callback_metrics::{CallbackMetrics, LockFreeSnapshot};
+use orchestria::dsp::callback_metrics::{create_snapshot_channel, CallbackMetrics};
 use orchestria::dsp::enhancer::{DacHardwareFlavor, MasteringPreset};
 use orchestria::dsp::limiter::LimiterMode;
 use orchestria::dsp::player::TrackPlayer;
-use orchestria::dsp::servo::create_servo_ring_buffer;
+use orchestria::dsp::servo::{create_servo_ring_buffer, ResamplingMode};
 use orchestria::dsp::streamer::callback::OutputCallbackFactory;
 use orchestria::dsp::streamer::TestToneMode;
 use orchestria::dsp::transport::{IpcAudioServer, ORCHESTRIA_TCP_PORT};
@@ -48,6 +48,8 @@ thread_local! {
     static TL_ALLOCS: Cell<usize> = const { Cell::new(0) };
     static TL_DEALLOCS: Cell<usize> = const { Cell::new(0) };
     static TL_REALLOCS: Cell<usize> = const { Cell::new(0) };
+    static TL_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+    static TL_FREE_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAllocator {
@@ -55,6 +57,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         GUARD_ACTIVE.with(|g| {
             if g.get() {
                 TL_ALLOCS.with(|c| c.set(c.get() + 1));
+                TL_ALLOC_BYTES.with(|c| c.set(c.get() + layout.size()));
             }
         });
         unsafe { System.alloc(layout) }
@@ -64,6 +67,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         GUARD_ACTIVE.with(|g| {
             if g.get() {
                 TL_DEALLOCS.with(|c| c.set(c.get() + 1));
+                TL_FREE_BYTES.with(|c| c.set(c.get() + layout.size()));
             }
         });
         unsafe { System.dealloc(ptr, layout) }
@@ -86,6 +90,8 @@ fn reset_rt_alloc_counters() {
     TL_ALLOCS.with(|c| c.set(0));
     TL_DEALLOCS.with(|c| c.set(0));
     TL_REALLOCS.with(|c| c.set(0));
+    TL_ALLOC_BYTES.with(|c| c.set(0));
+    TL_FREE_BYTES.with(|c| c.set(0));
 }
 
 fn read_rt_alloc_counters() -> (usize, usize, usize) {
@@ -100,6 +106,516 @@ fn with_rt_alloc_guard<F: FnOnce()>(f: F) {
     GUARD_ACTIVE.with(|g| g.set(true));
     f();
     GUARD_ACTIVE.with(|g| g.set(false));
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Signal {
+    Constant,
+    Tone,
+    Silence,
+}
+
+#[derive(Debug)]
+struct SteadyInput<'a> {
+    target: usize,
+    blocks: &'a [usize],
+    prefill: usize,
+    ratio: f64,
+    drift: f64,
+    mode: ResamplingMode,
+    signal: Signal,
+    calls: usize,
+}
+
+impl SteadyInput<'_> {
+    fn run(&self) {
+        let (mut writer, mut reader) = create_servo_ring_buffer(32_768, self.target);
+        reader.set_nominal_ratio(self.ratio);
+        reader.set_resampling_mode(self.mode);
+        let control = reader.control();
+        let max_block = *self.blocks.iter().max().unwrap();
+        let mut input = vec![[0.0; 2]; (max_block as f64 * self.ratio * 1.005).ceil() as usize];
+        let mut output = vec![[0.0; 2]; max_block];
+        let mut position = 0;
+        let mut fill = |frames: &mut [[f32; 2]]| {
+            for frame in frames {
+                *frame = match self.signal {
+                    Signal::Constant => [0.25; 2],
+                    Signal::Tone => {
+                        let value = 0.25 * (position as f64 * 0.04).sin() as f32;
+                        [value, -value]
+                    }
+                    Signal::Silence => [0.0; 2],
+                };
+                position += 1;
+            }
+        };
+        let mut prefill = vec![[0.0; 2]; self.prefill];
+        fill(&mut prefill);
+        assert_eq!(writer.write(&prefill), self.prefill);
+        let mut fraction = 0.0;
+        let mut first_audio = None;
+        let mut rendered = 0;
+        let mut consumed = 0;
+        let mut accepted = self.prefill;
+        let mut last = None;
+        let mut peak_error = 0.0_f32;
+        let mut startup = 0;
+        for call in 1..=self.calls {
+            let block = self.blocks[(call - 1) % self.blocks.len()];
+            let source = block as f64 * self.ratio * (1.0 + self.drift) + fraction;
+            let count = source.floor() as usize;
+            fraction = source - count as f64;
+            fill(&mut input[..count]);
+            let written = writer.write(&input[..count]);
+            accepted += written;
+            let before = reader.available();
+            let phase = reader.input_phase();
+            let bound = reader.block_demand(block);
+            let watermark = reader.startup_watermark(block);
+            let out = &mut output[..block];
+            let n = reader.read(out);
+            let used = before - reader.available();
+            consumed += used;
+            let effective = control.effective_target_frames();
+            let energy: f32 = out.iter().map(|frame| frame[0] * frame[0]).sum();
+            let trace = || {
+                format!(
+                "{self:?} call={call} occupancy={before} phase={phase} requested={} effective={effective} \
+                 watermark={watermark} ratio={} ppm={} energy={energy} written={written}/{count} \
+                 used={used} bound={bound} rendered={n} events={}",
+                    self.target, self.ratio, reader.pll_telemetry().2, control.underrun_count()
+                )
+            };
+            assert!(
+                written == count && control.underrun_count() == 0,
+                "{}",
+                trace()
+            );
+            if first_audio.is_none() {
+                assert_eq!(
+                    n,
+                    if before >= watermark { block } else { 0 },
+                    "{}",
+                    trace()
+                );
+                if n == 0 {
+                    assert!(energy == 0.0 && used == 0, "{}", trace());
+                    continue;
+                }
+                startup = watermark;
+                first_audio = Some(call);
+                assert!(used <= bound + 16, "{}", trace());
+                assert_eq!(control.pll_telemetry().0, before - 16);
+            } else {
+                assert!(n == block && used <= bound, "{}", trace());
+                assert_eq!(control.pll_telemetry().0, before);
+            }
+            rendered += n;
+            for &[left, right] in out.iter() {
+                let error = match self.signal {
+                    Signal::Constant => (left - 0.25).abs().max((right - 0.25).abs()),
+                    Signal::Silence => left.abs().max(right.abs()),
+                    Signal::Tone => {
+                        let jump = last.map_or(0.0, |prev: f32| (left - prev).abs());
+                        last = Some(left);
+                        (left + right).abs().max((jump - 0.03).max(0.0))
+                    }
+                };
+                assert!(error < 0.001, "{} error={error}", trace());
+                peak_error = peak_error.max(error);
+            }
+            if matches!(self.signal, Signal::Tone) && call > 2 {
+                assert!(energy > 0.005 * block as f32, "{}", trace());
+                let positive = out.iter().any(|frame| frame[0] > 0.2);
+                let negative = out.iter().any(|frame| frame[0] < -0.2);
+                assert!(positive && negative, "{}", trace());
+            }
+        }
+        let counts = control.frame_accounting();
+        let buffered = reader.available();
+        let effective = control.effective_target_frames();
+        assert_eq!(counts.accepted_frames, accepted as u64);
+        assert_eq!(counts.dropped_frames, 0);
+        assert_eq!(counts.underrun_events, 0);
+        assert_eq!(consumed + buffered, accepted);
+        let first = first_audio.expect("stream never started");
+        if self.blocks.len() == 1 && self.ratio == 1.0 && self.drift == 0.0 {
+            assert_eq!(
+                first,
+                startup
+                    .saturating_sub(self.prefill)
+                    .div_ceil(max_block)
+                    .max(1)
+            );
+        }
+        let frames_per_ms = 48.0 * self.ratio;
+        println!(
+            "A1 {self:?} startup={startup} first={first} effective={effective} \
+             requested_ms={:.3} effective_ms={:.3} accepted={accepted} dropped={} consumed={consumed} \
+             buffered={buffered} rendered={rendered} events={} peak_error={peak_error}",
+            self.target as f64 / frames_per_ms, effective as f64 / frames_per_ms,
+            counts.dropped_frames, counts.underrun_events
+        );
+    }
+}
+
+#[test]
+fn a1_steady_input() {
+    for (target, block, prefill) in [
+        (512, 512, 0),
+        (512, 512, 1024),
+        (1024, 512, 0),
+        (1024, 1024, 0),
+    ] {
+        for signal in [Signal::Constant, Signal::Tone] {
+            SteadyInput {
+                target,
+                blocks: &[block],
+                prefill,
+                ratio: 1.0,
+                drift: 0.0,
+                mode: ResamplingMode::AudiophileSinc,
+                signal,
+                calls: 10_000,
+            }
+            .run();
+        }
+    }
+}
+
+#[test]
+fn a1_clock_drift_and_variable_blocks() {
+    for mode in [ResamplingMode::AudiophileSinc, ResamplingMode::FastHermite] {
+        for blocks in [
+            &[64][..],
+            &[128],
+            &[256],
+            &[512],
+            &[1024],
+            &[257],
+            &[127, 1024, 65, 509],
+        ] {
+            for drift in [-0.005, 0.005] {
+                SteadyInput {
+                    target: 512,
+                    blocks,
+                    prefill: 0,
+                    ratio: 1.0,
+                    drift,
+                    mode,
+                    signal: Signal::Constant,
+                    calls: 2_000,
+                }
+                .run();
+            }
+        }
+        for ratio in [44_100.0 / 48_000.0, 48_000.0 / 44_100.0, 2.0] {
+            for drift in [-0.005, 0.005] {
+                SteadyInput {
+                    target: 256,
+                    blocks: &[127, 256, 129],
+                    prefill: 0,
+                    ratio,
+                    drift,
+                    mode,
+                    signal: Signal::Constant,
+                    calls: 512,
+                }
+                .run();
+            }
+        }
+    }
+    SteadyInput {
+        target: 64,
+        blocks: &[65, 511],
+        prefill: 0,
+        ratio: 1.0,
+        drift: 0.0,
+        mode: ResamplingMode::FastHermite,
+        signal: Signal::Silence,
+        calls: 1_000,
+    }
+    .run();
+}
+
+#[test]
+fn a1_starvation_recovery() {
+    for block in [64, 128, 256, 512, 1024] {
+        let (mut writer, mut reader) = create_servo_ring_buffer(32_768, 512);
+        let control = reader.control();
+        let input = vec![[0.25; 2]; block];
+        let mut out = vec![[0.0; 2]; block];
+        let watermark = reader.startup_watermark(block);
+        assert_eq!(writer.write(&vec![[0.25; 2]; watermark]), watermark);
+        assert_eq!(reader.read(&mut out), block);
+        let mut depletion = None;
+        for call in 1..=20 {
+            let before = reader.available();
+            let phase = reader.input_phase();
+            let n = reader.read(&mut out);
+            if control.underrun_count() == 1 && depletion.is_none() {
+                assert_eq!(reader.available(), 0);
+                assert_eq!(n, block);
+                depletion = Some(call);
+                println!(
+                    "A1 starvation block={block} depletion={call} fill={before} phase={phase}"
+                );
+            }
+        }
+        assert!(depletion.is_some());
+        assert_eq!(control.underrun_count(), 1);
+        assert!(out.iter().all(|&frame| frame == [0.0; 2]));
+
+        // Stop one frame short, then cross the watermark on the next read.
+        assert_eq!(writer.write(&vec![[0.25; 2]; watermark - 1]), watermark - 1);
+        assert_eq!(reader.read(&mut out), 0);
+        assert_eq!(reader.available(), watermark - 1);
+        assert_eq!(writer.write(&input[..1]), 1);
+        for call in 0..=1_000 {
+            if call > 0 {
+                assert_eq!(writer.write(&input), block);
+            }
+            let before = reader.available();
+            let phase = reader.input_phase();
+            let n = reader.read(&mut out);
+            let energy: f32 = out.iter().map(|f| f[0] * f[0]).sum();
+            assert!(
+                n == block && control.underrun_count() == 1,
+                "recovery call={call} block={block} occupancy={before} phase={phase} requested=512 \
+                 effective={} ratio=1 energy={energy} events={}",
+                control.effective_target_frames(), control.underrun_count()
+            );
+            for (index, frame) in out.iter().enumerate() {
+                let expected = 0.25 * ((call * block + index + 1).min(128) as f32 / 128.0);
+                assert!((frame[0] - expected).abs() < 0.001 && (frame[1] - expected).abs() < 0.001);
+            }
+        }
+        let counts = control.frame_accounting();
+        assert_eq!(counts.dropped_frames, 0);
+        assert_eq!(counts.underrun_events, 1);
+        println!("A1 recovery block={block} watermark={watermark} accepted={} consumed={} buffered={} events={}",
+            counts.accepted_frames, counts.accepted_frames - reader.available() as u64,
+            reader.available(), counts.underrun_events);
+    }
+}
+
+#[test]
+fn a2_rate_transitions_zero_alloc_and_spectrum() {
+    fn measure_tone_dbfs(samples: &[[f32; 2]], sample_rate: f64, freq_hz: f64) -> f64 {
+        let n = samples.len();
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        let mut win_sum = 0.0f64;
+        let omega = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        for (i, frame) in samples.iter().enumerate() {
+            let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / (n as f64)).cos());
+            let x = (frame[0] as f64) * w;
+            let theta = omega * (i as f64);
+            re += x * theta.cos();
+            im -= x * theta.sin();
+            win_sum += w;
+        }
+        let amp = (2.0 * (re * re + im * im).sqrt()) / win_sum.max(1e-12);
+        20.0 * amp.max(1e-12).log10()
+    }
+
+    let (mut writer, mut reader) = create_servo_ring_buffer(32_768, 2048);
+    let control = reader.control();
+    let mut output = [[0.0; 2]; 256];
+    assert_eq!(writer.write(&[[0.25; 2]; 8192]), 8192);
+
+    // 1. Original baseline sequence + repeated 1x <-> 2x, 44.1 <-> 48 kHz, and mode changes.
+    let mut sequence: Vec<(f64, ResamplingMode)> = vec![
+        (1.0, ResamplingMode::AudiophileSinc),
+        (2.0, ResamplingMode::AudiophileSinc),
+        (2.0, ResamplingMode::FastHermite),
+        (1.0, ResamplingMode::FastHermite),
+        (1.0, ResamplingMode::AudiophileSinc),
+        (44_100.0 / 48_000.0, ResamplingMode::AudiophileSinc),
+        (48_000.0 / 44_100.0, ResamplingMode::AudiophileSinc),
+        (48_000.0 / 44_100.0, ResamplingMode::FastHermite),
+        (44_100.0 / 48_000.0, ResamplingMode::FastHermite),
+    ];
+    for _ in 0..20 {
+        sequence.push((2.0, ResamplingMode::AudiophileSinc));
+        sequence.push((1.0, ResamplingMode::AudiophileSinc));
+    }
+
+    let mut total_transitions = 0usize;
+    let mut peak_bytes_live = 0usize;
+    for (step, (ratio, mode)) in sequence.into_iter().enumerate() {
+        control.set_nominal_ratio(ratio);
+        control.set_resampling_mode(mode);
+        let target_gen = control.requested_config_generation();
+        assert!(control.wait_for_config_published(target_gen, Duration::from_secs(2)));
+        let deficit = 8192usize.saturating_sub(reader.available());
+        if deficit > 0 {
+            let chunk = deficit.min(1024);
+            assert_eq!(writer.write(&vec![[0.25; 2]; chunk]), chunk);
+        }
+
+        let mut max_elapsed_us = 0u128;
+        let mut adopted = false;
+        for _ in 0..6 {
+            reset_rt_alloc_counters();
+            let start = Instant::now();
+            with_rt_alloc_guard(|| {
+                std::hint::black_box(reader.read(&mut output));
+            });
+            let elapsed_us = start.elapsed().as_micros();
+            max_elapsed_us = max_elapsed_us.max(elapsed_us);
+            let (allocs, frees, reallocs) = read_rt_alloc_counters();
+            let allocated = TL_ALLOC_BYTES.get();
+            let freed = TL_FREE_BYTES.get();
+            assert_eq!(
+                (allocs, frees, reallocs, allocated, freed),
+                (0, 0, 0, 0, 0),
+                "A2 heap activity at step={step} ratio={ratio} mode={mode:?}: \
+                 allocs={allocs} frees={frees} reallocs={reallocs} \
+                 allocated={allocated} freed={freed}"
+            );
+            if control.applied_config_generation() == target_gen {
+                adopted = true;
+                break;
+            }
+        }
+        assert!(adopted, "step={step} failed to adopt gen={target_gen}");
+        assert!(control.wait_for_retirement_drain(Duration::from_secs(2)));
+        let stats = control.resampler_stats();
+        peak_bytes_live = peak_bytes_live.max(stats.bank_bytes_live);
+        if ratio <= 1.005 {
+            assert_eq!(
+                stats.banks_live, 0,
+                "expected bank freed off-thread at ratio={ratio}, got {:?}",
+                stats
+            );
+            assert_eq!(stats.bank_bytes_live, 0);
+        }
+        if step < 9 {
+            println!(
+                "A2 step={step} ratio={ratio:.5} mode={mode:?} gen={target_gen} \
+                 banks_live={} bytes_live={} max_elapsed_us={max_elapsed_us}",
+                stats.banks_live, stats.bank_bytes_live
+            );
+        }
+        total_transitions += 1;
+    }
+    assert!(peak_bytes_live >= 500_000, "2x bank must have been built");
+
+    // 2. Rapid reversals (coalesced off-thread) with zero callback heap activity.
+    for i in 0..40 {
+        control.set_nominal_ratio(if i % 2 == 0 { 2.0 } else { 1.0 });
+    }
+    let burst_gen = control.requested_config_generation();
+    // Run guarded callbacks while the worker is still processing the burst.
+    for _ in 0..16 {
+        reset_rt_alloc_counters();
+        with_rt_alloc_guard(|| {
+            std::hint::black_box(reader.read(&mut output));
+        });
+        assert_eq!(read_rt_alloc_counters(), (0, 0, 0));
+    }
+    assert!(control.wait_for_config_published(burst_gen, Duration::from_secs(2)));
+    let adopt_deadline = Instant::now() + Duration::from_secs(2);
+    while control.applied_config_generation() != burst_gen && Instant::now() < adopt_deadline {
+        reset_rt_alloc_counters();
+        with_rt_alloc_guard(|| {
+            std::hint::black_box(reader.read(&mut output));
+        });
+        assert_eq!(read_rt_alloc_counters(), (0, 0, 0));
+        if control.applied_config_generation() == burst_gen {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(control.applied_config_generation(), burst_gen);
+    assert!(control.wait_for_retirement_drain(Duration::from_secs(2)));
+    assert_eq!(control.resampler_stats().banks_live, 0);
+
+    // 3. Verify applied 96->48 kHz anti-alias spectrum after async transition (0 callback heap ops).
+    let (mut sw, mut sr) = create_servo_ring_buffer(65_536, 1024);
+    let sctrl = sr.control();
+    sctrl.set_nominal_ratio(2.0);
+    sctrl.set_resampling_mode(ResamplingMode::AudiophileSinc);
+    let spec_gen = sctrl.requested_config_generation();
+    assert!(sctrl.wait_for_config_published(spec_gen, Duration::from_secs(2)));
+    let src: Vec<[f32; 2]> = (0..32_768)
+        .map(|i| {
+            let t = i as f64 / 96_000.0;
+            let s = (0.8 * (2.0 * std::f64::consts::PI * 30_000.0 * t).sin()
+                + 0.4 * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin())
+                as f32;
+            [s, s]
+        })
+        .collect();
+    let mut rendered = Vec::with_capacity(16_384);
+    let mut in_pos = 0usize;
+    let prefill = 1040 - 512;
+    sw.write(&src[..prefill]);
+    in_pos += prefill;
+    let mut blk = [[0.0f32; 2]; 256];
+    while in_pos + 512 <= src.len() {
+        sw.write(&src[in_pos..in_pos + 512]);
+        in_pos += 512;
+        reset_rt_alloc_counters();
+        let mut n = 0;
+        with_rt_alloc_guard(|| {
+            n = sr.read(&mut blk);
+        });
+        assert_eq!(read_rt_alloc_counters(), (0, 0, 0));
+        if n > 0 {
+            rendered.extend_from_slice(&blk[..n]);
+        }
+    }
+    assert_eq!(sctrl.applied_config_generation(), spec_gen);
+    let mid = &rendered[1024..rendered.len() - 1024];
+    let alias_db = measure_tone_dbfs(mid, 48_000.0, 18_000.0);
+    let ctrl_db = measure_tone_dbfs(mid, 48_000.0, 1_000.0);
+    let rejection_db = 20.0 * 0.8f64.log10() - alias_db;
+    assert!(
+        rejection_db >= 90.0,
+        "A2 96->48 alias rejection must be >= 90 dB, got {rejection_db:.2} dB"
+    );
+    assert!(
+        (ctrl_db - 20.0 * 0.4f64.log10()).abs() < 0.15,
+        "A2 96->48 1 kHz level drifted: {ctrl_db:.3} dBFS"
+    );
+
+    // 4. Worker shutdown and device reset leave callback heap-free and reclaim the last bank.
+    control.shutdown_resampler_worker();
+    reset_rt_alloc_counters();
+    with_rt_alloc_guard(|| {
+        std::hint::black_box(reader.read(&mut output));
+    });
+    assert_eq!(read_rt_alloc_counters(), (0, 0, 0));
+    drop(reader);
+    drop(writer);
+    let final_stats = control.resampler_stats();
+    assert_eq!(final_stats.banks_live, 0);
+    assert_eq!(final_stats.configs_built, final_stats.configs_destroyed);
+    drop(sr);
+    drop(sw);
+    assert!(sctrl.wait_for_retirement_drain(Duration::from_secs(2)));
+    assert_eq!(sctrl.resampler_stats().banks_live, 0);
+    assert_eq!(sctrl.resampler_stats().bank_bytes_live, 0);
+
+    // Reset with a fresh pair and confirm clean steady output.
+    let (mut reset_w, mut reset_r) = create_servo_ring_buffer(8_192, 512);
+    assert_eq!(reset_w.write(&[[0.25; 2]; 1024]), 1024);
+    reset_rt_alloc_counters();
+    let mut n = 0;
+    with_rt_alloc_guard(|| {
+        n = reset_r.read(&mut output);
+    });
+    assert_eq!(read_rt_alloc_counters(), (0, 0, 0));
+    assert_eq!(n, output.len());
+    assert!(output.iter().all(|f| (f[0] - 0.25).abs() < 0.001));
+    println!(
+        "A2 passed: transitions={total_transitions} peak_bytes_live={peak_bytes_live} \
+         rejection_db={rejection_db:.2} ctrl_db={ctrl_db:.3} final_built={} final_destroyed={}",
+        final_stats.configs_built, final_stats.configs_destroyed
+    );
 }
 
 const EQ_10_FREQS: [f32; 10] = [
@@ -130,9 +646,26 @@ struct ScenarioResult {
     allocs: usize,
     deallocs: usize,
     reallocs: usize,
+    effective_target_frames: usize,
+    accepted_frames: u64,
+    dropped_frames: u64,
     frames_rendered: u64,
     underruns: u64,
+    depletion_calls: [usize; 2],
     analysis_frames: u64,
+}
+
+fn read_host_loadavg() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/loadavg")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unavailable".to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "unavailable".to_string()
+    }
 }
 
 #[test]
@@ -141,7 +674,10 @@ fn phase3_exit_gate_80k_zero_alloc_callback_baseline() {
     const SR_F32: f32 = 48_000.0;
     const CALLS_PER_CELL: usize = 10_000; // 2 presets * 4 block sizes * 10,000 = 80,000 calls
     const WARMUP_CALLS: usize = 200;
+    const INJECTION_RANGES: [[usize; 2]; 2] = [[2000, 2020], [6000, 6020]];
+    const REFILL_CALLS: [usize; 2] = [2020, 6020];
 
+    let host_load_before = read_host_loadavg();
     let presets = MasteringPreset::all();
     let target_presets = [(1usize, &presets[0]), (22usize, &presets[21])];
     let block_sizes = [64usize, 128, 256, 512];
@@ -165,7 +701,8 @@ fn phase3_exit_gate_80k_zero_alloc_callback_baseline() {
             let servo_ctrl = reader.control();
             let player = Arc::new(TrackPlayer::new(SR_F32));
             let metrics = Arc::new(CallbackMetrics::new());
-            let telemetry_out = Arc::new(LockFreeSnapshot::new(TelemetrySnapshot::default()));
+            let (telemetry_tx, telemetry_rx) =
+                create_snapshot_channel(TelemetrySnapshot::default());
             let rendered_arc = Arc::new(AtomicU64::new(0));
 
             let factory = OutputCallbackFactory {
@@ -174,7 +711,7 @@ fn phase3_exit_gate_80k_zero_alloc_callback_baseline() {
                 param_rx_handoff: Arc::new(Mutex::new(Some(param_rx))),
                 analysis_tx_handoff: Arc::new(Mutex::new(Some(analysis_tx))),
                 servo_control: Some(servo_ctrl.clone()),
-                telemetry_out: Arc::clone(&telemetry_out),
+                telemetry_tx_handoff: Arc::new(Mutex::new(Some(telemetry_tx))),
                 callback_metrics: Arc::clone(&metrics),
                 test_active: Arc::new(AtomicBool::new(false)),
                 test_mode_atomic: Arc::new(AtomicU8::new(TestToneMode::AcousticHarmonics.to_u8())),
@@ -189,6 +726,7 @@ fn phase3_exit_gate_80k_zero_alloc_callback_baseline() {
                 callback_sr: SR as f64,
                 promote_rt_thread: false,
             };
+            let _ = telemetry_rx;
             let mut cb = factory.build_cb();
 
             // Background rapid-edit control thread preparing off-thread coefficient banks
@@ -238,37 +776,43 @@ fn phase3_exit_gate_80k_zero_alloc_callback_baseline() {
                 })
                 .collect();
             let prefill = vec![[0.25f32, -0.25f32]; 1024];
-            writer.write(&prefill);
+            assert_eq!(writer.write(&prefill), prefill.len());
 
             let mut out_buf = vec![0.0f32; block_frames * 2];
 
             // Warmup phase (JIT/cache/branch warmup)
             for _ in 0..WARMUP_CALLS {
-                if writer.slots() > block_frames {
-                    writer.write(&feed_block);
-                }
+                assert_eq!(writer.write(&feed_block), block_frames);
                 cb(&mut out_buf);
             }
+            assert_eq!(servo_ctrl.underrun_count(), 0);
 
             metrics.reset();
             rendered_arc.store(0, Ordering::Relaxed);
             reset_rt_alloc_counters();
 
             // Timed & allocation-guarded 10,000-call run with periodic simulated input starvation
+            let mut depletions = [None; 2];
             for call_idx in 0..CALLS_PER_CELL {
                 // Simulate two brief input starvation windows around calls 2000 and 6000,
                 // then refill back to the servo target cushion so recovery completes cleanly.
                 let in_starvation =
                     (2000..2020).contains(&call_idx) || (6000..6020).contains(&call_idx);
-                if (call_idx == 2020 || call_idx == 6020) && writer.slots() > prefill.len() {
-                    writer.write(&prefill);
-                } else if !in_starvation && writer.slots() > block_frames {
-                    writer.write(&feed_block);
+                if call_idx == 2020 || call_idx == 6020 {
+                    assert_eq!(writer.write(&prefill), prefill.len());
+                } else if !in_starvation {
+                    assert_eq!(writer.write(&feed_block), block_frames);
                 }
 
+                let before = servo_ctrl.underrun_count();
                 with_rt_alloc_guard(|| {
                     cb(&mut out_buf);
                 });
+                if servo_ctrl.underrun_count() != before {
+                    assert!(in_starvation, "Unexpected underrun at preset {preset_num} block {block_frames} call {call_idx}");
+                    let window = usize::from(call_idx >= 6000);
+                    assert!(depletions[window].replace(call_idx).is_none());
+                }
 
                 // Sanity check first/last sample finite (no allocation)
                 assert!(
@@ -291,6 +835,19 @@ fn phase3_exit_gate_80k_zero_alloc_callback_baseline() {
 
             let m = metrics.snapshot();
             let acct = servo_ctrl.frame_accounting();
+            let effective_target_frames = servo_ctrl.effective_target_frames();
+            assert_eq!(acct.dropped_frames, 0);
+            assert_eq!(acct.underrun_events, 2);
+            let depletion_calls = [
+                depletions[0].expect("first starvation window must actually deplete"),
+                depletions[1].expect("second starvation window must actually deplete"),
+            ];
+            println!(
+                "A1 benchmark preset={preset_num} block={block_frames} effective={effective_target_frames} \
+                 injection={INJECTION_RANGES:?} depletion={depletion_calls:?} refill={REFILL_CALLS:?} \
+                 accepted={} dropped={} events={}",
+                acct.accepted_frames, acct.dropped_frames, acct.underrun_events
+            );
             let budget_us = (block_frames as f32 / SR_F32) * 1_000_000.0;
 
             assert_eq!(
@@ -352,44 +909,63 @@ fn phase3_exit_gate_80k_zero_alloc_callback_baseline() {
                 allocs,
                 deallocs,
                 reallocs,
+                effective_target_frames,
+                accepted_frames: acct.accepted_frames,
+                dropped_frames: acct.dropped_frames,
                 frames_rendered: rendered_arc.load(Ordering::Relaxed),
                 underruns: acct.underrun_events,
+                depletion_calls,
                 analysis_frames,
             });
         }
     }
 
     assert_eq!(total_calls_run, 80_000);
+    let host_load_after = read_host_loadavg();
 
     // Emit markdown + JSON report if ORCHESTRIA_RT_REPORT_DIR is set (CI artifacts)
     if let Ok(dir) = std::env::var("ORCHESTRIA_RT_REPORT_DIR") {
         let dir_path = std::path::PathBuf::from(dir);
-        let _ = std::fs::create_dir_all(&dir_path);
+        std::fs::create_dir_all(&dir_path).expect("create ORCHESTRIA_RT_REPORT_DIR");
 
         let profile = if cfg!(debug_assertions) {
             "debug"
         } else {
             "release"
         };
+        let commit_sha = std::env::var("ORCHESTRIA_COMMIT_SHA")
+            .or_else(|_| std::env::var("GITHUB_SHA"))
+            .unwrap_or_else(|_| "local".to_string());
         let mut md = String::new();
-        md.push_str("# Orchestria v1.3.9 Real-Time Callback Qualification Report\n\n");
+        md.push_str("# Orchestria Real-Time Callback Qualification Report\n\n");
         md.push_str(&format!(
-            "- **Profile:** `{}` · **OS/Arch:** `{}/{}` · **Total Callbacks:** `{}`\n",
+            "- **Commit:** `{}` · **Profile:** `{}` · **OS/Arch:** `{}/{}` · **Total Callbacks:** `{}`\n",
+            commit_sha,
             profile,
             std::env::consts::OS,
             std::env::consts::ARCH,
             total_calls_run
         ));
-        md.push_str("- **Conditions:** Presets 01 & 22, 10 active EQ bands, 48 kHz, concurrent rapid off-thread parameter edits, concurrent `AnalysisWorker`, simulated input starvation.\n\n");
-        md.push_str("| Preset | Block (f) | Budget (us) | p50 (us) | p95 (us) | p99 (us) | p99.9 (us) | Max (us) | Misses | Allocs/Frees | Underruns | FFT Frames |\n");
-        md.push_str("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+        md.push_str(&format!(
+            "- **Host Load:** before=`{}` · after=`{}`\n",
+            host_load_before, host_load_after
+        ));
+        md.push_str(&format!(
+            "- **Conditions:** Presets 01 & 22, 10 active EQ bands, 48 kHz, concurrent rapid off-thread parameter edits, concurrent `AnalysisWorker`, deliberate starvation windows `{:?}` with refill at `{:?}`.\n\n",
+            INJECTION_RANGES, REFILL_CALLS
+        ));
+        md.push_str("| Preset | Block (f) | Eff. Target (f) | Budget (us) | p50 (us) | p95 (us) | p99 (us) | p99.9 (us) | Max (us) | Misses | Allocs/Frees | Accepted | Dropped | Underruns | Depletion Calls | FFT Frames |\n");
+        md.push_str(
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|\n",
+        );
         let mut json_rows = Vec::new();
         for r in &results {
             md.push_str(&format!(
-                "| {:02} {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {}/{}/{} | {} | {} |\n",
+                "| {:02} {} | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {}/{}/{} | {} | {} | {} | [{}, {}] | {} |\n",
                 r.preset_num,
                 r.preset_name,
                 r.block_frames,
+                r.effective_target_frames,
                 r.budget_us,
                 r.p50_us,
                 r.p95_us,
@@ -400,24 +976,59 @@ fn phase3_exit_gate_80k_zero_alloc_callback_baseline() {
                 r.allocs,
                 r.deallocs,
                 r.reallocs,
+                r.accepted_frames,
+                r.dropped_frames,
                 r.underruns,
+                r.depletion_calls[0],
+                r.depletion_calls[1],
                 r.analysis_frames
             ));
             json_rows.push(format!(
-                "{{\"preset\":{},\"block_frames\":{},\"calls\":{},\"budget_us\":{:.2},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},\"missed_deadlines\":{},\"allocs\":{},\"deallocs\":{},\"reallocs\":{},\"frames_rendered\":{},\"underruns\":{},\"analysis_frames\":{}}}",
-                r.preset_num, r.block_frames, r.calls, r.budget_us, r.p50_us, r.p95_us, r.p99_us, r.p999_us, r.max_us, r.missed_deadlines, r.allocs, r.deallocs, r.reallocs, r.frames_rendered, r.underruns, r.analysis_frames
+                "{{\"preset\":{},\"block_frames\":{},\"effective_target_frames\":{},\"calls\":{},\"budget_us\":{:.2},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"p999_us\":{:.2},\"max_us\":{:.2},\"missed_deadlines\":{},\"allocs\":{},\"deallocs\":{},\"reallocs\":{},\"accepted_frames\":{},\"dropped_frames\":{},\"frames_rendered\":{},\"underruns\":{},\"injection_ranges\":[[{},{}],[{},{}]],\"depletion_calls\":[{},{}],\"refill_calls\":[{},{}],\"analysis_frames\":{}}}",
+                r.preset_num,
+                r.block_frames,
+                r.effective_target_frames,
+                r.calls,
+                r.budget_us,
+                r.p50_us,
+                r.p95_us,
+                r.p99_us,
+                r.p999_us,
+                r.max_us,
+                r.missed_deadlines,
+                r.allocs,
+                r.deallocs,
+                r.reallocs,
+                r.accepted_frames,
+                r.dropped_frames,
+                r.frames_rendered,
+                r.underruns,
+                INJECTION_RANGES[0][0],
+                INJECTION_RANGES[0][1],
+                INJECTION_RANGES[1][0],
+                INJECTION_RANGES[1][1],
+                r.depletion_calls[0],
+                r.depletion_calls[1],
+                REFILL_CALLS[0],
+                REFILL_CALLS[1],
+                r.analysis_frames
             ));
         }
         let json = format!(
-            "{{\"profile\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"total_calls\":{},\"scenarios\":[{}]}}\n",
+            "{{\"commit_sha\":\"{}\",\"profile\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"host_load_before\":\"{}\",\"host_load_after\":\"{}\",\"total_calls\":{},\"scenarios\":[{}]}}\n",
+            commit_sha.replace('"', ""),
             profile,
             std::env::consts::OS,
             std::env::consts::ARCH,
+            host_load_before.replace('"', ""),
+            host_load_after.replace('"', ""),
             total_calls_run,
             json_rows.join(",")
         );
-        let _ = std::fs::write(dir_path.join("realtime_callback_report.md"), md);
-        let _ = std::fs::write(dir_path.join("realtime_callback_report.json"), json);
+        std::fs::write(dir_path.join("realtime_callback_report.md"), md)
+            .expect("write realtime_callback_report.md");
+        std::fs::write(dir_path.join("realtime_callback_report.json"), json)
+            .expect("write realtime_callback_report.json");
     }
 }
 
@@ -619,13 +1230,14 @@ fn phase3_ipc_listener_failure_surfaces_while_local_playback_remains_available()
 
     let init_bank = pipe.prepare_param_bank(0);
     let (_ptx, prx) = create_param_slot_channel(8, init_bank);
+    let (telemetry_tx, telemetry_rx) = create_snapshot_channel(TelemetrySnapshot::default());
     let factory = OutputCallbackFactory {
         reader_handoff: Arc::new(Mutex::new(Some(reader))),
         pipe_handoff: Arc::new(Mutex::new(Some(pipe))),
         param_rx_handoff: Arc::new(Mutex::new(Some(prx))),
         analysis_tx_handoff: Arc::new(Mutex::new(None)),
         servo_control: None,
-        telemetry_out: Arc::new(LockFreeSnapshot::new(TelemetrySnapshot::default())),
+        telemetry_tx_handoff: Arc::new(Mutex::new(Some(telemetry_tx))),
         callback_metrics: Arc::new(CallbackMetrics::new()),
         test_active: Arc::new(AtomicBool::new(false)),
         test_mode_atomic: Arc::new(AtomicU8::new(TestToneMode::AcousticHarmonics.to_u8())),
@@ -645,4 +1257,5 @@ fn phase3_ipc_listener_failure_surfaces_while_local_playback_remains_available()
     cb(&mut out);
     assert_eq!(out[0], 0.42);
     assert_eq!(out[1], -0.42);
+    assert_eq!(telemetry_rx.load().monotonic_seq, 1);
 }

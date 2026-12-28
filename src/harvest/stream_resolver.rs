@@ -34,6 +34,78 @@ pub fn stream_cache_dir() -> PathBuf {
     dir
 }
 
+/// Returns `true` strictly when `path` is a regular (non-symlink) `orchestria_stream_*` file
+/// whose canonical path resides directly inside `cache_dir`.
+pub fn is_app_owned_cache_file_in(path: &Path, cache_dir: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("orchestria_stream_") {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let (Ok(canon_file), Ok(canon_dir)) = (fs::canonicalize(path), fs::canonicalize(cache_dir))
+    else {
+        return false;
+    };
+    canon_file.parent() == Some(canon_dir.as_path())
+}
+
+/// Returns `true` when `path` refers to an `orchestria_stream_*` path directly inside `cache_dir`,
+/// even if the file itself was already evicted or deleted from disk (used to clear stale cache
+/// pointers on `MissingFile` without deleting anything).
+pub fn is_app_owned_cache_path_in(path: &Path, cache_dir: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !name.starts_with("orchestria_stream_") {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let (Ok(canon_parent), Ok(canon_dir)) = (fs::canonicalize(parent), fs::canonicalize(cache_dir))
+    else {
+        return false;
+    };
+    canon_parent == canon_dir
+}
+
+/// Returns `true` strictly when `path` is a confirmed Orchestria-owned stream cache entry.
+pub fn is_app_owned_cache_file(path: &Path) -> bool {
+    #[cfg(test)]
+    {
+        is_app_owned_cache_file_in(path, &stream_cache_dir())
+    }
+    #[cfg(not(test))]
+    {
+        let cache_dir = stream_cache_dir();
+        let legacy_temp = std::env::temp_dir();
+        is_app_owned_cache_file_in(path, &cache_dir)
+            || is_app_owned_cache_file_in(path, &legacy_temp)
+    }
+}
+
+/// Returns `true` when `path` points into Orchestria's own stream cache directory (even if evicted).
+pub fn is_app_owned_cache_path(path: &Path) -> bool {
+    #[cfg(test)]
+    {
+        is_app_owned_cache_path_in(path, &stream_cache_dir())
+    }
+    #[cfg(not(test))]
+    {
+        let cache_dir = stream_cache_dir();
+        let legacy_temp = std::env::temp_dir();
+        is_app_owned_cache_path_in(path, &cache_dir)
+            || is_app_owned_cache_path_in(path, &legacy_temp)
+    }
+}
+
 /// Evicts oldest `orchestria_stream_*` files in `dir` until total size is within `max_bytes`.
 pub fn prune_stream_cache_in(dir: &Path, max_bytes: u64) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {

@@ -26,7 +26,8 @@ pub use biquad::{
     PreparedSosBank, MAX_SOS_SECTIONS,
 };
 pub use callback_metrics::{
-    CallbackMetrics, CallbackMetricsSnapshot, LatencyBreakdown, LockFreeSnapshot,
+    create_snapshot_channel, CallbackMetrics, CallbackMetricsSnapshot, LatencyBreakdown,
+    LockFreeSnapshot, SnapshotReader, SnapshotWriter,
 };
 pub use enhancer::{
     AcousticGearProfile, AudiophileEnhancer, CrossfeedMode, DacHardwareFlavor, DacMimickerEngine,
@@ -37,7 +38,10 @@ pub use hardware_detect::{
     ChassisAcousticTier, HardwareChipProfile, SoundChipArchitecture, TransducerType,
 };
 pub use limiter::{BrickwallLimiter, LimiterMode};
-pub use player::{TrackInfo, TrackPlayer};
+pub use player::{
+    PlaybackErrorKind, PlaybackOwner, PlaybackSession, TrackCompletion, TrackInfo, TrackPlayer,
+    MAX_DECODE_WORKERS,
+};
 pub use resampler::{
     resample_stereo_hq, AntiAliasSincBank, FixedRateConverter, RateConversionSpec,
     SUPPORTED_SAMPLE_RATES,

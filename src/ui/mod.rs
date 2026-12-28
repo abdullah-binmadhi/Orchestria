@@ -11,6 +11,8 @@ pub mod keybinds_modal;
 pub mod link_bank_modal;
 pub mod mode_modal;
 pub mod nicotine_modal;
+#[cfg(test)]
+mod phase1_baseline;
 pub mod preset_modal;
 pub mod saved_playlists_modal;
 pub mod setup_modal;

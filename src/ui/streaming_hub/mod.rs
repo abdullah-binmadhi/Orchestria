@@ -28,9 +28,33 @@ use crate::ui::account_modal::AccountSyncModal;
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// Maximum concurrent background resolve / cache-lookup worker threads for active playback.
+pub const MAX_RESOLVE_WORKERS: usize = 2;
+/// Maximum concurrent background prefetch worker threads.
+pub const MAX_PREFETCH_WORKERS: usize = 1;
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingResolveRequest {
+    pub op_id: u64,
+    pub queue_gen: u64,
+    pub entry_id: u64,
+    pub query: String,
+    pub artist: String,
+    pub title: String,
+    pub direct_url: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ResolvePoolState {
+    pub active_workers: usize,
+    pub pending: Option<PendingResolveRequest>,
+}
 
 /// Playback provenance kept separate from playlist origin service (`Spotify`, `AppleMusic`, etc.).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -203,6 +227,15 @@ pub struct StreamingHubState {
     pub stream_request_id: u64,
     pub queue_generation: u64,
     pub active_play_op_id: Option<u64>,
+    pub active_playback_gen: Option<u64>,
+    pub active_playback_entry_id: Option<u64>,
+    pub active_playback_path: Option<PathBuf>,
+    pub active_playback_fmt_label: Option<String>,
+    pub active_playback_from_cache: bool,
+    pub(super) resolve_pool: Arc<Mutex<ResolvePoolState>>,
+    pub(super) active_prefetch_workers: Arc<AtomicUsize>,
+    #[cfg(test)]
+    pub(crate) cache_dir_override: Option<PathBuf>,
     pub jump_input: String,
     pub loop_mode: LoopMode,
     pub shuffle: bool,
@@ -272,6 +305,15 @@ impl StreamingHubState {
             stream_request_id: 0,
             queue_generation: 0,
             active_play_op_id: None,
+            active_playback_gen: None,
+            active_playback_entry_id: None,
+            active_playback_path: None,
+            active_playback_fmt_label: None,
+            active_playback_from_cache: false,
+            resolve_pool: Arc::new(Mutex::new(ResolvePoolState::default())),
+            active_prefetch_workers: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            cache_dir_override: None,
             jump_input: String::new(),
             loop_mode: LoopMode::Off,
             shuffle: false,

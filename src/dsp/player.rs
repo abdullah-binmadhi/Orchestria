@@ -18,7 +18,7 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,18 +32,65 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
+use super::callback_metrics::{create_snapshot_channel, SnapshotReader, SnapshotWriter};
 use super::resampler::FixedRateConverter;
 
 /// Bounded streaming PCM ring capacity in stereo frames (power of two: 131,072f ~= 2.73s @ 48 kHz, 1 MiB).
 pub const STREAM_RING_CAPACITY: usize = 131_072;
 /// Prefill watermark before streaming playback begins or recovers after starvation.
 pub const STREAM_PREFILL_WATERMARK: usize = 2_048;
+/// Maximum queued completion reports retained for background async loads.
+pub const MAX_ASYNC_LOAD_RESULTS: usize = 64;
+/// Maximum concurrent background streaming decode worker threads per `TrackPlayer`.
+pub const MAX_DECODE_WORKERS: usize = 2;
 
 const MODE_IN_MEMORY: u8 = 0;
 const MODE_STREAMING_RING: u8 = 1;
 const PCM_SLOTS: usize = 4;
 const NO_SLOT: usize = usize::MAX;
+const NO_COMPLETION: u64 = 0;
 const RAMP_FRAMES: u32 = 128;
+
+/// Logical subsystem that owns the active `TrackPlayer` session.
+/// Tracked independently of UI workspace focus and queue indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaybackOwner {
+    #[default]
+    None,
+    Library,
+    Editor,
+    StreamingHub,
+}
+
+/// Immutable identity captured when a playback session becomes authoritative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlaybackSession {
+    /// Monotonic player generation (`decode_generation`).
+    pub generation: u64,
+    /// Owning subsystem independent of workspace focus.
+    pub owner: PlaybackOwner,
+    /// Opaque owner-local correlation id (e.g., streaming `entry_id`).
+    pub owner_entry_id: u64,
+    /// Opaque owner-local context id (e.g., streaming `queue_generation`).
+    pub owner_context_id: u64,
+}
+
+/// End-of-track event bound to the session that produced the final frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackCompletion {
+    pub session: PlaybackSession,
+}
+
+struct SessionState {
+    generation: u64,
+    owner: PlaybackOwner,
+    owner_entry_id: u64,
+    owner_context_id: u64,
+    desired_playing: bool,
+    streaming_needs_reopen: bool,
+    last_completed_gen: Option<u64>,
+    session_writer: SnapshotWriter<PlaybackSession>,
+}
 
 #[derive(Debug, Clone)]
 pub struct TrackInfo {
@@ -56,13 +103,58 @@ pub struct TrackInfo {
     pub format: String,
 }
 
+/// Classified playback preparation failure so callers never confuse cancellation,
+/// missing files, missing external decoders, and corrupt cache entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackErrorKind {
+    Cancelled,
+    MissingFile,
+    CorruptCache,
+    MissingDecoder,
+    DecoderFailed,
+}
+
 /// Non-blocking completion report produced by the cancellable background decode worker.
 #[derive(Debug, Clone)]
 pub struct AsyncLoadResult {
     pub generation: u64,
+    pub owner: PlaybackOwner,
+    pub owner_entry_id: u64,
+    pub owner_context_id: u64,
     pub path: PathBuf,
     pub autoplay: bool,
+    pub error_kind: Option<PlaybackErrorKind>,
     pub result: Result<TrackInfo, String>,
+}
+
+struct DecodeRequest {
+    gen: u64,
+    path: PathBuf,
+    start_secs: f32,
+    target_sr: u32,
+}
+
+struct DecodePoolState {
+    active_workers: usize,
+    pending: Option<DecodeRequest>,
+}
+
+#[derive(Clone)]
+struct DecodeWorkerShared {
+    stream_ring: Arc<BoundedStreamRing>,
+    decode_generation: Arc<AtomicU64>,
+    session_state: Arc<Mutex<SessionState>>,
+    session_play_state: Arc<AtomicU64>,
+    is_loading: Arc<AtomicBool>,
+    track_info: Arc<Mutex<Option<TrackInfo>>>,
+    async_load_results: Arc<Mutex<VecDeque<AsyncLoadResult>>>,
+    playback_mode: Arc<AtomicU8>,
+    active_children: Arc<Mutex<Vec<(u64, Child)>>>,
+    decode_pool: Arc<Mutex<DecodePoolState>>,
+    #[cfg(test)]
+    async_gate: Arc<Mutex<Option<test_support::DecodeGate>>>,
+    #[cfg(test)]
+    ffmpeg_bin_override: Arc<Mutex<Option<std::ffi::OsString>>>,
 }
 
 struct RateAnchor {
@@ -285,9 +377,11 @@ struct LockFreePcmBank {
     write_lock: Mutex<()>,
 }
 
-// SAFETY: Writers are serialized by `write_lock` and only mutate slot `s` when `s != active_slot`
-// AND `readers[s].load(Acquire) == 0`. Readers pin `idx` with `AcqRel`, re-verify `active_slot == idx`
-// with `Acquire`, only take a shared `&[[f32; 2]]` reference, and release the pin with `Release`.
+// SAFETY: Writers are serialized by `write_lock` and publish `active_slot` with `SeqCst` before
+// checking `readers[s].load(SeqCst) == 0`. Readers pin `idx` with `SeqCst`, re-verify
+// `active_slot.load(SeqCst) == idx`, only take a shared `&[[f32; 2]]` reference, and release the
+// pin with `Release`. The `SeqCst` total order prevents StoreLoad reordering UAF on weak and
+// TSO architectures alike.
 unsafe impl Send for LockFreePcmBank {}
 unsafe impl Sync for LockFreePcmBank {}
 
@@ -327,16 +421,16 @@ impl LockFreePcmBank {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let new_len = data.len();
         if new_len == 0 {
-            self.active_slot.store(NO_SLOT, Ordering::Release);
+            self.active_slot.store(NO_SLOT, Ordering::SeqCst);
             self.active_len.store(0, Ordering::Release);
             self.reclaim_locked();
             return;
         }
 
-        let cur = self.active_slot.load(Ordering::Relaxed);
+        let cur = self.active_slot.load(Ordering::SeqCst);
         let mut chosen = None;
         for s in 0..PCM_SLOTS {
-            if s != cur && self.readers[s].load(Ordering::Acquire) == 0 {
+            if s != cur && self.readers[s].load(Ordering::SeqCst) == 0 {
                 chosen = Some(s);
                 break;
             }
@@ -348,7 +442,7 @@ impl LockFreePcmBank {
             }
             std::thread::yield_now();
             for s in 0..PCM_SLOTS {
-                if s != cur && self.readers[s].load(Ordering::Acquire) == 0 {
+                if s != cur && self.readers[s].load(Ordering::SeqCst) == 0 {
                     chosen = Some(s);
                     break;
                 }
@@ -357,18 +451,18 @@ impl LockFreePcmBank {
 
         let arc = Arc::new(data);
         // SAFETY: Writer holds `write_lock`, `target != active_slot`, and `readers[target] == 0`
-        // observed with `Acquire`.
+        // observed with `SeqCst`.
         unsafe {
             *self.slots[target].get() = Some(arc);
         }
         self.active_len.store(new_len, Ordering::Release);
-        self.active_slot.store(target, Ordering::Release);
+        self.active_slot.store(target, Ordering::SeqCst);
         self.reclaim_locked();
     }
 
     fn clear(&self) {
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.active_slot.store(NO_SLOT, Ordering::Release);
+        self.active_slot.store(NO_SLOT, Ordering::SeqCst);
         self.active_len.store(0, Ordering::Release);
         self.reclaim_locked();
     }
@@ -380,10 +474,10 @@ impl LockFreePcmBank {
     }
 
     fn reclaim_locked(&self) -> usize {
-        let cur = self.active_slot.load(Ordering::Acquire);
+        let cur = self.active_slot.load(Ordering::SeqCst);
         let mut reclaimed = 0;
         for s in 0..PCM_SLOTS {
-            if s != cur && self.readers[s].load(Ordering::Acquire) == 0 {
+            if s != cur && self.readers[s].load(Ordering::SeqCst) == 0 {
                 // SAFETY: Exclusive control-thread access; slot is inactive and has zero readers.
                 let prev = unsafe { (*self.slots[s].get()).take() };
                 if prev.is_some() {
@@ -403,12 +497,12 @@ impl LockFreePcmBank {
     #[inline]
     fn with_active_slice<R>(&self, f: impl FnOnce(&[[f32; 2]]) -> R) -> Option<R> {
         loop {
-            let idx = self.active_slot.load(Ordering::Acquire);
+            let idx = self.active_slot.load(Ordering::SeqCst);
             if idx >= PCM_SLOTS {
                 return None;
             }
-            self.readers[idx].fetch_add(1, Ordering::AcqRel);
-            if self.active_slot.load(Ordering::Acquire) == idx {
+            self.readers[idx].fetch_add(1, Ordering::SeqCst);
+            if self.active_slot.load(Ordering::SeqCst) == idx {
                 // SAFETY: `idx` is pinned (`readers[idx] >= 1`) so no writer can mutate or drop it.
                 let opt = unsafe { &*self.slots[idx].get() };
                 let result = opt.as_ref().map(|arc| f(arc.as_slice()));
@@ -432,14 +526,34 @@ pub struct TrackPlayer {
     playback_mode: Arc<AtomicU8>,
     /// Monotonic generation used to cancel in-flight background decodes immediately.
     decode_generation: Arc<AtomicU64>,
+    /// Linearizes session replacement, validation, publication, errors, and completion delivery.
+    /// Lock ordering: always acquire `session_state` before `async_load_results`, `track_info`,
+    /// `streaming_path`, or `source_samples`. Never locked on the real-time audio thread.
+    session_state: Arc<Mutex<SessionState>>,
+    /// Wait-free/lock-free snapshot of the active `PlaybackSession` read on the audio thread.
+    active_session_rx: SnapshotReader<PlaybackSession>,
+    /// Encoded completion generation (`0` = none, `gen + 1` = EOF reached for `gen`).
+    pending_completion_gen: Arc<AtomicU64>,
     /// Path of the currently streaming file (used for seek / rate-switch re-open).
     streaming_path: Arc<Mutex<Option<PathBuf>>>,
-    /// Non-blocking queue of completed async load reports polled by UI event loops.
+    /// Non-blocking bounded queue of completed async load reports polled by UI event loops.
     async_load_results: Arc<Mutex<VecDeque<AsyncLoadResult>>>,
+    /// Bounded decode worker pool state (`active_workers <= MAX_DECODE_WORKERS`) with coalesced pending request.
+    decode_pool: Arc<Mutex<DecodePoolState>>,
+    /// Live `ffmpeg` child handles keyed by decode generation for off-UI cancellation & reaping.
+    active_children: Arc<Mutex<Vec<(u64, Child)>>>,
+    /// Lazy single-thread process reaper channel (never executes `kill`/`wait` on UI thread).
+    reaper_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<Child>>>>,
+    #[cfg(test)]
+    pub(crate) decode_gate: Mutex<Option<test_support::DecodeGate>>,
+    #[cfg(test)]
+    pub(crate) async_gate: Arc<Mutex<Option<test_support::DecodeGate>>>,
+    #[cfg(test)]
+    pub(crate) ffmpeg_bin_override: Arc<Mutex<Option<std::ffi::OsString>>>,
     is_loading: Arc<AtomicBool>,
     position: Arc<AtomicUsize>,
     position_anchor: Arc<Mutex<Option<RateAnchor>>>,
-    is_playing: Arc<AtomicBool>,
+    session_play_state: Arc<AtomicU64>,
     track_info: Arc<Mutex<Option<TrackInfo>>>,
     volume: Arc<AtomicUsize>,
     target_sample_rate: Arc<AtomicU32>,
@@ -501,18 +615,44 @@ pub fn decode_whole_file(
 impl TrackPlayer {
     pub fn new(target_sample_rate: f32) -> Self {
         let (saved_pct, _) = crate::dsp::volume_storage::load_volume_settings();
+        let (session_writer, active_session_rx) =
+            create_snapshot_channel(PlaybackSession::default());
         Self {
             source_samples: Arc::new(Mutex::new(None)),
             pcm_bank: Arc::new(LockFreePcmBank::new()),
             stream_ring: Arc::new(BoundedStreamRing::new(STREAM_RING_CAPACITY)),
             playback_mode: Arc::new(AtomicU8::new(MODE_IN_MEMORY)),
             decode_generation: Arc::new(AtomicU64::new(0)),
+            session_state: Arc::new(Mutex::new(SessionState {
+                generation: 0,
+                owner: PlaybackOwner::None,
+                owner_entry_id: 0,
+                owner_context_id: 0,
+                desired_playing: false,
+                streaming_needs_reopen: false,
+                last_completed_gen: None,
+                session_writer,
+            })),
+            active_session_rx,
+            pending_completion_gen: Arc::new(AtomicU64::new(NO_COMPLETION)),
             streaming_path: Arc::new(Mutex::new(None)),
             async_load_results: Arc::new(Mutex::new(VecDeque::new())),
+            decode_pool: Arc::new(Mutex::new(DecodePoolState {
+                active_workers: 0,
+                pending: None,
+            })),
+            active_children: Arc::new(Mutex::new(Vec::new())),
+            reaper_tx: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            decode_gate: Mutex::new(None),
+            #[cfg(test)]
+            async_gate: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            ffmpeg_bin_override: Arc::new(Mutex::new(None)),
             is_loading: Arc::new(AtomicBool::new(false)),
             position: Arc::new(AtomicUsize::new(0)),
             position_anchor: Arc::new(Mutex::new(None)),
-            is_playing: Arc::new(AtomicBool::new(false)),
+            session_play_state: Arc::new(AtomicU64::new(0)),
             track_info: Arc::new(Mutex::new(None)),
             volume: Arc::new(AtomicUsize::new(saved_pct)),
             target_sample_rate: Arc::new(
@@ -526,10 +666,164 @@ impl TrackPlayer {
         }
     }
 
+    #[inline]
+    fn encode_play_state(generation: u64, playing: bool) -> u64 {
+        (generation << 1) | u64::from(playing)
+    }
+
+    #[inline]
+    fn set_playing_for_gen(play_state: &AtomicU64, generation: u64, playing: bool) {
+        play_state.store(
+            Self::encode_play_state(generation, playing),
+            Ordering::SeqCst,
+        );
+    }
+
+    fn advance_session_locked(
+        &self,
+        state: &mut SessionState,
+        new_owner: Option<(PlaybackOwner, u64, u64)>,
+        desired_playing: Option<bool>,
+    ) -> PlaybackSession {
+        state.generation = state.generation.wrapping_add(1).max(1);
+        if let Some((owner, entry_id, context_id)) = new_owner {
+            state.owner = owner;
+            state.owner_entry_id = entry_id;
+            state.owner_context_id = context_id;
+        }
+        if let Some(dp) = desired_playing {
+            state.desired_playing = dp;
+        }
+        state.streaming_needs_reopen = false;
+        state.last_completed_gen = None;
+        let session = PlaybackSession {
+            generation: state.generation,
+            owner: state.owner,
+            owner_entry_id: state.owner_entry_id,
+            owner_context_id: state.owner_context_id,
+        };
+        self.decode_generation
+            .store(session.generation, Ordering::SeqCst);
+        Self::set_playing_for_gen(&self.session_play_state, session.generation, false);
+        let _ = state.session_writer.publish(session);
+        self.pending_completion_gen
+            .store(NO_COMPLETION, Ordering::SeqCst);
+        self.has_finished.store(false, Ordering::SeqCst);
+        if let Ok(mut q) = self.async_load_results.lock() {
+            q.clear();
+        }
+        Self::reap_stale_children(
+            &self.active_children,
+            &self.reaper_tx,
+            Some(session.generation),
+        );
+        session
+    }
+
+    fn reap_stale_children(
+        active_children: &Mutex<Vec<(u64, Child)>>,
+        reaper_tx: &Mutex<Option<std::sync::mpsc::Sender<Child>>>,
+        keep_gen: Option<u64>,
+    ) {
+        let to_reap: Vec<Child> = {
+            let Ok(mut children) = active_children.lock() else {
+                return;
+            };
+            let mut extracted = Vec::new();
+            let mut i = 0;
+            while i < children.len() {
+                let stale = match keep_gen {
+                    Some(g) => children[i].0 != g,
+                    None => true,
+                };
+                if stale {
+                    extracted.push(children.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            extracted
+        };
+        if to_reap.is_empty() {
+            return;
+        }
+        let tx = {
+            let Ok(mut slot) = reaper_tx.lock() else {
+                for mut child in to_reap {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return;
+            };
+            if slot.is_none() {
+                let (new_tx, rx) = std::sync::mpsc::channel::<Child>();
+                let spawned = std::thread::Builder::new()
+                    .name("orchestria-proc-reaper".to_string())
+                    .spawn(move || {
+                        while let Ok(mut child) = rx.recv() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                    });
+                if spawned.is_ok() {
+                    *slot = Some(new_tx);
+                }
+            }
+            slot.clone()
+        };
+        if let Some(sender) = tx {
+            for child in to_reap {
+                if let Err(err) = sender.send(child) {
+                    let mut unsent = err.0;
+                    let _ = unsent.kill();
+                    let _ = unsent.wait();
+                }
+            }
+        } else {
+            for mut child in to_reap {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn push_async_result_locked(
+        results_arc: &Mutex<VecDeque<AsyncLoadResult>>,
+        current_gen: u64,
+        result: AsyncLoadResult,
+    ) {
+        if let Ok(mut q) = results_arc.lock() {
+            q.retain(|r| r.generation == current_gen);
+            while q.len() >= MAX_ASYNC_LOAD_RESULTS {
+                q.pop_front();
+            }
+            q.push_back(result);
+        }
+    }
+
+    pub fn current_session(&self) -> PlaybackSession {
+        if let Ok(state) = self.session_state.lock() {
+            PlaybackSession {
+                generation: state.generation,
+                owner: state.owner,
+                owner_entry_id: state.owner_entry_id,
+                owner_context_id: state.owner_context_id,
+            }
+        } else {
+            self.active_session_rx.load()
+        }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.decode_generation.load(Ordering::Acquire)
+    }
+
     /// Cancels any active background streaming decode worker immediately.
     pub fn cancel_decode(&self) -> u64 {
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
         self.is_loading.store(false, Ordering::Release);
-        self.decode_generation.fetch_add(1, Ordering::SeqCst) + 1
+        self.advance_session_locked(&mut state, None, Some(false))
+            .generation
     }
 
     /// Reclaims retired in-memory PCM slots on the control thread (never called from RT callback).
@@ -547,6 +841,19 @@ impl TrackPlayer {
         self.stream_ring.available()
     }
 
+    /// Number of active background streaming decode worker threads (`<= MAX_DECODE_WORKERS`).
+    pub fn active_decode_workers(&self) -> usize {
+        self.decode_pool
+            .lock()
+            .map(|p| p.active_workers)
+            .unwrap_or(0)
+    }
+
+    /// Number of live `ffmpeg` child decoder processes registered for cancellation/reaping.
+    pub fn active_ffmpeg_children(&self) -> usize {
+        self.active_children.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
     pub fn is_loading(&self) -> bool {
         self.is_loading.load(Ordering::Acquire)
     }
@@ -555,18 +862,44 @@ impl TrackPlayer {
         self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING
     }
 
+    fn poll_async_load_internal(
+        &self,
+        expected_owner: Option<PlaybackOwner>,
+    ) -> Option<AsyncLoadResult> {
+        let state = self.session_state.lock().ok()?;
+        let cur_gen = state.generation;
+        let mut q = self.async_load_results.lock().ok()?;
+        while let Some(front) = q.front() {
+            if front.generation != cur_gen {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let Some(expected) = expected_owner {
+            if q.front().map(|r| r.owner) != Some(expected) {
+                return None;
+            }
+        }
+        q.pop_front()
+    }
+
     /// Non-blocking poll for completed background file loads (safe to call from UI event loops).
+    /// Discards stale results without starving the active session's result.
     pub fn poll_async_load(&self) -> Option<AsyncLoadResult> {
-        self.async_load_results
-            .lock()
-            .ok()
-            .and_then(|mut q| q.pop_front())
+        self.poll_async_load_internal(None)
+    }
+
+    /// Non-blocking poll restricted to a specific playback owner. Stale results are discarded;
+    /// a valid result belonging to a different owner is left intact.
+    pub fn poll_async_load_for_owner(&self, owner: PlaybackOwner) -> Option<AsyncLoadResult> {
+        self.poll_async_load_internal(Some(owner))
     }
 
     /// Starts decoding `path` on a cancellable background worker directly into the bounded PCM ring,
     /// returning immediately without blocking UI event polling.
     pub fn start_streaming_file(&self, path: PathBuf, autoplay: bool) -> u64 {
-        self.start_streaming_file_from_secs(path, 0.0, autoplay)
+        self.start_streaming_session(path, 0.0, autoplay, PlaybackOwner::None, 0, 0)
     }
 
     /// Starts (or seeks) streaming playback of `path` from `start_secs` on a cancellable worker.
@@ -576,151 +909,376 @@ impl TrackPlayer {
         start_secs: f32,
         autoplay: bool,
     ) -> u64 {
-        let gen = self.decode_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.is_playing.store(false, Ordering::SeqCst);
-        self.has_finished.store(false, Ordering::SeqCst);
-        self.loop_enabled.store(false, Ordering::SeqCst);
-        self.is_loading.store(true, Ordering::Release);
-        self.playback_mode
-            .store(MODE_STREAMING_RING, Ordering::Release);
-        self.stream_ring.clear();
+        self.start_streaming_session(path, start_secs, autoplay, PlaybackOwner::None, 0, 0)
+    }
 
+    /// Starts a streaming session bound to an explicit playback owner and correlation ids.
+    /// The replacement becomes authoritative at the moment `session_state` is updated below.
+    pub fn start_streaming_session(
+        &self,
+        path: PathBuf,
+        start_secs: f32,
+        autoplay: bool,
+        owner: PlaybackOwner,
+        owner_entry_id: u64,
+        owner_context_id: u64,
+    ) -> u64 {
         let target_sr = self.target_sample_rate.load(Ordering::Relaxed).max(8_000);
         let start_frame = (start_secs.max(0.0) * target_sr as f32).round() as usize;
-        self.position.store(start_frame, Ordering::SeqCst);
 
-        if let Ok(mut sp) = self.streaming_path.lock() {
-            *sp = Some(path.clone());
-        }
-        // Clear whole-buffer slot so memory stays bounded during streaming playback
-        self.pcm_bank.clear();
-        if let Ok(mut src_guard) = self.source_samples.lock() {
-            *src_guard = None;
-        }
+        let session = {
+            let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+            let session = self.advance_session_locked(
+                &mut state,
+                Some((owner, owner_entry_id, owner_context_id)),
+                Some(autoplay),
+            );
+            Self::set_playing_for_gen(&self.session_play_state, session.generation, false);
+            self.loop_enabled.store(false, Ordering::SeqCst);
+            self.is_loading.store(true, Ordering::Release);
+            self.playback_mode
+                .store(MODE_STREAMING_RING, Ordering::Release);
+            self.stream_ring.clear();
+            self.position.store(start_frame, Ordering::SeqCst);
+            if let Ok(mut sp) = self.streaming_path.lock() {
+                if sp.as_deref() != Some(path.as_path()) {
+                    self.stream_ring
+                        .total_frames_hint
+                        .store(0, Ordering::Release);
+                }
+                *sp = Some(path.clone());
+            }
+            // Clear whole-buffer slot and metadata so stale audio/tags cannot remain visible.
+            self.pcm_bank.clear();
+            if let Ok(mut src_guard) = self.source_samples.lock() {
+                *src_guard = None;
+            }
+            if let Ok(mut ti) = self.track_info.lock() {
+                *ti = None;
+            }
+            session
+        };
+        let gen = session.generation;
 
-        let ring = Arc::clone(&self.stream_ring);
-        let gen_arc = Arc::clone(&self.decode_generation);
-        let is_playing = Arc::clone(&self.is_playing);
-        let is_loading = Arc::clone(&self.is_loading);
-        let track_info_arc = Arc::clone(&self.track_info);
-        let results_arc = Arc::clone(&self.async_load_results);
-        let playback_mode = Arc::clone(&self.playback_mode);
+        let req = DecodeRequest {
+            gen,
+            path: path.clone(),
+            start_secs,
+            target_sr,
+        };
+        let spawn_shared = {
+            let mut pool = self.decode_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.active_workers < MAX_DECODE_WORKERS {
+                pool.active_workers += 1;
+                Some(DecodeWorkerShared {
+                    stream_ring: Arc::clone(&self.stream_ring),
+                    decode_generation: Arc::clone(&self.decode_generation),
+                    session_state: Arc::clone(&self.session_state),
+                    session_play_state: Arc::clone(&self.session_play_state),
+                    is_loading: Arc::clone(&self.is_loading),
+                    track_info: Arc::clone(&self.track_info),
+                    async_load_results: Arc::clone(&self.async_load_results),
+                    playback_mode: Arc::clone(&self.playback_mode),
+                    active_children: Arc::clone(&self.active_children),
+                    decode_pool: Arc::clone(&self.decode_pool),
+                    #[cfg(test)]
+                    async_gate: Arc::clone(&self.async_gate),
+                    #[cfg(test)]
+                    ffmpeg_bin_override: Arc::clone(&self.ffmpeg_bin_override),
+                })
+            } else {
+                // Bounded worker ceiling reached: coalesce superseded pending request.
+                pool.pending = Some(req);
+                return gen;
+            }
+        };
 
-        let _ = std::thread::Builder::new()
-            .name(format!("orchestria-decode-{}", gen))
-            .spawn(move || {
-                let is_cancelled = || gen_arc.load(Ordering::Acquire) != gen;
+        if let Some(shared) = spawn_shared {
+            struct DecodePoolGuard {
+                pool: Arc<Mutex<DecodePoolState>>,
+                completed: bool,
+            }
+            impl Drop for DecodePoolGuard {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                        pool.active_workers = pool.active_workers.saturating_sub(1);
+                        if pool.active_workers == 0 {
+                            pool.pending = None;
+                        }
+                    }
+                }
+            }
 
-                if !path.exists() {
-                    if !is_cancelled() {
-                        is_loading.store(false, Ordering::Release);
-                        if let Ok(mut q) = results_arc.lock() {
-                            q.push_back(AsyncLoadResult {
+            let spawn_res = std::thread::Builder::new()
+                .name(format!("orchestria-decode-{}", gen))
+                .spawn(move || {
+                    let mut guard = DecodePoolGuard {
+                        pool: Arc::clone(&shared.decode_pool),
+                        completed: false,
+                    };
+                    let mut next_req = Some(req);
+                    while let Some(cur) = next_req {
+                        Self::execute_decode_request(&shared, cur);
+                        let mut pool = shared.decode_pool.lock().unwrap_or_else(|e| e.into_inner());
+                        next_req = pool.pending.take();
+                        if next_req.is_none() {
+                            pool.active_workers = pool.active_workers.saturating_sub(1);
+                            guard.completed = true;
+                        }
+                    }
+                });
+            if let Err(err) = spawn_res {
+                {
+                    let mut pool = self.decode_pool.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.active_workers = pool.active_workers.saturating_sub(1);
+                    if pool.active_workers == 0 {
+                        pool.pending = None;
+                    }
+                }
+                if let Ok(state) = self.session_state.lock() {
+                    if state.generation == gen {
+                        self.is_loading.store(false, Ordering::Release);
+                        self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
+                        Self::push_async_result_locked(
+                            &self.async_load_results,
+                            gen,
+                            AsyncLoadResult {
                                 generation: gen,
+                                owner: state.owner,
+                                owner_entry_id: state.owner_entry_id,
+                                owner_context_id: state.owner_context_id,
                                 path,
-                                autoplay,
-                                result: Err("File does not exist".to_string()),
-                            });
-                        }
-                    }
-                    return;
-                }
-
-                let notified_ready = AtomicBool::new(false);
-                let mut publish_ready = |info: &TrackInfo| {
-                    if !notified_ready.load(Ordering::Relaxed) && !is_cancelled() {
-                        notified_ready.store(true, Ordering::Relaxed);
-                        let total_f =
-                            (info.duration_secs.max(0.0) * target_sr as f32).round() as usize;
-                        ring.total_frames_hint.store(total_f, Ordering::Release);
-                        if let Ok(mut ti) = track_info_arc.lock() {
-                            *ti = Some(info.clone());
-                        }
-                        is_loading.store(false, Ordering::Release);
-                        if autoplay {
-                            is_playing.store(true, Ordering::SeqCst);
-                        }
-                        if let Ok(mut q) = results_arc.lock() {
-                            q.push_back(AsyncLoadResult {
-                                generation: gen,
-                                path: path.clone(),
-                                autoplay,
-                                result: Ok(info.clone()),
-                            });
-                        }
-                    }
-                };
-
-                // Try streaming native Symphonia decode first; fall back to streaming ffmpeg pipe.
-                let sym_res = Self::stream_with_symphonia(
-                    &path,
-                    target_sr,
-                    start_secs,
-                    &ring,
-                    &is_cancelled,
-                    &mut publish_ready,
-                );
-
-                let final_res = match sym_res {
-                    Ok(info) => Ok(info),
-                    Err(sym_err) => {
-                        if is_cancelled() {
-                            return;
-                        }
-                        if !notified_ready.load(Ordering::Relaxed) {
-                            ring.clear();
-                            Self::stream_with_ffmpeg(
-                                &path,
-                                target_sr,
-                                start_secs,
-                                &ring,
-                                &is_cancelled,
-                                &mut publish_ready,
-                            )
-                            .map_err(|ff_err| {
-                                format!(
-                                    "Decoder error: Symphonia: {} | ffmpeg: {}",
-                                    sym_err, ff_err
-                                )
-                            })
-                        } else {
-                            Err(sym_err)
-                        }
-                    }
-                };
-
-                if is_cancelled() {
-                    return;
-                }
-
-                match final_res {
-                    Ok(info) => {
-                        ring.mark_eof();
-                        publish_ready(&info);
-                    }
-                    Err(err) => {
-                        ring.mark_eof();
-                        is_loading.store(false, Ordering::Release);
-                        if !notified_ready.load(Ordering::Relaxed) {
-                            playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
-                            if let Ok(mut q) = results_arc.lock() {
-                                q.push_back(AsyncLoadResult {
-                                    generation: gen,
-                                    path,
-                                    autoplay,
-                                    result: Err(err),
-                                });
-                            }
-                        }
+                                autoplay: state.desired_playing,
+                                error_kind: Some(PlaybackErrorKind::DecoderFailed),
+                                result: Err(format!("Failed to spawn decode worker: {}", err)),
+                            },
+                        );
                     }
                 }
-            });
+            }
+        }
 
         gen
     }
 
+    fn execute_decode_request(shared: &DecodeWorkerShared, req: DecodeRequest) {
+        let DecodeRequest {
+            gen,
+            path,
+            start_secs,
+            target_sr,
+        } = req;
+        let ring = &shared.stream_ring;
+        let gen_arc = &shared.decode_generation;
+        let session_state = &shared.session_state;
+        let play_state = &shared.session_play_state;
+        let is_loading = &shared.is_loading;
+        let track_info_arc = &shared.track_info;
+        let results_arc = &shared.async_load_results;
+        let playback_mode = &shared.playback_mode;
+
+        #[cfg(test)]
+        let gate_opt = shared.async_gate.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(gate) = gate_opt {
+            gate.wait();
+        }
+
+        let is_cancelled = || gen_arc.load(Ordering::Acquire) != gen;
+        if is_cancelled() {
+            return;
+        }
+        let push_chunk = |slice: &[[f32; 2]]| -> Option<usize> {
+            let state = session_state.lock().ok()?;
+            if state.generation != gen {
+                return None;
+            }
+            Some(ring.push_chunk(slice))
+        };
+
+        if !path.exists() {
+            if let Ok(state) = session_state.lock() {
+                if state.generation == gen {
+                    is_loading.store(false, Ordering::Release);
+                    Self::push_async_result_locked(
+                        results_arc,
+                        gen,
+                        AsyncLoadResult {
+                            generation: gen,
+                            owner: state.owner,
+                            owner_entry_id: state.owner_entry_id,
+                            owner_context_id: state.owner_context_id,
+                            path,
+                            autoplay: state.desired_playing,
+                            error_kind: Some(PlaybackErrorKind::MissingFile),
+                            result: Err("File does not exist".to_string()),
+                        },
+                    );
+                }
+            }
+            return;
+        }
+
+        let notified_ready = AtomicBool::new(false);
+        let mut publish_ready = |info: &TrackInfo| {
+            if notified_ready.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(state) = session_state.lock() {
+                if state.generation != gen {
+                    return;
+                }
+                notified_ready.store(true, Ordering::Relaxed);
+                let total_f = (info.duration_secs.max(0.0) * target_sr as f32).round() as usize;
+                ring.total_frames_hint.store(total_f, Ordering::Release);
+                if let Ok(mut ti) = track_info_arc.lock() {
+                    *ti = Some(info.clone());
+                }
+                let effective_autoplay = state.desired_playing;
+                is_loading.store(false, Ordering::Release);
+                Self::set_playing_for_gen(play_state, gen, effective_autoplay);
+                Self::push_async_result_locked(
+                    results_arc,
+                    gen,
+                    AsyncLoadResult {
+                        generation: gen,
+                        owner: state.owner,
+                        owner_entry_id: state.owner_entry_id,
+                        owner_context_id: state.owner_context_id,
+                        path: path.clone(),
+                        autoplay: effective_autoplay,
+                        error_kind: None,
+                        result: Ok(info.clone()),
+                    },
+                );
+            }
+        };
+
+        let mark_eof_if_current = || {
+            if let Ok(state) = session_state.lock() {
+                if state.generation == gen {
+                    ring.mark_eof();
+                }
+            }
+        };
+
+        // Try streaming native Symphonia decode first; fall back to streaming ffmpeg pipe.
+        let sym_res = Self::stream_with_symphonia(
+            &path,
+            target_sr,
+            start_secs,
+            &push_chunk,
+            &is_cancelled,
+            &mark_eof_if_current,
+            &mut publish_ready,
+        );
+
+        #[cfg(test)]
+        let ffmpeg_bin: std::ffi::OsString = shared
+            .ffmpeg_bin_override
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| std::ffi::OsString::from("ffmpeg"));
+        #[cfg(not(test))]
+        let ffmpeg_bin: std::ffi::OsString = std::ffi::OsString::from("ffmpeg");
+
+        let final_res: Result<TrackInfo, (PlaybackErrorKind, String)> = match sym_res {
+            Ok(info) => Ok(info),
+            Err(sym_err) => {
+                if is_cancelled() {
+                    return;
+                }
+                if !notified_ready.load(Ordering::Relaxed) {
+                    if let Ok(state) = session_state.lock() {
+                        if state.generation != gen {
+                            return;
+                        }
+                        ring.clear();
+                    }
+                    Self::stream_with_ffmpeg(
+                        gen,
+                        &ffmpeg_bin,
+                        &path,
+                        target_sr,
+                        start_secs,
+                        &push_chunk,
+                        &is_cancelled,
+                        &mark_eof_if_current,
+                        &mut publish_ready,
+                        &shared.active_children,
+                    )
+                    .map_err(|(kind, ff_err)| {
+                        let msg = if kind == PlaybackErrorKind::MissingDecoder {
+                            format!("Missing decoder ({}) | Symphonia: {}", ff_err, sym_err)
+                        } else {
+                            format!("Decoder error: Symphonia: {} | ffmpeg: {}", sym_err, ff_err)
+                        };
+                        (kind, msg)
+                    })
+                } else {
+                    Err((PlaybackErrorKind::DecoderFailed, sym_err))
+                }
+            }
+        };
+
+        match final_res {
+            Ok(info) => {
+                if let Ok(state) = session_state.lock() {
+                    if state.generation != gen {
+                        return;
+                    }
+                    if start_secs <= 0.05 && info.duration_secs > 0.0 {
+                        let total_f =
+                            (info.duration_secs.max(0.0) * target_sr as f32).round() as usize;
+                        ring.total_frames_hint.store(total_f, Ordering::Release);
+                        if let Ok(mut ti) = track_info_arc.lock() {
+                            if let Some(ref mut cur) = *ti {
+                                cur.duration_secs = info.duration_secs;
+                            } else {
+                                *ti = Some(info.clone());
+                            }
+                        }
+                    }
+                    ring.mark_eof();
+                }
+                publish_ready(&info);
+            }
+            Err((err_kind, err)) => {
+                if is_cancelled() {
+                    return;
+                }
+                if let Ok(state) = session_state.lock() {
+                    if state.generation != gen {
+                        return;
+                    }
+                    ring.mark_eof();
+                    is_loading.store(false, Ordering::Release);
+                    if !notified_ready.load(Ordering::Relaxed) {
+                        playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
+                        Self::push_async_result_locked(
+                            results_arc,
+                            gen,
+                            AsyncLoadResult {
+                                generation: gen,
+                                owner: state.owner,
+                                owner_entry_id: state.owner_entry_id,
+                                owner_context_id: state.owner_context_id,
+                                path,
+                                autoplay: state.desired_playing,
+                                error_kind: Some(err_kind),
+                                result: Err(err),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn push_blocking_cancellable(
-        ring: &BoundedStreamRing,
+        push_chunk: &impl Fn(&[[f32; 2]]) -> Option<usize>,
         mut slice: &[[f32; 2]],
         is_cancelled: &impl Fn() -> bool,
     ) -> bool {
@@ -728,11 +1286,14 @@ impl TrackPlayer {
             if is_cancelled() {
                 return false;
             }
-            let written = ring.push_chunk(slice);
-            if written > 0 {
-                slice = &slice[written..];
-            } else {
-                std::thread::sleep(Duration::from_millis(2));
+            match push_chunk(slice) {
+                Some(written) if written > 0 => {
+                    slice = &slice[written..];
+                }
+                Some(_) => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                None => return false,
             }
         }
         true
@@ -742,8 +1303,9 @@ impl TrackPlayer {
         path: &Path,
         target_sr: u32,
         start_secs: f32,
-        ring: &BoundedStreamRing,
+        push_chunk: &impl Fn(&[[f32; 2]]) -> Option<usize>,
         is_cancelled: &impl Fn() -> bool,
+        mark_eof: &impl Fn(),
         on_ready: &mut impl FnMut(&TrackInfo),
     ) -> Result<TrackInfo, String> {
         let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file: {}", e))?;
@@ -864,7 +1426,7 @@ impl TrackPlayer {
 
                     if !to_push.is_empty() {
                         total_out_frames += to_push.len() as u64;
-                        if !Self::push_blocking_cancellable(ring, to_push, is_cancelled) {
+                        if !Self::push_blocking_cancellable(push_chunk, to_push, is_cancelled) {
                             return Ok(info);
                         }
                         if total_out_frames >= STREAM_PREFILL_WATERMARK as u64 {
@@ -885,7 +1447,7 @@ impl TrackPlayer {
             resampled_buf.clear();
             conv.flush(&mut resampled_buf);
             if !resampled_buf.is_empty() {
-                let _ = Self::push_blocking_cancellable(ring, &resampled_buf, is_cancelled);
+                let _ = Self::push_blocking_cancellable(push_chunk, &resampled_buf, is_cancelled);
             }
         }
 
@@ -904,18 +1466,25 @@ impl TrackPlayer {
             }
             info.duration_secs = total_src_frames as f32 / (original_rate.max(1) as f32);
         }
+        // Mark EOF before publishing ready so short tracks (< STREAM_PREFILL_WATERMARK) drain cleanly.
+        mark_eof();
         on_ready(&info);
         Ok(info)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_with_ffmpeg(
+        gen: u64,
+        ffmpeg_bin: &std::ffi::OsStr,
         path: &Path,
         target_sr: u32,
         start_secs: f32,
-        ring: &BoundedStreamRing,
+        push_chunk: &impl Fn(&[[f32; 2]]) -> Option<usize>,
         is_cancelled: &impl Fn() -> bool,
+        mark_eof: &impl Fn(),
         on_ready: &mut impl FnMut(&TrackInfo),
-    ) -> Result<TrackInfo, String> {
+        active_children: &Mutex<Vec<(u64, Child)>>,
+    ) -> Result<TrackInfo, (PlaybackErrorKind, String)> {
         let probed_dur = crate::harvest::stream_resolver::probe_media(path)
             .and_then(|m| m.duration_secs)
             .map(|d| d as f32)
@@ -923,14 +1492,15 @@ impl TrackPlayer {
         let mut info = build_track_info(path, probed_dur, target_sr);
 
         let sr_str = format!("{}", target_sr);
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(ffmpeg_bin);
         cmd.args(["-nostdin", "-v", "error"]);
         if start_secs > 0.05 {
             cmd.args(["-ss", &format!("{:.3}", start_secs)]);
         }
         cmd.args([
             "-i",
-            path.to_str().ok_or("Invalid path")?,
+            path.to_str()
+                .ok_or((PlaybackErrorKind::DecoderFailed, "Invalid path".to_string()))?,
             "-f",
             "f32le",
             "-acodec",
@@ -945,13 +1515,50 @@ impl TrackPlayer {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn ffmpeg decoder: {}", e))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Failed to capture ffmpeg stdout".to_string())?;
+        let mut child = cmd.spawn().map_err(|e| {
+            let kind = if e.kind() == std::io::ErrorKind::NotFound {
+                PlaybackErrorKind::MissingDecoder
+            } else {
+                PlaybackErrorKind::DecoderFailed
+            };
+            (kind, format!("Failed to spawn ffmpeg decoder: {}", e))
+        })?;
+        let mut stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err((
+                    PlaybackErrorKind::DecoderFailed,
+                    "Failed to capture ffmpeg stdout".to_string(),
+                ));
+            }
+        };
+
+        // Register child so cancellation on the UI thread can hand it to the off-UI reaper.
+        if is_cancelled() {
+            drop(stdout);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(info);
+        }
+        if let Ok(mut children) = active_children.lock() {
+            children.push((gen, child));
+        }
+        // Re-check after registration to close the cancellation TOCTOU window.
+        let take_child = || -> Option<Child> {
+            let mut children = active_children.lock().ok()?;
+            let pos = children.iter().position(|(g, _)| *g == gen)?;
+            Some(children.swap_remove(pos).1)
+        };
+        if is_cancelled() {
+            drop(stdout);
+            if let Some(mut c) = take_child() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Ok(info);
+        }
 
         let mut byte_buf = [0u8; 8192]; // 1024 stereo frames per read
         let mut frames = Vec::with_capacity(1024);
@@ -961,8 +1568,11 @@ impl TrackPlayer {
 
         loop {
             if is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(stdout);
+                if let Some(mut c) = take_child() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
                 return Ok(info);
             }
             match stdout.read(&mut byte_buf) {
@@ -997,9 +1607,12 @@ impl TrackPlayer {
                     }
                     if !frames.is_empty() {
                         total_out_frames += frames.len() as u64;
-                        if !Self::push_blocking_cancellable(ring, &frames, is_cancelled) {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                        if !Self::push_blocking_cancellable(push_chunk, &frames, is_cancelled) {
+                            drop(stdout);
+                            if let Some(mut c) = take_child() {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                            }
                             return Ok(info);
                         }
                         if total_out_frames >= STREAM_PREFILL_WATERMARK as u64 {
@@ -1012,15 +1625,33 @@ impl TrackPlayer {
             }
         }
 
-        let status = child
-            .wait()
-            .map_err(|e| format!("ffmpeg decoder failed to exit: {}", e))?;
+        drop(stdout);
+        if is_cancelled() {
+            if let Some(mut c) = take_child() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Ok(info);
+        }
+        let Some(mut child) = take_child() else {
+            return Ok(info);
+        };
+        let status = child.wait().map_err(|e| {
+            (
+                PlaybackErrorKind::DecoderFailed,
+                format!("ffmpeg decoder failed to exit: {}", e),
+            )
+        })?;
         if !status.success() || total_out_frames == 0 {
-            return Err("ffmpeg decoding returned empty or error exit status".to_string());
+            return Err((
+                PlaybackErrorKind::DecoderFailed,
+                "ffmpeg decoding returned empty or error exit status".to_string(),
+            ));
         }
         if info.duration_secs <= 0.01 && start_secs <= 0.05 {
             info.duration_secs = total_out_frames as f32 / (target_sr.max(1) as f32);
         }
+        mark_eof();
         on_ready(&info);
         Ok(info)
     }
@@ -1177,18 +1808,57 @@ impl TrackPlayer {
     /// Synchronously decodes an audio file into the lock-free in-memory PCM bank.
     /// Prefer `start_streaming_file()` for interactive UI playback so UI event polling never blocks.
     pub fn load_file(&self, path: &Path) -> Result<TrackInfo, String> {
+        self.load_file_for_session(path, PlaybackOwner::None, 0, 0)
+    }
+
+    /// Synchronously decodes `path` for an explicit playback owner and correlation ids.
+    /// If another operation supersedes this load while decoding, nothing is overwritten.
+    pub fn load_file_for_session(
+        &self,
+        path: &Path,
+        owner: PlaybackOwner,
+        owner_entry_id: u64,
+        owner_context_id: u64,
+    ) -> Result<TrackInfo, String> {
         if !path.exists() {
             return Err(format!("File does not exist: {:?}", path));
         }
 
-        self.cancel_decode();
+        let gen = {
+            let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+            let session = self.advance_session_locked(
+                &mut state,
+                Some((owner, owner_entry_id, owner_context_id)),
+                Some(false),
+            );
+            Self::set_playing_for_gen(&self.session_play_state, session.generation, false);
+            self.is_loading.store(true, Ordering::Release);
+            session.generation
+        };
+
+        #[cfg(test)]
+        let gate_opt = self.decode_gate.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(gate) = gate_opt {
+            gate.wait();
+        }
 
         // Try native Symphonia decoding first, seamlessly fall back to ffmpeg for Opus/WebM/AAC
-        let (decoded_stereo, original_rate) = match self.decode_with_symphonia(path) {
-            Ok(res) => res,
+        let decoded = match self.decode_with_symphonia(path) {
+            Ok(res) => Ok(res),
             Err(sym_err) => self.decode_with_ffmpeg(path).map_err(|ff_err| {
                 format!("Decoder error: Symphonia: {} | ffmpeg: {}", sym_err, ff_err)
-            })?,
+            }),
+        };
+        let (decoded_stereo, original_rate) = match decoded {
+            Ok(res) => res,
+            Err(err) => {
+                let state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.generation == gen {
+                    self.is_loading.store(false, Ordering::Release);
+                }
+                return Err(err);
+            }
         };
 
         // Retain original unmodified decoded source PCM so subsequent device sample-rate switches
@@ -1204,6 +1874,11 @@ impl TrackPlayer {
 
         let info = build_track_info(path, duration_secs, target_sr_u32);
 
+        let state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation != gen {
+            return Err("Load superseded by newer playback session".to_string());
+        }
+
         self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
         self.stream_ring.clear();
         if let Ok(mut sp) = self.streaming_path.lock() {
@@ -1217,8 +1892,15 @@ impl TrackPlayer {
         if let Ok(mut a) = self.position_anchor.lock() {
             *a = None;
         }
-        self.is_playing.store(false, Ordering::SeqCst);
+        self.is_loading.store(false, Ordering::Release);
+        Self::set_playing_for_gen(
+            &self.session_play_state,
+            state.generation,
+            state.desired_playing,
+        );
         self.has_finished.store(false, Ordering::SeqCst);
+        self.pending_completion_gen
+            .store(NO_COMPLETION, Ordering::SeqCst);
         self.loop_enabled.store(false, Ordering::SeqCst);
         self.loop_start_frame.store(0, Ordering::SeqCst);
         self.loop_end_frame.store(0, Ordering::SeqCst);
@@ -1233,15 +1915,19 @@ impl TrackPlayer {
     }
 
     /// Loads an in-memory stereo PCM buffer directly into the lock-free player bank (Editor preview).
-    pub fn load_pcm_buffer(&self, samples: Vec<[f32; 2]>, mut info: TrackInfo) {
-        self.cancel_decode();
-        self.is_playing.store(false, Ordering::SeqCst);
-        self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
-        self.stream_ring.clear();
-        if let Ok(mut sp) = self.streaming_path.lock() {
-            *sp = None;
-        }
+    pub fn load_pcm_buffer(&self, samples: Vec<[f32; 2]>, info: TrackInfo) {
+        self.load_pcm_buffer_for_session(samples, info, PlaybackOwner::None, 0, 0);
+    }
 
+    /// Loads an in-memory stereo PCM buffer bound to an explicit playback owner.
+    pub fn load_pcm_buffer_for_session(
+        &self,
+        samples: Vec<[f32; 2]>,
+        mut info: TrackInfo,
+        owner: PlaybackOwner,
+        owner_entry_id: u64,
+        owner_context_id: u64,
+    ) {
         let target_sr = self.target_sample_rate.load(Ordering::Relaxed).max(1);
         let src_rate = if info.sample_rate > 0 {
             info.sample_rate
@@ -1256,6 +1942,19 @@ impl TrackPlayer {
         info.duration_secs = samples.len() as f32 / (src_rate.max(1) as f32);
         info.sample_rate = target_sr;
 
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.advance_session_locked(
+            &mut state,
+            Some((owner, owner_entry_id, owner_context_id)),
+            Some(false),
+        );
+        self.is_loading.store(false, Ordering::Release);
+        Self::set_playing_for_gen(&self.session_play_state, state.generation, false);
+        self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
+        self.stream_ring.clear();
+        if let Ok(mut sp) = self.streaming_path.lock() {
+            *sp = None;
+        }
         if let Ok(mut src_guard) = self.source_samples.lock() {
             *src_guard = Some((samples, src_rate));
         }
@@ -1264,7 +1963,6 @@ impl TrackPlayer {
         if let Ok(mut a) = self.position_anchor.lock() {
             *a = None;
         }
-        self.has_finished.store(false, Ordering::SeqCst);
         self.loop_enabled.store(false, Ordering::SeqCst);
         self.loop_start_frame.store(0, Ordering::SeqCst);
         self.loop_end_frame.store(0, Ordering::SeqCst);
@@ -1296,12 +1994,25 @@ impl TrackPlayer {
         }
 
         if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING {
-            let was_playing = self.is_playing.load(Ordering::SeqCst);
+            let (was_playing, owner, entry_id, ctx_id) = {
+                let state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+                let active = if self.is_loading.load(Ordering::Acquire) {
+                    state.desired_playing
+                } else {
+                    self.is_playing()
+                };
+                (
+                    active,
+                    state.owner,
+                    state.owner_entry_id,
+                    state.owner_context_id,
+                )
+            };
             let old_pos = self.position.load(Ordering::SeqCst);
             let pos_secs = (old_pos as f64 / old_rate as f64) as f32;
             let path_opt = self.streaming_path.lock().ok().and_then(|g| g.clone());
             if let Some(path) = path_opt {
-                self.start_streaming_file_from_secs(path, pos_secs, was_playing);
+                self.start_streaming_session(path, pos_secs, was_playing, owner, entry_id, ctx_id);
             }
             return;
         }
@@ -1471,7 +2182,10 @@ impl TrackPlayer {
     }
 
     pub fn load_test_samples(&self, samples: Vec<[f32; 2]>) {
-        self.cancel_decode();
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ =
+            self.advance_session_locked(&mut state, Some((PlaybackOwner::None, 0, 0)), Some(false));
+        self.is_loading.store(false, Ordering::Release);
         self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
         self.stream_ring.clear();
         let sr = self.target_sample_rate.load(Ordering::Relaxed).max(8000);
@@ -1483,32 +2197,75 @@ impl TrackPlayer {
         if let Ok(mut a) = self.position_anchor.lock() {
             *a = None;
         }
-        self.has_finished.store(false, Ordering::SeqCst);
     }
 
     pub fn play(&self) {
-        if !self.has_loaded_audio() {
-            self.is_playing.store(false, Ordering::SeqCst);
-            return;
+        let reopen_target = {
+            let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.has_loaded_audio() {
+                state.desired_playing = false;
+                Self::set_playing_for_gen(&self.session_play_state, state.generation, false);
+                return;
+            }
+            let is_streaming = self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING;
+            let ring_exhausted = !self.is_loading.load(Ordering::Acquire)
+                && self.stream_ring.available() == 0
+                && self.stream_ring.eof.load(Ordering::Acquire);
+            if is_streaming && (state.streaming_needs_reopen || ring_exhausted) {
+                self.streaming_path
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map(|path| {
+                        (
+                            path,
+                            state.owner,
+                            state.owner_entry_id,
+                            state.owner_context_id,
+                        )
+                    })
+            } else {
+                state.desired_playing = true;
+                state.last_completed_gen = None;
+                self.pending_completion_gen
+                    .store(NO_COMPLETION, Ordering::SeqCst);
+                self.has_finished.store(false, Ordering::SeqCst);
+                if !self.is_loading.load(Ordering::Acquire) {
+                    Self::set_playing_for_gen(&self.session_play_state, state.generation, true);
+                }
+                None
+            }
+        };
+        if let Some((path, owner, entry_id, ctx_id)) = reopen_target {
+            self.start_streaming_session(path, 0.0, true, owner, entry_id, ctx_id);
         }
-        self.has_finished.store(false, Ordering::SeqCst);
-        self.is_playing.store(true, Ordering::SeqCst);
     }
 
     pub fn pause(&self) {
-        self.is_playing.store(false, Ordering::SeqCst);
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.desired_playing = false;
+        Self::set_playing_for_gen(&self.session_play_state, state.generation, false);
     }
 
+    /// Stops playback, rewinds to 0, and invalidates pending async loads and completions
+    /// from the stopped session without altering ownership metadata.
     pub fn stop(&self) {
-        self.pause();
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        self.is_loading.store(false, Ordering::Release);
+        let _ = self.advance_session_locked(&mut state, None, Some(false));
         self.position.store(0, Ordering::SeqCst);
-        self.has_finished.store(false, Ordering::SeqCst);
+        if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING {
+            state.streaming_needs_reopen = true;
+        }
     }
 
-    /// Completely purges loaded audio samples, cancels streaming decode, and clears metadata.
+    /// Completely purges loaded audio samples, cancels streaming decode, clears owner,
+    /// and clears metadata.
     pub fn clear(&self) {
-        self.cancel_decode();
-        self.pause();
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        self.is_loading.store(false, Ordering::Release);
+        let _ =
+            self.advance_session_locked(&mut state, Some((PlaybackOwner::None, 0, 0)), Some(false));
         self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
         self.stream_ring.clear();
         if let Ok(mut sp) = self.streaming_path.lock() {
@@ -1518,7 +2275,6 @@ impl TrackPlayer {
         if let Ok(mut a) = self.position_anchor.lock() {
             *a = None;
         }
-        self.has_finished.store(false, Ordering::SeqCst);
         self.loop_enabled.store(false, Ordering::SeqCst);
         self.loop_start_frame.store(0, Ordering::SeqCst);
         self.loop_end_frame.store(0, Ordering::SeqCst);
@@ -1535,25 +2291,88 @@ impl TrackPlayer {
     }
 
     pub fn toggle(&self) -> bool {
-        if !self.has_loaded_audio() {
-            self.is_playing.store(false, Ordering::SeqCst);
-            return false;
+        let (next, reopen_target) = {
+            let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.has_loaded_audio() {
+                state.desired_playing = false;
+                Self::set_playing_for_gen(&self.session_play_state, state.generation, false);
+                return false;
+            }
+            let currently_playing = if self.is_loading.load(Ordering::Acquire) {
+                state.desired_playing
+            } else {
+                self.is_playing()
+            };
+            let next = !currently_playing;
+            if next {
+                let is_streaming =
+                    self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING;
+                let ring_exhausted = !self.is_loading.load(Ordering::Acquire)
+                    && self.stream_ring.available() == 0
+                    && self.stream_ring.eof.load(Ordering::Acquire);
+                if is_streaming && (state.streaming_needs_reopen || ring_exhausted) {
+                    let target =
+                        self.streaming_path
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .map(|path| {
+                                (
+                                    path,
+                                    state.owner,
+                                    state.owner_entry_id,
+                                    state.owner_context_id,
+                                )
+                            });
+                    if target.is_some() {
+                        (true, target)
+                    } else {
+                        state.desired_playing = false;
+                        Self::set_playing_for_gen(
+                            &self.session_play_state,
+                            state.generation,
+                            false,
+                        );
+                        (false, None)
+                    }
+                } else {
+                    state.desired_playing = true;
+                    state.last_completed_gen = None;
+                    self.pending_completion_gen
+                        .store(NO_COMPLETION, Ordering::SeqCst);
+                    self.has_finished.store(false, Ordering::SeqCst);
+                    if !self.is_loading.load(Ordering::Acquire) {
+                        Self::set_playing_for_gen(&self.session_play_state, state.generation, true);
+                    }
+                    (true, None)
+                }
+            } else {
+                state.desired_playing = false;
+                Self::set_playing_for_gen(&self.session_play_state, state.generation, false);
+                (false, None)
+            }
+        };
+        if let Some((path, owner, entry_id, ctx_id)) = reopen_target {
+            self.start_streaming_session(path, 0.0, true, owner, entry_id, ctx_id);
         }
-        let current = self.is_playing.load(Ordering::SeqCst);
-        self.is_playing.store(!current, Ordering::SeqCst);
-        !current
+        next
     }
 
     pub fn restart(&self) {
         if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING {
+            let (owner, entry_id, ctx_id) = {
+                let state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+                (state.owner, state.owner_entry_id, state.owner_context_id)
+            };
             if let Some(path) = self.streaming_path.lock().ok().and_then(|g| g.clone()) {
-                self.start_streaming_file_from_secs(path, 0.0, true);
+                self.start_streaming_session(path, 0.0, true, owner, entry_id, ctx_id);
                 return;
             }
         }
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        let session = self.advance_session_locked(&mut state, None, Some(true));
         self.position.store(0, Ordering::SeqCst);
-        self.has_finished.store(false, Ordering::SeqCst);
-        self.is_playing.store(true, Ordering::SeqCst);
+        Self::set_playing_for_gen(&self.session_play_state, session.generation, true);
     }
 
     pub fn seek_by(&self, delta_secs: f32) {
@@ -1566,6 +2385,9 @@ impl TrackPlayer {
             return;
         }
         let total = self.pcm_bank.len();
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_playing = self.is_playing();
+        let session = self.advance_session_locked(&mut state, None, Some(was_playing));
         if total == 0 {
             self.position.store(0, Ordering::SeqCst);
             return;
@@ -1575,17 +2397,43 @@ impl TrackPlayer {
         let max_pos = total.saturating_sub(1) as isize;
         let new_pos = (cur + delta_frames).clamp(0, max_pos) as usize;
         self.position.store(new_pos, Ordering::SeqCst);
+        if was_playing {
+            Self::set_playing_for_gen(&self.session_play_state, session.generation, true);
+        }
     }
 
     pub fn seek_to_secs(&self, target_secs: f32) {
         if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING {
+            let (was_playing, owner, entry_id, ctx_id) = {
+                let state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+                let active = if self.is_loading.load(Ordering::Acquire) {
+                    state.desired_playing
+                } else {
+                    self.is_playing()
+                };
+                (
+                    active,
+                    state.owner,
+                    state.owner_entry_id,
+                    state.owner_context_id,
+                )
+            };
             if let Some(path) = self.streaming_path.lock().ok().and_then(|g| g.clone()) {
-                let was_playing = self.is_playing.load(Ordering::SeqCst);
-                self.start_streaming_file_from_secs(path, target_secs.max(0.0), was_playing);
+                self.start_streaming_session(
+                    path,
+                    target_secs.max(0.0),
+                    was_playing,
+                    owner,
+                    entry_id,
+                    ctx_id,
+                );
             }
             return;
         }
         let total = self.pcm_bank.len();
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_playing = self.is_playing();
+        let session = self.advance_session_locked(&mut state, None, Some(was_playing));
         if total == 0 {
             self.position.store(0, Ordering::SeqCst);
             return;
@@ -1593,6 +2441,9 @@ impl TrackPlayer {
         let target_frame = (target_secs.max(0.0) * self.sample_rate()).round() as usize;
         self.position
             .store(target_frame.min(total.saturating_sub(1)), Ordering::SeqCst);
+        if was_playing {
+            Self::set_playing_for_gen(&self.session_play_state, session.generation, true);
+        }
     }
 
     pub fn seek_to_frame(&self, frame: usize) {
@@ -1602,28 +2453,153 @@ impl TrackPlayer {
             return;
         }
         let total = self.pcm_bank.len();
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        let was_playing = self.is_playing();
+        let session = self.advance_session_locked(&mut state, None, Some(was_playing));
         if total == 0 {
             self.position.store(0, Ordering::SeqCst);
             return;
         }
         self.position
             .store(frame.min(total.saturating_sub(1)), Ordering::SeqCst);
+        if was_playing {
+            Self::set_playing_for_gen(&self.session_play_state, session.generation, true);
+        }
     }
 
     pub fn is_playing(&self) -> bool {
-        self.is_playing.load(Ordering::SeqCst)
+        (self.session_play_state.load(Ordering::SeqCst) & 1) != 0
     }
 
     pub fn is_finished(&self) -> bool {
-        self.has_finished.load(Ordering::SeqCst)
+        let enc = self.pending_completion_gen.load(Ordering::SeqCst);
+        enc != NO_COMPLETION && (enc - 1) == self.decode_generation.load(Ordering::Acquire)
     }
 
     pub fn set_finished(&self, finished: bool) {
-        self.has_finished.store(finished, Ordering::SeqCst);
+        if let Ok(mut state) = self.session_state.lock() {
+            if finished {
+                state.last_completed_gen = None;
+                self.has_finished.store(true, Ordering::SeqCst);
+                self.pending_completion_gen
+                    .store(state.generation.saturating_add(1), Ordering::SeqCst);
+            } else {
+                self.has_finished.store(false, Ordering::SeqCst);
+                self.pending_completion_gen
+                    .store(NO_COMPLETION, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn consume_completion_internal(
+        &self,
+        expected_owner: Option<PlaybackOwner>,
+    ) -> Option<TrackCompletion> {
+        let mut state = self.session_state.lock().ok()?;
+        let enc = self.pending_completion_gen.load(Ordering::SeqCst);
+        if enc == NO_COMPLETION {
+            return None;
+        }
+        let completed_gen = enc - 1;
+        if completed_gen != state.generation || state.last_completed_gen == Some(completed_gen) {
+            let _ = self.pending_completion_gen.compare_exchange(
+                enc,
+                NO_COMPLETION,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            );
+            if completed_gen != state.generation {
+                self.has_finished.store(false, Ordering::SeqCst);
+            }
+            return None;
+        }
+        if let Some(expected) = expected_owner {
+            if state.owner != expected {
+                // Leave the pending completion intact for its rightful owner.
+                return None;
+            }
+        }
+        self.pending_completion_gen
+            .store(NO_COMPLETION, Ordering::SeqCst);
+        self.has_finished.store(false, Ordering::SeqCst);
+        state.desired_playing = false;
+        state.last_completed_gen = Some(completed_gen);
+        Some(TrackCompletion {
+            session: PlaybackSession {
+                generation: state.generation,
+                owner: state.owner,
+                owner_entry_id: state.owner_entry_id,
+                owner_context_id: state.owner_context_id,
+            },
+        })
+    }
+
+    /// Consumes the pending completion event once, returning the owning session identity.
+    pub fn consume_completion(&self) -> Option<TrackCompletion> {
+        self.consume_completion_internal(None)
+    }
+
+    /// Consumes the pending completion event only if it belongs to `expected_owner`.
+    pub fn consume_completion_if_owner(
+        &self,
+        expected_owner: PlaybackOwner,
+    ) -> Option<TrackCompletion> {
+        self.consume_completion_internal(Some(expected_owner))
     }
 
     pub fn consume_finished(&self) -> bool {
-        self.has_finished.swap(false, Ordering::SeqCst)
+        self.consume_completion().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_session_owner_for_test(
+        &self,
+        owner: PlaybackOwner,
+        entry_id: u64,
+        context_id: u64,
+    ) {
+        let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.owner = owner;
+        state.owner_entry_id = entry_id;
+        state.owner_context_id = context_id;
+        let session = PlaybackSession {
+            generation: state.generation,
+            owner,
+            owner_entry_id: entry_id,
+            owner_context_id: context_id,
+        };
+        let _ = state.session_writer.publish(session);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_stale_async_result_for_test(&self, result: AsyncLoadResult) {
+        if let Ok(mut q) = self.async_load_results.lock() {
+            q.push_back(result);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_streaming_chunk_for_test(
+        &self,
+        gen: u64,
+        slice: &[[f32; 2]],
+    ) -> Option<usize> {
+        let state = self.session_state.lock().ok()?;
+        if state.generation != gen {
+            return None;
+        }
+        Some(self.stream_ring.push_chunk(slice))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn async_result_queue_len_for_test(&self) -> usize {
+        self.async_load_results.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_raw_pending_completion_for_test(&self, gen: u64) {
+        self.pending_completion_gen
+            .fetch_max(gen.saturating_add(1), Ordering::SeqCst);
     }
 
     pub fn has_track(&self) -> bool {
@@ -1732,30 +2708,44 @@ impl TrackPlayer {
         if out.is_empty() {
             return 0;
         }
-        if !self.is_playing.load(Ordering::Relaxed) {
+        if (self.session_play_state.load(Ordering::Acquire) & 1) == 0 {
             return 0;
         }
 
+        let session = self.active_session_rx.load();
+        let mark_eof = || {
+            let expected = Self::encode_play_state(session.generation, true);
+            let cleared = Self::encode_play_state(session.generation, false);
+            if self
+                .session_play_state
+                .compare_exchange(expected, cleared, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+            {
+                self.has_finished.store(true, Ordering::SeqCst);
+                self.pending_completion_gen
+                    .fetch_max(session.generation.saturating_add(1), Ordering::SeqCst);
+            }
+        };
+
         let count = if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING {
             let (written, eof) = self.stream_ring.pop_realtime(out);
-            if written > 0 {
+            if written > 0 && self.decode_generation.load(Ordering::Acquire) == session.generation {
                 self.position.fetch_add(written, Ordering::Relaxed);
             }
             if eof {
-                self.is_playing.store(false, Ordering::SeqCst);
-                self.has_finished.store(true, Ordering::SeqCst);
+                mark_eof();
             }
             written
         } else {
             let Some(count) = self.pcm_bank.with_active_slice(|samples| {
                 if samples.is_empty() {
-                    self.is_playing.store(false, Ordering::SeqCst);
-                    self.has_finished.store(true, Ordering::SeqCst);
+                    mark_eof();
                     out.fill([0.0, 0.0]);
                     return 0;
                 }
 
-                let mut cur = self.position.load(Ordering::Relaxed);
+                let orig_cur = self.position.load(Ordering::Relaxed);
+                let mut cur = orig_cur;
                 let needed = out.len();
                 let loop_on = self.loop_enabled.load(Ordering::Relaxed);
                 let l_start = self.loop_start_frame.load(Ordering::Relaxed);
@@ -1779,31 +2769,42 @@ impl TrackPlayer {
                             cur = l_start;
                         }
                     }
-                    self.position.store(cur, Ordering::Relaxed);
+                    if self.decode_generation.load(Ordering::Acquire) == session.generation {
+                        let _ = self.position.compare_exchange(
+                            orig_cur,
+                            cur,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                    }
                     written
                 } else {
                     let available = samples.len().saturating_sub(cur);
 
                     if available == 0 {
-                        self.is_playing.store(false, Ordering::SeqCst);
-                        self.has_finished.store(true, Ordering::SeqCst);
+                        mark_eof();
                         out.fill([0.0, 0.0]);
                         return 0;
                     }
 
                     let count = needed.min(available);
                     out[..count].copy_from_slice(&samples[cur..cur + count]);
-                    self.position.store(cur + count, Ordering::Relaxed);
+                    if self.decode_generation.load(Ordering::Acquire) == session.generation {
+                        let _ = self.position.compare_exchange(
+                            orig_cur,
+                            cur + count,
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        );
+                    }
                     if count < needed {
                         out[count..].fill([0.0, 0.0]);
-                        self.is_playing.store(false, Ordering::SeqCst);
-                        self.has_finished.store(true, Ordering::SeqCst);
+                        mark_eof();
                     }
                     count
                 }
             }) else {
-                self.is_playing.store(false, Ordering::SeqCst);
-                self.has_finished.store(true, Ordering::SeqCst);
+                mark_eof();
                 out.fill([0.0, 0.0]);
                 return 0;
             };
@@ -1826,6 +2827,78 @@ impl TrackPlayer {
         }
 
         count
+    }
+}
+
+impl Drop for TrackPlayer {
+    fn drop(&mut self) {
+        self.decode_generation.fetch_add(1, Ordering::SeqCst);
+        Self::reap_stale_children(&self.active_children, &self.reaper_tx, None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::sync::mpsc::{Receiver, SyncSender};
+    use std::thread::ThreadId;
+    use std::time::Instant;
+
+    pub(crate) struct DecodeGate {
+        pub entered: SyncSender<ThreadId>,
+        pub resume: Receiver<()>,
+    }
+
+    impl DecodeGate {
+        pub(super) fn wait(self) {
+            self.entered.send(std::thread::current().id()).unwrap();
+            self.resume
+                .recv_timeout(Duration::from_secs(10))
+                .expect("decode gate watchdog");
+        }
+    }
+
+    // Observe the publication barrier without draining the UI's result queue.
+    pub(crate) fn wait_for_result(player: &TrackPlayer, generation: u64) -> AsyncLoadResult {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(result) = player
+                .async_load_results
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|result| result.generation == generation)
+            {
+                return result.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no queued result for generation {generation}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    pub(crate) fn write_wav(path: &Path, sample_rate: u32, samples: &[i16]) {
+        let bytes = samples.len() as u32 * 4;
+        let mut wav = Vec::with_capacity(44 + bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&bytes.to_le_bytes());
+        for sample in samples {
+            wav.extend_from_slice(&sample.to_le_bytes());
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("write test wav");
     }
 }
 
@@ -2172,7 +3245,11 @@ mod tests {
         // Prefill above watermark
         let prefill = vec![[0.6f32, -0.6f32]; STREAM_PREFILL_WATERMARK + 64];
         assert_eq!(player.stream_ring.push_chunk(&prefill), prefill.len());
-        player.is_playing.store(true, Ordering::SeqCst);
+        TrackPlayer::set_playing_for_gen(
+            &player.session_play_state,
+            player.current_generation(),
+            true,
+        );
 
         // Drain past available frames while eof == false -> triggers smooth starvation recovery
         let mut out = vec![[0.0f32; 2]; 256];
@@ -2223,28 +3300,12 @@ mod tests {
             std::process::id()
         ));
         // Write a tiny valid 44.1 kHz stereo 16-bit PCM WAV (~0.25s = 11,025 frames)
-        let n_frames: u32 = 11_025;
-        let data_bytes = n_frames * 4;
-        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
-        wav.extend_from_slice(&44_100u32.to_le_bytes());
-        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
-        wav.extend_from_slice(&4u16.to_le_bytes());
-        wav.extend_from_slice(&16u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_bytes.to_le_bytes());
-        for i in 0..n_frames {
-            let s = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / 44_100.0).sin() * 16_000.0)
-                as i16;
-            wav.extend_from_slice(&s.to_le_bytes());
-            wav.extend_from_slice(&s.to_le_bytes());
-        }
-        std::fs::write(&tmp, &wav).expect("write test wav");
+        let samples: Vec<i16> = (0..11_025)
+            .map(|i| {
+                ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / 44_100.0).sin() * 16_000.0) as i16
+            })
+            .collect();
+        test_support::write_wav(&tmp, 44_100, &samples);
 
         let player = TrackPlayer::new(48_000.0);
         let gen = player.start_streaming_file(tmp.clone(), true);
@@ -2272,5 +3333,75 @@ mod tests {
         let next_gen = player.cancel_decode();
         assert!(next_gen > gen);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn b2_stale_play_state_cas_cannot_pause_restarted_session() {
+        let player = TrackPlayer::new(48_000.0);
+        player.load_test_samples(vec![[0.25, 0.25]; 512]);
+        player.play();
+        let old_gen = player.current_generation();
+        player.restart();
+        let new_gen = player.current_generation();
+        assert!(new_gen > old_gen);
+        assert!(player.is_playing());
+
+        // Simulate a preempted audio callback attempting to mark EOF for `old_gen`.
+        let stale_expected = TrackPlayer::encode_play_state(old_gen, true);
+        let stale_cleared = TrackPlayer::encode_play_state(old_gen, false);
+        assert!(player
+            .session_play_state
+            .compare_exchange(
+                stale_expected,
+                stale_cleared,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            )
+            .is_err());
+        assert!(player.is_playing());
+        assert!(!player.is_finished());
+    }
+
+    #[test]
+    fn b2_in_memory_seek_preserves_playing_and_post_eof_toggle_resumes() {
+        let player = TrackPlayer::new(48_000.0);
+        player.load_test_samples(vec![[0.5, -0.5]; 48_000]);
+        player.play();
+        assert!(player.is_playing());
+
+        let mut buf = [[0.0f32; 2]; 256];
+        player.seek_by(0.25);
+        assert!(player.is_playing(), "seek_by must preserve active playback");
+        assert_eq!(player.read_frames(&mut buf), 256);
+
+        player.seek_to_secs(0.5);
+        assert!(
+            player.is_playing(),
+            "seek_to_secs must preserve active playback"
+        );
+        assert_eq!(player.read_frames(&mut buf), 256);
+
+        player.seek_to_frame(47_900);
+        assert!(
+            player.is_playing(),
+            "seek_to_frame must preserve active playback"
+        );
+        let tail = player.read_frames(&mut buf);
+        assert_eq!(tail, 100);
+        assert!(!player.is_playing(), "natural EOF must stop playback");
+        assert!(player.is_finished());
+
+        // Seeking back and pressing toggle() once after EOF must resume immediately.
+        player.seek_to_frame(0);
+        assert!(
+            !player.is_playing(),
+            "seeking while paused/EOF must stay paused"
+        );
+        assert!(
+            player.toggle(),
+            "first toggle() after EOF must resume playback"
+        );
+        assert!(player.is_playing());
+        assert_eq!(player.read_frames(&mut buf), 256);
     }
 }

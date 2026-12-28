@@ -14,6 +14,7 @@
 //! - If any test fails, `SeedGuard` persists the exact failing seed and replay command to
 //!   `${ORCHESTRIA_STRESS_REPORT_DIR:-target/stress-reports}/failing_seed.txt`.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -23,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use orchestria::autoeq::parser::parse_parametric_eq;
 use orchestria::dsp::analysis_worker::AnalysisWorker;
 use orchestria::dsp::biquad::{BiquadFilter, BiquadFilterType, FastSosFilter};
-use orchestria::dsp::callback_metrics::{CallbackMetrics, LockFreeSnapshot};
+use orchestria::dsp::callback_metrics::{create_snapshot_channel, CallbackMetrics};
 use orchestria::dsp::enhancer::{DacHardwareFlavor, MasteringPreset};
 use orchestria::dsp::limiter::LimiterMode;
 use orchestria::dsp::player::{TrackInfo, TrackPlayer};
@@ -105,9 +106,48 @@ fn resolve_seed(salt: u64) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EventTrace {
+    step: usize,
+    kind: &'static str,
+    id: u64,
+    aux: u64,
+}
+
+impl Default for EventTrace {
+    fn default() -> Self {
+        Self {
+            step: 0,
+            kind: "init",
+            id: 0,
+            aux: 0,
+        }
+    }
+}
+
 struct SeedGuard {
     scenario: &'static str,
     seed: u64,
+    last_event: Cell<EventTrace>,
+}
+
+impl SeedGuard {
+    fn new(scenario: &'static str, seed: u64) -> Self {
+        Self {
+            scenario,
+            seed,
+            last_event: Cell::new(EventTrace::default()),
+        }
+    }
+
+    fn record(&self, step: usize, kind: &'static str, id: u64, aux: u64) {
+        self.last_event.set(EventTrace {
+            step,
+            kind,
+            id,
+            aux,
+        });
+    }
 }
 
 impl Drop for SeedGuard {
@@ -117,14 +157,23 @@ impl Drop for SeedGuard {
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("target/stress-reports"));
             let _ = std::fs::create_dir_all(&report_dir);
+            let ev = self.last_event.get();
             let msg = format!(
-                "FAILING_SCENARIO={}\nORCHESTRIA_STRESS_SEED={}\nREPRODUCE=ORCHESTRIA_STRESS_SEED={} cargo test --locked --test nightly_stress {} -- --nocapture\n",
-                self.scenario, self.seed, self.seed, self.scenario
+                "FAILING_SCENARIO={}\nORCHESTRIA_STRESS_SEED={}\nFIRST_DIVERGENT_EVENT=step={} kind={} id={} aux={}\nREPRODUCE=ORCHESTRIA_STRESS_SEED={} cargo test --locked --test nightly_stress {} -- --nocapture\n",
+                self.scenario, self.seed, ev.step, ev.kind, ev.id, ev.aux, self.seed, self.scenario
             );
             let _ = std::fs::write(report_dir.join("failing_seed.txt"), &msg);
             eprintln!("\n[NIGHTLY STRESS FAILURE]\n{}", msg);
         }
     }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
 }
 
 fn write_stress_summary(scenario: &str, seed: u64, detail: &str) {
@@ -156,10 +205,11 @@ fn build_eq(gains: &[f32; 10], sr: f32) -> Vec<BiquadFilter> {
 #[test]
 fn stress_randomized_block_sizes_rate_switches_clock_drift_and_rapid_edits() {
     let seed = resolve_seed(1);
-    let _guard = SeedGuard {
-        scenario: "stress_randomized_block_sizes_rate_switches_clock_drift_and_rapid_edits",
+    let dsp_steps = env_usize("ORCHESTRIA_STRESS_DSP_STEPS", 240);
+    let _guard = SeedGuard::new(
+        "stress_randomized_block_sizes_rate_switches_clock_drift_and_rapid_edits",
         seed,
-    };
+    );
     let mut rng = XorShift64::new(seed);
 
     let presets = MasteringPreset::all();
@@ -183,11 +233,12 @@ fn stress_randomized_block_sizes_rate_switches_clock_drift_and_rapid_edits() {
     let mut phase = 0.0f64;
     let mut total_frames = 0usize;
 
-    for step in 0..240 {
+    for step in 0..dsp_steps {
         let block = odd_and_std_blocks[rng.gen_range(odd_and_std_blocks.len())];
 
         // Random clock drift ratio in [0.995, 1.005] (±5000 ppm stress)
         let drift_ratio = 0.995 + (rng.gen_f32(0.0, 1.0) as f64) * 0.010;
+        _guard.record(step, "dsp_step", block as u64, (drift_ratio * 1e6) as u64);
         reader.set_nominal_ratio(drift_ratio);
 
         // Feed input frames into servo ring
@@ -277,10 +328,11 @@ fn stress_randomized_block_sizes_rate_switches_clock_drift_and_rapid_edits() {
     );
     player.play();
 
-    for _ in 0..16 {
+    for switch_idx in 0..16 {
         let next_sr = sample_rates[rng.gen_range(sample_rates.len())];
-        player.set_target_sample_rate(next_sr);
         let blk = odd_and_std_blocks[rng.gen_range(odd_and_std_blocks.len())];
+        _guard.record(switch_idx, "rate_switch", next_sr as u64, blk as u64);
+        player.set_target_sample_rate(next_sr);
         let mut out = vec![[0.0f32; 2]; blk];
         let _ = player.read_frames(&mut out);
         for frame in &out {
@@ -292,8 +344,8 @@ fn stress_randomized_block_sizes_rate_switches_clock_drift_and_rapid_edits() {
         "randomized_block_sizes_rate_switches_clock_drift_rapid_edits",
         seed,
         &format!(
-            "processed {} frames across 240 randomized steps + 16 rate switches",
-            total_frames
+            "processed {} frames across {} randomized steps + 16 rate switches",
+            total_frames, dsp_steps
         ),
     );
 }
@@ -301,10 +353,7 @@ fn stress_randomized_block_sizes_rate_switches_clock_drift_and_rapid_edits() {
 #[test]
 fn stress_malformed_inputs_never_panic() {
     let seed = resolve_seed(2);
-    let _guard = SeedGuard {
-        scenario: "stress_malformed_inputs_never_panic",
-        seed,
-    };
+    let _guard = SeedGuard::new("stress_malformed_inputs_never_panic", seed);
     let mut rng = XorShift64::new(seed);
 
     // 1. Malformed parametric EQ inputs
@@ -315,7 +364,8 @@ fn stress_malformed_inputs_never_panic() {
         "Filter 1: ON PK Fc 0 Hz Gain 12 dB Q NaN\nFilter 2: GARBAGE\n\0\x01\x02",
         "Preamp: -999999999 dB\nFilter 1: ON HSC Fc 24000 Hz Gain 100 dB Q 0.000001\n",
     ];
-    for text in malformed_eqs {
+    for (eq_idx, text) in malformed_eqs.iter().enumerate() {
+        _guard.record(eq_idx, "malformed_eq", eq_idx as u64, text.len() as u64);
         let prof = parse_parametric_eq("malformed", text, 48_000.0);
         let mut sos = FastSosFilter::new();
         sos.update_filters(&prof.filters);
@@ -402,10 +452,8 @@ fn stress_malformed_inputs_never_panic() {
 #[test]
 fn stress_queue_reordering_and_stale_worker_races() {
     let seed = resolve_seed(3);
-    let _guard = SeedGuard {
-        scenario: "stress_queue_reordering_and_stale_worker_races",
-        seed,
-    };
+    let queue_ops = env_usize("ORCHESTRIA_STRESS_QUEUE_OPS", 2_000);
+    let _guard = SeedGuard::new("stress_queue_reordering_and_stale_worker_races", seed);
     let mut rng = XorShift64::new(seed);
     let mut engine = QueueEngine::new();
 
@@ -427,8 +475,14 @@ fn stress_queue_reordering_and_stale_worker_races() {
     let mut pending_events: Vec<StreamWorkerEvent> = Vec::new();
     let mut next_track_num = 0u64;
 
-    for _ in 0..2_000 {
+    for step in 0..queue_ops {
         let action = rng.gen_range(12);
+        _guard.record(
+            step,
+            "queue_action",
+            action as u64,
+            engine.items.len() as u64,
+        );
         match action {
             0 | 1 => {
                 // Enqueue 1..=3 tracks
@@ -541,6 +595,7 @@ fn stress_queue_reordering_and_stale_worker_races() {
                     let expected_entry = ev.entry_id;
                     let kind = ev.kind;
                     let res = engine.apply(QueueCommand::ApplyWorkerEvent(ev));
+                    _guard.record(step, "worker_event", expected_entry, kind as u64);
                     if let Ok(QueueOutcome::WorkerResolved {
                         entry_id,
                         should_start_playback,
@@ -612,17 +667,17 @@ fn stress_queue_reordering_and_stale_worker_races() {
     write_stress_summary(
         "queue_reordering_and_stale_worker_races",
         seed,
-        "2,000 randomized queue commands & out-of-order worker races passed with zero invariant violations",
+        &format!(
+            "{} randomized queue commands & out-of-order worker races passed with zero invariant violations",
+            queue_ops
+        ),
     );
 }
 
 #[test]
 fn stress_bounded_memory_and_sustained_playback() {
     let seed = resolve_seed(4);
-    let _guard = SeedGuard {
-        scenario: "stress_bounded_memory_and_sustained_playback",
-        seed,
-    };
+    let _guard = SeedGuard::new("stress_bounded_memory_and_sustained_playback", seed);
     let mut rng = XorShift64::new(seed);
 
     let target_frames: usize = std::env::var("ORCHESTRIA_STRESS_FRAMES")
@@ -652,7 +707,7 @@ fn stress_bounded_memory_and_sustained_playback() {
     let servo_ctrl = reader.control();
     let player = Arc::new(TrackPlayer::new(SR as f32));
     let metrics = Arc::new(CallbackMetrics::new());
-    let telemetry_out = Arc::new(LockFreeSnapshot::new(TelemetrySnapshot::default()));
+    let (telemetry_tx, telemetry_out) = create_snapshot_channel(TelemetrySnapshot::default());
     let rendered_arc = Arc::new(AtomicU64::new(0));
 
     let factory = OutputCallbackFactory {
@@ -661,7 +716,7 @@ fn stress_bounded_memory_and_sustained_playback() {
         param_rx_handoff: Arc::new(Mutex::new(Some(param_rx))),
         analysis_tx_handoff: Arc::new(Mutex::new(Some(analysis_tx))),
         servo_control: Some(servo_ctrl),
-        telemetry_out: Arc::clone(&telemetry_out),
+        telemetry_tx_handoff: Arc::new(Mutex::new(Some(telemetry_tx))),
         callback_metrics: Arc::clone(&metrics),
         test_active: Arc::new(AtomicBool::new(false)),
         test_mode_atomic: Arc::new(AtomicU8::new(TestToneMode::AcousticHarmonics.to_u8())),
@@ -698,6 +753,12 @@ fn stress_bounded_memory_and_sustained_playback() {
         writer.write(&chunk);
 
         out_buf.resize(frames * 2, 0.0);
+        _guard.record(
+            processed_frames,
+            "sustained_callback",
+            frames as u64,
+            target_frames as u64,
+        );
         cb(&mut out_buf);
         for &s in &out_buf {
             assert!(s.is_finite(), "non-finite sample during sustained playback");

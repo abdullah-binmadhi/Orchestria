@@ -299,7 +299,9 @@ impl StreamingHubState {
                     Some(item) => {
                         matches!(
                             item.status,
-                            StreamItemStatus::Failed(_) | StreamItemStatus::Queued
+                            StreamItemStatus::Failed(_)
+                                | StreamItemStatus::Queued
+                                | StreamItemStatus::Completed
                         ) || !has_loaded_audio
                     }
                 };
@@ -333,18 +335,10 @@ impl StreamingHubState {
                 }
             }
             KeyCode::Left => {
-                if let Some(ref p) = self.player {
-                    p.seek_by(-5.0);
-                    let (cur, total) = p.position();
-                    self.status_message = format!("Seek -5s [{:.0}s / {:.0}s]", cur, total);
-                }
+                self.seek_active_track_by(-5.0);
             }
             KeyCode::Right => {
-                if let Some(ref p) = self.player {
-                    p.seek_by(5.0);
-                    let (cur, total) = p.position();
-                    self.status_message = format!("Seek +5s [{:.0}s / {:.0}s]", cur, total);
-                }
+                self.seek_active_track_by(5.0);
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
                 if let Some(ref p) = self.player {
@@ -410,6 +404,8 @@ impl StreamingHubState {
                         }
                         self.currently_playing_idx = None;
                         self.active_play_op_id = None;
+                        self.clear_pending_play_resolve();
+                        self.clear_active_playback_tracking();
                     } else if let Some(curr) = self.currently_playing_idx {
                         if curr > self.selected_idx {
                             self.currently_playing_idx = Some(curr - 1);
@@ -435,6 +431,8 @@ impl StreamingHubState {
                 }
                 self.queue_generation = self.queue_generation.wrapping_add(1);
                 self.active_play_op_id = None;
+                self.clear_pending_play_resolve();
+                self.clear_active_playback_tracking();
                 self.shuffle_history.clear();
                 self.match_metadata.clear();
                 self.queue.clear();

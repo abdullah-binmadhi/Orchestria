@@ -29,11 +29,37 @@ impl AudioStreamer {
         platform::heal_routing_platform(self);
     }
 
+    fn push_health_notice(&mut self, msg: String) {
+        const MAX_NOTICE_BYTES: usize = 512;
+        match self.pending_health_notice {
+            Some(ref mut existing) => {
+                if existing.split(" | ").any(|part| part == msg) {
+                    return;
+                }
+                if existing.len() + 3 + msg.len() <= MAX_NOTICE_BYTES {
+                    existing.push_str(" | ");
+                    existing.push_str(&msg);
+                } else {
+                    *existing = msg;
+                }
+            }
+            None => self.pending_health_notice = Some(msg),
+        }
+    }
+
     /// Polls audio stream health, retries transient OS audio resets, reclaims retired slots,
     /// and watches for USB/Bluetooth hot-plugs.
     pub fn poll_health(&mut self) -> bool {
         let now_ms = now_epoch_ms();
         self.reclaim_retired_resources();
+
+        if let Some(err) = self
+            .servo_control
+            .as_ref()
+            .and_then(|ctrl| ctrl.take_resampler_error())
+        {
+            self.push_health_notice(format!("Resampler configuration error: {}", err));
+        }
 
         if self.param_sync_dirty.swap(false, Ordering::AcqRel) {
             self.publish_pipeline_params();
@@ -196,7 +222,7 @@ impl AudioStreamer {
                     if delta >= 3 {
                         if let Some(_next_frames) = ctrl.maybe_step_up_cushion(now_ms, delta) {
                             self.health_state = AudioHealthState::SmoothExtraCushion;
-                            self.pending_health_notice = Some(
+                            self.push_health_notice(
                                 "Added a tiny extra cushion to keep audio crackle-free on this device. (Press R or D to change.)"
                                     .to_string(),
                             );
@@ -310,19 +336,18 @@ impl AudioStreamer {
     }
 
     pub fn sync_mode_status_line(&self) -> String {
-        let (hw_ms, ring_ms, total_ms, hw_frames, _) = self.effective_latency_breakdown();
+        let latency = self.latency_breakdown();
         let kernel = match self.effective_resampling_mode() {
             crate::dsp::servo::ResamplingMode::FastHermite => "Fast Hermite",
             crate::dsp::servo::ResamplingMode::AudiophileSinc => "16-Pt Sinc",
         };
         format!(
-            "Sync Preset: {} ({:.1}ms total = {}f HW {:.1}ms + {}f Ring {:.1}ms • {})",
+            "Sync Preset: {} ({:.1}ms total = HW {:.1}ms + Ring {:.1}ms, requested {:.1}ms • {})",
             self.sync_mode.label(),
-            total_ms,
-            hw_frames,
-            hw_ms,
-            self.sync_mode.target_frames(),
-            ring_ms,
+            latency.total_buffer_target_ms,
+            latency.hw_buffer_target_ms,
+            latency.ring_buffer_target_ms,
+            latency.ring_buffer_requested_ms,
             kernel
         )
     }
@@ -338,28 +363,29 @@ impl AudioStreamer {
         }
     }
 
-    /// Returns `(hw_ms, ring_ms, total_ms, hw_frames, underruns)` for live Routing UI telemetry.
-    pub fn effective_latency_breakdown(&self) -> (f32, f32, f32, usize, u64) {
+    /// The ring counts input frames, while the hardware callback counts output frames.
+    fn buffer_targets_ms(&self) -> (f32, f32, f32) {
         let sr = self.active_sample_rate().max(8000.0);
         let hw_frames = self.active_hw_buffer_frames.load(Ordering::Relaxed).max(64);
-        let now_ms = now_epoch_ms();
-        let (ring_frames, underruns) = self
+        let hw_ms = hw_frames as f32 * 1000.0 / sr;
+        let Some(ctrl) = &self.servo_control else {
+            let ring_ms = self.sync_mode.target_frames() as f32 * 1000.0 / sr;
+            return (hw_ms, ring_ms, ring_ms);
+        };
+        let input_rate = sr * ctrl.applied_nominal_ratio() as f32;
+        let requested_ms = ctrl.target_frames() as f32 * 1000.0 / input_rate;
+        let effective_ms = ctrl.effective_target_frames() as f32 * 1000.0 / input_rate;
+        (hw_ms, requested_ms, effective_ms)
+    }
+
+    /// Returns `(hw_ms, ring_ms, total_ms, hw_frames, underruns)` for live Routing UI telemetry.
+    pub fn effective_latency_breakdown(&self) -> (f32, f32, f32, usize, u64) {
+        let (hw_ms, _, ring_ms) = self.buffer_targets_ms();
+        let hw_frames = self.active_hw_buffer_frames.load(Ordering::Relaxed).max(64);
+        let underruns = self
             .servo_control
             .as_ref()
-            .map(|c| {
-                let (avail, target, _) = c.pll_telemetry();
-                // While settling during a grace window right after a preset switch or Re-Sync,
-                // avoid displaying a transient half-filled value while slewing smoothly to target.
-                let display_frames = if c.is_in_grace_window(now_ms) && avail < target {
-                    target
-                } else {
-                    avail
-                };
-                (display_frames, c.underrun_count())
-            })
-            .unwrap_or_else(|| (self.sync_mode.target_frames(), 0));
-        let hw_ms = (hw_frames as f32 * 1000.0) / sr;
-        let ring_ms = (ring_frames as f32 * 1000.0) / sr;
+            .map_or(0, |c| c.underrun_count());
         (hw_ms, ring_ms, hw_ms + ring_ms, hw_frames, underruns)
     }
 
@@ -455,15 +481,16 @@ impl AudioStreamer {
     /// Explicitly distinguishes measured callback compute time, configured buffer targets,
     /// and measured physical DAC/OS latency (`None` until hardware loopback calibrated).
     pub fn latency_breakdown(&self) -> crate::dsp::LatencyBreakdown {
-        let (hw_ms, ring_ms, total_ms, _, _) = self.effective_latency_breakdown();
+        let (hw_ms, requested_ms, ring_ms) = self.buffer_targets_ms();
         let cb = self.callback_metrics.snapshot();
         crate::dsp::LatencyBreakdown {
             compute_last_ms: cb.last_us / 1000.0,
             compute_p99_ms: cb.p99_us / 1000.0,
             compute_max_ms: cb.max_us / 1000.0,
             hw_buffer_target_ms: hw_ms,
+            ring_buffer_requested_ms: requested_ms,
             ring_buffer_target_ms: ring_ms,
-            total_buffer_target_ms: total_ms,
+            total_buffer_target_ms: hw_ms + ring_ms,
             measured_physical_latency_ms: None,
         }
     }

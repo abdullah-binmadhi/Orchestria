@@ -1739,11 +1739,12 @@ impl App {
                     self.streaming_hub.is_editing_search = false;
                     let rel = col.saturating_sub(shb.progress_bar.x) as f32
                         / shb.progress_bar.width.saturating_sub(1).max(1) as f32;
-                    if let Some(ref p) = self.streaming_hub.player {
-                        let (cur, total) = p.position();
+                    if let Some((cur, total)) =
+                        self.streaming_hub.player.as_ref().map(|p| p.position())
+                    {
                         if total > 0.0 {
                             let target = rel.clamp(0.0, 1.0) * total;
-                            p.seek_by(target - cur);
+                            self.streaming_hub.seek_active_track_by(target - cur);
                         }
                     }
                 } else if rect_contains(shb.btn_preset_prev, col, row) {

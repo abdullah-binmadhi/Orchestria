@@ -357,7 +357,7 @@ jobs:
           mkdir -p tap/Formula
           cat <<EOF > tap/Formula/orchestria.rb
           class Orchestria < Formula
-            desc "Audiophile Studio System EQ, Mastering Suite & Lossless Music Harvester"
+            desc "Tune your headphones across apps. Play and organize your music from the terminal."
             homepage "https://github.com/abdullah-binmadhi/Orchestria"
             version "${VER}"
             license "MIT"

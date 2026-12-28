@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use rustfft::{num_complex::Complex, FftPlanner};
 
-use super::callback_metrics::LockFreeSnapshot;
+use super::callback_metrics::{create_snapshot_channel, SnapshotReader};
 use super::streamer::TestToneMode;
 use super::telemetry::{ISO_32_CENTER_FREQS, SPECTRUM_FFT_SIZE, SPECTRUM_HOP_SIZE};
 
@@ -277,7 +277,7 @@ impl WorkerFftState {
 /// Handle managing the off-thread visualization analysis worker lifecycle.
 pub struct AnalysisWorker {
     stop_flag: Arc<AtomicBool>,
-    snapshot: Arc<LockFreeSnapshot<AnalysisSnapshot>>,
+    snapshot: SnapshotReader<AnalysisSnapshot>,
     dropped_blocks: Arc<AtomicU64>,
     dropped_frames: Arc<AtomicU64>,
     thread: Option<thread::JoinHandle<()>>,
@@ -289,12 +289,11 @@ impl AnalysisWorker {
         let cap = ring_capacity_blocks.max(16);
         let (tx, mut rx) = rtrb::RingBuffer::<AnalysisBlock>::new(cap);
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let snapshot = Arc::new(LockFreeSnapshot::new(AnalysisSnapshot::default()));
+        let (mut snap_writer, snapshot) = create_snapshot_channel(AnalysisSnapshot::default());
         let dropped_blocks = Arc::new(AtomicU64::new(0));
         let dropped_frames = Arc::new(AtomicU64::new(0));
 
         let stop_clone = Arc::clone(&stop_flag);
-        let snap_clone = Arc::clone(&snapshot);
         let initial_sr = sample_rate.max(8_000);
 
         let handle = thread::Builder::new()
@@ -353,7 +352,7 @@ impl AnalysisWorker {
                         // backlogged displays are cleanly coalesced.
                         if rx.slots() == 0 && ran_hop {
                             let out = state.evaluate(latest_stimulus, latest_ts);
-                            snap_clone.publish(out);
+                            snap_writer.publish(out);
                             ran_hop = false;
                         }
                         if popped >= 64 {
@@ -363,7 +362,7 @@ impl AnalysisWorker {
 
                     if ran_hop {
                         let out = state.evaluate(latest_stimulus, latest_ts);
-                        snap_clone.publish(out);
+                        snap_writer.publish(out);
                     }
                 }
             })

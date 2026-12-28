@@ -5,7 +5,9 @@
 //! drops, boundary clicks, and metallic robotic modulation for studio-master audio quality.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub use super::resampler::{resample_stereo_hq, AntiAliasSincBank};
 
@@ -168,6 +170,16 @@ const CUSHION_LADDER: [usize; 7] = [256, 384, 512, 768, 1024, 1536, 2048];
 const AUTO_CUSHION_GRACE_MS: u64 = 2_000;
 const AUTO_CUSHION_COOLDOWN_MS: u64 = 10_000;
 const AUTO_CUSHION_UNDERRUN_THRESHOLD: u64 = 3;
+const MAX_CORRECTION: f32 = 0.008;
+const HISTORY_FRAMES: usize = 16;
+// Keep a small input reserve even when the requested cushion is one block or less.
+const INPUT_RESERVE: usize = 16;
+const RESAMPLER_QUEUE_CAP: usize = 4;
+const FORMAT_CHANGE_TOL: f64 = 0.005;
+const DOWNSAMPLE_THRESHOLD: f64 = 1.005;
+const MIN_RESAMPLER_RATIO: f64 = 0.1;
+const MAX_RESAMPLER_RATIO: f64 = 8.0;
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 #[inline]
 fn encode_resampling_mode(mode: ResamplingMode) -> u8 {
@@ -185,9 +197,388 @@ fn decode_resampling_mode(raw: u8) -> ResamplingMode {
     }
 }
 
+fn validate_resampler_ratio(ratio: f64) -> Result<f64, String> {
+    if !ratio.is_finite() {
+        return Err(format!("invalid resampling ratio {ratio}: must be finite"));
+    }
+    if !(MIN_RESAMPLER_RATIO..=MAX_RESAMPLER_RATIO).contains(&ratio) {
+        return Err(format!(
+            "unsupported resampling ratio {ratio}: must be in [{MIN_RESAMPLER_RATIO}, {MAX_RESAMPLER_RATIO}]"
+        ));
+    }
+    Ok(ratio)
+}
+
+/// Immutable resampler configuration exchanged between the control worker and `ServoReader`.
+/// Transferred with unique ownership (`Box`) over preallocated bounded SPSC rings so the audio
+/// callback never constructs or drops a filter bank.
+struct ResamplerConfig {
+    generation: u64,
+    nominal_ratio: f64,
+    mode: ResamplingMode,
+    aa_bank: Option<AntiAliasSincBank>,
+    bank_bytes: usize,
+    owner: Option<std::sync::Weak<ServoShared>>,
+}
+
+impl Drop for ResamplerConfig {
+    fn drop(&mut self) {
+        // Fallback accounting only when an rtrb ring drops a stranded config during teardown
+        // (never invoked on the RT audio thread, which only moves configs into `retire_tx`).
+        if let Some(weak) = self.owner.take() {
+            if let Some(shared) = weak.upgrade() {
+                if self.bank_bytes > 0 {
+                    shared.banks_live.fetch_sub(1, Ordering::Relaxed);
+                    shared
+                        .bank_bytes_live
+                        .fetch_sub(self.bank_bytes, Ordering::Relaxed);
+                }
+                shared.configs_destroyed.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+}
+
+impl ResamplerConfig {
+    fn initial(shared: &Arc<ServoShared>) -> Self {
+        Self {
+            generation: 0,
+            nominal_ratio: 1.0,
+            mode: ResamplingMode::AudiophileSinc,
+            aa_bank: None,
+            bank_bytes: 0,
+            owner: Some(Arc::downgrade(shared)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResamplerRequest {
+    generation: u64,
+    ratio: f64,
+    mode: ResamplingMode,
+}
+
+/// Snapshot of off-thread resampler configuration preparation and memory reclamation counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResamplerWorkerStats {
+    pub requested_generation: u64,
+    pub processed_generation: u64,
+    pub applied_generation: u64,
+    pub configs_built: u64,
+    pub configs_destroyed: u64,
+    pub coalesced_requests: u64,
+    pub banks_live: usize,
+    pub bank_bytes_live: usize,
+    pub ready_queued: usize,
+    pub retire_queued: usize,
+    pub worker_running: bool,
+}
+
+#[cfg(test)]
+pub(crate) struct ResamplerWorkerGate {
+    pub entered: std::sync::mpsc::SyncSender<u64>,
+    pub resume: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+impl ResamplerWorkerGate {
+    fn wait(self, tag: u64) {
+        let _ = self.entered.send(tag);
+        let _ = self.resume.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+struct ResamplerWorkerState {
+    latest_request: Option<ResamplerRequest>,
+    last_error: Option<String>,
+    shutdown: bool,
+    reader_dropped: bool,
+    #[cfg(test)]
+    pause_before_build: Option<ResamplerWorkerGate>,
+    #[cfg(test)]
+    pause_before_retire: Option<ResamplerWorkerGate>,
+}
+
+fn build_resampler_config(
+    generation: u64,
+    ratio: f64,
+    mode: ResamplingMode,
+    shared: &Arc<ServoShared>,
+) -> Result<Box<ResamplerConfig>, String> {
+    let valid_ratio = validate_resampler_ratio(ratio)?;
+    let aa_bank = if valid_ratio > DOWNSAMPLE_THRESHOLD {
+        Some(AntiAliasSincBank::try_new(valid_ratio)?)
+    } else {
+        None
+    };
+    let bank_bytes = aa_bank.as_ref().map_or(0, AntiAliasSincBank::table_bytes);
+    shared.configs_built.fetch_add(1, Ordering::Relaxed);
+    if bank_bytes > 0 {
+        shared.banks_live.fetch_add(1, Ordering::Relaxed);
+        shared
+            .bank_bytes_live
+            .fetch_add(bank_bytes, Ordering::Relaxed);
+    }
+    Ok(Box::new(ResamplerConfig {
+        generation,
+        nominal_ratio: valid_ratio,
+        mode,
+        aa_bank,
+        bank_bytes,
+        owner: Some(Arc::downgrade(shared)),
+    }))
+}
+
+fn destroy_resampler_config(mut cfg: Box<ResamplerConfig>, shared: &ServoShared) {
+    cfg.owner = None;
+    let bank_bytes = cfg.bank_bytes;
+    drop(cfg);
+    if bank_bytes > 0 {
+        shared.banks_live.fetch_sub(1, Ordering::Relaxed);
+        shared
+            .bank_bytes_live
+            .fetch_sub(bank_bytes, Ordering::Relaxed);
+    }
+    shared.configs_destroyed.fetch_add(1, Ordering::Release);
+}
+
+fn drain_retired_configs(
+    retire_rx: &mut rtrb::Consumer<Box<ResamplerConfig>>,
+    shared: &ServoShared,
+) {
+    while let Ok(old) = retire_rx.pop() {
+        destroy_resampler_config(old, shared);
+        shared.retire_queued.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn record_worker_error(shared: &ServoShared, generation: u64, message: String) {
+    if let Ok(mut st) = shared.worker_state.lock() {
+        st.last_error = Some(message);
+    }
+    shared
+        .processed_generation
+        .fetch_max(generation, Ordering::Release);
+    shared.worker_cvar.notify_all();
+}
+
+fn resampler_worker_loop(
+    weak_shared: std::sync::Weak<ServoShared>,
+    mut ready_tx: rtrb::Producer<Box<ResamplerConfig>>,
+    mut retire_rx: rtrb::Consumer<Box<ResamplerConfig>>,
+) {
+    let mut pending_ready: Option<Box<ResamplerConfig>> = None;
+
+    loop {
+        let Some(shared) = weak_shared.upgrade() else {
+            break;
+        };
+
+        #[cfg(test)]
+        let retire_gate = shared
+            .worker_state
+            .lock()
+            .ok()
+            .and_then(|mut st| st.pause_before_retire.take());
+        #[cfg(test)]
+        if let Some(gate) = retire_gate {
+            gate.wait(shared.retire_queued.load(Ordering::Acquire) as u64);
+        }
+
+        drain_retired_configs(&mut retire_rx, &shared);
+
+        // Flush any previously prepared config waiting for space in the bounded ready ring.
+        // Hold `worker_state` across checking `shutdown || reader_dropped` and pushing into
+        // `ready_tx` so a config is never stranded in an abandoned ready ring after teardown.
+        if let Some(cfg) = pending_ready.take() {
+            let mut drop_cfg: Option<Box<ResamplerConfig>> = None;
+            let mut notify_ready = false;
+            {
+                let Ok(st) = shared.worker_state.lock() else {
+                    destroy_resampler_config(cfg, &shared);
+                    break;
+                };
+                let desired_gen = shared.desired_generation.load(Ordering::Acquire);
+                if st.shutdown || st.reader_dropped {
+                    drop_cfg = Some(cfg);
+                } else if cfg.generation < desired_gen {
+                    shared.coalesced_requests.fetch_add(1, Ordering::Relaxed);
+                    drop_cfg = Some(cfg);
+                } else {
+                    let cfg_gen = cfg.generation;
+                    shared.ready_queued.fetch_add(1, Ordering::AcqRel);
+                    match ready_tx.push(cfg) {
+                        Ok(()) => {
+                            shared
+                                .processed_generation
+                                .fetch_max(cfg_gen, Ordering::Release);
+                            notify_ready = true;
+                        }
+                        Err(rtrb::PushError::Full(returned)) => {
+                            shared.ready_queued.fetch_sub(1, Ordering::Release);
+                            pending_ready = Some(returned);
+                        }
+                    }
+                }
+            }
+            if let Some(stale) = drop_cfg {
+                destroy_resampler_config(stale, &shared);
+            }
+            if notify_ready {
+                shared.worker_cvar.notify_all();
+            }
+        }
+
+        #[cfg(test)]
+        let (req, should_exit, build_gate) = {
+            let Ok(mut st) = shared.worker_state.lock() else {
+                break;
+            };
+            let gate = if st.latest_request.is_some() {
+                st.pause_before_build.take()
+            } else {
+                None
+            };
+
+            if st.shutdown || st.reader_dropped {
+                (None, true, gate)
+            } else if let Some(req) = st.latest_request.take() {
+                (Some(req), false, gate)
+            } else {
+                let in_flight = shared
+                    .configs_built
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(shared.configs_destroyed.load(Ordering::Relaxed));
+                let needs_poll = pending_ready.is_some()
+                    || shared.ready_queued.load(Ordering::Acquire) > 0
+                    || shared.retire_queued.load(Ordering::Acquire) > 0
+                    || in_flight > 1;
+                if needs_poll {
+                    drop(shared.worker_cvar.wait_timeout(st, WORKER_POLL_INTERVAL));
+                } else {
+                    drop(shared.worker_cvar.wait(st));
+                }
+                continue;
+            }
+        };
+        #[cfg(not(test))]
+        let (req, should_exit) = {
+            let Ok(mut st) = shared.worker_state.lock() else {
+                break;
+            };
+            if st.shutdown || st.reader_dropped {
+                (None, true)
+            } else if let Some(req) = st.latest_request.take() {
+                (Some(req), false)
+            } else {
+                let in_flight = shared
+                    .configs_built
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(shared.configs_destroyed.load(Ordering::Relaxed));
+                let needs_poll = pending_ready.is_some()
+                    || shared.ready_queued.load(Ordering::Acquire) > 0
+                    || shared.retire_queued.load(Ordering::Acquire) > 0
+                    || in_flight > 1;
+                if needs_poll {
+                    drop(shared.worker_cvar.wait_timeout(st, WORKER_POLL_INTERVAL));
+                } else {
+                    drop(shared.worker_cvar.wait(st));
+                }
+                continue;
+            }
+        };
+
+        if should_exit {
+            let st_guard = shared.worker_state.lock();
+            drain_retired_configs(&mut retire_rx, &shared);
+            if let Some(cfg) = pending_ready.take() {
+                destroy_resampler_config(cfg, &shared);
+            }
+            shared.worker_running.store(false, Ordering::Release);
+            drop(st_guard);
+            shared.worker_cvar.notify_all();
+            break;
+        }
+
+        let Some(req) = req else {
+            continue;
+        };
+
+        #[cfg(test)]
+        if let Some(gate) = build_gate {
+            gate.wait(req.generation);
+        }
+
+        // Coalesce immediately if a newer request already superseded this one while waking/gated.
+        let newer_waiting = shared
+            .worker_state
+            .lock()
+            .ok()
+            .map(|st| st.latest_request.is_some() || st.shutdown || st.reader_dropped)
+            .unwrap_or(true);
+        if newer_waiting || req.generation < shared.desired_generation.load(Ordering::Acquire) {
+            shared.coalesced_requests.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        // If an older un-sent config is still waiting for ready queue space, retire it off-thread.
+        if let Some(stale) = pending_ready.take() {
+            shared.coalesced_requests.fetch_add(1, Ordering::Relaxed);
+            destroy_resampler_config(stale, &shared);
+        }
+
+        match build_resampler_config(req.generation, req.ratio, req.mode, &shared) {
+            Ok(cfg) => {
+                let mut drop_cfg: Option<Box<ResamplerConfig>> = None;
+                let mut notify_ready = false;
+                {
+                    let Ok(st) = shared.worker_state.lock() else {
+                        destroy_resampler_config(cfg, &shared);
+                        break;
+                    };
+                    if st.shutdown || st.reader_dropped {
+                        drop_cfg = Some(cfg);
+                    } else if st.latest_request.is_some()
+                        || cfg.generation < shared.desired_generation.load(Ordering::Acquire)
+                    {
+                        shared.coalesced_requests.fetch_add(1, Ordering::Relaxed);
+                        drop_cfg = Some(cfg);
+                    } else {
+                        let built_gen = cfg.generation;
+                        shared.ready_queued.fetch_add(1, Ordering::AcqRel);
+                        match ready_tx.push(cfg) {
+                            Ok(()) => {
+                                shared
+                                    .processed_generation
+                                    .fetch_max(built_gen, Ordering::Release);
+                                notify_ready = true;
+                            }
+                            Err(rtrb::PushError::Full(returned)) => {
+                                shared.ready_queued.fetch_sub(1, Ordering::Release);
+                                pending_ready = Some(returned);
+                            }
+                        }
+                    }
+                }
+                if let Some(stale) = drop_cfg {
+                    destroy_resampler_config(stale, &shared);
+                }
+                if notify_ready {
+                    shared.worker_cvar.notify_all();
+                }
+            }
+            Err(err) => {
+                record_worker_error(&shared, req.generation, err);
+            }
+        }
+    }
+}
+
 struct ServoShared {
     capacity_frames: usize,
     target_frames: AtomicUsize,
+    minimum_frames: AtomicUsize,
     base_target_frames: AtomicUsize,
     underrun_count: AtomicU64,
     total_underrun_events: AtomicU64,
@@ -199,13 +590,101 @@ struct ServoShared {
     pending_trim: AtomicBool,
     pending_reset: AtomicBool,
     nominal_ratio_bits: AtomicU64,
+    applied_ratio_bits: AtomicU64,
     resampling_mode: AtomicU8,
+    desired_generation: AtomicU64,
+    processed_generation: AtomicU64,
+    applied_generation: AtomicU64,
+    configs_built: AtomicU64,
+    configs_destroyed: AtomicU64,
+    coalesced_requests: AtomicU64,
+    banks_live: AtomicUsize,
+    bank_bytes_live: AtomicUsize,
+    ready_queued: AtomicUsize,
+    retire_queued: AtomicUsize,
+    worker_running: AtomicBool,
+    worker_state: Mutex<ResamplerWorkerState>,
+    worker_cvar: Condvar,
+    worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
     buffered_slots: AtomicUsize,
     drift_ppm_bits: AtomicU32,
     auto_cushion_bumped: AtomicBool,
     auto_cushion_max_frames: AtomicUsize,
     grace_until_epoch_ms: AtomicU64,
     last_bump_epoch_ms: AtomicU64,
+}
+
+impl ServoShared {
+    fn shutdown_worker(&self) {
+        if let Ok(mut st) = self.worker_state.lock() {
+            st.shutdown = true;
+            st.latest_request = None;
+        }
+        self.worker_cvar.notify_all();
+        let handle = self.worker_handle.lock().ok().and_then(|mut g| g.take());
+        if let Some(handle) = handle {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        self.worker_running.store(false, Ordering::Release);
+    }
+
+    fn enqueue_config_request(&self, ratio: Option<f64>, mode: Option<ResamplingMode>) -> u64 {
+        let mut st = match self.worker_state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if st.shutdown || st.reader_dropped || !self.worker_running.load(Ordering::Acquire) {
+            st.last_error = Some("resampler control worker is shut down".to_string());
+            self.worker_cvar.notify_all();
+            return self.desired_generation.load(Ordering::Acquire);
+        }
+        let effective_ratio = match ratio {
+            Some(r) => match validate_resampler_ratio(r) {
+                Ok(valid) => valid,
+                Err(err) => {
+                    st.last_error = Some(err);
+                    self.worker_cvar.notify_all();
+                    return self.desired_generation.load(Ordering::Acquire);
+                }
+            },
+            None => f64::from_bits(self.nominal_ratio_bits.load(Ordering::Acquire))
+                .clamp(MIN_RESAMPLER_RATIO, MAX_RESAMPLER_RATIO),
+        };
+        let effective_mode = mode.unwrap_or_else(|| {
+            decode_resampling_mode(self.resampling_mode.load(Ordering::Acquire))
+        });
+
+        let gen = self.desired_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if ratio.is_some() {
+            self.nominal_ratio_bits
+                .store(effective_ratio.to_bits(), Ordering::Release);
+        }
+        if mode.is_some() {
+            self.resampling_mode
+                .store(encode_resampling_mode(effective_mode), Ordering::Release);
+        }
+        if st
+            .latest_request
+            .replace(ResamplerRequest {
+                generation: gen,
+                ratio: effective_ratio,
+                mode: effective_mode,
+            })
+            .is_some()
+        {
+            self.coalesced_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        self.worker_cvar.notify_all();
+        gen
+    }
+}
+
+impl Drop for ServoShared {
+    fn drop(&mut self) {
+        self.shutdown_worker();
+    }
 }
 
 /// Lock-free atomic control handle shared between UI, capture reader, watchdog, and `ServoReader`.
@@ -218,6 +697,7 @@ impl ServoControl {
         Self(Arc::new(ServoShared {
             capacity_frames,
             target_frames: AtomicUsize::new(clamped),
+            minimum_frames: AtomicUsize::new(0),
             base_target_frames: AtomicUsize::new(clamped),
             underrun_count: AtomicU64::new(0),
             total_underrun_events: AtomicU64::new(0),
@@ -229,7 +709,32 @@ impl ServoControl {
             pending_trim: AtomicBool::new(false),
             pending_reset: AtomicBool::new(false),
             nominal_ratio_bits: AtomicU64::new(1.0f64.to_bits()),
+            applied_ratio_bits: AtomicU64::new(1.0f64.to_bits()),
             resampling_mode: AtomicU8::new(encode_resampling_mode(ResamplingMode::AudiophileSinc)),
+            desired_generation: AtomicU64::new(0),
+            processed_generation: AtomicU64::new(0),
+            applied_generation: AtomicU64::new(0),
+            // Starts at 1 for the initial `1.0x` config owned by `ServoReader`.
+            configs_built: AtomicU64::new(1),
+            configs_destroyed: AtomicU64::new(0),
+            coalesced_requests: AtomicU64::new(0),
+            banks_live: AtomicUsize::new(0),
+            bank_bytes_live: AtomicUsize::new(0),
+            ready_queued: AtomicUsize::new(0),
+            retire_queued: AtomicUsize::new(0),
+            worker_running: AtomicBool::new(false),
+            worker_state: Mutex::new(ResamplerWorkerState {
+                latest_request: None,
+                last_error: None,
+                shutdown: false,
+                reader_dropped: false,
+                #[cfg(test)]
+                pause_before_build: None,
+                #[cfg(test)]
+                pause_before_retire: None,
+            }),
+            worker_cvar: Condvar::new(),
+            worker_handle: Mutex::new(None),
             buffered_slots: AtomicUsize::new(0),
             drift_ppm_bits: AtomicU32::new(0.0f32.to_bits()),
             auto_cushion_bumped: AtomicBool::new(false),
@@ -237,6 +742,30 @@ impl ServoControl {
             grace_until_epoch_ms: AtomicU64::new(0),
             last_bump_epoch_ms: AtomicU64::new(0),
         }))
+    }
+
+    fn spawn_resampler_worker(
+        &self,
+        ready_tx: rtrb::Producer<Box<ResamplerConfig>>,
+        retire_rx: rtrb::Consumer<Box<ResamplerConfig>>,
+    ) {
+        let weak = Arc::downgrade(&self.0);
+        match thread::Builder::new()
+            .name("orchestria-resampler-ctrl".to_string())
+            .spawn(move || resampler_worker_loop(weak, ready_tx, retire_rx))
+        {
+            Ok(handle) => {
+                self.0.worker_running.store(true, Ordering::Release);
+                if let Ok(mut g) = self.0.worker_handle.lock() {
+                    *g = Some(handle);
+                }
+            }
+            Err(err) => {
+                if let Ok(mut st) = self.0.worker_state.lock() {
+                    st.last_error = Some(format!("failed to spawn resampler worker: {err}"));
+                }
+            }
+        }
     }
 
     pub fn capacity_frames(&self) -> usize {
@@ -273,8 +802,16 @@ impl ServoControl {
         }
     }
 
+    /// Requested cushion, including any automatic step-up, in input frames.
     pub fn target_frames(&self) -> usize {
         self.0.target_frames.load(Ordering::Relaxed)
+    }
+
+    /// Pre-read target after applying the last block's demand and the ring capacity.
+    pub fn effective_target_frames(&self) -> usize {
+        self.target_frames()
+            .max(self.0.minimum_frames.load(Ordering::Relaxed))
+            .min(self.capacity_frames())
     }
 
     pub fn underrun_count(&self) -> u64 {
@@ -317,35 +854,150 @@ impl ServoControl {
         self.0.pending_trim.store(true, Ordering::Relaxed);
     }
 
+    /// Queues a ratio update on the off-thread resampler control worker.
+    /// Non-blocking for the audio callback; invalid ratios and post-shutdown requests are rejected
+    /// without disturbing the active or pending configuration and surfaced via
+    /// `resampler_error()` / `take_resampler_error()`.
     pub fn set_nominal_ratio(&self, ratio: f64) {
-        let clamped = ratio.clamp(0.1, 10.0);
-        self.0
-            .nominal_ratio_bits
-            .store(clamped.to_bits(), Ordering::Relaxed);
+        self.0.enqueue_config_request(Some(ratio), None);
     }
 
+    /// Returns the latest validated source/requested nominal ratio (`input_rate / output_rate`).
     pub fn nominal_ratio(&self) -> f64 {
-        f64::from_bits(self.0.nominal_ratio_bits.load(Ordering::Relaxed)).clamp(0.1, 10.0)
+        f64::from_bits(self.0.nominal_ratio_bits.load(Ordering::Acquire))
+            .clamp(MIN_RESAMPLER_RATIO, MAX_RESAMPLER_RATIO)
     }
 
+    /// Returns the nominal ratio of the configuration currently active inside `ServoReader`.
+    pub fn applied_nominal_ratio(&self) -> f64 {
+        f64::from_bits(self.0.applied_ratio_bits.load(Ordering::Acquire))
+            .clamp(MIN_RESAMPLER_RATIO, MAX_RESAMPLER_RATIO)
+    }
+
+    /// Queues a resampling mode update on the off-thread resampler control worker.
     pub fn set_resampling_mode(&self, mode: ResamplingMode) {
-        self.0
-            .resampling_mode
-            .store(encode_resampling_mode(mode), Ordering::Relaxed);
+        self.0.enqueue_config_request(None, Some(mode));
     }
 
     pub fn resampling_mode(&self) -> ResamplingMode {
-        decode_resampling_mode(self.0.resampling_mode.load(Ordering::Relaxed))
+        decode_resampling_mode(self.0.resampling_mode.load(Ordering::Acquire))
+    }
+
+    pub fn requested_config_generation(&self) -> u64 {
+        self.0.desired_generation.load(Ordering::Acquire)
+    }
+
+    pub fn applied_config_generation(&self) -> u64 {
+        self.0.applied_generation.load(Ordering::Acquire)
+    }
+
+    pub fn resampler_error(&self) -> Option<String> {
+        self.0
+            .worker_state
+            .lock()
+            .ok()
+            .and_then(|st| st.last_error.clone())
+    }
+
+    pub fn take_resampler_error(&self) -> Option<String> {
+        self.0
+            .worker_state
+            .lock()
+            .ok()
+            .and_then(|mut st| st.last_error.take())
+    }
+
+    pub fn resampler_stats(&self) -> ResamplerWorkerStats {
+        ResamplerWorkerStats {
+            requested_generation: self.0.desired_generation.load(Ordering::Acquire),
+            processed_generation: self.0.processed_generation.load(Ordering::Acquire),
+            applied_generation: self.0.applied_generation.load(Ordering::Acquire),
+            configs_built: self.0.configs_built.load(Ordering::Acquire),
+            configs_destroyed: self.0.configs_destroyed.load(Ordering::Acquire),
+            coalesced_requests: self.0.coalesced_requests.load(Ordering::Acquire),
+            banks_live: self.0.banks_live.load(Ordering::Acquire),
+            bank_bytes_live: self.0.bank_bytes_live.load(Ordering::Acquire),
+            ready_queued: self.0.ready_queued.load(Ordering::Acquire),
+            retire_queued: self.0.retire_queued.load(Ordering::Acquire),
+            worker_running: self.0.worker_running.load(Ordering::Acquire),
+        }
+    }
+
+    /// Blocks (off the audio thread) until the control worker has published or rejected at least
+    /// `min_gen`, or until `timeout` elapses / the worker stops.
+    pub fn wait_for_config_published(&self, min_gen: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut st) = self.0.worker_state.lock() else {
+            return false;
+        };
+        loop {
+            if self.0.processed_generation.load(Ordering::Acquire) >= min_gen {
+                return true;
+            }
+            if st.shutdown || !self.0.worker_running.load(Ordering::Acquire) {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let Ok((guard, timeout_res)) = self.0.worker_cvar.wait_timeout(st, remaining) else {
+                return false;
+            };
+            st = guard;
+            if timeout_res.timed_out()
+                && self.0.processed_generation.load(Ordering::Acquire) < min_gen
+            {
+                return false;
+            }
+        }
+    }
+
+    /// Blocks (off the audio thread) until all retired configurations have been destroyed by the
+    /// control worker, or until `timeout` elapses.
+    pub fn wait_for_retirement_drain(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let reader_dropped = self
+                .0
+                .worker_state
+                .lock()
+                .map(|st| st.reader_dropped)
+                .unwrap_or(false);
+            let retired = self.0.retire_queued.load(Ordering::Acquire);
+            let ready = self.0.ready_queued.load(Ordering::Acquire);
+            let in_flight = self
+                .0
+                .configs_built
+                .load(Ordering::Acquire)
+                .saturating_sub(self.0.configs_destroyed.load(Ordering::Acquire));
+            let max_in_flight = if reader_dropped { 0 } else { 1 };
+            if retired == 0 && ready == 0 && in_flight <= max_in_flight {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Explicitly stops and joins the background resampler control worker.
+    /// Existing active audio configuration continues running lock-free and allocation-free.
+    pub fn shutdown_resampler_worker(&self) {
+        self.0.shutdown_worker();
     }
 
     pub fn request_reset(&self) {
         self.0.pending_reset.store(true, Ordering::Release);
     }
 
+    /// Last pre-read fill after priming, effective target and drift in ppm.
+    /// The reader's available() reports the current unconsumed frames.
     pub fn pll_telemetry(&self) -> (usize, usize, f32) {
         (
             self.0.buffered_slots.load(Ordering::Relaxed),
-            self.0.target_frames.load(Ordering::Relaxed),
+            self.effective_target_frames(),
             f32::from_bits(self.0.drift_ppm_bits.load(Ordering::Relaxed)),
         )
     }
@@ -383,7 +1035,11 @@ impl ServoControl {
         }
 
         let current = self.0.target_frames.load(Ordering::Relaxed);
-        let max_auto = self.0.auto_cushion_max_frames.load(Ordering::Relaxed);
+        let max_auto = self
+            .0
+            .auto_cushion_max_frames
+            .load(Ordering::Relaxed)
+            .min(self.capacity_frames());
         let next = CUSHION_LADDER
             .iter()
             .copied()
@@ -414,11 +1070,13 @@ pub struct ServoReader {
     prev_err: f32,
     drift_ppm: f32,
     // 16-sample history buffer for fast matched-rate/upsampling Blackman-Harris sinc & Hermite
-    history: [[f32; 2]; 16],
-    // 512-sample circular history ring + ratio-dependent anti-aliasing polyphase bank for downsampling
+    history: [[f32; 2]; HISTORY_FRAMES],
+    // 1024-sample circular history ring + immutable off-thread-built anti-alias config
     aa_ring: Vec<[f32; 2]>,
     aa_head: usize,
-    aa_bank: Option<AntiAliasSincBank>,
+    active_config: Option<Box<ResamplerConfig>>,
+    ready_rx: rtrb::Consumer<Box<ResamplerConfig>>,
+    retire_tx: rtrb::Producer<Box<ResamplerConfig>>,
     phase: f64,
     primed: bool,
     gain_env: f32,
@@ -429,20 +1087,189 @@ pub struct ServoReader {
     pub resampling_mode: ResamplingMode,
 }
 
-impl ServoReader {
-    /// Ensures the ratio-dependent anti-aliasing filter bank is built whenever `nominal_ratio`
-    /// indicates downsampling (`> 1.005`), and cleared when not downsampling.
-    fn sync_anti_alias_bank(&mut self) {
-        if self.nominal_ratio > 1.005 {
-            let needs_rebuild = match self.aa_bank {
-                Some(ref bank) => (bank.designed_ratio() - self.nominal_ratio).abs() > 0.005,
-                None => true,
+impl Drop for ServoReader {
+    fn drop(&mut self) {
+        let mut sent_any = false;
+        let mut to_destroy_local: Vec<Box<ResamplerConfig>> = Vec::new();
+        // Hold `worker_state` across the `worker_running` check and retire pushes so shutdown
+        // cannot exit between checking liveness and enqueueing the final retired configs.
+        {
+            let mut st = match self.shared.0.worker_state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
             };
-            if needs_rebuild {
-                self.aa_bank = Some(AntiAliasSincBank::new(self.nominal_ratio));
+            let can_send_to_worker = !st.shutdown
+                && !self.retire_tx.is_abandoned()
+                && self.shared.0.worker_running.load(Ordering::Acquire);
+
+            if let Some(cfg) = self.active_config.take() {
+                if can_send_to_worker && self.retire_tx.slots() > 0 {
+                    self.shared.0.retire_queued.fetch_add(1, Ordering::AcqRel);
+                    if let Err(rtrb::PushError::Full(unsent)) = self.retire_tx.push(cfg) {
+                        self.shared.0.retire_queued.fetch_sub(1, Ordering::Release);
+                        to_destroy_local.push(unsent);
+                    } else {
+                        sent_any = true;
+                    }
+                } else {
+                    to_destroy_local.push(cfg);
+                }
             }
-        } else {
-            self.aa_bank = None;
+
+            // Drain any unconsumed ready configurations on teardown so accounting returns to zero.
+            while let Ok(cfg) = self.ready_rx.pop() {
+                self.shared.0.ready_queued.fetch_sub(1, Ordering::Relaxed);
+                if can_send_to_worker && self.retire_tx.slots() > 0 {
+                    self.shared.0.retire_queued.fetch_add(1, Ordering::AcqRel);
+                    if let Err(rtrb::PushError::Full(unsent)) = self.retire_tx.push(cfg) {
+                        self.shared.0.retire_queued.fetch_sub(1, Ordering::Release);
+                        to_destroy_local.push(unsent);
+                    } else {
+                        sent_any = true;
+                    }
+                } else {
+                    to_destroy_local.push(cfg);
+                }
+            }
+            st.reader_dropped = true;
+        }
+        for cfg in to_destroy_local {
+            destroy_resampler_config(cfg, &self.shared.0);
+        }
+        // Always wake the worker after setting `reader_dropped = true` so it drains any
+        // remaining retired configs and exits without leaking its `Arc<ServoShared>`.
+        let _ = sent_any;
+        self.shared.0.worker_cvar.notify_all();
+    }
+}
+
+impl ServoReader {
+    /// Installs a new immutable configuration synchronously (setup/control callers only, never
+    /// invoked from `read()`). Retires the previous configuration to the worker when possible.
+    fn install_config_sync(&mut self, ratio: f64, mode: ResamplingMode) -> Result<(), String> {
+        let valid_ratio = validate_resampler_ratio(ratio)?;
+        let prev_ratio = self.nominal_ratio;
+        let gen = {
+            let mut st = match self.shared.0.worker_state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let gen = self
+                .shared
+                .0
+                .desired_generation
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            st.latest_request = None;
+            st.last_error = None;
+            self.shared
+                .0
+                .nominal_ratio_bits
+                .store(valid_ratio.to_bits(), Ordering::Release);
+            self.shared
+                .0
+                .resampling_mode
+                .store(encode_resampling_mode(mode), Ordering::Release);
+            gen
+        };
+
+        let new_cfg = build_resampler_config(gen, valid_ratio, mode, &self.shared.0)?;
+        self.apply_config_fields(&new_cfg, prev_ratio);
+        if let Some(old) = self.active_config.replace(new_cfg) {
+            let mut local_destroy = None;
+            {
+                let st = match self.shared.0.worker_state.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if !st.shutdown
+                    && !self.retire_tx.is_abandoned()
+                    && self.shared.0.worker_running.load(Ordering::Acquire)
+                    && self.retire_tx.slots() > 0
+                {
+                    self.shared.0.retire_queued.fetch_add(1, Ordering::AcqRel);
+                    if let Err(rtrb::PushError::Full(unsent)) = self.retire_tx.push(old) {
+                        self.shared.0.retire_queued.fetch_sub(1, Ordering::Release);
+                        local_destroy = Some(unsent);
+                    }
+                } else {
+                    local_destroy = Some(old);
+                }
+            }
+            if let Some(unsent) = local_destroy {
+                destroy_resampler_config(unsent, &self.shared.0);
+            } else {
+                self.shared.0.worker_cvar.notify_all();
+            }
+        }
+        self.shared
+            .0
+            .processed_generation
+            .fetch_max(gen, Ordering::Release);
+        self.shared.0.worker_cvar.notify_all();
+        Ok(())
+    }
+
+    #[inline]
+    fn apply_config_fields(&mut self, cfg: &ResamplerConfig, prev_ratio: f64) {
+        self.nominal_ratio = cfg.nominal_ratio;
+        self.resampling_mode = cfg.mode;
+        self.shared
+            .0
+            .applied_ratio_bits
+            .store(cfg.nominal_ratio.to_bits(), Ordering::Release);
+        self.shared
+            .0
+            .applied_generation
+            .store(cfg.generation, Ordering::Release);
+        if (cfg.nominal_ratio - prev_ratio).abs() > FORMAT_CHANGE_TOL {
+            self.history = [[0.0, 0.0]; HISTORY_FRAMES];
+            self.aa_ring.fill([0.0, 0.0]);
+            self.aa_head = 0;
+            self.phase = 0.0;
+            self.integral_err = 0.0;
+            self.prev_err = 0.0;
+            self.drift_ppm = 0.0;
+            if self.primed {
+                self.primed = false;
+                self.in_underrun_recovery = true;
+            }
+            self.xfade_pos = self.xfade_tail.len();
+        }
+    }
+
+    /// Adopts at most one immutable configuration prepared by the control worker at a block
+    /// boundary. Never allocates, never drops, and never blocks.
+    #[inline]
+    fn try_adopt_ready_config(&mut self) {
+        // Reserve retirement space BEFORE popping so swapping can never drop on the audio thread.
+        if self.retire_tx.is_abandoned() || self.retire_tx.slots() == 0 {
+            return;
+        }
+        let Ok(new_cfg) = self.ready_rx.pop() else {
+            return;
+        };
+        self.shared.0.ready_queued.fetch_sub(1, Ordering::Relaxed);
+
+        let active_gen = self.active_config.as_ref().map_or(0, |c| c.generation);
+        if new_cfg.generation <= active_gen {
+            // Retire superseded config straight back to the worker without touching the heap.
+            self.shared.0.retire_queued.fetch_add(1, Ordering::AcqRel);
+            if self.retire_tx.push(new_cfg).is_err() {
+                self.shared.0.retire_queued.fetch_sub(1, Ordering::Release);
+            }
+            return;
+        }
+
+        let prev_ratio = self.nominal_ratio;
+        self.apply_config_fields(&new_cfg, prev_ratio);
+        if let Some(old) = self.active_config.replace(new_cfg) {
+            self.shared.0.retire_queued.fetch_add(1, Ordering::AcqRel);
+            if self.retire_tx.push(old).is_err() {
+                self.shared.0.retire_queued.fetch_sub(1, Ordering::Release);
+                // Unreachable because we reserved a slot above and own the sole producer.
+                debug_assert!(false, "reserved retirement slot disappeared");
+            }
         }
     }
 
@@ -468,16 +1295,27 @@ impl ServoReader {
         self.shared.request_trim();
     }
 
+    /// Synchronously configures `nominal_ratio` (setup/non-callback path).
+    /// Invalid ratios are rejected and recorded in `control().resampler_error()`.
     pub fn set_nominal_ratio(&mut self, ratio: f64) {
-        let clamped = ratio.clamp(0.1, 10.0);
-        self.nominal_ratio = clamped;
-        self.shared.set_nominal_ratio(clamped);
-        self.sync_anti_alias_bank();
+        let mode = self.resampling_mode;
+        if let Err(err) = self.install_config_sync(ratio, mode) {
+            if let Ok(mut st) = self.shared.0.worker_state.lock() {
+                st.last_error = Some(err);
+            }
+            self.shared.0.worker_cvar.notify_all();
+        }
     }
 
+    /// Synchronously configures `resampling_mode` (setup/non-callback path).
     pub fn set_resampling_mode(&mut self, mode: ResamplingMode) {
-        self.resampling_mode = mode;
-        self.shared.set_resampling_mode(mode);
+        let ratio = self.nominal_ratio;
+        if let Err(err) = self.install_config_sync(ratio, mode) {
+            if let Ok(mut st) = self.shared.0.worker_state.lock() {
+                st.last_error = Some(err);
+            }
+            self.shared.0.worker_cvar.notify_all();
+        }
     }
 
     pub fn resampling_mode(&self) -> ResamplingMode {
@@ -493,17 +1331,53 @@ impl ServoReader {
     }
 
     pub fn pll_telemetry(&self) -> (usize, usize, f32) {
-        (
-            self.consumer.slots(),
-            self.shared.target_frames(),
-            self.drift_ppm,
-        )
+        self.shared.pll_telemetry()
+    }
+
+    /// Input position relative to the current history, including pending whole frames.
+    pub fn input_phase(&self) -> f64 {
+        self.phase
+    }
+
+    /// Upper bound on input pops before the last output sample. The first sample uses the phase
+    /// carried from the previous block. Each subsequent sample adds one step.
+    pub fn block_demand(&self, frames: usize) -> usize {
+        if frames == 0 {
+            return 0;
+        }
+        let phase = if self.primed { self.phase } else { 0.0 };
+        (phase + (frames - 1) as f64 * self.max_step()).ceil() as usize
+    }
+
+    fn max_step(&self) -> f64 {
+        self.nominal_ratio * (1.0 + f64::from(MAX_CORRECTION))
+    }
+
+    /// Use a whole block for the steady target so the fractional phase cannot
+    /// move the PLL set point every callback. A rate change can leave a larger
+    /// pending phase than the new step, so also cover the actual block demand.
+    fn minimum_frames(&self, frames: usize) -> usize {
+        let block = (frames as f64 * self.max_step()).ceil() as usize;
+        block
+            .max(self.block_demand(frames))
+            .saturating_add(INPUT_RESERVE)
+    }
+
+    /// Input watermark for a cold start or recovery with the current ratio.
+    pub fn startup_watermark(&self, frames: usize) -> usize {
+        self.watermark(self.shared.target_frames(), self.minimum_frames(frames))
+    }
+
+    fn watermark(&self, requested: usize, minimum: usize) -> usize {
+        requested
+            .max(minimum.saturating_add(HISTORY_FRAMES))
+            .min(self.shared.capacity_frames())
     }
 
     pub fn reset(&mut self) {
         self.primed = false;
         self.phase = 0.0;
-        self.history = [[0.0, 0.0]; 16];
+        self.history = [[0.0, 0.0]; HISTORY_FRAMES];
         self.aa_ring.fill([0.0, 0.0]);
         self.aa_head = 0;
         self.integral_err = 0.0;
@@ -515,6 +1389,12 @@ impl ServoReader {
         self.xfade_pos = self.xfade_tail.len();
         self.shared.0.pending_trim.store(false, Ordering::Relaxed);
         self.shared.0.pending_reset.store(false, Ordering::Relaxed);
+        self.shared.0.minimum_frames.store(0, Ordering::Relaxed);
+        self.shared.0.drift_ppm_bits.store(0, Ordering::Relaxed);
+        self.shared
+            .0
+            .buffered_slots
+            .store(self.available(), Ordering::Relaxed);
     }
 
     #[inline]
@@ -525,13 +1405,13 @@ impl ServoReader {
 
     /// Trims excess frames down to `desired_remaining`, preserving continuity via a 128-sample
     /// smooth crossfade whenever audible audio is actively playing.
-    fn trim_ring_smoothly(&mut self, desired_remaining: usize) {
-        let avail_now = self.consumer.slots();
-        if avail_now <= desired_remaining {
+    fn trim_ring_smoothly(&mut self, to_drop: usize) {
+        // Leave small differences to the PLL. A live trim needs both
+        // the old crossfade tail and fresh interpolation history.
+        if to_drop == 0 || (self.primed && to_drop < self.xfade_tail.len() + HISTORY_FRAMES) {
             return;
         }
-        let to_drop = avail_now.saturating_sub(desired_remaining);
-        if self.primed && self.recent_signal_peak > 1e-4 && to_drop >= 144 {
+        if self.primed && self.recent_signal_peak > 1e-4 {
             // Capture 128 frames from the old read cursor to crossfade smoothly into the new cursor.
             self.xfade_tail[..8].copy_from_slice(&self.history[8..16]);
             let mut last = self.history[15];
@@ -541,12 +1421,12 @@ impl ServoReader {
                 }
                 self.xfade_tail[k] = last;
             }
-            let skip = to_drop.saturating_sub(120 + 16);
+            let skip = to_drop.saturating_sub(120 + HISTORY_FRAMES);
             for _ in 0..skip {
                 let _ = self.consumer.pop();
             }
             let mut h_last = last;
-            for _ in 0..16 {
+            for _ in 0..HISTORY_FRAMES {
                 if let Ok(s) = self.consumer.pop() {
                     self.track_signal_amp(s);
                     h_last = s;
@@ -560,10 +1440,6 @@ impl ServoReader {
         } else {
             for _ in 0..to_drop {
                 let _ = self.consumer.pop();
-            }
-            if self.primed && self.recent_signal_peak > 1e-4 {
-                self.in_underrun_recovery = true;
-                self.gain_env = 0.0;
             }
             self.integral_err = 0.0;
             self.prev_err = 0.0;
@@ -581,54 +1457,66 @@ impl ServoReader {
             return 0;
         }
 
-        // Sync lock-free control updates from other threads without taking any mutex.
-        let shared_ratio = self.shared.nominal_ratio();
-        if (shared_ratio - self.nominal_ratio).abs() > 1e-7 {
-            self.nominal_ratio = shared_ratio;
-            self.sync_anti_alias_bank();
-        }
-        self.resampling_mode = self.shared.resampling_mode();
+        // 1. Adopt at most one complete, immutable configuration from the control worker at
+        //    this block boundary (zero allocation, zero free, zero locking).
+        self.try_adopt_ready_config();
 
-        if self.shared.0.pending_reset.swap(false, Ordering::AcqRel) {
-            let target = self.shared.target_frames();
-            self.trim_ring_smoothly(target);
+        // Check whether the incoming source format has already diverged from the active bank.
+        let source_ratio = self.shared.nominal_ratio();
+        let format_mismatch = (source_ratio - self.nominal_ratio).abs() > FORMAT_CHANGE_TOL;
+        if format_mismatch && self.primed {
+            self.primed = false;
+            self.phase = 0.0;
+            self.integral_err = 0.0;
+            self.prev_err = 0.0;
+            self.in_underrun_recovery = true;
+            self.xfade_pos = self.xfade_tail.len();
+        }
+
+        let reset = self.shared.0.pending_reset.swap(false, Ordering::AcqRel);
+        let trim = self.shared.0.pending_trim.swap(false, Ordering::Relaxed);
+        let requested = self.shared.target_frames();
+        let capacity = self.shared.capacity_frames();
+        let minimum = self.minimum_frames(needed);
+        self.shared
+            .0
+            .minimum_frames
+            .store(minimum, Ordering::Relaxed);
+        let target = requested.max(minimum).min(capacity);
+        let watermark = self.watermark(requested, minimum);
+
+        // A reset can keep a healthy stream running. Trim against the same
+        // pre-read occupancy used by the PLL, allowing for history on cold starts.
+        // While waiting for a matching bank after a format change, preserve unread input.
+        let mut avail = self.consumer.slots();
+        if !format_mismatch && (reset || trim) {
+            let keep = if self.primed { target } else { watermark };
+            let threshold = keep.saturating_add((keep / 2).max(64));
+            if reset || avail > threshold {
+                self.trim_ring_smoothly(avail.saturating_sub(keep));
+                avail = self.consumer.slots();
+            }
+            if reset {
+                self.integral_err = 0.0;
+                self.prev_err = 0.0;
+                self.drift_ppm = 0.0;
+                if !self.primed || avail < self.block_demand(needed) {
+                    self.primed = false;
+                    self.phase = 0.0;
+                    self.gain_env = 0.0;
+                    self.in_underrun_recovery = true;
+                    self.xfade_pos = self.xfade_tail.len();
+                }
+            }
+        } else if reset {
             self.integral_err = 0.0;
             self.prev_err = 0.0;
             self.drift_ppm = 0.0;
-            self.shared.0.pending_trim.store(false, Ordering::Relaxed);
-
-            // Only drop `primed` if the ring is actually starved (< half target);
-            // keeping healthy buffers primed prevents self-inflicted silence stalls on Re-Sync.
-            let healthy_floor = (target / 2).max(128);
-            if !self.primed || self.consumer.slots() < healthy_floor {
-                self.primed = false;
-                self.phase = 0.0;
-                self.history = [[0.0, 0.0]; 16];
-                self.aa_ring.fill([0.0, 0.0]);
-                self.aa_head = 0;
-                self.gain_env = 0.0;
-                self.in_underrun_recovery = true;
-                self.xfade_pos = self.xfade_tail.len();
-            }
         }
 
-        // Fast clickless backlog trim when switching down from e.g. STABLE (2048f) -> EXTREME (256f)
-        if self.shared.0.pending_trim.swap(false, Ordering::Relaxed) {
-            let target = self.shared.target_frames();
-            let avail_now = self.consumer.slots();
-            let trim_threshold = target.saturating_add(target / 2).max(target + 64);
-            if avail_now > trim_threshold {
-                self.trim_ring_smoothly(target + 32);
-            }
-        }
-
-        let avail = self.consumer.slots();
-        let target = self.shared.target_frames() as f32;
-
-        // 1. Watermark pre-buffering: wait until buffer reaches resilient target cushion
-        if !self.primed {
-            let threshold = target;
-            if (avail as f32) < threshold {
+        let starting = !self.primed;
+        if starting {
+            if format_mismatch || avail < watermark || avail == 0 {
                 for frame in out.iter_mut() {
                     if self.in_underrun_recovery && self.gain_env > 0.0 {
                         self.gain_env = (self.gain_env - RAMP_STEP).max(0.0);
@@ -642,59 +1530,69 @@ impl ServoReader {
                         *frame = [0.0, 0.0];
                     }
                 }
-                self.shared
-                    .0
-                    .buffered_slots
-                    .store(self.consumer.slots(), Ordering::Relaxed);
+                self.shared.0.buffered_slots.store(avail, Ordering::Relaxed);
                 self.shared
                     .0
                     .drift_ppm_bits
                     .store(self.drift_ppm.to_bits(), Ordering::Relaxed);
                 return 0;
-            } else {
-                // Prime history buffers cleanly (fill aa_ring with leading sample to avoid startup edge pop)
-                let first = self.consumer.pop().unwrap_or([0.0, 0.0]);
-                self.track_signal_amp(first);
-                self.aa_ring.fill(first);
-                self.aa_head = 0;
-                self.history[0] = first;
-                self.aa_ring[0] = first;
-                self.aa_head = 1;
-                for k in 1..16 {
-                    let s = self.consumer.pop().unwrap_or(self.history[k - 1]);
-                    self.track_signal_amp(s);
-                    self.history[k] = s;
-                    self.aa_ring[self.aa_head & (SERVO_HISTORY_CAP - 1)] = s;
-                    self.aa_head = self.aa_head.wrapping_add(1);
-                }
-                self.phase = 0.0;
-                self.primed = true;
-                if self.in_underrun_recovery {
-                    self.gain_env = 0.0;
-                } else {
-                    self.gain_env = 1.0;
-                }
             }
+
+            // A full, undersized ring can start with a padded history. Preserve
+            // as much real input as possible for this block, even at capacity.
+            let demand = if minimum > capacity {
+                ((needed - 1) as f64 * self.nominal_ratio) as usize
+            } else {
+                self.block_demand(needed)
+            };
+            let history = avail.saturating_sub(demand).clamp(1, HISTORY_FRAMES);
+            let first = self.consumer.pop().unwrap_or_default();
+            self.track_signal_amp(first);
+            self.aa_ring.fill(first);
+            self.history.fill(first);
+            self.aa_head = 0;
+            for _ in 1..history {
+                let sample = self.consumer.pop().unwrap_or(first);
+                self.track_signal_amp(sample);
+                self.push_history(sample);
+            }
+            avail -= history;
+            self.phase = 0.0;
+            self.primed = true;
+            self.gain_env = if self.in_underrun_recovery { 0.0 } else { 1.0 };
         }
 
         // 2. Two-Zone PID Phase-Locked Loop (PLL) Clock Servo:
         //    - Near target (|error| <= 0.10): ultra-gentle audiophile PLL (+/-1000 ppm).
         //    - Far from target (preset switch / jitter recovery): smooth slew (+/-8000 ppm)
         //      so upward switches (e.g. 512 -> 2048f) converge cleanly within seconds.
-        let error = (avail as f32 - target) / target.max(1.0);
+        let error = (avail as f32 - target as f32) / target.max(1) as f32;
         let derivative = error - self.prev_err;
         self.prev_err = error;
         self.integral_err = (self.integral_err + error * 0.01).clamp(-5.0, 5.0);
 
         let (kp, max_correction) = if error.abs() > 0.10 {
-            (0.015, 0.008)
+            (0.015, MAX_CORRECTION)
         } else {
             (0.00035, 0.001)
         };
-        let control = (kp * error + 0.000035 * self.integral_err + 0.00012 * derivative)
+        let mut control = (kp * error + 0.000035 * self.integral_err + 0.00012 * derivative)
             .clamp(-max_correction, max_correction);
-        let ratio = (self.nominal_ratio * (1.0 + control as f64))
-            .clamp(self.nominal_ratio * 0.95, self.nominal_ratio * 1.05);
+        // The gentle near-target gain alone cannot follow a slow input clock
+        // when the cushion is close to one block. Use the reserve to reach
+        // full negative correction before the last real input frame is needed.
+        let deficit = minimum.min(capacity).saturating_sub(avail);
+        if deficit > 0 {
+            let pressure = (deficit as f32 / INPUT_RESERVE as f32).min(1.0);
+            control = control.min(-MAX_CORRECTION * pressure);
+        }
+        // With no space for a reserve, a full ring must drain at the nominal
+        // rate to make room for the next write. History costs one fewer step
+        // on a cold start because the first output uses the primed samples.
+        if minimum > capacity && (avail == capacity || starting) {
+            control = 0.0;
+        }
+        let ratio = self.nominal_ratio * (1.0 + f64::from(control));
         self.drift_ppm = (control * 1_000_000.0).clamp(-8000.0, 8000.0);
 
         // 3. Continuous-phase resampling (Anti-Aliased Polyphase Sinc on downsampling,
@@ -727,7 +1625,8 @@ impl ServoReader {
             }
 
             let frac = self.phase as f32;
-            let mut raw = if let Some(ref bank) = self.aa_bank {
+            let aa_bank = self.active_config.as_ref().and_then(|c| c.aa_bank.as_ref());
+            let mut raw = if let Some(bank) = aa_bank {
                 // Ratio-dependent anti-aliased decimation (guarantees >= 90 dB alias rejection)
                 bank.eval_ring(&self.aa_ring, self.aa_head, self.phase)
             } else {
@@ -774,10 +1673,13 @@ impl ServoReader {
             self.phase += ratio;
         }
 
-        self.shared
-            .0
-            .buffered_slots
-            .store(self.consumer.slots(), Ordering::Relaxed);
+        if hit_underrun {
+            self.phase = 0.0;
+            self.integral_err = 0.0;
+            self.prev_err = 0.0;
+            self.xfade_pos = self.xfade_tail.len();
+        }
+        self.shared.0.buffered_slots.store(avail, Ordering::Relaxed);
         self.shared
             .0
             .drift_ppm_bits
@@ -786,18 +1688,22 @@ impl ServoReader {
     }
 }
 
-/// Create a split lock-free servo ring buffer pair.
+/// Create a split lock-free servo ring buffer pair backed by an off-thread resampler worker.
 pub fn create_servo_ring_buffer(
     capacity: usize,
     initial_target: usize,
 ) -> (ServoWriter, ServoReader) {
     let (producer, consumer) = rtrb::RingBuffer::new(capacity);
+    let (ready_tx, ready_rx) = rtrb::RingBuffer::new(RESAMPLER_QUEUE_CAP);
+    let (retire_tx, retire_rx) = rtrb::RingBuffer::new(RESAMPLER_QUEUE_CAP);
     let shared = ServoControl::new(capacity, initial_target);
+    shared.spawn_resampler_worker(ready_tx, retire_rx);
 
     let writer = ServoWriter {
         producer,
         shared: shared.clone(),
     };
+    let initial_config = Box::new(ResamplerConfig::initial(&shared.0));
     let reader = ServoReader {
         consumer,
         shared,
@@ -805,10 +1711,12 @@ pub fn create_servo_ring_buffer(
         integral_err: 0.0,
         prev_err: 0.0,
         drift_ppm: 0.0,
-        history: [[0.0, 0.0]; 16],
+        history: [[0.0, 0.0]; HISTORY_FRAMES],
         aa_ring: vec![[0.0, 0.0]; SERVO_HISTORY_CAP],
         aa_head: 0,
-        aa_bank: None,
+        active_config: Some(initial_config),
+        ready_rx,
+        retire_tx,
         phase: 0.0,
         primed: false,
         gain_env: 1.0,
@@ -846,6 +1754,70 @@ mod tests {
                 out[1]
             );
         }
+    }
+
+    #[test]
+    fn a1_capacity_limits_are_reachable() {
+        for capacity in [1, 8, 64, 128, 140, 256] {
+            let (mut writer, mut reader) = create_servo_ring_buffer(capacity, usize::MAX);
+            let control = reader.control();
+            let mut out = [[0.0; 2]; 128];
+            assert_eq!(reader.startup_watermark(out.len()), capacity);
+            assert_eq!(control.effective_target_frames(), capacity);
+            assert_eq!(writer.write(&vec![[0.25; 2]; capacity]), capacity);
+            assert_eq!(reader.read(&mut out), out.len());
+            if capacity < out.len() {
+                // The full ring cannot supply this block. Conceal the missing
+                // tail and allow the next full ring to start another block.
+                assert_eq!(control.underrun_count(), 1);
+                assert_eq!(reader.available(), 0);
+                assert_eq!(writer.write(&vec![[0.25; 2]; capacity]), capacity);
+                assert_eq!(reader.read(&mut out), out.len());
+                continue;
+            }
+            for _ in 0..1000 {
+                assert_eq!(writer.write(&[[0.25; 2]; 128]), 128);
+                assert_eq!(reader.read(&mut out), 128);
+                assert!(out.iter().all(|frame| (frame[0] - 0.25).abs() < 0.001));
+            }
+            assert_eq!(control.underrun_count(), 0);
+            assert_eq!(control.frame_accounting().dropped_frames, 0);
+        }
+    }
+
+    #[test]
+    fn a1_trim_reset_and_automatic_target_changes_preserve_input() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(8192, 2048);
+        let control = reader.control();
+        let mut out = [[0.0; 2]; 512];
+        let input = [[0.25; 2]; 512];
+        assert_eq!(writer.write(&[[0.25; 2]; 4096]), 4096);
+        control.set_user_target_frames(256, 2048, 0);
+        assert_eq!(reader.read(&mut out), 512);
+        assert_eq!(control.target_frames(), 256);
+        assert_eq!(control.effective_target_frames(), 533);
+        assert_eq!(control.maybe_step_up_cushion(3_000, 3), Some(384));
+        assert_eq!(control.effective_target_frames(), 533);
+        for call in 1..=3000 {
+            match call {
+                1 => control.request_reset(),
+                2 => assert_eq!(control.maybe_step_up_cushion(14_000, 3), Some(512)),
+                3 => assert_eq!(control.maybe_step_up_cushion(25_000, 3), Some(768)),
+                1500 => control.set_target_frames(256),
+                1501 => control.request_reset(),
+                _ => {}
+            }
+            assert_eq!(writer.write(&input), 512);
+            assert_eq!(reader.read(&mut out), 512);
+            assert_eq!(control.underrun_count(), 0);
+            assert_eq!(
+                control.effective_target_frames(),
+                control.target_frames().max(533)
+            );
+            assert!(out.iter().all(|frame| (frame[0] - 0.25).abs() < 0.001));
+        }
+        assert_eq!(control.frame_accounting().dropped_frames, 0);
+        assert!(reader.available() < 64);
     }
 
     #[test]
@@ -995,6 +1967,8 @@ mod tests {
         }
         writer.write(&init_wave);
 
+        assert_eq!(reader.read(&mut [[0.0; 2]; 128]), 128);
+
         // Drain more frames than available to deliberately induce an underrun mid-callback
         let mut out = vec![[0.0f32; 2]; 384];
         reader.read(&mut out);
@@ -1086,9 +2060,18 @@ mod tests {
         ctrl.set_nominal_ratio(44100.0 / 48000.0);
         ctrl.set_resampling_mode(ResamplingMode::FastHermite);
         ctrl.set_target_frames(256);
+        let target_gen = ctrl.requested_config_generation();
+        assert!(ctrl.wait_for_config_published(target_gen, Duration::from_secs(2)));
 
         let mut out = vec![[0.0f32; 2]; 128];
-        let n = reader.read(&mut out);
+        let mut n = 0;
+        for _ in 0..4 {
+            n = reader.read(&mut out);
+            if ctrl.applied_config_generation() == target_gen {
+                break;
+            }
+        }
+        assert_eq!(ctrl.applied_config_generation(), target_gen);
         assert_eq!(n, 128);
         assert_eq!(reader.resampling_mode(), ResamplingMode::FastHermite);
         assert!((reader.nominal_ratio - 44100.0 / 48000.0).abs() < 1e-6);
@@ -1149,6 +2132,7 @@ mod tests {
         writer.write(&vec![[0.0f32, 0.0f32]; 300]);
 
         let mut out = vec![[0.0f32; 2]; 512];
+        assert_eq!(reader.read(&mut out[..128]), 128);
         reader.read(&mut out);
         assert_eq!(
             reader.underrun_count(),
@@ -1164,6 +2148,7 @@ mod tests {
             })
             .collect();
         writer.write(&sine);
+        assert_eq!(reader.read(&mut out[..128]), 128);
         reader.read(&mut out);
         assert!(
             reader.underrun_count() >= 1,
@@ -1465,5 +2450,305 @@ mod tests {
             live_ctrl_db,
             control_input_db
         );
+    }
+
+    #[test]
+    fn a2_coalesces_superseded_requests_while_worker_is_gated() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(16_384, 512);
+        let ctrl = reader.control();
+        let (entered, ready) = std::sync::mpsc::sync_channel(1);
+        let (release, resume) = std::sync::mpsc::channel();
+        ctrl.0.worker_state.lock().unwrap().pause_before_build =
+            Some(ResamplerWorkerGate { entered, resume });
+
+        ctrl.set_nominal_ratio(2.0);
+        let gated_gen = ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(gated_gen, 1);
+
+        // Rapid reversals while worker is blocked on generation 1.
+        for i in 0..20 {
+            ctrl.set_nominal_ratio(if i % 2 == 0 { 1.5 } else { 2.5 });
+        }
+        ctrl.set_nominal_ratio(48_000.0 / 44_100.0);
+        let final_gen = ctrl.requested_config_generation();
+        assert!(final_gen > 20);
+
+        release.send(()).unwrap();
+        assert!(ctrl.wait_for_config_published(final_gen, Duration::from_secs(2)));
+        assert_eq!(writer.write(&[[0.25; 2]; 2048]), 2048);
+        let mut out = [[0.0; 2]; 128];
+        for _ in 0..4 {
+            reader.read(&mut out);
+            if ctrl.applied_config_generation() == final_gen {
+                break;
+            }
+        }
+        let stats = ctrl.resampler_stats();
+        assert_eq!(stats.applied_generation, final_gen);
+        assert!(
+            stats.coalesced_requests >= 20,
+            "expected rapid burst to coalesce, got {:?}",
+            stats
+        );
+        assert!(
+            (ctrl.applied_nominal_ratio() - 48_000.0 / 44_100.0).abs() < 1e-6,
+            "newest valid ratio must win"
+        );
+    }
+
+    #[test]
+    fn a2_stall_retains_same_format_and_fades_on_format_change() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(16_384, 512);
+        let ctrl = reader.control();
+        assert_eq!(writer.write(&[[0.5; 2]; 2048]), 2048);
+        let mut out = [[0.0; 2]; 256];
+        assert_eq!(reader.read(&mut out), 256);
+        assert!(out.iter().all(|f| (f[0] - 0.5).abs() < 0.01));
+
+        // 1. Stall preparation during a mode-only change (format unchanged): retain valid pair.
+        let (entered1, ready1) = std::sync::mpsc::sync_channel(1);
+        let (release1, resume1) = std::sync::mpsc::channel();
+        ctrl.0.worker_state.lock().unwrap().pause_before_build = Some(ResamplerWorkerGate {
+            entered: entered1,
+            resume: resume1,
+        });
+        ctrl.set_resampling_mode(ResamplingMode::FastHermite);
+        let mode_gen = ready1.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(reader.read(&mut out), 256);
+        assert!(out.iter().all(|f| (f[0] - 0.5).abs() < 0.01));
+        assert_eq!(ctrl.applied_config_generation(), 0);
+        release1.send(()).unwrap();
+        assert!(ctrl.wait_for_config_published(mode_gen, Duration::from_secs(2)));
+        assert_eq!(reader.read(&mut out), 256);
+        assert_eq!(ctrl.applied_config_generation(), mode_gen);
+        assert_eq!(reader.resampling_mode(), ResamplingMode::FastHermite);
+
+        // 2. Stall preparation after format change (1x -> 2x): fade to silence, then re-prime.
+        let (entered2, ready2) = std::sync::mpsc::sync_channel(1);
+        let (release2, resume2) = std::sync::mpsc::channel();
+        ctrl.0.worker_state.lock().unwrap().pause_before_build = Some(ResamplerWorkerGate {
+            entered: entered2,
+            resume: resume2,
+        });
+        ctrl.set_nominal_ratio(2.0);
+        let rate_gen = ready2.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(reader.read(&mut out), 0);
+        assert_eq!(ctrl.underrun_count(), 0);
+        assert!(
+            out[0][0] > out[127][0] && out[128..].iter().all(|f| f[0] == 0.0),
+            "expected clickless fade to silence while awaiting matching bank"
+        );
+        release2.send(()).unwrap();
+        assert!(ctrl.wait_for_config_published(rate_gen, Duration::from_secs(2)));
+        assert_eq!(writer.write(&[[0.5; 2]; 2048]), 2048);
+        assert_eq!(reader.read(&mut out), 256);
+        assert_eq!(ctrl.applied_config_generation(), rate_gen);
+        assert!(
+            out[255][0] > 0.4,
+            "expected clean re-prime with matching 2x bank, got {}",
+            out[255][0]
+        );
+        assert_eq!(ctrl.underrun_count(), 0);
+    }
+
+    #[test]
+    fn a2_full_ready_and_retire_queues_stay_bounded_and_recover() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(16_384, 512);
+        let ctrl = reader.control();
+        assert_eq!(writer.write(&[[0.25; 2]; 4096]), 4096);
+        let mut out = [[0.0; 2]; 128];
+        assert_eq!(reader.read(&mut out), 128);
+
+        // 1. Fill ready queue while reader is idle: worker keeps newest config without deadlocking.
+        let mut last_gen = 0;
+        for step in 0..(RESAMPLER_QUEUE_CAP + 4) {
+            let ratio = if step % 2 == 0 { 2.0 } else { 1.5 };
+            ctrl.set_nominal_ratio(ratio);
+            last_gen = ctrl.requested_config_generation();
+            // Let the worker finish building so ready_tx actually fills to capacity.
+            if step < RESAMPLER_QUEUE_CAP {
+                assert!(ctrl.wait_for_config_published(last_gen, Duration::from_secs(2)));
+            } else {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        assert!(ctrl.resampler_stats().ready_queued <= RESAMPLER_QUEUE_CAP);
+        for _ in 0..(RESAMPLER_QUEUE_CAP + 4) {
+            reader.read(&mut out);
+            if ctrl.applied_config_generation() == last_gen {
+                break;
+            }
+        }
+        assert!(ctrl.wait_for_config_published(last_gen, Duration::from_secs(2)));
+        for _ in 0..(RESAMPLER_QUEUE_CAP + 2) {
+            reader.read(&mut out);
+            if ctrl.applied_config_generation() == last_gen {
+                break;
+            }
+        }
+        assert_eq!(ctrl.applied_config_generation(), last_gen);
+        assert!(ctrl.wait_for_retirement_drain(Duration::from_secs(2)));
+
+        // 2. Fill retire queue while worker is blocked before draining retire_rx.
+        // Switch back to 1.0 first so banks_live starts at 0.
+        ctrl.set_nominal_ratio(1.0);
+        let base_gen = ctrl.requested_config_generation();
+        assert!(ctrl.wait_for_config_published(base_gen, Duration::from_secs(2)));
+        reader.read(&mut out);
+        assert!(ctrl.wait_for_retirement_drain(Duration::from_secs(2)));
+        assert_eq!(ctrl.resampler_stats().banks_live, 0);
+
+        let (entered, ready) = std::sync::mpsc::sync_channel(1);
+        let (release, resume) = std::sync::mpsc::channel();
+        ctrl.0.worker_state.lock().unwrap().pause_before_retire =
+            Some(ResamplerWorkerGate { entered, resume });
+        // Trigger worker wake so it pauses inside the retire gate.
+        ctrl.set_resampling_mode(ResamplingMode::FastHermite);
+        let _ = ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Wait for the mode gen? No, worker is paused before draining; use direct setup swaps
+        // to fill retire_tx deterministically without needing the worker to run.
+        for step in 0..RESAMPLER_QUEUE_CAP {
+            let mode = if step % 2 == 0 {
+                ResamplingMode::AudiophileSinc
+            } else {
+                ResamplingMode::FastHermite
+            };
+            reader.set_resampling_mode(mode);
+        }
+        assert_eq!(ctrl.resampler_stats().retire_queued, RESAMPLER_QUEUE_CAP);
+
+        // Push one ready config via the ring? With retire full, read() must NOT drop or swap.
+        let prev_applied = ctrl.applied_config_generation();
+        assert_eq!(writer.write(&[[0.25; 2]; 256]), 256);
+        let n = reader.read(&mut out);
+        assert_eq!(n, 128);
+        assert_eq!(ctrl.applied_config_generation(), prev_applied);
+        assert_eq!(ctrl.resampler_stats().retire_queued, RESAMPLER_QUEUE_CAP);
+
+        release.send(()).unwrap();
+        assert!(ctrl.wait_for_retirement_drain(Duration::from_secs(2)));
+        assert_eq!(ctrl.resampler_stats().retire_queued, 0);
+        assert_eq!(ctrl.resampler_stats().banks_live, 0);
+    }
+
+    #[test]
+    fn a2_invalid_ratios_shutdown_and_last_bank_destruction() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(8_192, 512);
+        let ctrl = reader.control();
+        assert_eq!(writer.write(&[[0.3; 2]; 1024]), 1024);
+        let mut out = [[0.0; 2]; 128];
+        assert_eq!(reader.read(&mut out), 128);
+
+        // Invalid ratios are rejected off-thread and leave playback running cleanly.
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0, 9.0] {
+            ctrl.set_nominal_ratio(bad);
+            let gen = ctrl.requested_config_generation();
+            assert!(ctrl.wait_for_config_published(gen, Duration::from_secs(2)));
+            assert!(
+                ctrl.take_resampler_error().is_some(),
+                "expected error for ratio {bad}"
+            );
+            assert_eq!(ctrl.nominal_ratio(), 1.0);
+            assert_eq!(reader.read(&mut out), 128);
+        }
+
+        // Load a 2x bank and confirm dropping ServoReader returns the last bank to the worker.
+        ctrl.set_nominal_ratio(2.0);
+        let gen_2x = ctrl.requested_config_generation();
+        assert!(ctrl.wait_for_config_published(gen_2x, Duration::from_secs(2)));
+        assert_eq!(writer.write(&[[0.3; 2]; 1024]), 1024);
+        assert_eq!(reader.read(&mut out), 128);
+        assert!(ctrl.wait_for_retirement_drain(Duration::from_secs(2)));
+        assert_eq!(ctrl.resampler_stats().banks_live, 1);
+        assert!(ctrl.resampler_stats().bank_bytes_live > 500_000);
+
+        drop(reader);
+        assert!(ctrl.wait_for_retirement_drain(Duration::from_secs(2)));
+        let after_drop = ctrl.resampler_stats();
+        assert_eq!(after_drop.banks_live, 0);
+        assert_eq!(after_drop.bank_bytes_live, 0);
+        assert_eq!(after_drop.configs_built, after_drop.configs_destroyed);
+
+        // Explicit shutdown stops the worker and surfaces an error on subsequent requests
+        // without clobbering the active ratio or muting audio.
+        ctrl.shutdown_resampler_worker();
+        assert!(!ctrl.resampler_stats().worker_running);
+        let before_shutdown_gen = ctrl.requested_config_generation();
+        ctrl.set_nominal_ratio(1.5);
+        assert!(ctrl.take_resampler_error().is_some());
+        assert_eq!(ctrl.requested_config_generation(), before_shutdown_gen);
+        assert_eq!(ctrl.nominal_ratio(), 2.0);
+    }
+
+    #[test]
+    fn a2_invalid_ratio_does_not_clobber_inflight_valid_request() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(16_384, 512);
+        let ctrl = reader.control();
+        let (entered, ready) = std::sync::mpsc::sync_channel(1);
+        let (release, resume) = std::sync::mpsc::channel();
+        ctrl.0.worker_state.lock().unwrap().pause_before_build =
+            Some(ResamplerWorkerGate { entered, resume });
+
+        // Queue valid 2.0x and hold worker at gate before building.
+        ctrl.set_nominal_ratio(2.0);
+        let valid_gen = ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(valid_gen, 1);
+
+        // Invalid request while valid 2.0x is in flight must be rejected without superseding gen 1.
+        ctrl.set_nominal_ratio(f64::NAN);
+        assert!(ctrl.take_resampler_error().is_some());
+        assert_eq!(ctrl.requested_config_generation(), valid_gen);
+        assert_eq!(ctrl.nominal_ratio(), 2.0);
+
+        release.send(()).unwrap();
+        assert!(ctrl.wait_for_config_published(valid_gen, Duration::from_secs(2)));
+        assert_eq!(writer.write(&[[0.4; 2]; 2048]), 2048);
+        let mut out = [[0.0; 2]; 128];
+        assert_eq!(reader.read(&mut out), 128);
+        assert_eq!(ctrl.applied_config_generation(), valid_gen);
+        assert_eq!(ctrl.applied_nominal_ratio(), 2.0);
+        assert!(out[127][0] > 0.3);
+
+        // Post-shutdown invalid/valid requests leave the active 2.0x pair unmuted.
+        ctrl.shutdown_resampler_worker();
+        ctrl.set_nominal_ratio(1.5);
+        assert!(ctrl.take_resampler_error().is_some());
+        assert_eq!(ctrl.nominal_ratio(), 2.0);
+        assert_eq!(writer.write(&[[0.4; 2]; 2048]), 2048);
+        assert_eq!(reader.read(&mut out), 128);
+        assert!(out[127][0] > 0.3);
+    }
+
+    #[test]
+    fn a2_reader_drop_exits_worker_without_leaking_arc_or_thread() {
+        let (mut writer, mut reader) = create_servo_ring_buffer(8_192, 512);
+        let ctrl = reader.control();
+        ctrl.set_nominal_ratio(2.0);
+        let g = ctrl.requested_config_generation();
+        assert!(ctrl.wait_for_config_published(g, Duration::from_secs(2)));
+        assert_eq!(writer.write(&[[0.3; 2]; 1024]), 1024);
+        let mut out = [[0.0; 2]; 128];
+        assert_eq!(reader.read(&mut out), 128);
+        assert_eq!(ctrl.resampler_stats().banks_live, 1);
+
+        // Drop reader while writer + control remain alive: worker must drain the last bank
+        // and exit cleanly without requiring explicit shutdown_resampler_worker().
+        drop(reader);
+        assert!(ctrl.wait_for_retirement_drain(Duration::from_secs(2)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ctrl.resampler_stats().worker_running && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let stats = ctrl.resampler_stats();
+        assert!(!stats.worker_running, "worker must exit after reader drops");
+        assert_eq!(stats.banks_live, 0);
+        assert_eq!(stats.bank_bytes_live, 0);
+        assert_eq!(stats.configs_built, stats.configs_destroyed);
+
+        // Post-drop config request must be rejected without pushing into abandoned ready_tx.
+        ctrl.set_nominal_ratio(1.5);
+        assert!(ctrl.take_resampler_error().is_some());
+        assert_eq!(ctrl.resampler_stats().ready_queued, 0);
+        assert_eq!(ctrl.resampler_stats().banks_live, 0);
     }
 }

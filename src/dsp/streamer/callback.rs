@@ -18,7 +18,7 @@ use cpal::{Device, Stream, StreamConfig};
 use super::types::{now_epoch_ms, TestToneMode};
 use super::AudioStreamer;
 use crate::dsp::analysis_worker::AnalysisProducer;
-use crate::dsp::callback_metrics::{CallbackMetrics, LockFreeSnapshot};
+use crate::dsp::callback_metrics::{CallbackMetrics, SnapshotWriter};
 use crate::dsp::player::TrackPlayer;
 use crate::dsp::servo::{ServoControl, ServoReader};
 use crate::dsp::{AudioPipeline, ParamSlotConsumer, TelemetrySnapshot};
@@ -32,10 +32,12 @@ struct CallbackResources {
     pipe: Option<AudioPipeline>,
     param_rx: Option<ParamSlotConsumer>,
     analysis_tx: Option<AnalysisProducer>,
+    telemetry_tx: Option<SnapshotWriter<TelemetrySnapshot>>,
     reader_handoff: Arc<Mutex<Option<ServoReader>>>,
     pipe_handoff: Arc<Mutex<Option<AudioPipeline>>>,
     param_rx_handoff: Arc<Mutex<Option<ParamSlotConsumer>>>,
     analysis_tx_handoff: Arc<Mutex<Option<AnalysisProducer>>>,
+    telemetry_tx_handoff: Arc<Mutex<Option<SnapshotWriter<TelemetrySnapshot>>>>,
     active: bool,
 }
 
@@ -62,6 +64,11 @@ impl Drop for CallbackResources {
                     *g = Some(atx);
                 }
             }
+            if let Some(ttx) = self.telemetry_tx.take() {
+                if let Ok(mut g) = self.telemetry_tx_handoff.lock() {
+                    *g = Some(ttx);
+                }
+            }
         }
     }
 }
@@ -75,7 +82,7 @@ pub struct OutputCallbackFactory {
     pub param_rx_handoff: Arc<Mutex<Option<ParamSlotConsumer>>>,
     pub analysis_tx_handoff: Arc<Mutex<Option<AnalysisProducer>>>,
     pub servo_control: Option<ServoControl>,
-    pub telemetry_out: Arc<LockFreeSnapshot<TelemetrySnapshot>>,
+    pub telemetry_tx_handoff: Arc<Mutex<Option<SnapshotWriter<TelemetrySnapshot>>>>,
     pub callback_metrics: Arc<CallbackMetrics>,
     pub test_active: Arc<AtomicBool>,
     pub test_mode_atomic: Arc<AtomicU8>,
@@ -104,21 +111,27 @@ impl OutputCallbackFactory {
             .lock()
             .ok()
             .and_then(|mut g| g.take());
+        let telemetry_tx = self
+            .telemetry_tx_handoff
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
 
         let mut res = CallbackResources {
             reader,
             pipe,
             param_rx,
             analysis_tx,
+            telemetry_tx,
             reader_handoff: Arc::clone(&self.reader_handoff),
             pipe_handoff: Arc::clone(&self.pipe_handoff),
             param_rx_handoff: Arc::clone(&self.param_rx_handoff),
             analysis_tx_handoff: Arc::clone(&self.analysis_tx_handoff),
+            telemetry_tx_handoff: Arc::clone(&self.telemetry_tx_handoff),
             active: false,
         };
 
         let servo_control = self.servo_control.clone();
-        let telemetry_out = Arc::clone(&self.telemetry_out);
         let callback_metrics = Arc::clone(&self.callback_metrics);
         let test_active = Arc::clone(&self.test_active);
         let test_mode_atomic = Arc::clone(&self.test_mode_atomic);
@@ -262,11 +275,11 @@ impl OutputCallbackFactory {
             }
 
             monotonic_seq = monotonic_seq.wrapping_add(1);
-            if let Some(pipe) = res.pipe.as_ref() {
+            if let (Some(pipe), Some(tx)) = (res.pipe.as_ref(), res.telemetry_tx.as_mut()) {
                 let snap =
                     pipe.telemetry
                         .snapshot_stamped(pipe.is_idle_silent(), now_ms, monotonic_seq);
-                telemetry_out.publish(snap);
+                tx.publish(snap);
             }
 
             // 4. Record complete uncapped callback duration, percentiles, and misses.

@@ -110,21 +110,34 @@ impl AntiAliasSincBank {
         (base_taps + 1) & !1 // ensure even
     }
 
-    /// Builds a polyphase low-pass sinc bank tailored to `ratio = src_rate / dst_rate`.
+    /// Builds a validated polyphase low-pass sinc bank tailored to `ratio = src_rate / dst_rate`.
     /// - Downsampling (`ratio > 1.0`): cutoff at `0.93 * (0.5 / ratio)` cycles/input-sample,
     ///   kernel span scales proportionally (`128 * ratio`) so output transition sharpness stays constant.
     /// - Upsampling (`ratio <= 1.0`): 128-tap anti-imaging filter with cutoff at `0.465` cycles/input-sample.
-    pub fn new(ratio: f64) -> Self {
-        let clamped_ratio = ratio.clamp(0.1, 8.0);
+    pub fn try_new(ratio: f64) -> Result<Self, String> {
+        if !ratio.is_finite() {
+            return Err(format!("invalid resampling ratio {ratio}: must be finite"));
+        }
+        if !(0.1..=8.0).contains(&ratio) {
+            return Err(format!(
+                "unsupported resampling ratio {ratio}: must be in [0.1, 8.0]"
+            ));
+        }
+
         let phases = Self::DEFAULT_PHASES;
-        let taps = Self::kernel_taps_for_ratio(clamped_ratio);
+        let taps = Self::kernel_taps_for_ratio(ratio);
+        if !(2..=Self::MAX_TAPS).contains(&taps) || !taps.is_multiple_of(2) {
+            return Err(format!(
+                "invalid kernel tap count {taps} for resampling ratio {ratio}"
+            ));
+        }
         let half = (taps / 2) as f64;
 
         // Cutoff in cycles per input sample (0.5 = input Nyquist).
         // 0.93 * 0.5 = 0.465 places the transition band squarely inside [0.43, 0.50] * min(src, dst)
         // for both upsampling and downsampling.
-        let cutoff = if clamped_ratio > 1.0 {
-            (0.93 * (0.5 / clamped_ratio)).clamp(0.01, 0.465)
+        let cutoff = if ratio > 1.0 {
+            (0.93 * (0.5 / ratio)).clamp(0.01, 0.465)
         } else {
             0.465
         };
@@ -162,21 +175,53 @@ impl AntiAliasSincBank {
                 sum += weight;
             }
 
-            // Normalize every phase row to exact unity DC gain
-            if sum.abs() > 1e-12 {
-                let inv_sum = (1.0 / sum) as f32;
-                for k in 0..taps {
-                    table[row_start + k] *= inv_sum;
+            if !sum.is_finite() || sum.abs() <= 1e-12 {
+                return Err(format!(
+                    "degenerate filter row {p} for resampling ratio {ratio}"
+                ));
+            }
+            // Normalize every phase row to exact unity DC gain and verify finite weights.
+            let inv_sum = (1.0 / sum) as f32;
+            let mut norm_sum = 0.0f64;
+            for k in 0..taps {
+                let w = table[row_start + k] * inv_sum;
+                if !w.is_finite() {
+                    return Err(format!(
+                        "non-finite filter coefficient at phase {p} tap {k} for ratio {ratio}"
+                    ));
                 }
+                table[row_start + k] = w;
+                norm_sum += w as f64;
+            }
+            if (norm_sum - 1.0).abs() > 1e-3 {
+                return Err(format!(
+                    "phase {p} failed DC normalization (sum={norm_sum}) for ratio {ratio}"
+                ));
             }
         }
 
-        Self {
+        Ok(Self {
             phases,
             taps,
             table,
-            designed_ratio: clamped_ratio,
-        }
+            designed_ratio: ratio,
+        })
+    }
+
+    /// Builds a polyphase low-pass sinc bank tailored to `ratio = src_rate / dst_rate`,
+    /// clamping finite inputs into `[0.1, 8.0]`.
+    pub fn new(ratio: f64) -> Self {
+        let clamped_ratio = if ratio.is_finite() {
+            ratio.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        Self::try_new(clamped_ratio).expect("clamped finite resampling ratio must be valid")
+    }
+
+    #[inline]
+    pub fn table_bytes(&self) -> usize {
+        self.table.len() * std::mem::size_of::<f32>()
     }
 
     #[inline]

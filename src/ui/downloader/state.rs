@@ -583,7 +583,14 @@ impl DownloaderState {
             // Decode off the UI thread on a cancellable worker directly into the bounded PCM ring.
             self.active_lab_track = Some(path.clone());
             self.active_album_context = self.library.find_album_track_context(&path);
-            let _ = self.player.start_streaming_file(path, false);
+            let _ = self.player.start_streaming_session(
+                path,
+                0.0,
+                false,
+                crate::dsp::PlaybackOwner::Library,
+                0,
+                0,
+            );
             self.status_message = format!(
                 "Audio Player: Loading '{}' in background (Paused). Press [Space] once ready.",
                 display_name
@@ -1309,9 +1316,14 @@ impl DownloaderState {
         self.active_lab_track = Some(path.to_path_buf());
         self.active_album_context = self.library.find_album_track_context(path);
         let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
-        let _ = self
-            .player
-            .start_streaming_file(path.to_path_buf(), autoplay);
+        let _ = self.player.start_streaming_session(
+            path.to_path_buf(),
+            0.0,
+            autoplay,
+            crate::dsp::PlaybackOwner::Library,
+            0,
+            0,
+        );
         self.status_message = format!(
             "{}: '{}'...",
             if autoplay {
@@ -1401,8 +1413,13 @@ impl DownloaderState {
             channels: 2,
             format: "PCM".to_string(),
         };
-        self.player
-            .load_pcm_buffer(self.editor.samples.clone(), info);
+        self.player.load_pcm_buffer_for_session(
+            self.editor.samples.clone(),
+            info,
+            crate::dsp::PlaybackOwner::Editor,
+            0,
+            0,
+        );
         if self.editor.loop_preview {
             if let Some((s, e)) = self.editor.selected_range() {
                 self.player.set_loop_region(true, s, e);
