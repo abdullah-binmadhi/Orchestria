@@ -1696,3 +1696,59 @@ fn match_picker_distinguishes_origin_from_playback_source_and_switches_match() {
     assert_eq!(meta.playback_source, "YouTube Audio (yt-dlp)");
     assert!(meta.matched_recording.contains("Album Version"));
 }
+
+#[test]
+fn prefetch_during_play_respects_poll_limits_and_keeps_play_request() {
+    let mut state = StreamingHubState::new_clean();
+    let player = Arc::new(TrackPlayer::new(48000.0));
+    state.player = Some(Arc::clone(&player));
+    let session = player.current_session();
+    state.queue = (0..66).map(|_| StreamQueueItem::default()).collect();
+    state.ensure_unique_entry_ids();
+    state.currently_playing_idx = Some(0);
+    let play = state.allocate_operation_id();
+    state.active_play_op_id = Some(play);
+    state.queue[0].active_op_id = Some(play);
+    for _ in 0..512 {
+        state
+            .stream_tx
+            .send(StreamWorkerEvent {
+                operation_id: play,
+                queue_generation: state.queue_generation.wrapping_sub(1),
+                entry_id: state.queue[0].entry_id,
+                kind: StreamOperationKind::Play,
+                outcome: Err("superseded".into()),
+            })
+            .unwrap();
+    }
+    for i in 1..66 {
+        let op = state.allocate_operation_id();
+        state.queue[i].active_op_id = Some(op);
+        state
+            .stream_tx
+            .send(StreamWorkerEvent {
+                operation_id: op,
+                queue_generation: state.queue_generation,
+                entry_id: state.queue[i].entry_id,
+                kind: StreamOperationKind::Prefetch,
+                outcome: Ok((
+                    PathBuf::from(format!("track-{i}.flac")),
+                    MediaProperties::default(),
+                    AudioQualityTier::Unknown,
+                    String::new(),
+                )),
+            })
+            .unwrap();
+    }
+    state.poll_stream_worker();
+    assert!(state.queue[1].audio_file_path.is_none());
+    state.poll_stream_worker();
+    assert!(state.queue[64].audio_file_path.is_some());
+    assert!(state.queue[65].audio_file_path.is_none());
+    state.poll_stream_worker();
+    assert!(state.queue[65].audio_file_path.is_some());
+    assert_eq!(state.active_play_op_id, Some(play));
+    assert_eq!(state.queue[0].active_op_id, Some(play));
+    assert_eq!(state.currently_playing_idx, Some(0));
+    assert_eq!(player.current_session(), session);
+}

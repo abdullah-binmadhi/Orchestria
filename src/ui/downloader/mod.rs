@@ -7,6 +7,7 @@ mod render_editor;
 mod render_library;
 mod render_main;
 mod render_modals;
+mod render_picker;
 mod state;
 mod submit;
 mod types;

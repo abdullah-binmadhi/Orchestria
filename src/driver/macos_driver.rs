@@ -1,0 +1,853 @@
+use super::bundle::{
+    applescript_escape, locate_driver_source, read_bundle_version, shell_single_quote,
+    DriverSource, EXPECTED_DRIVER_BUNDLE_VERSION,
+};
+use super::{is_virtual_audio_device_name, DriverInstallOutcome, SystemAudioHealth};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+const INSTALLED_DRIVER_PATH: &str = "/Library/Audio/Plug-Ins/HAL/OrchestriaAudio.driver";
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct AudioObjectPropertyAddress {
+    pub m_selector: u32,
+    pub m_scope: u32,
+    pub m_element: u32,
+}
+
+pub const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+pub const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = 0x644f7574; // 'dOut'
+pub const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = 0x64657623; // 'dev#'
+pub const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676c6f62; // 'glob'
+pub const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: u32 = 0x6f757470; // 'outp'
+pub const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+pub const K_AUDIO_OBJECT_PROPERTY_NAME: u32 = 0x6c6e616d; // 'lnam'
+pub const K_AUDIO_DEVICE_PROPERTY_STREAMS: u32 = 0x73746d23; // 'stm#'
+pub const K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR: u32 = 0x766f6c6d; // 'volm'
+pub const K_AUDIO_DEVICE_PROPERTY_MUTE: u32 = 0x6d757465; // 'mute'
+
+#[link(name = "CoreAudio", kind = "framework")]
+extern "C" {
+    pub fn AudioObjectGetPropertyDataSize(
+        in_object_id: u32,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const std::ffi::c_void,
+        out_data_size: *mut u32,
+    ) -> i32;
+
+    pub fn AudioObjectGetPropertyData(
+        in_object_id: u32,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const std::ffi::c_void,
+        io_data_size: *mut u32,
+        out_data: *mut std::ffi::c_void,
+    ) -> i32;
+
+    pub fn AudioObjectSetPropertyData(
+        in_object_id: u32,
+        in_address: *const AudioObjectPropertyAddress,
+        in_qualifier_data_size: u32,
+        in_qualifier_data: *const std::ffi::c_void,
+        in_data_size: u32,
+        in_data: *const std::ffi::c_void,
+    ) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    pub fn CFStringGetCString(
+        the_string: *const std::ffi::c_void,
+        buffer: *mut u8,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> bool;
+
+    pub fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+extern "C" {
+    fn geteuid() -> u32;
+    fn isatty(fd: i32) -> i32;
+}
+
+pub struct DriverStatus {
+    pub installed: bool,
+    pub loaded: bool,
+    pub orchestria_device_id: Option<u32>,
+    pub current_default_device_id: Option<u32>,
+    pub current_default_device_name: Option<String>,
+}
+
+/// Returns the CFBundleVersion of `/Library/Audio/Plug-Ins/HAL/OrchestriaAudio.driver`, if installed.
+pub fn installed_driver_version() -> Option<u32> {
+    let p = Path::new(INSTALLED_DRIVER_PATH);
+    if !p.exists() {
+        return None;
+    }
+    read_bundle_version(p).or(Some(1))
+}
+
+/// Check the current status of OrchestriaAudio.driver and CoreAudio routing.
+pub fn check_status() -> DriverStatus {
+    let installed = Path::new(INSTALLED_DRIVER_PATH).exists();
+    let orchestria_id = get_device_id_by_name("Orchestria Audio");
+    let loaded = orchestria_id.is_some();
+    let default_id = get_default_output_device_id();
+    let default_name = default_id.and_then(get_device_name);
+
+    DriverStatus {
+        installed,
+        loaded,
+        orchestria_device_id: orchestria_id,
+        current_default_device_id: default_id,
+        current_default_device_name: default_name,
+    }
+}
+
+/// Returns full macOS System Audio health (including HAL v2 upgrade check and Zero-Dot SHM readiness).
+pub fn check_system_audio_health() -> SystemAudioHealth {
+    let st = check_status();
+    let ver = installed_driver_version();
+    let needs_upgrade = st.installed
+        && ver
+            .map(|v| v < EXPECTED_DRIVER_BUNDLE_VERSION)
+            .unwrap_or(true);
+    let shm_ready = crate::dsp::shm_capture::ShmRingReader::is_available();
+    let phys_name = first_physical_output_device_id().and_then(get_device_name);
+
+    SystemAudioHealth {
+        driver_installed: st.installed,
+        driver_loaded: st.loaded,
+        driver_version: ver,
+        expected_version: EXPECTED_DRIVER_BUNDLE_VERSION,
+        needs_upgrade,
+        zero_dot_shm_ready: shm_ready,
+        physical_output_name: phys_name,
+        default_output_name: st.current_default_device_name,
+        missing_system_packages: Vec::new(),
+        fix_hint: if !st.installed || needs_upgrade {
+            Some("Run `orchestria driver install-gui` (or press F12 inside Orchestria)".to_string())
+        } else {
+            None
+        },
+        audio_server_name: Some("macOS CoreAudio HAL".to_string()),
+    }
+}
+
+/// Retrieve the current macOS system default output device ID.
+pub fn get_default_output_device_id() -> Option<u32> {
+    let address = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut device_id: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut device_id as *mut u32 as *mut std::ffi::c_void,
+        )
+    };
+
+    if status == 0 && device_id != 0 {
+        Some(device_id)
+    } else {
+        None
+    }
+}
+
+/// Set the macOS system default output device.
+pub fn set_default_output_device_id(device_id: u32) -> Result<(), String> {
+    let address = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let size = std::mem::size_of::<u32>() as u32;
+
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &address,
+            0,
+            std::ptr::null(),
+            size,
+            &device_id as *const u32 as *const std::ffi::c_void,
+        )
+    };
+
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "AudioObjectSetPropertyData failed with status: {}",
+            status
+        ))
+    }
+}
+
+/// Get device name by device ID.
+pub fn get_device_name(device_id: u32) -> Option<String> {
+    let address = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_OBJECT_PROPERTY_NAME,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut cf_str: *const std::ffi::c_void = std::ptr::null();
+    let mut size = std::mem::size_of::<*const std::ffi::c_void>() as u32;
+
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut cf_str as *mut *const std::ffi::c_void as *mut std::ffi::c_void,
+        )
+    };
+
+    if status == 0 && !cf_str.is_null() {
+        let mut buffer = [0u8; 256];
+        let ok = unsafe { CFStringGetCString(cf_str, buffer.as_mut_ptr(), 256, 0x08000100) };
+        unsafe { CFRelease(cf_str) };
+        if ok {
+            let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            return String::from_utf8(buffer[..len].to_vec()).ok();
+        }
+    }
+    None
+}
+
+fn device_has_output_streams(device_id: u32) -> bool {
+    let address = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_DEVICE_PROPERTY_STREAMS,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut size: u32 = 0;
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(device_id, &address, 0, std::ptr::null(), &mut size)
+    };
+    status == 0 && size > 0
+}
+
+fn all_device_ids() -> Vec<u32> {
+    let address = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut size: u32 = 0;
+
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+        )
+    };
+
+    if status != 0 || size == 0 {
+        return Vec::new();
+    }
+
+    let count = size as usize / std::mem::size_of::<u32>();
+    let mut devices = vec![0u32; count];
+
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            devices.as_mut_ptr() as *mut std::ffi::c_void,
+        )
+    };
+
+    if status != 0 {
+        return Vec::new();
+    }
+    devices
+}
+
+/// Enumerates all real physical output devices (Speakers, Headphones, AirPods, Bluetooth, USB DAC, HDMI/Display)
+/// while excluding virtual loopback drivers.
+pub fn list_physical_output_devices() -> Vec<(u32, String)> {
+    let mut list = Vec::new();
+    for id in all_device_ids() {
+        if !device_has_output_streams(id) {
+            continue;
+        }
+        if let Some(name) = get_device_name(id) {
+            let low = name.to_lowercase();
+            if !is_virtual_audio_device_name(&name) && !low.contains("mic") {
+                list.push((id, name));
+            }
+        }
+    }
+    list.sort_by_key(|(_, name)| {
+        let n = name.to_lowercase();
+        if n.contains("ibasso")
+            || n.contains("dac")
+            || n.contains("fiio")
+            || n.contains("chord")
+            || n.contains("schiit")
+        {
+            0
+        } else if n.contains("headphone") {
+            1
+        } else if n.contains("airpods") || n.contains("bluetooth") || n.contains("beats") {
+            2
+        } else if n.contains("speaker") || n.contains("built-in") || n.contains("macbook") {
+            3
+        } else {
+            4
+        }
+    });
+    list
+}
+
+/// Picks the highest-priority physical output device ID available on this Mac.
+pub fn first_physical_output_device_id() -> Option<u32> {
+    list_physical_output_devices()
+        .into_iter()
+        .next()
+        .map(|(id, _)| id)
+}
+
+/// Find device ID matching a substring.
+pub fn get_device_id_by_name(name_substr: &str) -> Option<u32> {
+    let needle = name_substr.to_lowercase();
+    for id in all_device_ids() {
+        if let Some(name) = get_device_name(id) {
+            if name.to_lowercase().contains(&needle) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// Query volume scalar from an output device (0.0 to 1.0).
+pub fn get_device_volume(device_id: u32) -> Option<f32> {
+    let mut volume: f32 = 0.0;
+    let mut size = std::mem::size_of::<f32>() as u32;
+
+    let address = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            &address,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut volume as *mut f32 as *mut std::ffi::c_void,
+        )
+    };
+    if status == 0 {
+        return Some(volume.clamp(0.0, 1.0));
+    }
+
+    let ch_addr = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        m_element: 1,
+    };
+    let ch_status = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            &ch_addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+            &mut volume as *mut f32 as *mut std::ffi::c_void,
+        )
+    };
+    if ch_status == 0 {
+        Some(volume.clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+/// Set hardware volume scalar on an output device (0.0 to 1.0).
+pub fn set_device_volume(device_id: u32, volume: f32) -> Result<(), String> {
+    let clamped = volume.clamp(0.0, 1.0);
+    let size = std::mem::size_of::<f32>() as u32;
+    let mut any_success = false;
+
+    let address = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            device_id,
+            &address,
+            0,
+            std::ptr::null(),
+            size,
+            &clamped as *const f32 as *const std::ffi::c_void,
+        )
+    };
+    if status == 0 {
+        any_success = true;
+    }
+
+    for elem in [1u32, 2u32] {
+        let ch_addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            m_element: elem,
+        };
+        let ch_status = unsafe {
+            AudioObjectSetPropertyData(
+                device_id,
+                &ch_addr,
+                0,
+                std::ptr::null(),
+                size,
+                &clamped as *const f32 as *const std::ffi::c_void,
+            )
+        };
+        if ch_status == 0 {
+            any_success = true;
+        }
+    }
+
+    if any_success {
+        Ok(())
+    } else {
+        Err(format!("set_device_volume failed on device {}", device_id))
+    }
+}
+
+/// Unmute an output device across main and stereo elements.
+pub fn unmute_device(device_id: u32) -> Result<(), String> {
+    let mute_val: u32 = 0;
+    let size = std::mem::size_of::<u32>() as u32;
+    let mut any_success = false;
+
+    for elem in [K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN, 1, 2] {
+        let address = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            m_element: elem,
+        };
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                device_id,
+                &address,
+                0,
+                std::ptr::null(),
+                size,
+                &mute_val as *const u32 as *const std::ffi::c_void,
+            )
+        };
+        if status == 0 {
+            any_success = true;
+        }
+    }
+
+    if any_success {
+        Ok(())
+    } else {
+        Err(format!(
+            "unmute_device failed or not supported on device {}",
+            device_id
+        ))
+    }
+}
+
+/// Automatically ensure device is unmuted and at a calibrated safe listening volume.
+pub fn auto_heal_device_volume_and_mute(device_id: u32) {
+    let _ = unmute_device(device_id);
+    let current_vol = get_device_volume(device_id).unwrap_or(0.0);
+    if current_vol < 0.05 {
+        let (_, saved_scalar) = crate::dsp::volume_storage::load_volume_settings();
+        let _ = set_device_volume(device_id, saved_scalar);
+    }
+}
+
+/// Auto-heal volume and mute for any device matching keyword.
+pub fn auto_heal_physical_output(keyword: &str) {
+    if let Some(id) = get_device_id_by_name(keyword) {
+        auto_heal_device_volume_and_mute(id);
+    }
+}
+
+/// Downloads and cryptographically verifies the matching macOS release tarball (SHA-256 +
+/// Minisign Ed25519) to stage `OrchestriaAudio.driver` into `~/.local/share/orchestria/` when
+/// running from a standalone `cargo install --git` binary without a local driver bundle.
+fn download_and_stage_macos_driver_bundle() -> Result<PathBuf, String> {
+    let asset = crate::harvest::updater::expected_asset_name();
+    let ver = env!("CARGO_PKG_VERSION");
+    let base_urls = [
+        format!(
+            "https://github.com/{}/releases/download/v{}",
+            crate::harvest::updater::UPDATE_REPO,
+            ver
+        ),
+        format!(
+            "https://github.com/{}/releases/latest/download",
+            crate::harvest::updater::UPDATE_REPO
+        ),
+    ];
+
+    let tmp = std::env::temp_dir().join(format!("orchestria-hal-dl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)
+        .map_err(|e| format!("Failed to create temporary directory: {}", e))?;
+
+    let archive_path = tmp.join(asset);
+    let sums_path = tmp.join("SHA256SUMS");
+    let sig_path = tmp.join("SHA256SUMS.minisig");
+
+    let mut fetched = false;
+    for base in &base_urls {
+        let ok_archive = Command::new("curl")
+            .args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "-o"])
+            .arg(&archive_path)
+            .arg(format!("{}/{}", base, asset))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let ok_sums = ok_archive
+            && Command::new("curl")
+                .args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "-o"])
+                .arg(&sums_path)
+                .arg(format!("{}/SHA256SUMS", base))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        let ok_sig = ok_sums
+            && Command::new("curl")
+                .args(["-fsSL", "--retry", "2", "--connect-timeout", "15", "-o"])
+                .arg(&sig_path)
+                .arg(format!("{}/SHA256SUMS.minisig", base))
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if ok_sig {
+            fetched = true;
+            break;
+        }
+    }
+
+    if !fetched {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(
+            "OrchestriaAudio.driver was not found locally and could not be downloaded from GitHub Releases."
+                .to_string(),
+        );
+    }
+
+    let sums_bytes = std::fs::read(&sums_path).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp);
+        format!("Failed to read downloaded SHA256SUMS: {}", e)
+    })?;
+    let sig_text = std::fs::read_to_string(&sig_path).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp);
+        format!("Failed to read downloaded SHA256SUMS.minisig: {}", e)
+    })?;
+    if let Err(e) = crate::harvest::integrity::verify_minisign(
+        &sums_bytes,
+        &sig_text,
+        crate::harvest::updater::UPDATE_PUBLIC_KEY,
+    ) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!(
+            "Driver release signature verification failed: {}",
+            e
+        ));
+    }
+
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let expected =
+        crate::harvest::integrity::expected_sha256_for(&sums_text, asset).ok_or_else(|| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            format!("{} missing from SHA256SUMS", asset)
+        })?;
+    let actual = crate::harvest::integrity::sha256_file(&archive_path).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp);
+        e
+    })?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!(
+            "Driver archive checksum mismatch (expected {}, got {})",
+            expected, actual
+        ));
+    }
+
+    let extract_dir = tmp.join("extracted");
+    let _ = std::fs::create_dir_all(&extract_dir);
+    let untar = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&archive_path)
+        .args(["-C"])
+        .arg(&extract_dir)
+        .status();
+    let extracted_driver = extract_dir.join("OrchestriaAudio.driver");
+    if !matches!(untar, Ok(s) if s.success()) || !extracted_driver.is_dir() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(
+            "Downloaded release archive did not contain OrchestriaAudio.driver.".to_string(),
+        );
+    }
+
+    let cache_dir = super::bundle::user_driver_cache_dir();
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let staged = cache_dir.join("OrchestriaAudio.driver");
+    let _ = std::fs::remove_dir_all(&staged);
+    let cp_ok = Command::new("cp")
+        .args(["-R"])
+        .arg(&extracted_driver)
+        .arg(&staged)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(&tmp);
+    if !cp_ok || !staged.is_dir() {
+        return Err("Failed to stage OrchestriaAudio.driver into user cache.".to_string());
+    }
+    let _ = Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&staged)
+        .status();
+    Ok(staged)
+}
+
+/// Locates, compiles, or downloads `OrchestriaAudio.driver` cleanly as the current user BEFORE any elevation.
+fn prepare_driver_bundle() -> Result<PathBuf, String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
+    let cwd = std::env::current_dir().unwrap_or_default();
+
+    match locate_driver_source(&exe_dir, &cwd) {
+        Some(DriverSource::Bundle(path)) => Ok(path),
+        Some(DriverSource::SourceTree(dir)) => {
+            let status = Command::new("make")
+                .arg("-C")
+                .arg(&dir)
+                .status()
+                .map_err(|e| format!("Failed to run make for OrchestriaAudio.driver: {}", e))?;
+            if !status.success() {
+                return Err("Failed to compile OrchestriaAudio.driver bundle.".to_string());
+            }
+            Ok(dir.join("OrchestriaAudio.driver"))
+        }
+        None => download_and_stage_macos_driver_bundle(),
+    }
+}
+
+fn build_elevated_install_shell_cmd(bundle_path: &Path) -> String {
+    let quoted_src = shell_single_quote(&bundle_path.to_string_lossy());
+    let quoted_dst = shell_single_quote(INSTALLED_DRIVER_PATH);
+    let quoted_hal_dir = shell_single_quote("/Library/Audio/Plug-Ins/HAL");
+    let legacy_dst = shell_single_quote("/Library/Audio/Plug-Ins/HAL/OmniRipAudio.driver");
+    format!(
+        "mkdir -p {hal_dir} && rm -rf {dst} {legacy} && cp -R {src} {dst} && chown -R root:wheel {dst} && chmod -R go+rX {dst} && (xattr -dr com.apple.quarantine {dst} 2>/dev/null || true) && (launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod)",
+        hal_dir = quoted_hal_dir,
+        src = quoted_src,
+        dst = quoted_dst,
+        legacy = legacy_dst
+    )
+}
+
+fn wait_for_driver_registration() -> DriverInstallOutcome {
+    // Wait up to 12 seconds (24 * 500ms) because coreaudiod restarts can take 7-10s
+    // when AirPods / Bluetooth headsets or multiple USB DACs are attached.
+    for _ in 0..24 {
+        thread::sleep(Duration::from_millis(500));
+        let loaded = get_device_id_by_name("Orchestria Audio").is_some();
+        let ver = installed_driver_version().unwrap_or(1);
+        if loaded && ver >= EXPECTED_DRIVER_BUNDLE_VERSION {
+            return DriverInstallOutcome::ActivatedImmediate(
+                "Orchestria Audio v2 (Zero-Dot HAL) installed and active.".to_string(),
+            );
+        }
+    }
+    DriverInstallOutcome::RebootRequired(
+        "Driver files installed, but macOS CoreAudio has not switched to the new bundle yet. Please restart once to finish activating."
+            .to_string(),
+    )
+}
+
+/// Installs OrchestriaAudio.driver into `/Library/Audio/Plug-Ins/HAL/`.
+/// Automatically uses Touch ID / Admin GUI dialog if invoked without a TTY (e.g. `curl | bash`).
+pub fn install_driver() -> Result<(), Box<dyn std::error::Error>> {
+    let is_root = unsafe { geteuid() == 0 };
+    let has_tty = unsafe { isatty(0) == 1 };
+
+    if !is_root && !has_tty {
+        match install_driver_gui() {
+            Ok(DriverInstallOutcome::ActivatedImmediate(msg))
+            | Ok(DriverInstallOutcome::RebootRequired(msg)) => {
+                println!("[Orchestria] {}", msg);
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let bundle_path = prepare_driver_bundle()?;
+    let shell_cmd = build_elevated_install_shell_cmd(&bundle_path);
+    println!(
+        "[Orchestria] Installing OrchestriaAudio.driver v{} to /Library/Audio/Plug-Ins/HAL/...",
+        EXPECTED_DRIVER_BUNDLE_VERSION
+    );
+
+    let status = if is_root {
+        Command::new("sh").args(["-c", &shell_cmd]).status()?
+    } else {
+        Command::new("sudo")
+            .args(["sh", "-c", &shell_cmd])
+            .status()?
+    };
+
+    if !status.success() {
+        return Err(
+            "Failed to install OrchestriaAudio.driver to /Library/Audio/Plug-Ins/HAL/.".into(),
+        );
+    }
+
+    match wait_for_driver_registration() {
+        DriverInstallOutcome::ActivatedImmediate(msg)
+        | DriverInstallOutcome::RebootRequired(msg) => {
+            println!("[Orchestria] {}", msg);
+            Ok(())
+        }
+    }
+}
+
+/// Install OrchestriaAudio.driver via macOS graphical authorization dialog (Touch ID / Apple Watch / Password).
+pub fn install_driver_gui() -> Result<DriverInstallOutcome, String> {
+    let bundle_path = prepare_driver_bundle()?;
+    let shell_cmd = build_elevated_install_shell_cmd(&bundle_path);
+    let prompt = "Orchestria needs administrator permission to install the Orchestria Sound Engine driver into macOS Audio (/Library/Audio/Plug-Ins/HAL) for zero-dot system-wide EQ.";
+    let script = format!(
+        "do shell script \"{}\" with prompt \"{}\" with administrator privileges",
+        applescript_escape(&shell_cmd),
+        applescript_escape(prompt)
+    );
+    let output = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map_err(|e| format!("Failed to launch macOS authorization dialog: {}", e))?;
+
+    if output.status.success() {
+        Ok(wait_for_driver_registration())
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr);
+        Err(format!("Authorization canceled or failed: {}", err.trim()))
+    }
+}
+
+/// Uninstall OrchestriaAudio.driver via macOS graphical authorization dialog (restores physical output first).
+pub fn uninstall_driver_gui() -> Result<String, String> {
+    if let Some(phys_id) = first_physical_output_device_id() {
+        let _ = set_default_output_device_id(phys_id);
+    }
+    if !Path::new(INSTALLED_DRIVER_PATH).exists() {
+        return Ok("Orchestria Audio driver is already uninstalled.".to_string());
+    }
+    let quoted_dst = shell_single_quote(INSTALLED_DRIVER_PATH);
+    let shell_cmd = format!(
+        "rm -rf {} && (launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod)",
+        quoted_dst
+    );
+    let prompt = "Orchestria needs administrator permission to remove the Orchestria Sound Engine driver from macOS Audio.";
+    let script = format!(
+        "do shell script \"{}\" with prompt \"{}\" with administrator privileges",
+        applescript_escape(&shell_cmd),
+        applescript_escape(prompt)
+    );
+    let output = Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map_err(|e| format!("Failed to launch authorization dialog: {}", e))?;
+
+    if output.status.success() {
+        Ok("Orchestria Audio driver removed cleanly.".to_string())
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr);
+        Err(format!(
+            "Uninstall authorization canceled or failed: {}",
+            err.trim()
+        ))
+    }
+}
+
+/// Uninstall OrchestriaAudio.driver from `/Library/Audio/Plug-Ins/HAL/`.
+pub fn uninstall_driver() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(phys_id) = first_physical_output_device_id() {
+        let _ = set_default_output_device_id(phys_id);
+    }
+    if !Path::new(INSTALLED_DRIVER_PATH).exists() {
+        println!("[Orchestria] Driver is not installed.");
+        return Ok(());
+    }
+
+    let is_root = unsafe { geteuid() == 0 };
+    let has_tty = unsafe { isatty(0) == 1 };
+    if !is_root && !has_tty {
+        let msg = uninstall_driver_gui()?;
+        println!("[Orchestria] {}", msg);
+        return Ok(());
+    }
+
+    let quoted_dst = shell_single_quote(INSTALLED_DRIVER_PATH);
+    let shell_cmd = format!(
+        "rm -rf {} && (launchctl kickstart -k system/com.apple.audio.coreaudiod || killall coreaudiod)",
+        quoted_dst
+    );
+    let status = if is_root {
+        Command::new("sh").args(["-c", &shell_cmd]).status()?
+    } else {
+        Command::new("sudo")
+            .args(["sh", "-c", &shell_cmd])
+            .status()?
+    };
+    if !status.success() {
+        return Err("Failed to remove OrchestriaAudio.driver.".into());
+    }
+    println!("[Orchestria] Driver uninstalled cleanly.");
+    Ok(())
+}
+
+pub fn trigger_system_reboot() -> Result<(), String> {
+    let out = Command::new("osascript")
+        .args(["-e", "tell application \"System Events\" to restart"])
+        .output()
+        .map_err(|e| format!("Failed to trigger macOS restart: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err("macOS restart was canceled or declined.".to_string())
+    }
+}

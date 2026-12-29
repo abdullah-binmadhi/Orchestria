@@ -2,7 +2,7 @@ use super::*;
 use crate::dsp::streamer::SyncMode;
 use crate::ui::context_menu::{ContextAction, ContextMenuState, ContextTarget};
 use crate::ui::keybinds_modal::{KeybindsCategory, KeybindsHit};
-use crossterm::event::{KeyModifiers, MouseButton, MouseEvent};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent};
 use ratatui::style::Modifier;
 
 #[test]
@@ -3761,5 +3761,75 @@ fn test_ui_snapshots_across_resizes_focus_and_unicode() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn editor_waveform_clicks_map_to_visible_endpoints() {
+    use crossterm::event::MouseEventKind;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut app = App::new_test();
+    app.active_mode = WorkstationMode::Downloader;
+    app.mode_modal.is_open = false;
+    app.downloader.active_tab = crate::ui::downloader::DownloaderTab::Editor;
+    app.downloader
+        .editor
+        .load_buffer(None, "Song".into(), vec![[0.0; 2]; 8000], 8000.0);
+    app.downloader.editor.zoom = 2.0;
+    app.downloader.editor.view_start = 0.25;
+    let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let wave = app.downloader.hitboxes.editor_waveform_area;
+    assert!(wave.width > 1);
+    for (column, frame) in [(wave.x, 2000), (wave.right() - 1, 6000)] {
+        app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column,
+            row: wave.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            app.context_menu.take().unwrap().target,
+            ContextTarget::EditorWaveform(frame)
+        );
+    }
+}
+
+#[tokio::test]
+async fn overlapping_keybinds_and_command_bar_keep_input_priority() {
+    use crossterm::event::KeyEvent;
+    let mut app = App::new_test();
+    for mode in [
+        WorkstationMode::SystemEq,
+        WorkstationMode::Downloader,
+        WorkstationMode::StreamingHub,
+    ] {
+        app.active_mode = mode;
+        app.command_bar.open();
+        app.keybinds_modal.open(KeybindsCategory::ReleasePicker);
+        assert_eq!(app.active_modal(), Some(ActiveModal::Keybinds));
+        let repaint = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert!(matches!(
+            app.handle_key_event(repaint).await,
+            KeyOutcome::RefreshScreen
+        ));
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.active_modal(), Some(ActiveModal::CommandBar));
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))
+            .await;
+        assert_eq!(app.command_bar.input, "q");
+        app.keybinds_modal.open(KeybindsCategory::ReleasePicker);
+        assert!(!app.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(!app.command_bar.is_open);
+        assert!(app.keybinds_modal.is_open);
+        app.keybinds_modal.close();
+        assert_eq!(app.active_mode, mode);
     }
 }

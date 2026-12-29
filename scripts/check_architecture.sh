@@ -16,11 +16,16 @@ check_forbidden() {
     local label="$1"
     local pattern="$2"
     shift 2
-    local matches
+    local matches status=0
     if command -v rg >/dev/null 2>&1; then
-        matches=$(rg -n "$pattern" "$@" 2>/dev/null || true)
+        matches=$(rg --no-ignore -n "$pattern" "$@") || status=$?
     else
-        matches=$(grep -rnE "$pattern" "$@" 2>/dev/null || true)
+        matches=$(grep -rnE "$pattern" "$@") || status=$?
+    fi
+    # Both tools return 1 for no matches and >1 for scan errors.
+    if (( status > 1 )); then
+        echo "[ARCH ERROR] Could not scan all paths for $label" >&2
+        exit "$status"
     fi
     if [[ -n "$matches" ]]; then
         echo "[ARCH VIOLATION] $label:"
@@ -53,6 +58,9 @@ PURE_DSP_FILES=(
     src/dsp/enhancer/dac_mimicker.rs
     src/dsp/enhancer/gear.rs
 )
+if [[ -d src/dsp/servo ]]; then
+    PURE_DSP_FILES+=(src/dsp/servo)
+fi
 
 check_forbidden \
     "Pure DSP modules must stay independent of UI, harvest, driver, autoeq, cpal, reqwest, disk, net, and processes" \

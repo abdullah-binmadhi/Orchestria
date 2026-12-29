@@ -2610,3 +2610,152 @@ fn test_editor_timeline_styles_cycle_and_render_full_height_transparent() {
     let b_after_undo = state.editor.waveform_buckets(40).to_vec();
     assert_eq!(b_before, b_after_undo);
 }
+
+fn draw_picker(state: &mut DownloaderState, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|f| {
+            state.render_lossless_selector_modal(
+                f,
+                f.area(),
+                &crate::ui::theme::ThemePalette::default(),
+            );
+        })
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+#[test]
+fn picker_filtered_rows_and_overlays_after_resize() {
+    let mut state = DownloaderState::new();
+    state.picker.is_open = true;
+    state
+        .picker
+        .candidates
+        .push(make_test_candidate("skip", "Other", "Other.flac"));
+    for i in 0..40 {
+        state.picker.candidates.push(make_test_candidate(
+            &format!("peer{i}"),
+            "東京",
+            &format!("Song {i:02}.flac"),
+        ));
+    }
+    state.picker.filter_text = "Song".into();
+    state.picker.selected_idx = 39;
+    state.picker.deep_search_running = true;
+    state.picker.deep_search_progress = "東京の音楽".repeat(16);
+    let buffer = draw_picker(&mut state, 140, 36);
+    let stop = state.hitboxes.picker_stop_search_btn;
+    let label: String = (stop.x..stop.right())
+        .map(|x| buffer[(x, stop.y)].symbol())
+        .collect();
+    assert_eq!(label, "[ Stop ]");
+    let list = state.hitboxes.picker_list_area;
+    let offset = state.picker.list_state.offset();
+    assert!(offset > 0);
+    let row = state.picker_row_at(list.x, list.y).unwrap();
+    assert_eq!(row, offset);
+    state.picker.selected_idx = row;
+    let actual = state.filtered_lossless_indices()[row];
+    assert_eq!(
+        state.selected_lossless_info().unwrap().0,
+        state.picker.candidates[actual].filename
+    );
+
+    state.picker.filter_text = "unmatched".into();
+    state.picker.show_swarm_dropdown = true;
+    draw_picker(&mut state, 140, 36);
+    let old = state.hitboxes.picker_swarm_dropdown_rect;
+    draw_picker(&mut state, 54, 18);
+    let dropdown = state.hitboxes.picker_swarm_dropdown_rect;
+    assert_ne!(old, dropdown);
+    assert!(dropdown.width > 0 && dropdown.right() <= 54 && dropdown.bottom() <= 18);
+    assert_eq!(state.picker.list_state.selected(), None);
+    let list = state.hitboxes.picker_list_area;
+    assert_eq!(state.picker_row_at(list.x, list.y), None);
+    state.picker.show_swarm_dropdown = false;
+    state.picker.show_manual_entry_modal = true;
+    draw_picker(&mut state, 80, 24);
+    assert_eq!(state.hitboxes.picker_swarm_dropdown_rect.width, 0);
+    assert!(state.hitboxes.manual_fields[0].width > 0);
+}
+
+#[test]
+fn picker_filtered_track_opens_matching_album_and_rows() {
+    let mut state = DownloaderState::new();
+    state.picker.is_open = true;
+    for peer in ["alpha", "beta"] {
+        state
+            .picker
+            .candidates
+            .push(make_test_candidate(peer, "Album", "01 Song.flac"));
+        for track in 1..=3 {
+            state
+                .picker
+                .all_peer_files
+                .push(crate::harvest::slskd::SlskdFileResult {
+                    username: peer.into(),
+                    filename: format!("Album/{track:02} Song.flac"),
+                    size: 30_000_000,
+                    bitrate: Some(950),
+                    sample_rate: Some(44100),
+                    bit_depth: Some(16),
+                    upload_speed: None,
+                    queue_length: 0,
+                    probed_verdict: None,
+                });
+        }
+    }
+    state.picker.filter_text = "beta".into();
+    assert!(state.jump_to_matching_album_for_selected_track());
+    let buffer = draw_picker(&mut state, 140, 36);
+    assert_eq!(state.selected_lossless_info().unwrap().1, "beta");
+    assert_eq!(state.hitboxes.picker_album_track_rows.len(), 3);
+    for (index, &(rect, _)) in state.hitboxes.picker_album_track_rows.iter().enumerate() {
+        assert_eq!(state.picker_album_track_at(rect.x, rect.y), Some(index));
+        assert!((rect.x..rect.right()).any(|x| buffer[(x, rect.y)].symbol() != " "));
+    }
+    state.picker.download_entire_album = false;
+    draw_picker(&mut state, 60, 20);
+    assert!(state.hitboxes.picker_album_track_rows.is_empty());
+}
+
+#[test]
+fn editor_cancel_export_preserves_buffer_and_merge_order() {
+    let mut state = DownloaderState::new();
+    state.active_tab = DownloaderTab::Editor;
+    state
+        .editor
+        .load_buffer(None, "Song".into(), vec![[0.5; 2]; 128], 8000.0);
+    for name in ["B", "A"] {
+        state
+            .editor
+            .add_to_merge_queue(name.into(), name.into(), 1.0);
+    }
+    state.open_export_modal_for_context();
+    assert!(state.export_modal.is_open);
+    state.handle_key(KeyCode::Esc);
+    assert!(!state.export_modal.is_open);
+    assert_eq!(state.status_message, "Export cancelled.");
+    assert_eq!(state.editor.samples.len(), 128);
+    assert_eq!(state.editor.merge_queue[0].title, "B");
+    assert_eq!(state.editor.merge_queue[1].title, "A");
+}
+
+#[test]
+fn failover_skips_used_blocked_and_busy_peers_in_order() {
+    use super::worker::policy::select_failover_candidate;
+    let mut peers = ["used", "blocked", "busy", "ready"]
+        .map(|name| make_test_candidate(name, "Album", "Song.flac"));
+    peers[2].in_queue = 1;
+    let attempted = vec!["used".to_string()];
+    let choose = |idle| {
+        select_failover_candidate(&peers, &attempted, idle, |name| name == "blocked")
+            .unwrap()
+            .username
+            .as_str()
+    };
+    assert_eq!(choose(true), "ready");
+    assert_eq!(choose(false), "busy");
+}

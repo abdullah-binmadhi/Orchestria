@@ -47,29 +47,39 @@ import json, os, sys
 
 raw_path, out_dir, rustc_ver, os_info = sys.argv[1:5]
 data = json.load(open(raw_path, encoding="utf-8"))
-files = data["data"][0]["files"]
+# Apply the same repository-relative exclusions to every bucket, including
+# driver and download workers. Inline tests remain part of their source file.
+def production_path(filename):
+    path = os.path.relpath(filename).replace("\\", "/")
+    if not path.startswith("src/") or path.endswith("/tests.rs") or "/tests/" in path:
+        return None
+    return "/" + path
+
+files = []
+for entry in data["data"][0]["files"]:
+    path = production_path(entry["filename"])
+    if path:
+        files.append((path, entry["summary"]["lines"]))
 
 buckets = [
-    ("Counted application source (src/)", lambda p: "/src/" in p and not p.endswith("/tests.rs"), 85.0),
-    ("DSP subsystem (src/dsp/)", lambda p: "/src/dsp/" in p and not p.endswith("/tests.rs"), 95.0),
+    ("Counted application source (src/)", lambda p: "/src/" in p, 85.0),
+    ("DSP subsystem (src/dsp/)", lambda p: "/src/dsp/" in p, 95.0),
     ("Audio callback (src/dsp/streamer/callback.rs)", lambda p: p.endswith("/src/dsp/streamer/callback.rs"), 95.0),
-    ("Updater installation (src/harvest/updater/)", lambda p: "/src/harvest/updater/" in p and not p.endswith("/tests.rs"), 90.0),
-    ("Acquisition & harvest (src/harvest/)", lambda p: "/src/harvest/" in p and not p.endswith("/tests.rs"), 85.0),
+    ("Updater installation (src/harvest/updater/)", lambda p: "/src/harvest/updater/" in p, 90.0),
+    ("Acquisition & harvest (src/harvest/)", lambda p: "/src/harvest/" in p, 85.0),
     ("Download worker (src/ui/downloader/worker/)", lambda p: "/src/ui/downloader/worker/" in p, 85.0),
     ("Media tagging (src/harvest/tagger.rs)", lambda p: p.endswith("/src/harvest/tagger.rs"), 85.0),
-    ("Queue domain (src/queue/)", lambda p: "/src/queue/" in p and not p.endswith("/tests.rs"), 90.0),
+    ("Queue domain (src/queue/)", lambda p: "/src/queue/" in p, 90.0),
     ("Driver & routing (src/driver/)", lambda p: "/src/driver/" in p, 85.0),
-    ("UI & modals (src/ui/)", lambda p: "/src/ui/" in p and not p.endswith("/tests.rs"), 80.0),
+    ("UI & modals (src/ui/)", lambda p: "/src/ui/" in p, 80.0),
 ]
 
 rows = []
 for label, pred, target in buckets:
     covered = 0
     total = 0
-    for f in files:
-        norm = f["filename"].replace("\\", "/")
-        if pred(norm):
-            lines = f["summary"]["lines"]
+    for path, lines in files:
+        if pred(path):
             covered += lines["covered"]
             total += lines["count"]
     pct = (100.0 * covered / total) if total > 0 else 0.0
@@ -87,7 +97,7 @@ md = [
     "- **Status:** `passed`",
     f"- **Toolchain:** `{rustc_ver}`",
     f"- **Host:** `{os_info}`",
-    "- **Method:** LLVM source-based line coverage (`cargo llvm-cov --locked`), excluding standalone test files and `tests.rs` modules.",
+    "- **Method:** LLVM source-based line coverage (`cargo llvm-cov --locked`), counting source under `src/` except `tests.rs` files and `tests/` subtrees.",
     "",
     "| Module | Covered / Total Lines | Line Coverage | Milestone Goal |",
     "|---|---:|---:|---:|",
