@@ -40,6 +40,17 @@ impl DownloadEventReporter {
         }
     }
 
+    pub(super) async fn fail_transfer(&self, job_id: Option<usize>, error: impl std::fmt::Display) {
+        let message = error.to_string();
+        let phase = JobPhase::Failed(message.clone());
+        if job_id.is_some() {
+            self.report(job_id, phase, 0.0, "Failed", "--:--", Some(message))
+                .await;
+        } else {
+            self.report_system(phase, 0.0, message).await;
+        }
+    }
+
     pub async fn report_system(&self, phase: JobPhase, progress: f32, verdict: impl Into<String>) {
         let _ = self
             .tx

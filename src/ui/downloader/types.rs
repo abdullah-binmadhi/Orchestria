@@ -393,23 +393,29 @@ pub(super) fn find_file_recursive(
     dir: &std::path::Path,
     target_leaf: &str,
 ) -> Option<std::path::PathBuf> {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.eq_ignore_ascii_case(target_leaf) || name.ends_with(target_leaf) {
-                        return Some(path);
-                    }
+    // A stale copy in another album must never win by directory listing order.
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut found = None;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if kind.is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(target_leaf))
+            {
+                if found.is_some() {
+                    return None;
                 }
-            } else if path.is_dir() {
-                if let Some(found) = find_file_recursive(&path, target_leaf) {
-                    return Some(found);
-                }
+                found = Some(entry.path());
             }
         }
     }
-    None
+    found
 }
 
 /// Truncates a string to at most `max_chars` Unicode characters, safely appending '...' if exceeded.

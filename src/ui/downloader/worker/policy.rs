@@ -212,6 +212,7 @@ pub fn select_best_peer_for_track<'a>(
 
     let mut best_peer = default_peer.to_string();
     let mut best_file = track.filename.clone();
+    let mut best_size = track.size;
     let mut best_speed = track.upload_speed.unwrap_or(0);
     let mut best_queue = track.queue_length;
 
@@ -229,6 +230,7 @@ pub fn select_best_peer_for_track<'a>(
                 {
                     best_peer = other.username.clone();
                     best_file = other.filename.clone();
+                    best_size = other.size;
                     best_speed = other_speed;
                     best_queue = other.queue_length;
                 }
@@ -236,7 +238,7 @@ pub fn select_best_peer_for_track<'a>(
         }
     }
 
-    (best_peer, best_file, track.size)
+    (best_peer, best_file, best_size)
 }
 
 /// Picks the next untried, non-blacklisted candidate for transfer failover.

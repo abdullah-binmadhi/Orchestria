@@ -56,12 +56,17 @@ impl DownloaderState {
         tokio::spawn(async move {
             let mut chosen = chosen_clone;
             let slsk = SoulseekOrchestrator::global();
+            let queued_at = std::time::SystemTime::now();
             let mut attempted_peers: Vec<String> = vec![chosen.username.clone()];
             let mut failover_count: usize = 0;
 
-            let _ = slsk
+            if let Err(err) = slsk
                 .queue_download(&chosen.username, &chosen.filename, chosen.size_bytes)
-                .await;
+                .await
+            {
+                reporter.fail_transfer(job_id, err).await;
+                return;
+            }
 
             reporter
                 .report(
@@ -77,12 +82,7 @@ impl DownloaderState {
                 )
                 .await;
 
-            let mut clean_chosen = chosen.filename.replace('\\', "/");
-            let mut leaf_name = clean_chosen
-                .rsplit_once('/')
-                .map(|(_, l)| l)
-                .unwrap_or(&clean_chosen)
-                .to_string();
+            let mut leaf_name = super::remote_leaf(&chosen.filename).to_owned();
 
             let mut completed = false;
             let mut failed_msg = None;
@@ -94,20 +94,12 @@ impl DownloaderState {
                 if let Ok(transfers) = slsk.get_active_transfers().await {
                     let target = transfers.iter().find(|t| {
                         t.username == chosen.username
-                            && (t.filename == chosen.filename
-                                || t.filename.replace('\\', "/").ends_with(&leaf_name))
+                            && super::transfer_matches(&t.filename, &chosen.filename)
                     });
 
                     if let Some(t) = target {
                         let state_lower = t.state.to_lowercase();
-                        let is_success = state_lower.contains("succeeded")
-                            || (state_lower.contains("completed")
-                                && !state_lower.contains("rejected")
-                                && !state_lower.contains("cancelled")
-                                && !state_lower.contains("errored")
-                                && !state_lower.contains("timedout"));
-
-                        if is_success {
+                        if super::transfer_succeeded(&state_lower) {
                             completed = true;
                             break;
                         }
@@ -128,20 +120,28 @@ impl DownloaderState {
                         match action {
                             RemediationAction::PromoteToSlskdFallback { reason } => {
                                 if slsk.promote_to_slskd_fallback(&reason).await.is_ok() {
-                                    let _ = slsk
+                                    if let Err(err) = slsk
                                         .queue_download(
                                             &chosen.username,
                                             &chosen.filename,
                                             chosen.size_bytes,
                                         )
-                                        .await;
+                                        .await
+                                    {
+                                        reporter.fail_transfer(job_id, err).await;
+                                        return;
+                                    }
                                     continue;
                                 }
                             }
                             RemediationAction::ResumeTransfer { peer, filename } => {
-                                let _ = slsk
+                                if let Err(err) = slsk
                                     .queue_download(&peer, &filename, chosen.size_bytes)
-                                    .await;
+                                    .await
+                                {
+                                    reporter.fail_transfer(job_id, err).await;
+                                    return;
+                                }
                                 reporter
                                     .report(
                                         job_id,
@@ -173,19 +173,18 @@ impl DownloaderState {
                                         failover_count += 1;
                                         chosen = alt.clone();
                                         attempted_peers.push(chosen.username.clone());
-                                        clean_chosen = chosen.filename.replace('\\', "/");
-                                        leaf_name = clean_chosen
-                                            .rsplit_once('/')
-                                            .map(|(_, l)| l)
-                                            .unwrap_or(&clean_chosen)
-                                            .to_string();
-                                        let _ = slsk
+                                        leaf_name = super::remote_leaf(&chosen.filename).to_owned();
+                                        if let Err(err) = slsk
                                             .queue_download(
                                                 &chosen.username,
                                                 &chosen.filename,
                                                 chosen.size_bytes,
                                             )
-                                            .await;
+                                            .await
+                                        {
+                                            reporter.fail_transfer(job_id, err).await;
+                                            return;
+                                        }
 
                                         let mut msg = format!(
                                             "Peer '{}' skipped ({}). Auto-failing over to '{}'...",
@@ -233,19 +232,18 @@ impl DownloaderState {
                                         failover_count += 1;
                                         chosen = alt.clone();
                                         attempted_peers.push(chosen.username.clone());
-                                        clean_chosen = chosen.filename.replace('\\', "/");
-                                        leaf_name = clean_chosen
-                                            .rsplit_once('/')
-                                            .map(|(_, l)| l)
-                                            .unwrap_or(&clean_chosen)
-                                            .to_string();
-                                        let _ = slsk
+                                        leaf_name = super::remote_leaf(&chosen.filename).to_owned();
+                                        if let Err(err) = slsk
                                             .queue_download(
                                                 &chosen.username,
                                                 &chosen.filename,
                                                 chosen.size_bytes,
                                             )
-                                            .await;
+                                            .await
+                                        {
+                                            reporter.fail_transfer(job_id, err).await;
+                                            return;
+                                        }
 
                                         reporter
                                             .report(
@@ -267,11 +265,7 @@ impl DownloaderState {
                             _ => {}
                         }
 
-                        if state_lower.contains("cancelled")
-                            || state_lower.contains("errored")
-                            || state_lower.contains("timedout")
-                            || state_lower.contains("rejected")
-                        {
+                        if super::transfer_failed(&state_lower) {
                             if failover_count
                                 < crate::harvest::soulseek::edge_guard::MAX_FAILOVERS_PER_TRACK
                             {
@@ -286,19 +280,18 @@ impl DownloaderState {
                                     failover_count += 1;
                                     chosen = alt.clone();
                                     attempted_peers.push(chosen.username.clone());
-                                    clean_chosen = chosen.filename.replace('\\', "/");
-                                    leaf_name = clean_chosen
-                                        .rsplit_once('/')
-                                        .map(|(_, l)| l)
-                                        .unwrap_or(&clean_chosen)
-                                        .to_string();
-                                    let _ = slsk
+                                    leaf_name = super::remote_leaf(&chosen.filename).to_owned();
+                                    if let Err(err) = slsk
                                         .queue_download(
                                             &chosen.username,
                                             &chosen.filename,
                                             chosen.size_bytes,
                                         )
-                                        .await;
+                                        .await
+                                    {
+                                        reporter.fail_transfer(job_id, err).await;
+                                        return;
+                                    }
 
                                     reporter
                                         .report(
@@ -365,12 +358,13 @@ impl DownloaderState {
                                 .await;
                         }
                     } else {
-                        let downloads_dir = slsk
-                            .get_downloads_dir()
-                            .await
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|_| PathBuf::from("."));
-                        if find_file_recursive(&downloads_dir, &leaf_name).is_some() {
+                        let Ok(downloads_dir) = slsk.get_downloads_dir().await else {
+                            continue;
+                        };
+                        if find_file_recursive(std::path::Path::new(&downloads_dir), &leaf_name)
+                            .and_then(|path| path.metadata().ok()?.modified().ok())
+                            .is_some_and(|modified| modified >= queued_at)
+                        {
                             completed = true;
                             break;
                         }
@@ -392,41 +386,47 @@ impl DownloaderState {
 
                 let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
                 let music_dir = PathBuf::from(&home).join("Music");
-                let _ = std::fs::create_dir_all(&music_dir);
 
-                let slsk_downloads = slsk
-                    .get_downloads_dir()
-                    .await
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| music_dir.clone());
-                let found_src = find_file_recursive(&slsk_downloads, &leaf_name);
-
-                let target_dest = if let Some(src) = found_src {
-                    if let Ok(FileIntegrityVerdict::Truncated {
-                        expected_bytes,
-                        actual_bytes,
-                    }) = verify_downloaded_file_size(&src, chosen.size_bytes)
-                    {
-                        slsk.guard().record_anomaly(
-                            slsk.active_backend_kind(),
-                            crate::harvest::soulseek::SoulseekAnomaly::CorruptOrTruncatedFile,
-                            "QuarantineAndWarn",
-                            format!("expected={} actual={}", expected_bytes, actual_bytes),
-                        );
-                    }
-                    let dest = music_dir.join(&leaf_name);
-                    let never_cancel = AtomicBool::new(false);
-                    let _ = atomic_stage_and_commit(
-                        &src,
-                        &dest,
-                        0,
-                        &never_cancel,
-                        job_id.unwrap_or(0) as u64,
-                    );
-                    dest
-                } else {
-                    music_dir.join(&leaf_name)
+                let Ok(slsk_downloads) = slsk.get_downloads_dir().await else {
+                    reporter
+                        .fail_transfer(job_id, "Cannot locate download directory")
+                        .await;
+                    return;
                 };
+                let Some(src) =
+                    find_file_recursive(std::path::Path::new(&slsk_downloads), &leaf_name)
+                else {
+                    reporter
+                        .fail_transfer(
+                            job_id,
+                            format!("Missing or ambiguous downloaded file: {leaf_name}"),
+                        )
+                        .await;
+                    return;
+                };
+                if let Ok(FileIntegrityVerdict::Truncated {
+                    expected_bytes,
+                    actual_bytes,
+                }) = verify_downloaded_file_size(&src, chosen.size_bytes)
+                {
+                    slsk.guard().record_anomaly(
+                        slsk.active_backend_kind(),
+                        crate::harvest::soulseek::SoulseekAnomaly::CorruptOrTruncatedFile,
+                        "QuarantineAndWarn",
+                        format!("expected={} actual={}", expected_bytes, actual_bytes),
+                    );
+                }
+                let target_dest = music_dir.join(&leaf_name);
+                if let Err(err) = atomic_stage_and_commit(
+                    &src,
+                    &target_dest,
+                    chosen.size_bytes,
+                    &AtomicBool::new(false),
+                    job_id.unwrap_or(0) as u64,
+                ) {
+                    reporter.fail_transfer(job_id, err).await;
+                    return;
+                }
 
                 enrich_and_tag_single_track(&target_dest, &leaf_name, true).await;
                 let _ = slsk.trigger_shares_scan().await;
@@ -442,15 +442,11 @@ impl DownloaderState {
                         Some(verdict_str),
                     )
                     .await;
-            } else if let Some(err) = failed_msg {
+            } else {
                 reporter
-                    .report(
+                    .fail_transfer(
                         job_id,
-                        JobPhase::Failed(err.clone()),
-                        0.0,
-                        "Failed",
-                        "--:--",
-                        Some(err),
+                        failed_msg.unwrap_or_else(|| "Download timed out".to_string()),
                     )
                     .await;
             }

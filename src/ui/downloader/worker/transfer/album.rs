@@ -8,6 +8,30 @@ use crate::ui::downloader::types::{find_file_recursive, AcquisitionPolicy, JobPh
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
+// The library stores a flat album. Reject collisions before queuing any files.
+pub(super) fn validate_album(
+    name: &str,
+    files: &[(String, String, u64, bool)],
+) -> Result<(), String> {
+    use crate::harvest::soulseek::native::safe_remote_leaf;
+    if safe_remote_leaf(name).ok().as_deref() != Some(name)
+        || name.trim_end_matches([' ', '.']).is_empty()
+    {
+        return Err("Invalid album directory".into());
+    }
+    if !files.iter().any(|file| file.3) {
+        return Err("Album contains no audio tracks".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    for (_, path, _, _) in files {
+        let leaf = safe_remote_leaf(path).map_err(|err| err.to_string())?;
+        if !names.insert(leaf.to_lowercase()) {
+            return Err(format!("Duplicate album filename: {leaf}"));
+        }
+    }
+    Ok(())
+}
+
 impl DownloaderState {
     pub(super) fn confirm_album_selection(
         &mut self,
@@ -55,11 +79,22 @@ impl DownloaderState {
                 all_to_download.push((default_peer.clone(), img.filename.clone(), img.size, false));
             }
 
+            let album_dir_name = match chosen_cluster.directory.as_str() {
+                "" | "Root" => "Album",
+                name => name,
+            };
+            if let Err(err) = validate_album(album_dir_name, &all_to_download) {
+                reporter.fail_transfer(job_id, err).await;
+                return;
+            }
             let total_items = all_to_download.len();
             let mut unique_peers = std::collections::HashSet::new();
             for (p, fname, sz, _) in &all_to_download {
                 unique_peers.insert(p.clone());
-                let _ = slsk.queue_download(p, fname, *sz).await;
+                if let Err(err) = slsk.queue_download(p, fname, *sz).await {
+                    reporter.fail_transfer(job_id, err).await;
+                    return;
+                }
             }
 
             reporter
@@ -85,7 +120,13 @@ impl DownloaderState {
                     .await;
 
             let start_time = std::time::Instant::now();
-            while start_time.elapsed().as_secs() < 3600 {
+            loop {
+                if start_time.elapsed().as_secs() >= 3600 {
+                    reporter
+                        .fail_transfer(job_id, "Album download timed out")
+                        .await;
+                    return;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
 
                 if let Ok(transfers) = slsk.get_active_transfers().await {
@@ -97,22 +138,19 @@ impl DownloaderState {
                     let mut completed_count = 0;
                     let mut active_speed = 0.0;
                     for (p, fname, _, _) in &all_to_download {
-                        let item_clean = fname.replace('\\', "/");
-                        let item_leaf = item_clean
-                            .rsplit_once('/')
-                            .map(|(_, l)| l)
-                            .unwrap_or(&item_clean);
                         if let Some(t) = swarm_transfers.iter().find(|t| {
-                            t.username == *p && t.filename.replace('\\', "/").ends_with(item_leaf)
+                            t.username == *p && super::transfer_matches(&t.filename, fname)
                         }) {
-                            let low = t.state.to_lowercase();
-                            if low.contains("succeeded")
-                                || (low.contains("completed")
-                                    && !low.contains("rejected")
-                                    && !low.contains("cancelled")
-                                    && !low.contains("errored"))
-                            {
+                            if super::transfer_succeeded(&t.state) {
                                 completed_count += 1;
+                            } else if super::transfer_failed(&t.state) {
+                                reporter
+                                    .fail_transfer(
+                                        job_id,
+                                        format!("Album transfer failed for {fname}: {}", t.state),
+                                    )
+                                    .await;
+                                return;
                             } else {
                                 active_speed += t.average_speed;
                             }
@@ -155,51 +193,60 @@ impl DownloaderState {
             }
 
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            let album_dir_name =
-                if !chosen_cluster.directory.is_empty() && chosen_cluster.directory != "Root" {
-                    chosen_cluster.directory.clone()
-                } else {
-                    "Album".to_string()
-                };
-            let dest_album_dir = PathBuf::from(&home).join("Music").join(&album_dir_name);
-            let _ = std::fs::create_dir_all(&dest_album_dir);
-
-            let slsk_downloads = slsk
-                .get_downloads_dir()
-                .await
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from(&home).join("Music"));
+            let dest_album_dir = PathBuf::from(&home).join("Music").join(album_dir_name);
+            if dest_album_dir.is_symlink() {
+                reporter
+                    .fail_transfer(job_id, "Album destination is a symbolic link")
+                    .await;
+                return;
+            }
+            let Ok(slsk_downloads) = slsk.get_downloads_dir().await else {
+                reporter
+                    .fail_transfer(job_id, "Cannot locate download directory")
+                    .await;
+                return;
+            };
+            let slsk_downloads = PathBuf::from(slsk_downloads);
             let mut audio_paths = Vec::new();
             let mut peer_cover_path = None;
             let never_cancel = AtomicBool::new(false);
 
-            for (idx, (_p, fname, _sz, is_audio)) in all_to_download.iter().enumerate() {
-                let clean_item = fname.replace('\\', "/");
-                let leaf = clean_item
-                    .rsplit_once('/')
-                    .map(|(_, l)| l)
-                    .unwrap_or(&clean_item);
-                if let Some(src) = find_file_recursive(&slsk_downloads, leaf) {
-                    let dest = dest_album_dir.join(leaf);
-                    if atomic_stage_and_commit(&src, &dest, 0, &never_cancel, idx as u64).is_ok() {
-                        if *is_audio {
-                            audio_paths.push(dest);
-                        } else {
-                            let leaf_lower = leaf.to_lowercase();
-                            if leaf_lower.contains("cover")
-                                || leaf_lower.contains("folder")
-                                || leaf_lower.contains("front")
-                            {
-                                peer_cover_path = Some(dest);
-                            }
-                        }
+            for (idx, (_, fname, size, is_audio)) in all_to_download.iter().enumerate() {
+                let leaf = super::remote_leaf(fname);
+                let Some(src) = find_file_recursive(&slsk_downloads, leaf) else {
+                    reporter
+                        .fail_transfer(
+                            job_id,
+                            format!("Missing or ambiguous downloaded file: {leaf}"),
+                        )
+                        .await;
+                    return;
+                };
+                let dest = dest_album_dir.join(leaf);
+                if let Err(err) =
+                    atomic_stage_and_commit(&src, &dest, *size, &never_cancel, idx as u64)
+                {
+                    reporter
+                        .fail_transfer(job_id, format!("Cannot save {leaf}: {err}"))
+                        .await;
+                    return;
+                }
+                if *is_audio {
+                    audio_paths.push(dest);
+                } else {
+                    let leaf_lower = leaf.to_lowercase();
+                    if leaf_lower.contains("cover")
+                        || leaf_lower.contains("folder")
+                        || leaf_lower.contains("front")
+                    {
+                        peer_cover_path = Some(dest);
                     }
                 }
             }
 
             enrich_and_tag_album_tracks(
                 &dest_album_dir,
-                &album_dir_name,
+                album_dir_name,
                 &audio_paths,
                 peer_cover_path.as_deref(),
             )
