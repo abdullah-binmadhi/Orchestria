@@ -33,9 +33,9 @@ impl TrackPlayer {
         };
 
         let count = if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING {
-            let (written, eof) = self.stream_ring.pop_realtime(out);
-            if written > 0 && self.decode_generation.load(Ordering::Acquire) == play_gen {
-                self.position.fetch_add(written, Ordering::Relaxed);
+            let (written, consumed, eof) = self.stream_ring.pop_realtime(out);
+            if consumed > 0 && self.decode_generation.load(Ordering::Acquire) == play_gen {
+                self.position.fetch_add(consumed, Ordering::Relaxed);
             }
             if eof {
                 mark_eof();

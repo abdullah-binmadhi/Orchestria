@@ -115,16 +115,18 @@ impl BoundedStreamRing {
     }
 
     /// Pops frames into `out` on the real-time audio thread with zero locks and zero allocations.
-    /// Returns `(frames_written, reached_eof)`.
+    /// Returns `(frames_written, source_frames_consumed, reached_eof)`.
+    /// Buffering silence and starvation fades do not advance the media clock.
     #[inline]
-    pub(super) fn pop_realtime(&self, out: &mut [[f32; 2]]) -> (usize, bool) {
+    pub(super) fn pop_realtime(&self, out: &mut [[f32; 2]]) -> (usize, usize, bool) {
         let needed = out.len();
         if needed == 0 {
-            return (0, false);
+            return (0, 0, false);
         }
 
+        // Acquire the producer’s EOF publication before counting its final frames.
+        let is_eof = self.is_eof();
         let avail = self.available();
-        let is_eof = self.eof.load(Ordering::Acquire);
 
         // Wait for prefill watermark on initial start or after starvation recovery
         if !self.primed.load(Ordering::Relaxed) {
@@ -146,11 +148,11 @@ impl BoundedStreamRing {
                 self.ramp_pos.store(ramp, Ordering::Relaxed);
                 self.last_frame_bits
                     .store(pack_stereo(last), Ordering::Relaxed);
-                return (needed, false);
+                return (needed, 0, false);
             }
             if avail == 0 && is_eof {
                 out.fill([0.0, 0.0]);
-                return (0, true);
+                return (0, 0, true);
             }
             self.primed.store(true, Ordering::Relaxed);
         }
@@ -185,7 +187,7 @@ impl BoundedStreamRing {
                 self.ramp_pos.store(RAMP_FRAMES, Ordering::Relaxed);
                 self.recovering.store(false, Ordering::Relaxed);
                 self.last_frame_bits.store(0, Ordering::Relaxed);
-                return (take, true);
+                return (take, take, true);
             }
 
             // Starvation mid-track: record event, drop primed, smoothly fade out tail
@@ -205,13 +207,13 @@ impl BoundedStreamRing {
             self.ramp_pos.store(ramp, Ordering::Relaxed);
             self.last_frame_bits
                 .store(pack_stereo(last), Ordering::Relaxed);
-            return (needed, false);
+            return (needed, take, false);
         }
 
         self.recovering.store(recovering, Ordering::Relaxed);
         self.ramp_pos.store(ramp, Ordering::Relaxed);
         self.last_frame_bits
             .store(pack_stereo(last), Ordering::Relaxed);
-        (take, false)
+        (take, take, false)
     }
 }

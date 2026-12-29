@@ -80,8 +80,8 @@ impl TrackPlayer {
             }
             let is_streaming = self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING;
             let ring_exhausted = !self.is_loading.load(Ordering::Acquire)
-                && self.stream_ring.available() == 0
-                && self.stream_ring.is_eof();
+                && self.stream_ring.is_eof()
+                && self.stream_ring.available() == 0;
             if is_streaming && (state.streaming_needs_reopen || ring_exhausted) {
                 self.streaming_path
                     .lock()
@@ -179,8 +179,8 @@ impl TrackPlayer {
                 let is_streaming =
                     self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING;
                 let ring_exhausted = !self.is_loading.load(Ordering::Acquire)
-                    && self.stream_ring.available() == 0
-                    && self.stream_ring.is_eof();
+                    && self.stream_ring.is_eof()
+                    && self.stream_ring.available() == 0;
                 if is_streaming && (state.streaming_needs_reopen || ring_exhausted) {
                     let target =
                         self.streaming_path

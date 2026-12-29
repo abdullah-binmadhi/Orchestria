@@ -370,6 +370,7 @@ fn test_streaming_ring_starvation_recovery_and_eof() {
         true,
     );
 
+    let start_pos = player.position.load(Ordering::Relaxed);
     // Drain past available frames while eof == false -> triggers smooth starvation recovery
     let mut out = vec![[0.0f32; 2]; 256];
     let mut total_blocks = 0;
@@ -386,6 +387,14 @@ fn test_streaming_ring_starvation_recovery_and_eof() {
     assert!(
         player.is_playing(),
         "Starvation must not prematurely terminate playback"
+    );
+
+    // Both the partial block and subsequent silence must leave the cursor
+    // exactly at the end of the decoded source frames.
+    assert_eq!(player.read_frames(&mut out), out.len());
+    assert_eq!(
+        player.position.load(Ordering::Relaxed),
+        start_pos + prefill.len()
     );
 
     // Refill ring above recovery watermark + mark EOF -> recovers smoothly and finishes cleanly
