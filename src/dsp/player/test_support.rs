@@ -39,6 +39,20 @@ pub(crate) fn wait_for_result(player: &TrackPlayer, generation: u64) -> AsyncLoa
     }
 }
 
+/// Waits until all background streaming decode workers have exited so assertions on
+/// buffered frame counts or cleanup observe a quiescent ring buffer.
+pub(crate) fn wait_for_workers_idle(player: &TrackPlayer) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while player.active_decode_workers() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "decode workers did not become idle within 10s (active={})",
+            player.active_decode_workers()
+        );
+        std::thread::yield_now();
+    }
+}
+
 pub(crate) fn write_wav(path: &Path, sample_rate: u32, samples: &[i16]) {
     let bytes = samples.len() as u32 * 4;
     let mut wav = Vec::with_capacity(44 + bytes as usize);

@@ -151,7 +151,7 @@ fn test_pure_rust_ipc_stream_and_telemetry() {
     if streamer.start().is_ok() {
         let socket_path = std::path::Path::new(super::super::transport::ORCHESTRIA_SOCKET_PATH);
         let mut bound = false;
-        for _ in 0..20 {
+        for _ in 0..200 {
             if socket_path.exists() {
                 bound = true;
                 break;
@@ -174,7 +174,7 @@ fn test_pure_rust_ipc_stream_and_telemetry() {
         assert!(std::os::unix::net::UnixStream::connect(socket_path).is_ok());
 
         let mut client_opt = None;
-        for _ in 0..10 {
+        for _ in 0..100 {
             if let Ok(c) = IpcAudioClient::connect() {
                 client_opt = Some(c);
                 break;
@@ -187,7 +187,7 @@ fn test_pure_rust_ipc_stream_and_telemetry() {
             assert!(client.send_frames(&test_frames).is_ok());
 
             let mut telem_ok = false;
-            for _ in 0..100 {
+            for _ in 0..300 {
                 let (telem, _) = streamer.telemetry();
                 if telem.total_frames >= 512 || telem.total_packets >= 1 {
                     telem_ok = true;

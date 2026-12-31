@@ -428,8 +428,14 @@ mod tests {
             }
             producer.push_stereo(&buf, 48_000, false, TestToneMode::Sine1k, 1000 + b as u64);
         }
-        thread::sleep(Duration::from_millis(40));
-        let snap_music = worker.snapshot();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let snap_music = loop {
+            let snap = worker.snapshot();
+            if snap.fft_frames_analyzed > 0 || std::time::Instant::now() >= deadline {
+                break snap;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         assert!(snap_music.fft_frames_analyzed > 0);
         assert!(
             snap_music.thd_n_percent.is_none(),
@@ -446,8 +452,16 @@ mod tests {
             }
             producer.push_stereo(&buf, 48_000, true, TestToneMode::Sine1k, 2000 + b as u64);
         }
-        thread::sleep(Duration::from_millis(40));
-        let snap_stim = worker.snapshot();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let snap_stim = loop {
+            let snap = worker.snapshot();
+            if (snap.thd_n_stimulus_active && snap.thd_n_percent.is_some())
+                || std::time::Instant::now() >= deadline
+            {
+                break snap;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         assert!(snap_stim.thd_n_stimulus_active);
         let pct = snap_stim
             .thd_n_percent

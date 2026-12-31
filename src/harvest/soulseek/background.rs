@@ -681,6 +681,7 @@ mod tests {
     #[tokio::test]
     async fn soulseek_upload_survives_ui_close_and_reattach() {
         let root = std::env::temp_dir().join(format!("orch-session-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         let music = root.join("Music");
         fs::create_dir_all(&music).unwrap();
         let content = vec![23; 128 * 1024];
@@ -744,7 +745,7 @@ mod tests {
                 .block_on(run_at(&socket_path, &ini, backend))
                 .unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !path.exists() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));

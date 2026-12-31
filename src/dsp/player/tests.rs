@@ -438,8 +438,9 @@ fn test_cancellable_streaming_worker_and_async_wav_decode() {
     let player = TrackPlayer::new(48_000.0);
     let gen = player.start_streaming_file(tmp.clone(), true);
 
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut loaded = None;
-    for _ in 0..100 {
+    while std::time::Instant::now() < deadline {
         if let Some(res) = player.poll_async_load() {
             loaded = Some(res);
             break;
@@ -460,6 +461,7 @@ fn test_cancellable_streaming_worker_and_async_wav_decode() {
     // Cancel decode cleanly
     let next_gen = player.cancel_decode();
     assert!(next_gen > gen);
+    test_support::wait_for_workers_idle(&player);
     let _ = std::fs::remove_file(&tmp);
 }
 
@@ -645,5 +647,6 @@ fn test_cancel_decode_streaming_reopens_cleanly_on_play() {
     assert!(block.iter().any(|f| f[0].abs() > 0.05));
 
     let _ = player.cancel_decode();
+    test_support::wait_for_workers_idle(&player);
     let _ = std::fs::remove_file(&tmp);
 }
