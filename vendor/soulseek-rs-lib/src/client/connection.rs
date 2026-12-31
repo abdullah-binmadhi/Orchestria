@@ -19,6 +19,7 @@ const LOGIN_RESPONSE_TIMEOUT: std::time::Duration =
 /// Soft open-file limit below which a session should expect "too many open
 /// files": every peer holds a socket, and one busy search talks to hundreds
 /// of them.
+#[cfg(unix)]
 const COMFORTABLE_OPEN_FILES: u64 = 1024;
 
 /// Say up front when the process cannot hold a busy session's sockets, so an

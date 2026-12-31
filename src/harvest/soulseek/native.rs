@@ -107,6 +107,7 @@ enum ActorCmd {
         preview: bool,
         reply: tokio::sync::oneshot::Sender<SharingSnapshot>,
     },
+    #[cfg(unix)]
     PrepareBackground {
         reply: tokio::sync::oneshot::Sender<()>,
     },
@@ -1046,6 +1047,7 @@ fn handle_native_cmd(
             };
             let _ = reply.send(report);
         }
+        #[cfg(unix)]
         ActorCmd::PrepareBackground { reply } => {
             if let Some(c) = client.as_ref() {
                 for (_, query) in active_searches.drain() {
@@ -1322,6 +1324,7 @@ mod tests {
         }
 
         let root = std::env::temp_dir().join(format!("orchestria-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let music = root.join("Music");
         std::fs::create_dir_all(music.join("album")).unwrap();
         for name in [
@@ -1334,7 +1337,7 @@ mod tests {
         }
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = server.local_addr().unwrap();
-        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = TcpListener::bind("0.0.0.0:0").unwrap();
         let preferred = busy.local_addr().unwrap().port();
         let server_thread = std::thread::spawn(move || {
             let (mut socket, _) = server.accept().unwrap();
