@@ -107,6 +107,14 @@ fn test_output_scoring_prioritizes_dacs_and_allows_airpods_and_display() {
             score_output_device_name("default")
                 < score_output_device_name("sysdefault:CARD=AppleJ413")
         );
+        assert!(
+            score_output_device_name("pipewire")
+                < score_output_device_name("sysdefault:CARD=iBassoDC03Pro")
+        );
+        assert!(
+            score_output_device_name("default")
+                < score_output_device_name("front:CARD=iBassoDC03Pro,DEV=0")
+        );
         let outputs = AudioStreamer::available_output_names();
         assert!(
             !outputs.iter().any(|o| o.eq_ignore_ascii_case("null")),

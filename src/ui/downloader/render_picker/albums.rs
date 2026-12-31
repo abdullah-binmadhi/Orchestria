@@ -66,7 +66,18 @@ impl DownloaderState {
                 let right_meta = format!("{}{}", songs_tag, probe_suffix);
                 let right_meta_w = right_meta.chars().count();
                 let name_budget = left_inner_w.saturating_sub(2 + right_meta_w + 2).max(10);
-                let dir_display = safe_truncate(&c.directory, name_budget);
+                let album_label = match c.artist.as_deref() {
+                    Some(artist)
+                        if !c
+                            .directory
+                            .to_ascii_lowercase()
+                            .contains(&artist.to_ascii_lowercase()) =>
+                    {
+                        format!("{artist} — {}", c.directory)
+                    }
+                    _ => c.directory.clone(),
+                };
+                let dir_display = safe_truncate(&album_label, name_budget);
                 let pad_spaces = left_inner_w
                     .saturating_sub(2 + dir_display.chars().count() + right_meta_w)
                     .max(1);

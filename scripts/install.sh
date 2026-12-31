@@ -3,7 +3,7 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/abdullah-binmadhi/Orchestria/main/scripts/install.sh | bash
-#   ./scripts/install.sh [--version v1.5.7] [--dir ~/.local/bin] [--no-modify-path] [--yes]
+#   ./scripts/install.sh [--version v1.5.8] [--dir ~/.local/bin] [--no-modify-path] [--yes]
 #
 # Binary resolution order:
 #   1. An `orchestria` binary shipped next to this script (extracted release archive);
@@ -26,7 +26,7 @@ Usage:
   install.sh [options]
 
 Options:
-  --version <tag>     Install a specific release tag (e.g. v1.5.7). Defaults to latest stable.
+  --version <tag>     Install a specific release tag (e.g. v1.5.8). Defaults to latest stable.
   --dir <path>        Install directory (default: /usr/local/bin if writable, else ~/.local/bin).
   --no-modify-path    Do not append the install directory to shell rc files (~/.zshrc, ~/.bashrc).
   --yes, -y           Non-interactive mode (skips GUI driver prompt during scripted installs).
@@ -38,7 +38,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
             if [ "$#" -lt 2 ] || [ -z "${2:-}" ] || [ "${2#-}" != "$2" ]; then
-                echo "Error: --version requires a release tag (e.g. --version v1.5.7)." >&2
+                echo "Error: --version requires a release tag (e.g. --version v1.5.8)." >&2
                 exit 2
             fi
             VERSION="$2"

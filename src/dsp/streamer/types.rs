@@ -350,18 +350,37 @@ impl TestToneMode {
     }
 }
 
+pub(in crate::dsp::streamer) fn is_raw_alsa_pcm_name(n: &str) -> bool {
+    n.contains("card=")
+        || n.starts_with("hw:")
+        || n.starts_with("plughw:")
+        || n.starts_with("sysdefault:")
+        || n.starts_with("front:")
+        || n.starts_with("dmix:")
+        || n.starts_with("dsnoop:")
+        || n.starts_with("iec958:")
+        || n.starts_with("surround")
+}
+
 pub(super) fn score_output_device_name(name: &str) -> u8 {
     let n = name.trim().to_lowercase();
+    if cfg!(target_os = "linux") {
+        if n == "pipewire" {
+            return 0;
+        }
+        if n == "default" || n == "pulse" {
+            return 1;
+        }
+        if is_raw_alsa_pcm_name(&n) {
+            return 7;
+        }
+    }
     if n.contains("ibasso")
         || n.contains("dac")
         || n.contains("fiio")
         || n.contains("chord")
         || n.contains("schiit")
     {
-        0
-    } else if cfg!(target_os = "linux") && n == "pipewire" {
-        1
-    } else if cfg!(target_os = "linux") && (n == "default" || n == "pulse") {
         2
     } else if n.contains("headphone") {
         3

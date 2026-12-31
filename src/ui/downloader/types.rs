@@ -1001,12 +1001,12 @@ pub fn build_deep_swarm_queries(
         return Vec::new();
     }
 
-    let mut raw_candidates: Vec<String> = Vec::with_capacity(12);
+    let mut raw_candidates: Vec<String> = Vec::with_capacity(14);
     // 1. Primary extended listen pass
     raw_candidates.push(base.clone());
     // 2. Explicit FLAC tag pass
     raw_candidates.push(format!("{} flac", base));
-    // 3. Album-focused sweep (uncovers full albums & alternate track numbering)
+    // 3. Album-focused sweep (always keeping artist when specified)
     if !a.is_empty() && !al.is_empty() {
         raw_candidates.push(format!("{} {}", a, al));
     } else if !al.is_empty() {
@@ -1014,43 +1014,40 @@ pub fn build_deep_swarm_queries(
     } else {
         raw_candidates.push(format!("{} lossless", base));
     }
-    // 4. Title-focused FLAC sweep (catches collaborations / compilation folders)
-    if !t.is_empty() {
-        raw_candidates.push(format!("{} flac", t));
-    } else {
-        raw_candidates.push(format!("{} lossless", base));
-    }
-    // 5. Hi-Res 24-bit master sweep
-    if !a.is_empty() {
-        raw_candidates.push(format!("{} 24bit", a));
-    } else {
-        raw_candidates.push(format!("{} 24bit", base));
-    }
-    // 6. Broad artist sweep
-    if !a.is_empty() {
-        raw_candidates.push(a.clone());
+    // 4. Hi-Res 24-bit pass (keep artist + title so unrelated artists never flood results)
+    raw_candidates.push(format!("{} 24bit", base));
+    // 5. Uncompressed WAV pass (artist-qualified when artist is present)
+    raw_candidates.push(format!("{} wav", base));
+    // 6. Album FLAC or artist FLAC sweep
+    if !a.is_empty() && !al.is_empty() {
+        raw_candidates.push(format!("{} {} flac", a, al));
+    } else if !a.is_empty() {
+        raw_candidates.push(format!("{} flac", a));
+    } else if !al.is_empty() {
+        raw_candidates.push(format!("{} flac", al));
     } else {
         raw_candidates.push(format!("{} 24 96", base));
     }
-    // 7. Album FLAC / Studio master sweep
-    if !al.is_empty() {
-        raw_candidates.push(format!("{} flac", al));
-    } else if !t.is_empty() {
-        raw_candidates.push(format!("{} 24bit", t));
+    // 7. Artist-wide 24-bit / lossless sweep (still constrained to the requested artist!)
+    if !a.is_empty() {
+        raw_candidates.push(format!("{} 24bit", a));
+    } else {
+        raw_candidates.push(format!("{} 16bit", base));
+    }
+    // 8. Broad artist discography sweep (catches alternate track titles by the same artist)
+    if !a.is_empty() {
+        raw_candidates.push(a.clone());
     } else {
         raw_candidates.push(format!("{} cd", base));
     }
-    // 8. Uncompressed WAV / alternate lossless sweep
-    if !t.is_empty() {
-        raw_candidates.push(format!("{} wav", t));
-    } else {
-        raw_candidates.push(format!("{} wav", base));
-    }
     // Safety extras so distinct count can still reach 8 when artist or album is omitted
-    raw_candidates.push(format!("{} wav", base));
     raw_candidates.push(format!("{} 16bit", base));
     raw_candidates.push(format!("{} 24-96", base));
     raw_candidates.push(format!("{} album", base));
+    if !a.is_empty() {
+        raw_candidates.push(format!("{} wav", a));
+        raw_candidates.push(format!("{} lossless", a));
+    }
 
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(target_n);
@@ -1105,6 +1102,7 @@ impl AlbumSortMode {
 #[derive(Debug, Clone)]
 pub struct AlbumReleaseCluster {
     pub username: String,
+    pub artist: Option<String>,
     pub directory: String,
     pub tracks: Vec<crate::harvest::slskd::SlskdFileResult>,
     pub companion_images: Vec<crate::harvest::slskd::SlskdFileResult>,
@@ -1189,52 +1187,43 @@ impl AlbumReleaseCluster {
     }
 
     pub fn relevance_score(&self, target_artist: &str, target_title: &str) -> u32 {
+        use crate::harvest::nicotine::{artist_match_tier, compact_alnum, normalized_words};
         let mut score = 0u32;
-        let mut combined = format!("{} {} ", self.directory, self.username).to_lowercase();
+        let mut combined = format!(
+            "{} {} {} ",
+            self.artist.as_deref().unwrap_or(""),
+            self.directory,
+            self.username
+        );
         for t in &self.tracks {
-            combined.push_str(&t.filename.to_lowercase());
+            combined.push_str(&t.filename);
             combined.push(' ');
         }
-        let clean_combined: String = combined
-            .chars()
-            .map(|ch| {
-                if ch.is_alphanumeric() || ch.is_whitespace() {
-                    ch
-                } else {
-                    ' '
-                }
-            })
-            .collect();
+        let path_words = normalized_words(&combined);
+        let path_compact = compact_alnum(&combined);
 
-        let clean_artist = target_artist.trim().to_lowercase();
-        let clean_title = target_title.trim().to_lowercase();
+        let artist_tokens = normalized_words(target_artist);
+        let artist_tier = artist_match_tier(&artist_tokens, &path_words, &path_compact);
+        let artist_matched = artist_tier > 0;
+        score += match artist_tier {
+            3 => 60_000,
+            2 => 45_000,
+            1 => 25_000,
+            _ => 0,
+        };
 
-        let mut artist_matched = false;
-        if !clean_artist.is_empty() {
-            let artist_tokens: Vec<&str> = clean_artist.split_whitespace().collect();
-            if !artist_tokens.is_empty()
-                && artist_tokens.iter().all(|tok| {
-                    let tok_clean: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
-                    clean_combined.contains(&tok_clean) || combined.contains(tok)
-                })
-            {
-                artist_matched = true;
-                score += 40_000;
-            }
-        }
-
+        let title_tokens = normalized_words(target_title);
+        let title_joined: String = title_tokens.iter().map(|s| s.as_str()).collect();
         let mut title_matched = false;
-        if !clean_title.is_empty() {
-            let title_tokens: Vec<&str> = clean_title.split_whitespace().collect();
-            if !title_tokens.is_empty()
-                && title_tokens.iter().all(|tok| {
-                    let tok_clean: String = tok.chars().filter(|c| c.is_alphanumeric()).collect();
-                    clean_combined.contains(&tok_clean) || combined.contains(tok)
-                })
-            {
-                title_matched = true;
-                score += 60_000;
-            }
+        if !title_tokens.is_empty()
+            && (title_tokens.iter().all(|tok| path_words.contains(tok))
+                || (title_joined.len() >= 5 && path_compact.contains(&title_joined))
+                || title_tokens
+                    .iter()
+                    .all(|tok| tok.len() >= 4 && path_compact.contains(tok.as_str())))
+        {
+            title_matched = true;
+            score += 60_000;
         }
 
         if artist_matched && title_matched {

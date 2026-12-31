@@ -75,6 +75,10 @@ pub(crate) fn min_safe_target_frames() -> usize {
 
 pub(crate) fn augment_available_inputs(_list: &mut Vec<String>) {}
 
+pub(crate) fn preferred_platform_outputs() -> Option<Vec<String>> {
+    None
+}
+
 pub(crate) fn physical_output_device_id(_streamer: &AudioStreamer) -> Option<u32> {
     None
 }

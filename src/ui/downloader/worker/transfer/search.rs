@@ -54,6 +54,7 @@ impl DownloaderState {
 
         let swarm_count = self.picker.deep_search_swarm_count.clamp(1, 8);
         let queries = build_deep_swarm_queries(artist, &title, &album, swarm_count);
+        let filter_artist = artist.to_owned();
         if queries.is_empty() {
             self.status_message = "No active song or artist query to search deeper.".to_string();
             return;
@@ -178,7 +179,7 @@ impl DownloaderState {
                         let _ = slsk.delete_search(&search_id).await;
                         let _ = slsk.record_search_completed(results.len()).await;
 
-                        let candidates: Vec<NicotineCandidate> = results
+                        let mut candidates: Vec<NicotineCandidate> = results
                             .iter()
                             .filter(|r| {
                                 let low = r.filename.to_lowercase();
@@ -201,6 +202,11 @@ impl DownloaderState {
                                 c
                             })
                             .collect();
+                        if !filter_artist.is_empty()
+                            && candidates.iter().any(|c| c.matches_artist(&filter_artist))
+                        {
+                            candidates.retain(|c| c.matches_artist(&filter_artist));
+                        }
 
                         let _ = tx.send(DeepSearchUpdate::MergedBatch {
                             gen,
@@ -262,6 +268,8 @@ impl DownloaderState {
         };
         let job = &mut self.queue.jobs[idx];
         let query = custom_query;
+        let target_artist = job.target().artist.trim().to_owned();
+        let target_title = job.target().title().trim().to_owned();
         let target_seeds = job.search.target_seeds;
         let search_duration_secs = job.search.duration_secs;
         job.attempt += 1;
@@ -360,12 +368,16 @@ impl DownloaderState {
                         c.score = score_candidate(c);
                     }
                     candidates.sort_by(|a, b| {
-                        b.score
-                            .partial_cmp(&a.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                        let rel_a = a.relevance_score(&target_artist, &target_title);
+                        let rel_b = b.relevance_score(&target_artist, &target_title);
+                        rel_b.cmp(&rel_a).then_with(|| {
+                            b.score
+                                .partial_cmp(&a.score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
                     });
 
-                    let lossless: Vec<NicotineCandidate> = candidates
+                    let mut lossless: Vec<NicotineCandidate> = candidates
                         .iter()
                         .filter(|c| {
                             c.is_flac()
@@ -374,6 +386,11 @@ impl DownloaderState {
                         })
                         .cloned()
                         .collect();
+                    if !target_artist.is_empty()
+                        && lossless.iter().any(|c| c.matches_artist(&target_artist))
+                    {
+                        lossless.retain(|c| c.matches_artist(&target_artist));
+                    }
 
                     reporter
                         .report(

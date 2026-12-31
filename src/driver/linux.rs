@@ -284,6 +284,58 @@ pub fn get_sink_volume_scalar(_sink_name: &str) -> Option<f32> {
     None
 }
 
+/// Reads the live PipeWire/PulseAudio volume scalar for a source (safe no-op under tests).
+#[cfg(not(test))]
+pub fn get_source_volume_scalar(source_name: &str) -> Option<f32> {
+    let target = source_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let out = pactl_cmd()
+        .args(["get-source-volume", target])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_pactl_sink_volume_scalar(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(test)]
+pub fn get_source_volume_scalar(_source_name: &str) -> Option<f32> {
+    None
+}
+
+/// Ensures `Orchestria_Audio` (and its `.monitor` capture source) are unmuted and not stuck at
+/// 0% / -inf dB (e.g. from a stale WirePlumber `stream-properties` restore from an earlier session).
+/// Safe no-op under unit tests.
+#[cfg(not(test))]
+pub fn ensure_virtual_sink_audible() {
+    let _ = pactl_cmd()
+        .args(["set-sink-mute", ORCHESTRIA_LINUX_SINK, "0"])
+        .output();
+    let sink_vol = get_sink_volume_scalar(ORCHESTRIA_LINUX_SINK);
+    if sink_vol.map(|v| v < 0.05).unwrap_or(true) {
+        let _ = pactl_cmd()
+            .args(["set-sink-volume", ORCHESTRIA_LINUX_SINK, "100%"])
+            .output();
+    }
+
+    let monitor = format!("{}.monitor", ORCHESTRIA_LINUX_SINK);
+    let _ = pactl_cmd()
+        .args(["set-source-mute", &monitor, "0"])
+        .output();
+    let mon_vol = get_source_volume_scalar(&monitor);
+    if mon_vol.map(|v| v < 0.05).unwrap_or(true) {
+        let _ = pactl_cmd()
+            .args(["set-source-volume", &monitor, "100%"])
+            .output();
+    }
+}
+
+#[cfg(test)]
+pub fn ensure_virtual_sink_audible() {}
+
 /// Sets the PipeWire/PulseAudio sink volume manually (clamped to `5..=100%`, only called on explicit user action).
 #[cfg(not(test))]
 pub fn set_sink_volume_scalar(sink_name: &str, scalar: f32) -> Result<(), String> {
@@ -555,6 +607,7 @@ pub fn ensure_virtual_sink() -> Result<Option<u32>, String> {
         if out.status.success() {
             let existing = parse_pactl_sinks(&String::from_utf8_lossy(&out.stdout));
             if existing.iter().any(|s| s == ORCHESTRIA_LINUX_SINK) {
+                ensure_virtual_sink_audible();
                 return Ok(None);
             }
         }
@@ -567,7 +620,7 @@ pub fn ensure_virtual_sink() -> Result<Option<u32>, String> {
             &format!("sink_name={}", ORCHESTRIA_LINUX_SINK),
             "rate=48000",
             "channels=2",
-            "sink_properties=device.description=Orchestria_Audio",
+            "sink_properties=device.description=Orchestria_Audio state.restore-props=false",
         ])
         .output()
         .map_err(|e| {
@@ -590,6 +643,7 @@ pub fn ensure_virtual_sink() -> Result<Option<u32>, String> {
         .trim()
         .parse::<u32>()
         .ok();
+    ensure_virtual_sink_audible();
     Ok(mod_id)
 }
 
@@ -661,6 +715,8 @@ pub fn is_virtual_sink_ready() -> bool {
 struct ParsedSinkInput {
     id: String,
     sink_field: String,
+    muted: bool,
+    volume_scalar: Option<f32>,
     is_orchestria: bool,
     is_internal_filter: bool,
 }
@@ -687,6 +743,10 @@ fn parse_sink_inputs(text: &str, pid: u32) -> Vec<ParsedSinkInput> {
         };
         if let Some(rest) = trimmed.strip_prefix("Sink:") {
             cur.sink_field = rest.trim().to_string();
+        } else if let Some(rest) = trimmed.strip_prefix("Mute:") {
+            cur.muted = rest.trim().eq_ignore_ascii_case("yes");
+        } else if trimmed.starts_with("Volume:") {
+            cur.volume_scalar = parse_pactl_sink_volume_scalar(trimmed);
         } else if trimmed == pid_needle
             || trimmed.contains("PipeWire ALSA [orchestria]")
             || trimmed == "application.name = \"Orchestria\""
@@ -705,6 +765,20 @@ fn parse_sink_inputs(text: &str, pid: u32) -> Vec<ParsedSinkInput> {
         out.push(prev);
     }
     out
+}
+
+/// Pure parser selecting Orchestria's own sink-input IDs that are muted or at near-zero volume
+/// (e.g. when WirePlumber left a `pacat` stream at 0% / -inf dB).
+pub fn parse_inaudible_orchestria_sink_input_ids(text: &str, pid: u32) -> Vec<String> {
+    parse_sink_inputs(text, pid)
+        .into_iter()
+        .filter(|s| {
+            !s.id.is_empty()
+                && s.is_orchestria
+                && (s.muted || s.volume_scalar.map(|v| v < 0.05).unwrap_or(false))
+        })
+        .map(|s| s.id)
+        .collect()
 }
 
 /// Pure parser selecting Orchestria's own sink-input IDs (both ALSA and `pacat` child streams).
@@ -748,7 +822,8 @@ pub fn parse_movable_user_sink_input_ids(text: &str, pid: u32) -> Vec<String> {
 }
 
 /// Moves any PipeWire/PulseAudio sink-inputs belonging to Orchestria (`pid`, ALSA, or `pacat`)
-/// onto `target_sink` so Orchestria's own output never feeds back into `Orchestria_Audio`.
+/// onto `target_sink` so Orchestria's own output never feeds back into `Orchestria_Audio`,
+/// and heals any muted / 0% Orchestria output stream back to unity gain.
 pub fn route_pid_sink_inputs(pid: u32, target_sink: &str) {
     let Ok(out) = pactl_cmd().args(["list", "sink-inputs"]).output() else {
         return;
@@ -762,11 +837,18 @@ pub fn route_pid_sink_inputs(pid: u32, target_sink: &str) {
             .args(["move-sink-input", &id, target_sink])
             .output();
     }
+    for id in parse_inaudible_orchestria_sink_input_ids(&text, pid) {
+        let _ = pactl_cmd().args(["set-sink-input-mute", &id, "0"]).output();
+        let _ = pactl_cmd()
+            .args(["set-sink-input-volume", &id, "100%"])
+            .output();
+    }
 }
 
 /// Verifies that Orchestria's own sink-input is actually attached to `target_sink` (not
 /// stranded on `Orchestria_Audio` or another sink by WirePlumber stream-restore / pro-audio
-/// channel-map mismatch) and moves it only when misrouted. Returns the number of streams moved.
+/// channel-map mismatch), unmutes/heals any 0% Orchestria stream, and moves it only when
+/// misrouted. Returns the number of streams moved.
 pub fn ensure_pid_sink_inputs_routed(pid: u32, target_sink: &str) -> usize {
     if target_sink.is_empty() || is_virtual_linux_sink(target_sink) {
         return 0;
@@ -791,6 +873,12 @@ pub fn ensure_pid_sink_inputs_routed(pid: u32, target_sink: &str) -> usize {
         {
             moved += 1;
         }
+    }
+    for id in parse_inaudible_orchestria_sink_input_ids(&text, pid) {
+        let _ = pactl_cmd().args(["set-sink-input-mute", &id, "0"]).output();
+        let _ = pactl_cmd()
+            .args(["set-sink-input-volume", &id, "100%"])
+            .output();
     }
     moved
 }
@@ -1123,6 +1211,46 @@ Sink Input #64590
         assert!(
             parse_misrouted_orchestria_sink_input_ids(sample, 581944, "59346")
                 .contains(&"64590".to_string())
+        );
+    }
+
+    #[test]
+    fn detects_muted_or_zero_volume_orchestria_sink_inputs() {
+        let sample = "\
+Sink Input #40849
+\tSink: 26465
+\tMute: no
+\tVolume: front-left: 0 /   0% / -inf dB,   front-right: 0 /   0% / -inf dB
+\tProperties:
+\t\tapplication.name = \"Orchestria\"
+\t\tmedia.name = \"Orchestria DSP Output\"
+
+Sink Input #40850
+\tSink: 26465
+\tMute: yes
+\tVolume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+\tProperties:
+\t\tapplication.name = \"Orchestria\"
+\t\tmedia.name = \"Orchestria DSP Output\"
+
+Sink Input #40851
+\tSink: 26465
+\tMute: no
+\tVolume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+\tProperties:
+\t\tapplication.name = \"Orchestria\"
+\t\tmedia.name = \"Orchestria DSP Output\"
+
+Sink Input #40852
+\tSink: 26465
+\tMute: yes
+\tVolume: front-left: 0 /   0% / -inf dB,   front-right: 0 /   0% / -inf dB
+\tProperties:
+\t\tapplication.name = \"Firefox\"
+";
+        assert_eq!(
+            parse_inaudible_orchestria_sink_input_ids(sample, 99999),
+            vec!["40849".to_string(), "40850".to_string()]
         );
     }
 }

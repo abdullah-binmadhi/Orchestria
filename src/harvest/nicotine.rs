@@ -896,6 +896,131 @@ impl NicotineCandidate {
         }
     }
 
+    /// Raw leaf filename (without parent directories), e.g. `"01 - Push.flac"`.
+    pub fn leaf_filename(&self) -> String {
+        let clean = self.filename.replace('\\', "/");
+        clean
+            .rsplit_once('/')
+            .map(|(_, leaf)| leaf)
+            .unwrap_or(&clean)
+            .to_string()
+    }
+
+    /// Meaningful parent folder trail (up to the last 2 non-generic directories),
+    /// e.g. `"Jane Remover / 2026 - Push"`.
+    pub fn folder_context(&self) -> String {
+        let clean = self.filename.replace('\\', "/");
+        let Some((dir_part, _)) = clean.rsplit_once('/') else {
+            return "Single Track".to_string();
+        };
+        let meaningful: Vec<&str> = dir_part
+            .split('/')
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty() && !is_generic_root_segment(seg))
+            .collect();
+        if meaningful.is_empty() {
+            return self.directory_name();
+        }
+        let start = meaningful.len().saturating_sub(2);
+        meaningful[start..].join(" / ")
+    }
+
+    /// Best-effort artist name inferred from the peer's Soulseek path or filename.
+    ///
+    /// Recognizes common Soulseek layouts:
+    /// - `@@music\Jane Remover\2026 - Push\01 - Push.flac` -> `"Jane Remover"`
+    /// - `Music\Jane Remover - Push (2026) [FLAC]\01. Push.flac` -> `"Jane Remover"`
+    /// - `Downloads\01 - Jane Remover - Push.flac` -> `"Jane Remover"`
+    pub fn inferred_artist(&self) -> Option<String> {
+        let clean = self.filename.replace('\\', "/");
+        let (dir_part, leaf) = clean
+            .rsplit_once('/')
+            .map(|(d, f)| (Some(d), f))
+            .unwrap_or((None, clean.as_str()));
+
+        // 1. Check album directory for `"Artist - Album"`, `"2026 - Artist - Album"`,
+        // or `"[2026] Artist - Album"` (ignoring bare `"2026 - Album"` year prefixes)
+        let last_dir = dir_part
+            .and_then(|d| {
+                d.split('/')
+                    .rev()
+                    .map(str::trim)
+                    .find(|seg| !seg.is_empty() && !is_disc_or_format_segment(seg))
+            })
+            .unwrap_or("");
+        if let Some((left, right)) = last_dir.split_once(" - ") {
+            let trimmed_left = left.trim();
+            if is_year_token(trimmed_left) {
+                if let Some((artist_part, album_part)) = right.split_once(" - ") {
+                    let artist_clean = clean_artist_candidate(artist_part);
+                    if !album_part.trim().is_empty() && is_plausible_artist_name(&artist_clean) {
+                        return Some(artist_clean);
+                    }
+                }
+            } else {
+                let left = clean_artist_candidate(trimmed_left);
+                if !right.trim().is_empty() && is_plausible_artist_name(&left) {
+                    return Some(left);
+                }
+            }
+        }
+
+        // 2. Check parent folder above the album directory (e.g. `.../Jane Remover/2026 - Push/...`)
+        if let Some(d) = dir_part {
+            let dirs: Vec<&str> = d
+                .split('/')
+                .map(str::trim)
+                .filter(|seg| !seg.is_empty() && !is_disc_or_format_segment(seg))
+                .collect();
+            if dirs.len() >= 2 {
+                let parent = dirs[dirs.len() - 2];
+                if !is_generic_root_segment(parent) {
+                    let candidate = clean_artist_candidate(parent);
+                    if is_plausible_artist_name(&candidate) {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+
+        // 3. Check leaf filename for `"01 - Artist - Title"` or `"Artist - Title"`
+        let stem = strip_audio_ext_and_track_num(leaf);
+        if let Some((left, right)) = stem.split_once(" - ") {
+            let left = clean_artist_candidate(left);
+            if !right.trim().is_empty() && is_plausible_artist_name(&left) {
+                return Some(left);
+            }
+        }
+
+        None
+    }
+
+    /// Returns `true` if `target_artist` is empty or the candidate path matches all artist tokens
+    /// (exact word, compact substring, or 1-edit typo tolerance for tokens of length >= 4).
+    pub fn matches_artist(&self, target_artist: &str) -> bool {
+        let artist_tokens = normalized_words(target_artist);
+        if artist_tokens.is_empty() {
+            return true;
+        }
+        let path_words = normalized_words(&self.filename);
+        let path_compact = compact_alnum(&self.filename);
+        artist_match_tier(&artist_tokens, &path_words, &path_compact) > 0
+    }
+
+    /// Returns `true` if `target_title` is empty or the candidate's leaf filename (or full path
+    /// fallback for album scope) contains the target title tokens.
+    pub fn matches_title(&self, target_title: &str) -> bool {
+        let title_tokens = normalized_words(target_title);
+        if title_tokens.is_empty() {
+            return true;
+        }
+        let leaf = self.leaf_filename();
+        let leaf_stem = strip_audio_ext_and_track_num(&leaf);
+        let leaf_words = normalized_words(&leaf_stem);
+        let leaf_compact = compact_alnum(&leaf_stem);
+        title_tokens_match_words(&title_tokens, &leaf_words, &leaf_compact)
+    }
+
     pub fn formatted_speed(&self) -> String {
         match self.speed_kbps {
             Some(kb) if kb >= 1024.0 => format!("{:.1} MB/s", kb / 1024.0),
@@ -915,56 +1040,387 @@ impl NicotineCandidate {
     }
 
     pub fn relevance_score(&self, target_artist: &str, target_title: &str) -> u32 {
-        let combined = format!("{} {}", self.filename, self.directory_name()).to_lowercase();
-        let clean_combined: String = combined
-            .chars()
-            .map(|ch| {
-                if ch.is_alphanumeric() || ch.is_whitespace() {
-                    ch
-                } else {
-                    ' '
-                }
-            })
-            .collect();
+        let path_words = normalized_words(&self.filename);
+        let path_compact = compact_alnum(&self.filename);
+        let leaf = self.leaf_filename();
+        let leaf_stem = strip_audio_ext_and_track_num(&leaf);
+        // Strip leading "Artist - " from leaf stem when evaluating exact track title match
+        let leaf_title_only = if let Some((_, rhs)) = leaf_stem.rsplit_once(" - ") {
+            rhs.trim()
+        } else {
+            leaf_stem.as_str()
+        };
+        let leaf_title_words = normalized_words(leaf_title_only);
+        let leaf_full_words = normalized_words(&leaf_stem);
+        let leaf_compact = compact_alnum(&leaf_stem);
+
         let mut score = 0u32;
 
-        let clean_artist = target_artist.trim().to_lowercase();
-        let clean_title = target_title.trim().to_lowercase();
+        let artist_tokens = normalized_words(target_artist);
+        let artist_tier = artist_match_tier(&artist_tokens, &path_words, &path_compact);
+        let artist_matched = artist_tier > 0;
+        score += match artist_tier {
+            3 => 80_000, // Exact whole-word match for every artist token
+            2 => 60_000, // Compact/concatenated match (e.g. JaneRemover)
+            1 => 35_000, // 1-edit fuzzy match (e.g. typo like "janen remover")
+            _ => 0,
+        };
 
-        let mut artist_matched = false;
-        if !clean_artist.is_empty() {
-            let tokens: Vec<&str> = clean_artist.split_whitespace().collect();
-            if !tokens.is_empty()
-                && tokens.iter().all(|t| {
-                    let clean_t: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
-                    clean_combined.contains(&clean_t) || combined.contains(t)
-                })
+        let title_tokens = normalized_words(target_title);
+        let title_joined: String = title_tokens.iter().map(|s| s.as_str()).collect();
+        let mut leaf_title_matched = false;
+        if !title_tokens.is_empty() {
+            if leaf_title_words == title_tokens || leaf_full_words == title_tokens {
+                // Exact cleaned track title match (e.g. "Push" == "Push")
+                leaf_title_matched = true;
+                score += 70_000;
+            } else if title_tokens.iter().all(|t| leaf_title_words.contains(t)) {
+                // All title words appear as whole words in track title; prefer fewer extra words
+                leaf_title_matched = true;
+                let extra = leaf_title_words.len().saturating_sub(title_tokens.len()) as u32;
+                score += 45_000u32
+                    .saturating_sub(extra.saturating_mul(3_000))
+                    .max(25_000);
+            } else if title_tokens.iter().all(|t| leaf_full_words.contains(t)) {
+                leaf_title_matched = true;
+                let extra = leaf_full_words.len().saturating_sub(title_tokens.len()) as u32;
+                score += 40_000u32
+                    .saturating_sub(extra.saturating_mul(2_500))
+                    .max(22_000);
+            } else if (title_joined.len() >= 5 && leaf_compact.contains(&title_joined))
+                || title_tokens
+                    .iter()
+                    .all(|t| t.len() >= 4 && leaf_compact.contains(t.as_str()))
             {
-                artist_matched = true;
-                score += 30_000;
+                leaf_title_matched = true;
+                score += 20_000;
+            } else if title_tokens.iter().all(|t| path_words.contains(t))
+                || (title_joined.len() >= 5 && path_compact.contains(&title_joined))
+                || title_tokens
+                    .iter()
+                    .all(|t| t.len() >= 4 && path_compact.contains(t.as_str()))
+            {
+                // Title only appears in parent folder (e.g. another track inside a "Push" album)
+                score += 5_000;
             }
         }
 
-        let mut title_matched = false;
-        if !clean_title.is_empty() {
-            let tokens: Vec<&str> = clean_title.split_whitespace().collect();
-            if !tokens.is_empty()
-                && tokens.iter().all(|t| {
-                    let clean_t: String = t.chars().filter(|c| c.is_alphanumeric()).collect();
-                    clean_combined.contains(&clean_t) || combined.contains(t)
-                })
-            {
-                title_matched = true;
-                score += 40_000;
-            }
-        }
-
-        if artist_matched && title_matched {
-            score += 100_000;
+        if artist_matched && leaf_title_matched {
+            score += 150_000;
         }
 
         score
     }
+}
+
+pub(crate) fn normalized_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in input.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                current.push(lc);
+            }
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+pub(crate) fn compact_alnum(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Returns true if two strings differ by at most 1 edit (insert, delete, substitute, or adjacent swap).
+pub(crate) fn edit_distance_le_one(a: &str, b: &str) -> bool {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let la = a.len();
+    let lb = b.len();
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    if la == lb {
+        let mut diffs = Vec::new();
+        for i in 0..la {
+            if a[i] != b[i] {
+                diffs.push(i);
+                if diffs.len() > 2 {
+                    return false;
+                }
+            }
+        }
+        return match diffs.len() {
+            0 | 1 => true,
+            2 => {
+                let (i, j) = (diffs[0], diffs[1]);
+                j == i + 1 && a[i] == b[j] && a[j] == b[i]
+            }
+            _ => false,
+        };
+    }
+    let (short, long) = if la < lb { (&a, &b) } else { (&b, &a) };
+    let (mut i, mut j, mut skipped) = (0, 0, false);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if !skipped {
+            skipped = true;
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns artist match confidence tier:
+/// `3` = all artist tokens match exact whole words,
+/// `2` = all artist tokens match via compact substring (e.g. `janeremover`),
+/// `1` = all artist tokens match via exact word or 1-edit fuzzy match (tokens len >= 4),
+/// `0` = no match.
+pub(crate) fn artist_match_tier(
+    artist_tokens: &[String],
+    path_words: &[String],
+    path_compact: &str,
+) -> u8 {
+    if artist_tokens.is_empty() {
+        return 0;
+    }
+    if artist_tokens.iter().all(|tok| path_words.contains(tok)) {
+        return 3;
+    }
+    let joined: String = artist_tokens.iter().map(|s| s.as_str()).collect();
+    if (joined.len() >= 5 && path_compact.contains(&joined))
+        || (artist_tokens.len() >= 2
+            && artist_tokens
+                .iter()
+                .all(|tok| tok.len() >= 4 && path_compact.contains(tok.as_str())))
+    {
+        return 2;
+    }
+    let fuzzy_ok = artist_tokens.iter().all(|tok| {
+        path_words.contains(tok)
+            || (tok.len() >= 4 && path_words.iter().any(|w| edit_distance_le_one(tok, w)))
+    });
+    if fuzzy_ok {
+        1
+    } else {
+        0
+    }
+}
+
+fn title_tokens_match_words(
+    title_tokens: &[String],
+    leaf_words: &[String],
+    leaf_compact: &str,
+) -> bool {
+    if title_tokens.is_empty() {
+        return true;
+    }
+    let joined: String = title_tokens.iter().map(|s| s.as_str()).collect();
+    title_tokens.iter().all(|t| leaf_words.contains(t))
+        || (joined.len() >= 5 && leaf_compact.contains(&joined))
+        || title_tokens
+            .iter()
+            .all(|t| t.len() >= 4 && leaf_compact.contains(t.as_str()))
+}
+
+fn strip_audio_ext_and_track_num(leaf: &str) -> String {
+    let mut stem = leaf.trim().to_string();
+    for ext in [
+        ".flac", ".wav", ".alac", ".aiff", ".aif", ".mp3", ".m4a", ".ogg", ".opus",
+    ] {
+        if stem.len() >= ext.len()
+            && stem.is_char_boundary(stem.len() - ext.len())
+            && stem[stem.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            stem.truncate(stem.len() - ext.len());
+            break;
+        }
+    }
+    let mut s = stem.trim();
+    if let Some(rest) = s.strip_prefix('(') {
+        if let Some((num_part, after)) = rest.split_once(')') {
+            if !num_part.is_empty() && num_part.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                s = after.trim_start_matches([' ', '.', '-', '_']);
+            }
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b'-') {
+        idx += 1;
+    }
+    if idx > 0 && idx < bytes.len() {
+        let prefix = &s[..idx];
+        let after = &s[idx..];
+        let has_digit = prefix.chars().any(|c| c.is_ascii_digit());
+        let starts_sep = after.starts_with('.')
+            || after.starts_with(" - ")
+            || after.starts_with(' ')
+            || after.starts_with('_');
+        let is_year_only = prefix.len() == 4
+            && prefix.chars().all(|c| c.is_ascii_digit())
+            && (prefix.starts_with("19") || prefix.starts_with("20"))
+            && !(after.starts_with('.') || after.starts_with(" - "));
+        if has_digit && starts_sep && !is_year_only {
+            let trimmed_after = after
+                .trim_start_matches('.')
+                .trim_start()
+                .trim_start_matches('-')
+                .trim_start_matches('_')
+                .trim_start();
+            if !trimmed_after.is_empty() {
+                s = trimmed_after;
+            }
+        }
+    }
+    s.trim().to_string()
+}
+
+fn clean_artist_candidate(raw: &str) -> String {
+    let mut s = raw.trim();
+    // Strip leading bracketed release year such as `"[2026] Jane Remover"` or `"(2026) Jane Remover"`
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        if let Some(rest) = s.strip_prefix(open) {
+            if let Some((inner, after)) = rest.split_once(close) {
+                if is_year_token(inner) {
+                    s = after.trim_start_matches([' ', '-', '_']).trim();
+                }
+            }
+        }
+    }
+    s.trim_start_matches(['@', '[', '(', '#'])
+        .trim()
+        .to_string()
+}
+
+fn is_year_token(s: &str) -> bool {
+    let t = s.trim().trim_matches(['[', ']', '(', ')']);
+    t.len() == 4
+        && t.chars().all(|c| c.is_ascii_digit())
+        && (t.starts_with("19") || t.starts_with("20"))
+}
+
+fn is_disc_label(low: &str, prefix: &str) -> bool {
+    let Some(rest) = low.strip_prefix(prefix) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let after_sep = rest.trim_start_matches([' ', '-', '_', '.']);
+    let separated = after_sep.len() < rest.len();
+    if after_sep.is_empty() || after_sep.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    separated && after_sep.chars().next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn is_disc_or_format_segment(seg: &str) -> bool {
+    let low = seg.trim().to_ascii_lowercase();
+    is_disc_label(&low, "cd")
+        || is_disc_label(&low, "disc")
+        || is_disc_label(&low, "disk")
+        || matches!(
+            low.as_str(),
+            "flac"
+                | "wav"
+                | "mp3"
+                | "alac"
+                | "aiff"
+                | "lossless"
+                | "hi-res"
+                | "hires"
+                | "24bit"
+                | "24-bit"
+                | "16bit"
+                | "16-bit"
+                | "vinyl"
+                | "web"
+                | "scans"
+                | "artwork"
+                | "covers"
+        )
+}
+
+fn is_generic_root_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() || trimmed.starts_with("@@") {
+        return true;
+    }
+    // Windows drive letter (e.g. "C:", "D:") or single-letter alphabetical bucket ("A", "J")
+    if trimmed.len() <= 2 && trimmed.ends_with(':') {
+        return true;
+    }
+    if trimmed.chars().count() == 1 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    if is_disc_or_format_segment(trimmed) || is_year_token(trimmed) {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "music"
+            | "audio"
+            | "downloads"
+            | "download"
+            | "complete"
+            | "completed"
+            | "shared"
+            | "share"
+            | "soulseek"
+            | "slsk"
+            | "slskd"
+            | "nicotine"
+            | "albums"
+            | "album"
+            | "singles"
+            | "single"
+            | "tracks"
+            | "songs"
+            | "library"
+            | "media"
+            | "users"
+            | "home"
+            | "mnt"
+            | "volumes"
+            | "data"
+            | "files"
+            | "unsorted"
+            | "misc"
+            | "various"
+            | "various artists"
+            | "root"
+    )
+}
+
+fn is_plausible_artist_name(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.chars().count() < 2 {
+        return false;
+    }
+    if is_year_token(trimmed) || is_generic_root_segment(trimmed) {
+        return false;
+    }
+    // Reject pure numbers or track indexes like "01" / "1-02"
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | '.' | '_' | ' '))
+    {
+        return false;
+    }
+    true
 }
 
 /// Evaluates and scores a candidate file based on acoustic lossless fidelity and peer availability.
@@ -1337,5 +1793,133 @@ downloaddir = /Users/test/Music/NicotineDownloads
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_inferred_artist_and_folder_context() {
+        let nested = NicotineCandidate {
+            filename: r"@@music\Jane Remover\2026 - Push\01 - Push.flac".into(),
+            ..Default::default()
+        };
+        assert_eq!(nested.inferred_artist().as_deref(), Some("Jane Remover"));
+        assert_eq!(nested.folder_context(), "Jane Remover / 2026 - Push");
+        assert_eq!(nested.leaf_filename(), "01 - Push.flac");
+
+        let dash_dir = NicotineCandidate {
+            filename: r"Music\Jane Remover - Census Designated (2023) [FLAC]\01. Cage Girl.flac"
+                .into(),
+            ..Default::default()
+        };
+        assert_eq!(dash_dir.inferred_artist().as_deref(), Some("Jane Remover"));
+
+        let leaf_artist = NicotineCandidate {
+            filename: r"Downloads\01 - Jane Remover - Push.flac".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            leaf_artist.inferred_artist().as_deref(),
+            Some("Jane Remover")
+        );
+
+        let year_only_dir = NicotineCandidate {
+            filename: r"Music\2026 - Push\01 - Push.flac".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            year_only_dir.inferred_artist(),
+            None,
+            "Year prefixes like '2026' must never be mistaken for an artist name"
+        );
+
+        let year_artist_album = NicotineCandidate {
+            filename: r"Music\2026 - Jane Remover - Push\01 - Push.flac".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            year_artist_album.inferred_artist().as_deref(),
+            Some("Jane Remover")
+        );
+
+        let bracket_year_artist = NicotineCandidate {
+            filename: r"Music\[2026] Jane Remover - Push\01 - Push.flac".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            bracket_year_artist.inferred_artist().as_deref(),
+            Some("Jane Remover")
+        );
+
+        let disclosure = NicotineCandidate {
+            filename: r"Music\Disclosure\Settle\01 - Latch.flac".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            disclosure.inferred_artist().as_deref(),
+            Some("Disclosure"),
+            "Real artist names starting with 'Disc' must not be treated as disc subfolders"
+        );
+        assert_eq!(disclosure.folder_context(), "Disclosure / Settle");
+    }
+
+    #[test]
+    fn test_short_artist_and_title_tokens_avoid_substring_false_positives() {
+        let hair = NicotineCandidate {
+            filename: r"Music\Some Band\Hair\01 - Cargo.flac".into(),
+            ..Default::default()
+        };
+        assert!(
+            !hair.matches_artist("Air"),
+            "Short artist 'Air' must not substring-match 'Hair'"
+        );
+        assert!(
+            !hair.matches_title("Go"),
+            "Short title 'Go' must not substring-match 'Cargo'"
+        );
+        assert_eq!(hair.relevance_score("Air", "Go"), 0);
+
+        let exact_air = NicotineCandidate {
+            filename: r"Music\Air\Moon Safari\01 - Go.flac".into(),
+            ..Default::default()
+        };
+        assert!(exact_air.matches_artist("Air"));
+        assert!(exact_air.matches_title("Go"));
+        assert!(exact_air.relevance_score("Air", "Go") >= 250_000);
+    }
+
+    #[test]
+    fn test_relevance_score_prioritizes_artist_exact_title_and_handles_typos() {
+        let exact_match = NicotineCandidate {
+            filename: r"@@music\Jane Remover\2026 - Push\01 - Push.flac".into(),
+            ..Default::default()
+        };
+        let wrong_artist_exact_title = NicotineCandidate {
+            filename: r"@@music\Some Band\2026 - Push\01 - Push.flac".into(),
+            ..Default::default()
+        };
+        let wrong_artist_long_title = NicotineCandidate {
+            filename: r"@@music\Fatboy Slim\Hits\03 - Push the Tempo.flac".into(),
+            ..Default::default()
+        };
+        let folder_only_wrong_track = NicotineCandidate {
+            filename: r"@@music\Some Band\2026 - Push\04 - Trouble.flac".into(),
+            ..Default::default()
+        };
+
+        assert!(exact_match.matches_artist("jane remover"));
+        assert!(exact_match.matches_artist("janen remover"));
+        assert!(!wrong_artist_exact_title.matches_artist("jane remover"));
+
+        let s_exact = exact_match.relevance_score("jane remover", "push");
+        let s_wrong_artist = wrong_artist_exact_title.relevance_score("jane remover", "push");
+        let s_long = wrong_artist_long_title.relevance_score("jane remover", "push");
+        let s_folder_only = folder_only_wrong_track.relevance_score("jane remover", "push");
+
+        assert!(s_exact > s_wrong_artist + 150_000);
+        assert!(s_wrong_artist > s_long);
+        assert!(s_long > s_folder_only);
+
+        // Slight typo in artist still strongly outranks unrelated artists
+        let s_typo = exact_match.relevance_score("janen remover", "push");
+        assert!(s_typo > s_wrong_artist + 100_000);
     }
 }

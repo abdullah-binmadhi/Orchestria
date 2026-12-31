@@ -82,8 +82,11 @@ impl LinuxOutputStream {
             "--channels=2",
             &format!("--latency-msec={}", PACAT_LATENCY_MS),
             &format!("--process-time-msec={}", PACAT_PROCESS_MS),
+            "--volume=65536",
             "--client-name=Orchestria",
             "--stream-name=Orchestria DSP Output",
+            "--property=state.restore-props=false",
+            "--property=state.restore-target=false",
         ]);
         if let Some(sink) = target_sink {
             if !sink.is_empty() {
@@ -274,6 +277,11 @@ impl LinuxCaptureHandle {
                 "--channels=2",
                 &format!("--latency-msec={}", PAREC_LATENCY_MS),
                 &format!("--process-time-msec={}", PAREC_PROCESS_MS),
+                "--volume=65536",
+                "--client-name=Orchestria",
+                "--stream-name=Orchestria System Capture",
+                "--property=state.restore-props=false",
+                "--property=state.restore-target=false",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -423,6 +431,11 @@ pub(crate) fn min_safe_target_frames() -> usize {
 
 pub(crate) fn augment_available_inputs(_list: &mut Vec<String>) {}
 
+pub(crate) fn preferred_platform_outputs() -> Option<Vec<String>> {
+    let sinks = crate::driver::linux::list_physical_sinks();
+    (!sinks.is_empty()).then_some(sinks)
+}
+
 pub(crate) fn physical_output_device_id(_streamer: &AudioStreamer) -> Option<u32> {
     None
 }
@@ -497,7 +510,13 @@ where
 
     let mut local_config = config.clone();
     let sync_mode = streamer.sync_mode;
-    let linux_out = if is_linux_pipewire {
+    let selected_is_raw_alsa = streamer
+        .selected_output_name
+        .as_deref()
+        .map(|s| super::super::types::is_raw_alsa_pcm_name(&s.trim().to_ascii_lowercase()))
+        .unwrap_or(false);
+    let use_pacat = is_linux_pipewire || (target_sink.is_some() && !selected_is_raw_alsa);
+    let linux_out = if use_pacat {
         match LinuxOutputStream::start_pacat(
             sample_rate,
             sync_mode,
@@ -568,6 +587,7 @@ pub(crate) fn activate_capture(
             }
             let _ =
                 crate::driver::linux::set_default_sink(crate::driver::linux::ORCHESTRIA_LINUX_SINK);
+            crate::driver::linux::ensure_virtual_sink_audible();
         }
         Err(e) => return Err(e),
     }
@@ -645,6 +665,9 @@ pub(crate) fn terminate_platform(streamer: &mut AudioStreamer) {
 }
 
 pub(crate) fn heal_routing_platform(streamer: &mut AudioStreamer) {
+    if streamer.is_input_capture_enabled() && crate::driver::linux::is_virtual_sink_ready() {
+        crate::driver::linux::ensure_virtual_sink_audible();
+    }
     streamer.platform.last_linux_sink_poll_ms = 0;
     reconcile_active_linux_sink(streamer);
 }
@@ -659,11 +682,22 @@ fn reconcile_active_linux_sink(streamer: &mut AudioStreamer) {
         return;
     }
     let live_default = crate::driver::linux::get_default_sink();
-    let preferred = crate::driver::linux::select_preferred_linux_sink(
-        &available_sinks,
-        live_default.as_deref(),
-        streamer.platform.active_linux_sink.as_deref(),
-    );
+    let pinned = if streamer.user_pinned_output {
+        streamer
+            .selected_output_name
+            .as_deref()
+            .filter(|s| available_sinks.iter().any(|cand| cand == s))
+            .map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    let preferred = pinned.or_else(|| {
+        crate::driver::linux::select_preferred_linux_sink(
+            &available_sinks,
+            live_default.as_deref(),
+            streamer.platform.active_linux_sink.as_deref(),
+        )
+    });
     if let Some(new_sink) = preferred {
         let changed = streamer.platform.active_linux_sink.as_deref() != Some(new_sink.as_str());
         if changed {

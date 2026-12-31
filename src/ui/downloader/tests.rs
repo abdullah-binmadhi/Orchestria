@@ -3212,3 +3212,55 @@ async fn downloader_reopen_is_local_and_confirmation_queues_once() {
     assert_eq!(native.queued_filenames.lock().unwrap().len(), 1);
     assert!(log.lock().unwrap().is_empty());
 }
+
+#[test]
+fn test_deep_swarm_queries_preserve_artist_and_picker_displays_artist_column() {
+    let queries = build_deep_swarm_queries("Jane Remover", "Push", "", 8);
+    assert_eq!(queries.len(), 8);
+    assert!(
+        queries
+            .iter()
+            .all(|q| q.to_lowercase().contains("jane remover")),
+        "Every swarm query must preserve the artist when specified: {queries:?}"
+    );
+
+    let mut state = DownloaderState::new();
+    state.picker.is_open = true;
+    state.picker.target_artist = "Jane Remover".into();
+    state.picker.target_title = "Push".into();
+    state.picker.candidates = vec![NicotineCandidate {
+        username: "indie_peer".into(),
+        filename: r"@@music\Jane Remover\2026 - Push\01 - Push.flac".into(),
+        size_bytes: 31_900_000,
+        bitrate_kbps: Some(1411),
+        sample_rate: Some(44100),
+        bit_depth: Some(16),
+        speed_kbps: Some(415.0),
+        in_queue: 0,
+        score: 120.0,
+        probed_verdict: None,
+    }];
+    state.picker.selected_idx = 0;
+    state.picker.list_state.select(Some(0));
+
+    let buf = draw_picker(&mut state, 140, 32);
+    let mut rendered = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            rendered.push_str(buf[(x, y)].symbol());
+        }
+        rendered.push('\n');
+    }
+    assert!(
+        rendered.contains("Artist / Folder"),
+        "Picker table must include Artist / Folder column:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Jane Remover"),
+        "Picker must display inferred artist name:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Folder  :") && rendered.contains("File    :"),
+        "Track Details must display Folder and File lines:\n{rendered}"
+    );
+}

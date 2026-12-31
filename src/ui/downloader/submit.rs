@@ -353,22 +353,16 @@ impl DownloaderState {
                     }
                 }
 
-                // 2. Initiate paced search (specific artist+title, broad title, and album) and run progressive polling
+                // 2. Initiate artist-preserving search (specific artist+title, plus artist+album when known).
+                // Never fire a bare title-only query when an artist was specified: it floods results with
+                // unrelated artists and trips the early-break seed count before matching peers respond.
                 let specific_query = query.clone();
-                let broad_title_query = target.title().to_owned();
+                let target_artist = target.artist.trim().to_owned();
+                let target_title = target.title().trim().to_owned();
                 let search_id_1 = slsk.start_search(&specific_query).await;
-                let search_id_2 = if broad_title_query.len() >= 3
-                    && broad_title_query.to_lowercase() != specific_query.to_lowercase()
-                {
-                    slsk.start_search(&broad_title_query).await.ok()
-                } else {
-                    None
-                };
-                let search_id_3 = if !target.album.is_empty() {
-                    let album_q = build_nicotine_query(&target.artist, &target.album);
-                    if album_q.to_lowercase() != specific_query.to_lowercase()
-                        && album_q.to_lowercase() != broad_title_query.to_lowercase()
-                    {
+                let search_id_2 = if !target.album.is_empty() {
+                    let album_q = build_nicotine_query(&target_artist, &target.album);
+                    if !album_q.eq_ignore_ascii_case(&specific_query) {
                         slsk.start_search(&album_q).await.ok()
                     } else {
                         None
@@ -381,7 +375,7 @@ impl DownloaderState {
                     Ok(search_id) => {
                         let mut results = Vec::new();
 
-                        // Adaptive progressive polling loop (up to search_duration_secs, breaks as soon as results stabilize or target seeds met)
+                        // Adaptive progressive polling loop (up to search_duration_secs, breaks as soon as relevant results stabilize or target seeds met)
                         let mut last_count = 0;
                         let mut plateau_ticks = 0;
                         for tick in 1..=search_duration_secs {
@@ -396,11 +390,6 @@ impl DownloaderState {
                                     current_results.extend(res2);
                                 }
                             }
-                            if let Some(ref s3) = search_id_3 {
-                                if let Ok(res3) = slsk.get_search_results(s3).await {
-                                    current_results.extend(res3);
-                                }
-                            }
 
                             // Deduplicate results by (username, filename)
                             let mut seen = std::collections::HashSet::new();
@@ -411,8 +400,26 @@ impl DownloaderState {
                             let lossless_count = results
                                 .iter()
                                 .filter(|r| {
-                                    r.filename.to_lowercase().ends_with(".flac")
-                                        || r.filename.to_lowercase().ends_with(".wav")
+                                    let low = r.filename.to_lowercase();
+                                    if !(low.ends_with(".flac") || low.ends_with(".wav")) {
+                                        return false;
+                                    }
+                                    let probe = NicotineCandidate {
+                                        filename: r.filename.clone(),
+                                        ..Default::default()
+                                    };
+                                    if !target_artist.is_empty()
+                                        && !probe.matches_artist(&target_artist)
+                                    {
+                                        return false;
+                                    }
+                                    if target.scope == DownloadScope::Track
+                                        && !target_title.is_empty()
+                                        && search_id_2.is_some()
+                                    {
+                                        return probe.matches_title(&target_title);
+                                    }
+                                    true
                                 })
                                 .count();
 
@@ -430,11 +437,11 @@ impl DownloaderState {
                                     15.0 + (tick as f32) * (10.0 / search_duration_secs.max(1) as f32),
                                     format!("Swarm ({}/{}s)", tick, search_duration_secs),
                                     "--:--".into(),
-                                    Some(format!("Hunting Soulseek peers for '{}' ({}/{}s, {} lossless seeds)...", query, tick, search_duration_secs, lossless_count)),
+                                    Some(format!("Hunting Soulseek peers for '{}' ({}/{}s, {} matching lossless seeds)...", query, tick, search_duration_secs, lossless_count)),
                                 ))
                                 .await;
 
-                            // Early break: if target seeds reached, or if at least 1 seed found and count has plateaued for 2 consecutive ticks after tick 5
+                            // Early break: if target seeds reached, or if at least 1 matching seed found and count has plateaued for 2 consecutive ticks after tick 5
                             if (lossless_count >= target_seeds)
                                 || (tick >= 5 && lossless_count >= 1 && plateau_ticks >= 2)
                             {
@@ -446,9 +453,6 @@ impl DownloaderState {
                         let _ = slsk.delete_search(&search_id).await;
                         if let Some(ref s2) = search_id_2 {
                             let _ = slsk.delete_search(s2).await;
-                        }
-                        if let Some(ref s3) = search_id_3 {
-                            let _ = slsk.delete_search(s3).await;
                         }
                         // Strict NAT wall detector: promotes Native -> slskd silently after 2 consecutive empty searches
                         let _ = slsk.record_search_completed(results.len()).await;
@@ -473,13 +477,17 @@ impl DownloaderState {
                             c.score = score_candidate(c);
                         }
                         candidates.sort_by(|a, b| {
-                            b.score
-                                .partial_cmp(&a.score)
-                                .unwrap_or(std::cmp::Ordering::Equal)
+                            let rel_a = a.relevance_score(&target_artist, &target_title);
+                            let rel_b = b.relevance_score(&target_artist, &target_title);
+                            rel_b.cmp(&rel_a).then_with(|| {
+                                b.score
+                                    .partial_cmp(&a.score)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
                         });
 
                         if policy == AcquisitionPolicy::LosslessOnly {
-                            let lossless: Vec<NicotineCandidate> = candidates
+                            let mut lossless: Vec<NicotineCandidate> = candidates
                                 .iter()
                                 .filter(|c| {
                                     c.is_flac()
@@ -488,6 +496,11 @@ impl DownloaderState {
                                 })
                                 .cloned()
                                 .collect();
+                            if !target_artist.is_empty()
+                                && lossless.iter().any(|c| c.matches_artist(&target_artist))
+                            {
+                                lossless.retain(|c| c.matches_artist(&target_artist));
+                            }
 
                             let _ = tx
                                 .send(JobEvent::Progress(
@@ -508,7 +521,9 @@ impl DownloaderState {
 
                         if policy == AcquisitionPolicy::Fallback {
                             if let Some(best) = candidates.first() {
-                                if best.is_flac() || best.score >= 40.0 {
+                                let artist_ok =
+                                    target_artist.is_empty() || best.matches_artist(&target_artist);
+                                if artist_ok && (best.is_flac() || best.score >= 40.0) {
                                     let _ = slsk
                                         .queue_download(
                                             &best.username,

@@ -144,6 +144,10 @@ pub(crate) fn augment_available_inputs(list: &mut Vec<String>) {
     }
 }
 
+pub(crate) fn preferred_platform_outputs() -> Option<Vec<String>> {
+    None
+}
+
 pub(crate) fn physical_output_device_id(streamer: &AudioStreamer) -> Option<u32> {
     let out_name = streamer.active_output_name();
     if !crate::driver::is_virtual_audio_device_name(&out_name) {

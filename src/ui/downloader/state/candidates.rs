@@ -94,8 +94,17 @@ impl DownloaderState {
                     None
                 };
 
+                let artist = tracks.iter().find_map(|t| {
+                    NicotineCandidate {
+                        filename: t.filename.clone(),
+                        ..Default::default()
+                    }
+                    .inferred_artist()
+                });
+
                 AlbumReleaseCluster {
                     username,
+                    artist,
                     directory,
                     tracks,
                     companion_images,
@@ -331,8 +340,15 @@ impl DownloaderState {
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| {
-                    let combined = format!("{} {} {}", c.filename, c.directory_name(), c.username)
-                        .to_lowercase();
+                    let combined = format!(
+                        "{} {} {} {} {}",
+                        c.filename,
+                        c.directory_name(),
+                        c.inferred_artist().unwrap_or_default(),
+                        c.folder_context(),
+                        c.username
+                    )
+                    .to_lowercase();
                     let clean_combined: String = combined
                         .chars()
                         .map(|ch| {

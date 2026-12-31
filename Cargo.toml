@@ -1,6 +1,6 @@
 [package]
 name = "orchestria"
-version = "1.5.7"
+version = "1.5.8"
 edition = "2021"
 authors = ["Orchestria Team"]
 description = "Tune your headphones across apps. Play and organize your music from the terminal."

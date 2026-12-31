@@ -49,6 +49,10 @@ impl AudioStreamer {
             return vec!["Default Audio Output".to_string()];
         }
 
+        if let Some(sinks) = platform::preferred_platform_outputs() {
+            return sinks;
+        }
+
         let host = cpal::default_host();
         let mut list = Vec::new();
         if let Ok(devs) = host.output_devices() {
@@ -188,6 +192,10 @@ impl AudioStreamer {
         let (_, out_dev) = self.find_devices();
         out_dev
             .and_then(|d| d.name().ok())
+            .filter(|n| {
+                let low = n.trim().to_ascii_lowercase();
+                low != "pipewire" && low != "default" && low != "pulse"
+            })
             .or_else(|| Self::available_output_names().into_iter().next())
             .unwrap_or_else(|| "Default Output".to_string())
     }
