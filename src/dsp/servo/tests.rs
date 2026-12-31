@@ -840,19 +840,22 @@ fn a2_full_ready_and_retire_queues_stay_bounded_and_recover() {
         }
     }
     assert!(ctrl.resampler_stats().ready_queued <= RESAMPLER_QUEUE_CAP);
-    for _ in 0..(RESAMPLER_QUEUE_CAP + 4) {
+    // Drain ready_rx across simulated callbacks while giving the worker a chance to drain
+    // retire_rx whenever the bounded retirement ring fills up (otherwise `read()` must refuse
+    // to swap until a retirement slot is free).
+    let adopt_deadline = Instant::now() + Duration::from_secs(2);
+    while ctrl.applied_config_generation() != last_gen && Instant::now() < adopt_deadline {
         reader.read(&mut out);
         if ctrl.applied_config_generation() == last_gen {
             break;
+        }
+        if ctrl.resampler_stats().ready_queued == 0
+            || ctrl.resampler_stats().retire_queued >= RESAMPLER_QUEUE_CAP
+        {
+            thread::sleep(Duration::from_millis(1));
         }
     }
     assert!(ctrl.wait_for_config_published(last_gen, Duration::from_secs(2)));
-    for _ in 0..(RESAMPLER_QUEUE_CAP + 2) {
-        reader.read(&mut out);
-        if ctrl.applied_config_generation() == last_gen {
-            break;
-        }
-    }
     assert_eq!(ctrl.applied_config_generation(), last_gen);
     assert!(ctrl.wait_for_retirement_drain(Duration::from_secs(2)));
 

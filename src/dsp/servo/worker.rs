@@ -150,6 +150,7 @@ fn resampler_worker_loop(
                 destroy_resampler_config(stale, &shared);
             }
             if notify_ready {
+                drain_retired_configs(&mut retire_rx, &shared);
                 shared.worker_cvar.notify_all();
             }
         }
@@ -289,6 +290,7 @@ fn resampler_worker_loop(
                     destroy_resampler_config(stale, &shared);
                 }
                 if notify_ready {
+                    drain_retired_configs(&mut retire_rx, &shared);
                     shared.worker_cvar.notify_all();
                 }
             }
