@@ -23,7 +23,7 @@ pub use orchestrator::SoulseekOrchestrator;
 pub use slskd_backend::SlskdBackend;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::harvest::slskd::{
         SlskdFileResult, SlskdServerStatus, SlskdTransferFile, SoulseekLoginStatus,
@@ -34,7 +34,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// Configurable mock backend for deterministic fault-injection chaos tests.
-    struct MockSoulseekBackend {
+    pub(crate) struct MockSoulseekBackend {
         kind: SoulseekBackendKind,
         online: AtomicBool,
         connect_calls: AtomicUsize,
@@ -44,12 +44,15 @@ mod tests {
         policy_result: Mutex<Result<(), SoulseekError>>,
         search_results: Mutex<Vec<SlskdFileResult>>,
         transfers: Mutex<Vec<SlskdTransferFile>>,
-        queued_filenames: Mutex<Vec<(String, String)>>,
+        pub(crate) queued_filenames: Mutex<Vec<(String, String)>>,
         event_log: Arc<Mutex<Vec<String>>>,
     }
 
     impl MockSoulseekBackend {
-        fn new(kind: SoulseekBackendKind, event_log: Arc<Mutex<Vec<String>>>) -> Arc<Self> {
+        pub(crate) fn new(
+            kind: SoulseekBackendKind,
+            event_log: Arc<Mutex<Vec<String>>>,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 kind,
                 online: AtomicBool::new(false),
@@ -227,7 +230,7 @@ mod tests {
         }
     }
 
-    fn temp_guard(name: &str) -> EdgeGuard {
+    pub(crate) fn temp_guard(name: &str) -> EdgeGuard {
         let p = std::env::temp_dir().join(format!(
             "orchestria_chaos_{}_{}.jsonl",
             name,
@@ -235,69 +238,6 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&p);
         EdgeGuard::new(AnomalyJournal::new(p, 4096))
-    }
-
-    #[tokio::test]
-    async fn downloader_reopen_is_local_and_confirmation_queues_once() {
-        use crate::ui::downloader::{
-            AcquisitionPolicy, DownloadJob, DownloadRequest, DownloaderState, JobPhase, Mp3Quality,
-        };
-        use crossterm::event::KeyCode;
-        let log = Arc::new(Mutex::new(Vec::new()));
-        let native = MockSoulseekBackend::new(SoulseekBackendKind::Native, log.clone());
-        let slskd = MockSoulseekBackend::new(SoulseekBackendKind::Slskd, log.clone());
-        let mut state = DownloaderState::new();
-        state.soulseek = Arc::new(SoulseekOrchestrator::with_backends(
-            native.clone(),
-            slskd,
-            temp_guard("queue_reopen"),
-            Duration::ZERO,
-        ));
-        let candidate = crate::harvest::nicotine::NicotineCandidate {
-            username: "peer".into(),
-            filename: "album/push.flac".into(),
-            size_bytes: 30_000_000,
-            bitrate_kbps: Some(1411),
-            sample_rate: Some(44100),
-            bit_depth: Some(16),
-            speed_kbps: Some(500.0),
-            in_queue: 0,
-            score: 90.0,
-            probed_verdict: None,
-        };
-        state.queue.push(DownloadJob {
-            id: 1,
-            search: Default::default(),
-            request: DownloadRequest::from_text("jane remover - push"),
-            attempt: 1,
-            resolved: None,
-            selected_file: None,
-            display_name: "jane remover - push".into(),
-            output_path: None,
-            quality: Mp3Quality::FlacLossless,
-            policy: AcquisitionPolicy::LosslessOnly,
-            phase: JobPhase::AwaitingSelection(vec![candidate], vec![]),
-            progress: 25.0,
-            speed: "Select".into(),
-            eta: "--:--".into(),
-            spectral_verdict: None,
-        });
-        state.handle_key(KeyCode::Enter);
-        state.handle_key(KeyCode::Char('u'));
-        for _ in 0..3 {
-            state.handle_key(KeyCode::Esc);
-            state.handle_key(KeyCode::Enter);
-            assert_eq!(state.picker.pending_job_id, Some(1));
-        }
-        tokio::task::yield_now().await;
-        assert!(log.lock().unwrap().is_empty());
-        assert!(native.queued_filenames.lock().unwrap().is_empty());
-        state.confirm_lossless_selection();
-        state.confirm_lossless_selection();
-        assert_eq!(state.queue.jobs[0].phase, JobPhase::Queued);
-        tokio::task::yield_now().await;
-        assert_eq!(native.queued_filenames.lock().unwrap().len(), 1);
-        assert!(log.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
