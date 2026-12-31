@@ -5,13 +5,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph};
 
-use crate::harvest::soulseek::SoulseekOrchestrator;
 use crate::ui::theme::ThemePalette;
 
 use super::state::DownloaderState;
-use super::types::{
-    safe_truncate, wrap_text_to_chunks, DownloaderHitboxes, DownloaderTab, JobPhase, FREQ_LABELS,
-};
+use super::types::{safe_truncate, DownloaderHitboxes, DownloaderTab, JobPhase, FREQ_LABELS};
 
 impl DownloaderState {
     pub fn render(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
@@ -84,7 +81,7 @@ impl DownloaderState {
 
         // Right side: [ + Search & Download (S) ] and [ ● Soulseek: @user ]
         let search_btn_label = " [ + Search & Download (S) ] ";
-        let is_soulseek_online = SoulseekOrchestrator::global().is_online();
+        let is_soulseek_online = self.soulseek.is_online();
         let (slsk_label, slsk_color) = if is_soulseek_online {
             if let Some(ref u) = self.active_soulseek_user {
                 (
@@ -147,8 +144,14 @@ impl DownloaderState {
         }
 
         // 3. Modals & Overlays
+        if self.is_capturing_input() {
+            self.hitboxes.queue_row_rects.clear();
+            self.hitboxes.queue_actions.clear();
+        }
         if self.export_modal.is_open {
             self.render_export_modal(f, area, theme);
+        } else if self.details_job_id.is_some() {
+            self.render_job_details(f, area, theme);
         } else if self.adv_search.is_open {
             self.render_advanced_search_modal(f, area, theme);
         } else if self.picker.is_open {
@@ -164,8 +167,8 @@ impl DownloaderState {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Min(8),    // Downloads Queue (maximum breathing room!)
-                Constraint::Length(5), // Plain-English Audio Quality Check
+                Constraint::Min(5),
+                Constraint::Length(if area.height >= 12 { 5 } else { 3 }),
             ])
             .split(area);
 
@@ -224,217 +227,167 @@ impl DownloaderState {
             ];
             f.render_widget(Paragraph::new(empty_text), table_inner);
         } else {
-            let mut item_heights: Vec<u16> = Vec::with_capacity(self.queue.jobs.len());
-            let items: Vec<ListItem> = self
+            use crate::ui::streaming_hub::pad_display_str;
+            let width = table_inner.width as usize;
+            let compact = width < 82;
+            let mut rows = table_inner;
+            if rows.height >= 4 {
+                rows.height -= 1;
+                let help = if compact {
+                    " ↑↓ Select   Enter Open   S Search"
+                } else {
+                    " ↑↓ or j/k Select    Enter Open    S New search    D Remove"
+                };
+                f.render_widget(
+                    Paragraph::new(help).style(Style::default().fg(theme.text_dim)),
+                    Rect::new(rows.x, rows.bottom(), rows.width, 1),
+                );
+            }
+            if rows.width == 0 || rows.height == 0 {
+                return;
+            }
+            let selected = self.queue.selected_index();
+            self.queue.list_state.select(selected);
+            let mut bounds = Vec::new();
+            let items: Vec<_> = self
                 .queue
                 .jobs
                 .iter()
-                .enumerate()
-                .map(|(i, j)| {
-                    let is_sel = i == self.queue.selected_idx;
-                    let phase_color = match j.phase {
-                        JobPhase::Completed => theme.success,
-                        JobPhase::Failed(_) => theme.error,
-                        JobPhase::Downloading | JobPhase::Auditing => theme.accent,
-                        _ => theme.text_dim,
-                    };
-
-                    let prefix = if is_sel { "> " } else { "  " };
-                    let avail_w = table_inner.width as usize;
-                    let (bar_width, title_col_w) = if avail_w < 95 {
-                        (10, avail_w.saturating_sub(74).clamp(14, 30))
-                    } else if avail_w < 120 {
-                        (14, avail_w.saturating_sub(78).clamp(20, 36))
+                .map(|job| {
+                    let active = self.queue.selected_id == Some(job.id);
+                    let prefix = format!("{} #{} ", if active { ">" } else { " " }, job.id);
+                    let (status, action) = job.queue_status();
+                    let action = if width < action.len() { "↵" } else { action };
+                    let action_width = Line::from(action).width();
+                    let body_width = width.saturating_sub(action_width);
+                    let title_width = if compact {
+                        width
                     } else {
-                        (16, avail_w.saturating_sub(82).clamp(24, 48))
+                        body_width.saturating_sub(44)
                     };
-                    let filled = ((j.progress / 100.0) * bar_width as f32) as usize;
-                    let bar = format!(
-                        "[{}{}]",
-                        "=".repeat(filled.min(bar_width)),
-                        " ".repeat(bar_width.saturating_sub(filled))
-                    );
-
-                    let disp_chars: Vec<char> = j.display_name.chars().collect();
-                    let display_title = if disp_chars.len() <= title_col_w {
-                        format!("{:<w$}", j.display_name, w = title_col_w)
-                    } else {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let tape_content = format!("{}    ***    ", j.display_name);
-                        let chars: Vec<char> = tape_content.chars().collect();
-                        let tape_len = chars.len();
-                        let step = (now_ms / 200) as usize;
-                        let offset = step % tape_len;
-                        let mut window = String::with_capacity(title_col_w);
-                        for k in 0..title_col_w {
-                            window.push(chars[(offset + k) % tape_len]);
-                        }
-                        window
-                    };
-
-                    let main_line = format!(
-                        "{}#{:<2} {} {:<12} {:<14} {:>4.0}% {} {:<10} {}",
+                    let title = format!(
+                        "{}{}",
                         prefix,
-                        j.id,
-                        display_title,
-                        j.quality.label(),
-                        j.phase.short_label(),
-                        j.progress,
-                        bar,
-                        j.speed,
-                        j.eta
+                        pad_display_str(
+                            &job.display_name,
+                            title_width.saturating_sub(prefix.len())
+                        )
                     );
-
-                    let mut item_lines = vec![Line::from(main_line)];
-
-                    if let JobPhase::Failed(ref err) = j.phase {
-                        let avail_w = (table_inner.width as usize).saturating_sub(12).max(35);
-                        let err_chunks = wrap_text_to_chunks(err, avail_w);
-                        for (c_idx, chk) in err_chunks.iter().enumerate() {
-                            let pfx = if c_idx == 0 {
-                                "      └─ Error: "
-                            } else {
-                                "                "
-                            };
-                            item_lines.push(Line::from(vec![
-                                Span::styled(
-                                    pfx,
-                                    Style::default()
-                                        .fg(theme.error)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(chk.clone(), Style::default().fg(theme.error)),
-                            ]));
+                    let mut lines = Vec::new();
+                    let body = if compact && rows.height > 1 {
+                        lines.push(Line::from(title));
+                        format!("   {status}")
+                    } else if compact {
+                        title
+                    } else {
+                        format!(
+                            "{}{} {}",
+                            title,
+                            pad_display_str(job.quality.label(), 15),
+                            status
+                        )
+                    };
+                    lines.push(Line::from(vec![
+                        Span::raw(pad_display_str(&body, body_width)),
+                        Span::styled(
+                            action,
+                            Style::default()
+                                .fg(theme.secondary)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    let button_line = lines.len() - 1;
+                    if let JobPhase::Failed(reason) = &job.phase {
+                        let limit = (rows.height as usize).saturating_sub(lines.len());
+                        if width > 5 && limit > 0 {
+                            lines.extend(
+                                super::types::wrap_text_to_chunks(reason, width - 4)
+                                    .into_iter()
+                                    .take(limit)
+                                    .map(|line| Line::from(format!("    {line}"))),
+                            );
                         }
                     }
-
-                    item_heights.push(item_lines.len() as u16);
-
-                    let style = if is_sel {
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(phase_color)
+                    bounds.push((
+                        job.id,
+                        lines.len() as u16,
+                        button_line as u16,
+                        (action_width as u16).min(rows.width),
+                    ));
+                    let color = match job.phase {
+                        JobPhase::Completed => theme.success,
+                        JobPhase::Failed(_) => theme.error,
+                        _ => theme.text,
                     };
-
-                    ListItem::new(item_lines).style(style)
+                    ListItem::new(lines).style(Style::default().fg(color))
                 })
                 .collect();
-
             let list = List::new(items).highlight_style(
                 Style::default()
                     .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
             );
-            f.render_stateful_widget(list, table_inner, &mut self.queue.list_state);
-
-            // Record exact visible row rectangles for left-click & right-click hit-testing
-            let offset = self.queue.list_state.offset();
-            let mut cur_y = table_inner.y;
-            let max_y = table_inner.y + table_inner.height;
-            for (idx, h) in item_heights.iter().enumerate().skip(offset) {
-                if cur_y >= max_y {
+            f.render_stateful_widget(list, rows, &mut self.queue.list_state);
+            let mut y = rows.y;
+            for &(id, height, button_line, button_width) in
+                bounds.iter().skip(self.queue.list_state.offset())
+            {
+                if height > rows.bottom().saturating_sub(y) {
                     break;
                 }
-                let clipped_h = (*h).min(max_y.saturating_sub(cur_y));
-                self.hitboxes.queue_row_rects.push((
-                    Rect::new(table_inner.x, cur_y, table_inner.width, clipped_h),
-                    idx,
+                self.hitboxes
+                    .queue_row_rects
+                    .push((Rect::new(rows.x, y, rows.width, height), id));
+                self.hitboxes.queue_actions.push((
+                    Rect::new(
+                        rows.right().saturating_sub(button_width),
+                        y + button_line,
+                        button_width,
+                        1,
+                    ),
+                    id,
                 ));
-                cur_y = cur_y.saturating_add(*h);
+                y += height;
             }
         }
 
-        // 2. Plain-English Audio Quality Check Pane
-        let is_failed = self
+        let title = self
             .queue
-            .jobs
-            .get(self.queue.selected_idx)
-            .map(|j| matches!(j.phase, JobPhase::Failed(_)))
-            .unwrap_or(false);
-        let (audit_title, audit_border_color) = if is_failed {
-            (" Download Issue ", theme.error)
-        } else {
-            (" Audio Quality Check ", theme.secondary)
-        };
-
-        let audit_block = Block::default()
-            .title(audit_title)
+            .selected()
+            .map(|job| format!(" #{} · {} ", job.id, job.display_name))
+            .unwrap_or_else(|| " Download details ".into());
+        let block = Block::default()
+            .title(title)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(audit_border_color));
-        let audit_inner = audit_block.inner(chunks[1]);
-        f.render_widget(audit_block, chunks[1]);
-
-        let audit_lines = if let Some(job) = self.queue.jobs.get(self.queue.selected_idx) {
-            match &job.phase {
-                JobPhase::Failed(err) => {
-                    let mut lines = vec![Line::from(vec![
-                        Span::styled(
-                            format!(" Track: {} · {} · ", job.display_name, job.quality.label()),
-                            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            "Failed",
-                            Style::default()
-                                .fg(theme.error)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ])];
-                    let avail_w = (audit_inner.width as usize).saturating_sub(14).max(35);
-                    let err_chunks = wrap_text_to_chunks(err, avail_w);
-                    for (idx, chk) in err_chunks.iter().take(2).enumerate() {
-                        let pfx = if idx == 0 { " Reason: " } else { "         " };
-                        lines.push(Line::from(vec![
-                            Span::styled(
-                                pfx,
-                                Style::default()
-                                    .fg(theme.error)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(chk.clone(), Style::default().fg(theme.text)),
-                        ]));
-                    }
-                    lines
-                }
-                _ => {
-                    let verdict = job
-                        .spectral_verdict
-                        .as_deref()
-                        .unwrap_or("Waiting for download to finish...");
-                    vec![
-                        Line::from(vec![Span::styled(
-                            format!(" Selected: {}  ({})", job.display_name, job.quality.label()),
-                            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-                        )]),
-                        Line::from(vec![
-                            Span::styled(" Result:   ", Style::default().fg(theme.text_dim)),
-                            Span::styled(
-                                verdict,
-                                Style::default().fg(
-                                    if verdict.contains("TRUE") || verdict.contains("Authentic") {
-                                        theme.success
-                                    } else {
-                                        theme.warning
-                                    },
-                                ),
-                            ),
-                        ]),
-                    ]
-                }
+            .border_style(Style::default().fg(theme.secondary));
+        let inner = block.inner(chunks[1]);
+        f.render_widget(block, chunks[1]);
+        if let Some(job) = self.queue.selected() {
+            let (status, action) = job.queue_status();
+            let mut lines = vec![Line::from(format!(" {status}    Enter {action}"))];
+            if let Some(file) = &job.selected_file {
+                lines.push(Line::from(format!(" File  {file}")));
             }
-        } else {
-            vec![Line::from(vec![Span::styled(
-                " Select a track in the queue to check its audio quality and tags.",
-                Style::default().fg(theme.text_dim),
-            )])]
-        };
-
-        f.render_widget(Paragraph::new(audit_lines), audit_inner);
+            if matches!(
+                job.phase,
+                JobPhase::AwaitingSelection(..) | JobPhase::Choosing(_)
+            ) {
+                if let Some(at) = job.search.found_at {
+                    let age = at.elapsed().unwrap_or_default().as_secs();
+                    lines.push(Line::from(format!(
+                        " Last search  {age}s ago · {}s window",
+                        job.search.duration_secs
+                    )));
+                }
+            } else if let Some(verdict) = &job.spectral_verdict {
+                lines.push(Line::from(format!(" {verdict}")));
+            }
+            f.render_widget(
+                Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+                inner,
+            );
+        }
     }
 
     fn render_eq_tab(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
@@ -668,7 +621,7 @@ impl DownloaderState {
 
         // 1. Track Info & Seek Bar
         let loaded_info = self.player.track_info();
-        let selected_job = self.queue.jobs.get(self.queue.selected_idx);
+        let selected_job = self.queue.selected();
         let track_title = loaded_info
             .as_ref()
             .map(|i| i.title.clone())

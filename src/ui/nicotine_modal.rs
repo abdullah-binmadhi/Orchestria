@@ -16,6 +16,8 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use std::sync::mpsc;
 
+mod sharing;
+
 const CONNECT_SPINNER_FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
 
 #[derive(Debug, Clone)]
@@ -28,6 +30,7 @@ pub enum SoulseekConnectEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NicotineModalView {
     Accounts,
+    Sharing,
     ManualEntry,
     Candidates,
 }
@@ -51,6 +54,7 @@ pub struct NicotineModalHitboxes {
     pub btn_logout: Rect,
     pub btn_remove: Rect,
     pub btn_sharing: Rect,
+    pub btn_details: Rect,
     pub btn_manual: Rect,
     pub btn_scan: Rect,
     pub btn_close: Rect,
@@ -79,6 +83,7 @@ pub struct NicotineModal {
     spinner_idx: usize,
     connect_rx: Option<mpsc::Receiver<SoulseekConnectEvent>>,
     pub hitboxes: NicotineModalHitboxes,
+    sharing: sharing::SharingPanel,
 }
 
 impl NicotineModal {
@@ -113,6 +118,7 @@ impl NicotineModal {
             spinner_idx: 0,
             connect_rx: None,
             hitboxes: NicotineModalHitboxes::default(),
+            sharing: sharing::SharingPanel::default(),
         }
     }
 
@@ -151,7 +157,13 @@ impl NicotineModal {
                 if rect_contains(hb.btn_remove, col, row) {
                     return self.handle_key(KeyCode::Char('x'));
                 }
-                if rect_contains(hb.btn_sharing, col, row) {
+                if rect_contains(hb.btn_details, col, row) {
+                    return self.handle_key(KeyCode::Char('h'));
+                }
+                if !self.sharing.external()
+                    && (rect_contains(hb.btn_sharing, col, row)
+                        || rect_contains(self.sharing.account_toggle, col, row))
+                {
                     return self.handle_key(KeyCode::Char('s'));
                 }
                 if rect_contains(hb.btn_manual, col, row) {
@@ -162,6 +174,12 @@ impl NicotineModal {
                 }
                 if rect_contains(hb.btn_close, col, row) {
                     return self.handle_key(KeyCode::Esc);
+                }
+                None
+            }
+            NicotineModalView::Sharing => {
+                if let Some(key) = self.sharing.click(col, row) {
+                    return self.handle_key(key);
                 }
                 None
             }
@@ -253,8 +271,24 @@ impl NicotineModal {
         });
     }
 
+    pub(super) fn exit_activity(&self) -> String {
+        self.sharing.activity()
+    }
+
     /// Non-blocking poll invoked on each UI tick to receive live Soulseek connection progress.
     pub fn poll_connect_worker(&mut self) -> Option<NicotineModalAction> {
+        self.poll_with_sharing(false)
+    }
+
+    pub(super) fn poll_with_sharing(&mut self, exit_sharing: bool) -> Option<NicotineModalAction> {
+        self.sharing.poll(
+            exit_sharing
+                || self.is_open
+                    && matches!(
+                        self.view_mode,
+                        NicotineModalView::Accounts | NicotineModalView::Sharing
+                    ),
+        );
         if self.is_connecting {
             self.spinner_idx = (self.spinner_idx + 1) % CONNECT_SPINNER_FRAMES.len();
         }
@@ -414,18 +448,13 @@ impl NicotineModal {
                     self.connect_error = None;
                     None
                 }
+                KeyCode::Char('h') | KeyCode::Char('H') => {
+                    self.view_mode = NicotineModalView::Sharing;
+                    self.sharing.open();
+                    None
+                }
                 KeyCode::Char('s') | KeyCode::Char('S') => {
-                    let next = SoulseekOrchestrator::global().toggle_share_policy_sync();
-                    self.status_msg = format!("Sharing mode updated: {}", next.ui_label());
-                    std::thread::spawn(move || {
-                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                        {
-                            let _ =
-                                rt.block_on(SoulseekOrchestrator::global().set_share_policy(next));
-                        }
-                    });
+                    self.sharing.toggle();
                     None
                 }
                 KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -447,6 +476,12 @@ impl NicotineModal {
                 }
                 _ => None,
             },
+            NicotineModalView::Sharing => {
+                if self.sharing.key(code) {
+                    self.view_mode = NicotineModalView::Accounts;
+                }
+                None
+            }
             NicotineModalView::ManualEntry => match code {
                 KeyCode::Esc => {
                     self.view_mode = NicotineModalView::Accounts;
@@ -558,6 +593,11 @@ impl NicotineModal {
         self.hitboxes = NicotineModalHitboxes::default();
 
         let popup_width = (area.width * 85 / 100).max(64).min(area.width);
+        let popup_width = if self.view_mode == NicotineModalView::Sharing {
+            area.width.min(112)
+        } else {
+            popup_width
+        };
         let popup_height = (area.height * 80 / 100).max(18).min(area.height);
         let x = (area.width.saturating_sub(popup_width)) / 2;
         let y = (area.height.saturating_sub(popup_height)) / 2;
@@ -569,6 +609,9 @@ impl NicotineModal {
         let border_style = Style::default().fg(palette.accent);
 
         match self.view_mode {
+            NicotineModalView::Sharing => {
+                self.sharing.render(frame, modal_area, palette);
+            }
             NicotineModalView::Accounts => {
                 self.render_accounts_view(frame, modal_area, border_style, palette)
             }
@@ -614,7 +657,7 @@ impl NicotineModal {
         // Header status & connection health (engine-agnostic)
         let orch = SoulseekOrchestrator::global();
         let soulseek_online = orch.is_online();
-        let share_policy = orch.share_policy();
+        let share_policy = self.sharing.settings().policy;
         let daemon_badge = if self.is_connecting {
             let spin = CONNECT_SPINNER_FRAMES[self.spinner_idx % CONNECT_SPINNER_FRAMES.len()];
             Span::styled(
@@ -653,38 +696,34 @@ impl NicotineModal {
             Color::DarkGray
         };
 
+        let controls = if self.sharing.external() {
+            " [H] Sharing  "
+        } else {
+            " [H] Sharing  [S] Polite / Off "
+        };
+        let buttons = Rect::new(layout[0].x, layout[0].y + 1, layout[0].width, 1);
+        self.hitboxes.btn_details = Rect::new(buttons.x, buttons.y, 12.min(buttons.width), 1);
         let header_p = Paragraph::new(vec![
             Line::from(vec![
-                Span::styled(
-                    " STATUS: ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(&self.status_msg, Style::default().fg(status_color)),
-                Span::raw("  "),
                 daemon_badge,
+                Span::styled(&self.status_msg, Style::default().fg(status_color)),
             ]),
             Line::from(vec![
-                Span::styled(
-                    " SHARING: ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    share_policy.ui_label(),
-                    Style::default()
-                        .fg(share_color)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    "  ([S] Toggle Polite / Off)",
-                    Style::default().fg(Color::DarkGray),
-                ),
+                Span::styled(controls, Style::default().fg(palette.accent)),
+                Span::styled(self.sharing.summary(), Style::default().fg(share_color)),
             ]),
+            Line::from(Span::styled(
+                self.sharing.status(),
+                Style::default().fg(Color::Yellow),
+            )),
         ]);
         frame.render_widget(header_p, layout[0]);
+        self.sharing.account_toggle = Rect::new(
+            buttons.x + 13,
+            buttons.y,
+            buttons.width.saturating_sub(13).min(17),
+            1,
+        );
 
         if self.accounts.is_empty() {
             let guidance = vec![
@@ -701,7 +740,11 @@ impl NicotineModal {
             frame.render_widget(guidance_p, layout[1]);
 
             let b_manual = " [M] Manual Entry ";
-            let b_sharing = " [S] Toggle Sharing ";
+            let b_sharing = if self.sharing.external() {
+                ""
+            } else {
+                " [S] Polite / Off "
+            };
             let b_scan = " [R] Re-Scan Storage ";
             let b_close = " [Esc] Dismiss ";
             let sep = " | ";
@@ -710,31 +753,34 @@ impl NicotineModal {
             let sw = sep.chars().count() as u16;
             self.hitboxes.btn_manual = Rect::new(fx, fy, b_manual.chars().count() as u16, 1);
             fx += b_manual.chars().count() as u16 + sw;
-            self.hitboxes.btn_sharing = Rect::new(fx, fy, b_sharing.chars().count() as u16, 1);
-            fx += b_sharing.chars().count() as u16 + sw;
+            if !b_sharing.is_empty() {
+                self.hitboxes.btn_sharing = Rect::new(fx, fy, b_sharing.chars().count() as u16, 1);
+                fx += b_sharing.chars().count() as u16 + sw;
+            }
             self.hitboxes.btn_scan = Rect::new(fx, fy, b_scan.chars().count() as u16, 1);
             fx += b_scan.chars().count() as u16 + sw;
             self.hitboxes.btn_close = Rect::new(fx, fy, b_close.chars().count() as u16, 1);
 
-            let footer = Line::from(vec![
-                Span::styled(
-                    b_manual,
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(sep),
-                Span::styled(
+            let mut footer_spans = vec![Span::styled(
+                b_manual,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if !b_sharing.is_empty() {
+                footer_spans.push(Span::raw(sep));
+                footer_spans.push(Span::styled(
                     b_sharing,
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(sep),
-                Span::styled(b_scan, Style::default().fg(Color::Green)),
-                Span::raw(sep),
-                Span::styled(b_close, Style::default().fg(Color::DarkGray)),
-            ]);
+                ));
+            }
+            footer_spans.push(Span::raw(sep));
+            footer_spans.push(Span::styled(b_scan, Style::default().fg(Color::Green)));
+            footer_spans.push(Span::raw(sep));
+            footer_spans.push(Span::styled(b_close, Style::default().fg(Color::DarkGray)));
+            let footer = Line::from(footer_spans);
             frame.render_widget(Paragraph::new(footer), layout[2]);
         } else {
             let mut list_lines = Vec::new();
@@ -827,7 +873,11 @@ impl NicotineModal {
             let b_sign = " [Enter] Sign In ";
             let b_logout = " [L] Logout ";
             let b_remove = " [X] Remove ";
-            let b_sharing = " [S] Sharing ";
+            let b_sharing = if self.sharing.external() {
+                ""
+            } else {
+                " [S] Polite / Off "
+            };
             let b_manual = " [M] Manual ";
             let b_scan = " [R] Scan ";
             let b_close = " [Esc] Close ";
@@ -835,16 +885,22 @@ impl NicotineModal {
             let sw = sep.chars().count() as u16;
             let max_x = layout[2].x.saturating_add(layout[2].width);
 
-            // Split cleanly across 2 rows whenever the modal is narrower than all 7 buttons on 1 row
-            let one_row_needed: u16 = [
-                b_sign, b_logout, b_remove, b_sharing, b_manual, b_scan, b_close,
-            ]
-            .iter()
-            .map(|s| s.chars().count() as u16)
-            .sum::<u16>()
-                + sw * 6;
+            // Split cleanly across 2 rows whenever the modal is narrower than all buttons on 1 row
+            let mut active_btns = vec![b_sign, b_logout, b_remove];
+            if !b_sharing.is_empty() {
+                active_btns.push(b_sharing);
+            }
+            active_btns.extend([b_manual, b_scan, b_close]);
+            let one_row_needed: u16 = active_btns
+                .iter()
+                .map(|s| s.chars().count() as u16)
+                .sum::<u16>()
+                + sw * (active_btns.len().saturating_sub(1) as u16);
 
             let place = |fx: &mut u16, fy: u16, lbl: &str| -> Rect {
+                if lbl.is_empty() {
+                    return Rect::default();
+                }
                 let w = lbl.chars().count() as u16;
                 let clamped_w = w.min(max_x.saturating_sub(*fx));
                 let r = if clamped_w > 0 {
@@ -866,7 +922,7 @@ impl NicotineModal {
                 self.hitboxes.btn_manual = place(&mut fx, fy, b_manual);
                 self.hitboxes.btn_scan = place(&mut fx, fy, b_scan);
                 self.hitboxes.btn_close = place(&mut fx, fy, b_close);
-                vec![Line::from(vec![
+                let mut spans = vec![
                     Span::styled(
                         b_sign,
                         Style::default()
@@ -887,15 +943,20 @@ impl NicotineModal {
                             .fg(Color::LightRed)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::raw(sep),
-                    Span::styled(b_sharing, Style::default().fg(Color::Green)),
+                ];
+                if !b_sharing.is_empty() {
+                    spans.push(Span::raw(sep));
+                    spans.push(Span::styled(b_sharing, Style::default().fg(Color::Green)));
+                }
+                spans.extend([
                     Span::raw(sep),
                     Span::styled(b_manual, Style::default().fg(Color::Magenta)),
                     Span::raw(sep),
                     Span::styled(b_scan, Style::default().fg(Color::White)),
                     Span::raw(sep),
                     Span::styled(b_close, Style::default().fg(Color::DarkGray)),
-                ])]
+                ]);
+                vec![Line::from(spans)]
             } else {
                 let mut fx1 = layout[2].x;
                 let fy1 = layout[2].y;
@@ -910,6 +971,18 @@ impl NicotineModal {
                 self.hitboxes.btn_scan = place(&mut fx2, fy2, b_scan);
                 self.hitboxes.btn_close = place(&mut fx2, fy2, b_close);
 
+                let mut row2 = Vec::new();
+                if !b_sharing.is_empty() {
+                    row2.push(Span::styled(b_sharing, Style::default().fg(Color::Green)));
+                    row2.push(Span::raw(sep));
+                }
+                row2.extend([
+                    Span::styled(b_manual, Style::default().fg(Color::Magenta)),
+                    Span::raw(sep),
+                    Span::styled(b_scan, Style::default().fg(Color::White)),
+                    Span::raw(sep),
+                    Span::styled(b_close, Style::default().fg(Color::DarkGray)),
+                ]);
                 vec![
                     Line::from(vec![
                         Span::styled(
@@ -933,15 +1006,7 @@ impl NicotineModal {
                                 .add_modifier(Modifier::BOLD),
                         ),
                     ]),
-                    Line::from(vec![
-                        Span::styled(b_sharing, Style::default().fg(Color::Green)),
-                        Span::raw(sep),
-                        Span::styled(b_manual, Style::default().fg(Color::Magenta)),
-                        Span::raw(sep),
-                        Span::styled(b_scan, Style::default().fg(Color::White)),
-                        Span::raw(sep),
-                        Span::styled(b_close, Style::default().fg(Color::DarkGray)),
-                    ]),
+                    Line::from(row2),
                 ]
             };
             frame.render_widget(Paragraph::new(footer_lines), layout[2]);
@@ -1304,6 +1369,36 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn soulseek_sharing_mouse_and_keys_work_after_resize() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut modal = NicotineModal::new();
+        modal.open_accounts();
+        let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        let theme = ThemePalette::default();
+        terminal
+            .draw(|frame| modal.render(frame, frame.area(), &theme))
+            .unwrap();
+        let details = modal.hitboxes.btn_details;
+        modal.handle_click(details.x, details.y, false);
+        assert_eq!(modal.view_mode, NicotineModalView::Sharing);
+        for width in [100, 50, 32] {
+            terminal.backend_mut().resize(width, 20);
+            terminal
+                .draw(|frame| modal.render(frame, frame.area(), &theme))
+                .unwrap();
+            let area = modal.hitboxes.modal_rect;
+            assert_eq!(
+                modal.sharing.click(area.x + 2, area.y + 1),
+                Some(KeyCode::Esc)
+            );
+        }
+        modal.handle_key(KeyCode::Esc);
+        assert_eq!(modal.view_mode, NicotineModalView::Accounts);
+        modal.handle_key(KeyCode::Char('h'));
+        assert_eq!(modal.view_mode, NicotineModalView::Sharing);
+    }
 
     #[test]
     pub fn test_nicotine_modal_creation_and_rescan() {

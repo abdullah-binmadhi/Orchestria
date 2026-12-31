@@ -50,7 +50,7 @@ impl DownloaderState {
             self.picker.list_state.select(None);
         }
 
-        let title_text = if self.picker.download_entire_album {
+        let mut title_text = if self.picker.download_entire_album {
             if !self.picker.filter_text.is_empty() {
                 format!(
                     " Pick an Album ({} of {} · Filter: '{}') ",
@@ -68,6 +68,12 @@ impl DownloaderState {
             format!(" Pick a Download ({} found) ", total_count)
         };
 
+        if let Some(job) = self.picker.pending_job_id.and_then(|id| self.queue.job(id)) {
+            title_text = format!(
+                " #{} · {} · Soulseek · {} results ",
+                job.id, job.display_name, matching_count
+            );
+        }
         let keybinds_label = " [ Keybinds ] ";
         let modal_block = Block::default()
             .title(Span::styled(

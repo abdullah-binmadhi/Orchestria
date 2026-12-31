@@ -1,4 +1,3 @@
-use super::super::events::DownloadEventReporter;
 use super::super::tagging::enrich_and_tag_single_track;
 use crate::harvest::yt_dlp::download_audio;
 use crate::ui::downloader::state::DownloaderState;
@@ -9,21 +8,15 @@ impl DownloaderState {
     /// Triggers immediate direct multi-fragment edge CDN streaming at line-rate (50-100 MB/s),
     /// bypassing peer queue wait times.
     pub fn trigger_direct_cdn_ingest(&mut self) {
-        self.stop_deep_swarm_search();
-        self.picker.show_swarm_dropdown = false;
-        self.picker.is_open = false;
-        self.picker.bypass_fake_warning = false;
-        self.picker.is_filtering = false;
-
-        let job_id = self.picker.pending_job_id;
-        let reporter = DownloadEventReporter::new(self.tx.clone());
-
-        if let Some(id) = job_id {
+        if let Some(id) = self.picker.pending_job_id {
+            let Some(reporter) = self.begin_transfer(id) else {
+                return;
+            };
             if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
                 j.policy = AcquisitionPolicy::Fallback;
                 j.phase = JobPhase::Downloading;
                 j.speed = "Direct CDN".to_string();
-                let url = j.source.clone();
+                let url = j.request.source.clone();
                 let display_for_tag = j.display_name.clone();
                 let format = j.quality.to_audio_format();
 

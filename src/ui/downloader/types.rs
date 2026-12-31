@@ -132,11 +132,14 @@ impl AcquisitionPolicy {
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobPhase {
     Queued,
+    Searching(usize),
     Downloading,
     AwaitingSelection(
         Vec<NicotineCandidate>,
         Vec<crate::harvest::slskd::SlskdFileResult>,
     ),
+    /// The picker temporarily owns the waiting payload for this job.
+    Choosing(usize),
     AwaitingQueryOverride(String),
     Auditing,
     Completed,
@@ -147,8 +150,11 @@ impl JobPhase {
     pub fn label(&self) -> String {
         match self {
             JobPhase::Queued => "[QUEUING]".to_string(),
+            JobPhase::Searching(_) => "[SEARCHING]".to_string(),
             JobPhase::Downloading => "[DOWNLOADING]".to_string(),
-            JobPhase::AwaitingSelection(_, _) => "[SELECT QUALITY]".to_string(),
+            JobPhase::AwaitingSelection(_, _) | JobPhase::Choosing(_) => {
+                "[SELECT QUALITY]".to_string()
+            }
             JobPhase::AwaitingQueryOverride(_) => "[OVERRIDE QUERY]".to_string(),
             JobPhase::Auditing => "[AUDITING]".to_string(),
             JobPhase::Completed => "[COMPLETE]".to_string(),
@@ -159,8 +165,11 @@ impl JobPhase {
     pub fn short_label(&self) -> String {
         match self {
             JobPhase::Queued => "[QUEUING]".to_string(),
+            JobPhase::Searching(_) => "[SEARCHING]".to_string(),
             JobPhase::Downloading => "[DOWNLOADING]".to_string(),
-            JobPhase::AwaitingSelection(_, _) => "[SELECT QUALITY]".to_string(),
+            JobPhase::AwaitingSelection(_, _) | JobPhase::Choosing(_) => {
+                "[SELECT QUALITY]".to_string()
+            }
             JobPhase::AwaitingQueryOverride(_) => "[OVERRIDE QUERY]".to_string(),
             JobPhase::Auditing => "[AUDITING]".to_string(),
             JobPhase::Completed => "[COMPLETE]".to_string(),
@@ -169,63 +178,212 @@ impl JobPhase {
     }
 }
 
-/// Wraps long error or status text into chunks of at most `max_width` characters (UTF-8 safe).
+/// Wrap status messages at terminal cell boundaries, including long paths.
 pub fn wrap_text_to_chunks(text: &str, max_width: usize) -> Vec<String> {
-    let limit = max_width.max(10);
+    use crate::ui::streaming_hub::unicode_display_width;
     let mut lines = Vec::new();
-    let mut cur = String::new();
-    let mut cur_chars = 0usize;
-
-    for word in text.split_whitespace() {
-        let word_chars: Vec<char> = word.chars().collect();
-        if cur_chars == 0 {
-            if word_chars.len() > limit {
-                let mut pos = 0;
-                while word_chars.len() - pos > limit {
-                    lines.push(word_chars[pos..pos + limit].iter().collect());
-                    pos += limit;
+    for line in text.split('\n') {
+        let mut rest = line;
+        while unicode_display_width(rest) > max_width {
+            let mut end = 0;
+            let mut cells = 0;
+            for ch in rest.chars() {
+                let w = unicode_display_width(ch.encode_utf8(&mut [0; 4]));
+                if cells + w > max_width && end > 0 {
+                    break;
                 }
-                cur = word_chars[pos..].iter().collect();
-                cur_chars = word_chars.len() - pos;
-            } else {
-                cur.push_str(word);
-                cur_chars = word_chars.len();
+                cells += w;
+                end += ch.len_utf8();
             }
-        } else if cur_chars + 1 + word_chars.len() <= limit {
-            cur.push(' ');
-            cur.push_str(word);
-            cur_chars += 1 + word_chars.len();
-        } else {
-            lines.push(cur);
-            cur = String::new();
-            if word_chars.len() > limit {
-                let mut pos = 0;
-                while word_chars.len() - pos > limit {
-                    lines.push(word_chars[pos..pos + limit].iter().collect());
-                    pos += limit;
-                }
-                cur = word_chars[pos..].iter().collect();
-                cur_chars = word_chars.len() - pos;
-            } else {
-                cur.push_str(word);
-                cur_chars = word_chars.len();
+            if let Some(space) = rest[..end].rfind(' ').filter(|&i| i > 0) {
+                end = space;
             }
+            lines.push(rest[..end].to_string());
+            rest = rest[end..].trim_start();
         }
-    }
-
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-    if lines.is_empty() {
-        lines.push(text.to_string());
+        lines.push(rest.to_owned());
     }
     lines
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadScope {
+    Track,
+    Album,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    Fields,
+    Text,
+    Url,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadTarget {
+    pub artist: String,
+    pub track: String,
+    pub album: String,
+    pub scope: DownloadScope,
+}
+
+impl DownloadTarget {
+    pub fn title(&self) -> &str {
+        match self.scope {
+            DownloadScope::Track => &self.track,
+            DownloadScope::Album => &self.album,
+        }
+    }
+
+    pub fn query(&self) -> String {
+        crate::harvest::musicbrainz::build_nicotine_query(&self.artist, self.title())
+    }
+
+    pub fn enrich(&mut self, artist: &str, album: &str) {
+        if self.artist.is_empty()
+            && !artist.eq_ignore_ascii_case("Unknown Artist")
+            && !artist.eq_ignore_ascii_case("Unknown")
+        {
+            self.artist = artist.to_owned();
+        }
+        if self.album.is_empty() {
+            self.album = album.to_owned();
+        }
+    }
+
+    pub fn label(&self) -> String {
+        let title = self.title();
+        let name = match (self.artist.is_empty(), title.is_empty()) {
+            (true, _) => title.to_owned(),
+            (_, true) => self.artist.clone(),
+            _ => format!("{} - {}", self.artist, title),
+        };
+        match self.scope {
+            DownloadScope::Track => name,
+            DownloadScope::Album => format!("[ALBUM] {name}"),
+        }
+    }
+
+    pub fn from_title(text: &str) -> Self {
+        let cleaned = crate::harvest::title_cleaner::clean_title(text);
+        Self {
+            artist: cleaned.artist.unwrap_or_default(),
+            track: cleaned.title,
+            album: String::new(),
+            scope: DownloadScope::Track,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadRequest {
+    pub source: String,
+    pub kind: RequestKind,
+    pub target: DownloadTarget,
+}
+
+impl DownloadRequest {
+    pub fn from_fields(artist: &str, track: &str, album: &str) -> Self {
+        let target = DownloadTarget {
+            artist: artist.trim().to_owned(),
+            track: track.trim().to_owned(),
+            album: album.trim().to_owned(),
+            scope: if track.trim().is_empty() && !album.trim().is_empty() {
+                DownloadScope::Album
+            } else {
+                DownloadScope::Track
+            },
+        };
+        Self {
+            source: target.query(),
+            kind: RequestKind::Fields,
+            target,
+        }
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let text = text.trim();
+        let is_url = text.starts_with("http://") || text.starts_with("https://");
+        let mut target = if is_url {
+            DownloadTarget {
+                artist: String::new(),
+                track: text.to_owned(),
+                album: String::new(),
+                scope: DownloadScope::Track,
+            }
+        } else {
+            DownloadTarget::from_title(text)
+        };
+        if is_url && crate::harvest::yt_dlp::is_playlist_or_album(text) {
+            target.scope = DownloadScope::Album;
+            target.album = text.to_owned();
+            target.track.clear();
+        }
+        Self {
+            source: text.to_owned(),
+            kind: if is_url {
+                RequestKind::Url
+            } else {
+                RequestKind::Text
+            },
+            target,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match (self.kind, self.target.scope) {
+            (RequestKind::Text, DownloadScope::Track) => self.source.clone(),
+            _ => self.target.label(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PickerView {
+    pub album: bool,
+    pub filter: String,
+    pub sort: AlbumSortMode,
+    pub selection: Option<(String, String)>,
+    pub index: usize,
+    pub offset: usize,
+    pub swarm_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobSearch {
+    pub target_seeds: usize,
+    pub duration_secs: u64,
+    pub found_at: Option<std::time::SystemTime>,
+    pub view: Option<PickerView>,
+    pub draft: Option<String>,
+    pub query: String,
+    pub expanding: bool,
+    pub saved: Option<JobPhase>,
+}
+
+impl Default for JobSearch {
+    fn default() -> Self {
+        Self {
+            target_seeds: 20,
+            duration_secs: 30,
+            found_at: None,
+            view: None,
+            draft: None,
+            query: String::new(),
+            expanding: false,
+            saved: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadJob {
+    pub search: JobSearch,
     pub id: usize,
-    pub source: String,
+    pub request: DownloadRequest,
+    pub attempt: u64,
+    pub resolved: Option<DownloadTarget>,
+    pub selected_file: Option<String>,
     pub display_name: String,
     pub output_path: Option<std::path::PathBuf>,
     pub quality: Mp3Quality,
@@ -235,6 +393,71 @@ pub struct DownloadJob {
     pub speed: String,
     pub eta: String,
     pub spectral_verdict: Option<String>,
+}
+
+impl DownloadJob {
+    pub fn queue_status(&self) -> (String, &'static str) {
+        match &self.phase {
+            JobPhase::AwaitingSelection(c, _) if c.is_empty() => ("No results".into(), "[Refine]"),
+            JobPhase::AwaitingSelection(c, _)
+                if self.search.view.is_none() && c.len() < self.search.target_seeds =>
+            {
+                (
+                    format!("{} of {} found", c.len(), self.search.target_seeds),
+                    "[Review]",
+                )
+            }
+            JobPhase::AwaitingSelection(c, _) => (format!("{} results ready", c.len()), "[Choose]"),
+            JobPhase::Choosing(n) => (format!("{n} results ready"), "[Choose]"),
+            JobPhase::AwaitingQueryOverride(_) => ("Refine search".into(), "[Refine]"),
+            JobPhase::Completed => ("Saved".into(), "[Play]"),
+            JobPhase::Failed(reason) => (format!("Failed · {reason}"), "[Details]"),
+            JobPhase::Queued => ("Queued".into(), "[Details]"),
+            JobPhase::Searching(count) => (format!("Searching · {count} found"), "[Details]"),
+            JobPhase::Downloading | JobPhase::Auditing => {
+                let stage = if matches!(self.phase, JobPhase::Auditing) {
+                    "Checking"
+                } else {
+                    "Downloading"
+                };
+                let mut status = format!("{stage} {:.0}% · {}", self.progress, self.speed);
+                if self.eta != "--:--" {
+                    status.push_str(&format!(" · {}", self.eta));
+                }
+                (status, "[Details]")
+            }
+        }
+    }
+
+    pub fn target(&self) -> &DownloadTarget {
+        self.resolved.as_ref().unwrap_or(&self.request.target)
+    }
+
+    pub fn apply_metadata(&mut self, metadata: DownloadTarget) {
+        let target = if self.request.kind == RequestKind::Url {
+            metadata
+        } else {
+            let mut target = self.target().clone();
+            target.enrich(&metadata.artist, &metadata.album);
+            target
+        };
+        if self.request.kind != RequestKind::Text {
+            self.display_name = target.label();
+        }
+        self.resolved = Some(target);
+    }
+
+    pub fn needs_url_title(&self) -> bool {
+        self.request.kind == RequestKind::Url && self.target().title() == self.request.source
+    }
+
+    pub fn resolve_url_filename(&mut self, path: &std::path::Path) {
+        if self.needs_url_title() {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                self.apply_metadata(DownloadTarget::from_title(stem));
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +516,16 @@ pub struct DownloaderHitboxes {
     // Downloads queue table
     pub queue_list_area: Rect,
     pub queue_row_rects: Vec<(Rect, usize)>,
+    pub queue_actions: Vec<(Rect, usize)>,
+    pub details_back: Rect,
+    pub details_retry: Rect,
+    pub details_results: Rect,
+    pub picker_back: Rect,
+    pub picker_clear_filter: Rect,
+    pub seed_back: Rect,
+    pub query_back: Rect,
+    pub query_submit: Rect,
+    pub query_results: Rect,
 
     // Downloaded Library tab
     pub lib_list_area: Rect,

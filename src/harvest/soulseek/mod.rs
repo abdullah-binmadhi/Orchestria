@@ -2,13 +2,17 @@
 //! with 4-layer Rigid Edge-Case Detection, Auto-Fixer, and Redacted Anomaly Journal.
 
 pub mod backend;
+#[cfg(unix)]
+pub mod background;
 pub mod edge_guard;
 pub mod native;
 pub mod orchestrator;
+pub(crate) mod port_test;
 pub mod slskd_backend;
 
 pub use backend::{
-    EnginePreference, SharePolicy, SoulseekBackend, SoulseekBackendKind, SoulseekError,
+    EnginePreference, SharePolicy, ShareSettings, SharingSnapshot, SoulseekBackend,
+    SoulseekBackendKind, SoulseekError,
 };
 pub use edge_guard::{
     AnomalyJournal, AnomalyRecord, EdgeGuard, PeerBlacklist, RemediationAction, SearchPacer,
@@ -37,6 +41,7 @@ mod tests {
         disconnect_calls: AtomicUsize,
         connect_result: Mutex<Result<(), SoulseekError>>,
         health_result: Mutex<Result<SlskdServerStatus, SoulseekError>>,
+        policy_result: Mutex<Result<(), SoulseekError>>,
         search_results: Mutex<Vec<SlskdFileResult>>,
         transfers: Mutex<Vec<SlskdTransferFile>>,
         queued_filenames: Mutex<Vec<(String, String)>>,
@@ -60,6 +65,7 @@ mod tests {
                     is_logged_in: true,
                     is_logging_in: false,
                 })),
+                policy_result: Mutex::new(Ok(())),
                 search_results: Mutex::new(Vec::new()),
                 transfers: Mutex::new(Vec::new()),
                 queued_filenames: Mutex::new(Vec::new()),
@@ -140,7 +146,10 @@ mod tests {
             query: &'a str,
         ) -> BoxFuture<'a, Result<String, SoulseekError>> {
             let q = query.to_string();
-            Box::pin(async move { Ok(format!("mock-search-{}", q)) })
+            Box::pin(async move {
+                self.event_log.lock().unwrap().push(format!("search:{q}"));
+                Ok(format!("mock-search-{}", q))
+            })
         }
 
         fn get_search_results<'a>(
@@ -152,9 +161,15 @@ mod tests {
 
         fn delete_search<'a>(
             &'a self,
-            _search_id: &'a str,
+            search_id: &'a str,
         ) -> BoxFuture<'a, Result<(), SoulseekError>> {
-            Box::pin(async move { Ok(()) })
+            Box::pin(async move {
+                self.event_log
+                    .lock()
+                    .unwrap()
+                    .push(format!("cancel:{search_id}"));
+                Ok(())
+            })
         }
 
         fn queue_download<'a>(
@@ -190,14 +205,25 @@ mod tests {
         }
 
         fn trigger_shares_scan<'a>(&'a self) -> BoxFuture<'a, Result<(), SoulseekError>> {
-            Box::pin(async move { Ok(()) })
+            Box::pin(async move {
+                self.event_log.lock().unwrap().push("scan".into());
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                Ok(())
+            })
         }
 
         fn set_share_policy<'a>(
             &'a self,
-            _policy: SharePolicy,
+            policy: SharePolicy,
         ) -> BoxFuture<'a, Result<(), SoulseekError>> {
-            Box::pin(async move { Ok(()) })
+            Box::pin(async move {
+                self.event_log
+                    .lock()
+                    .unwrap()
+                    .push(policy.to_ini_value().into());
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                self.policy_result.lock().unwrap().clone()
+            })
         }
     }
 
@@ -209,6 +235,95 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&p);
         EdgeGuard::new(AnomalyJournal::new(p, 4096))
+    }
+
+    #[tokio::test]
+    async fn downloader_reopen_is_local_and_confirmation_queues_once() {
+        use crate::ui::downloader::{
+            AcquisitionPolicy, DownloadJob, DownloadRequest, DownloaderState, JobPhase, Mp3Quality,
+        };
+        use crossterm::event::KeyCode;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let native = MockSoulseekBackend::new(SoulseekBackendKind::Native, log.clone());
+        let slskd = MockSoulseekBackend::new(SoulseekBackendKind::Slskd, log.clone());
+        let mut state = DownloaderState::new();
+        state.soulseek = Arc::new(SoulseekOrchestrator::with_backends(
+            native.clone(),
+            slskd,
+            temp_guard("queue_reopen"),
+            Duration::ZERO,
+        ));
+        let candidate = crate::harvest::nicotine::NicotineCandidate {
+            username: "peer".into(),
+            filename: "album/push.flac".into(),
+            size_bytes: 30_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(500.0),
+            in_queue: 0,
+            score: 90.0,
+            probed_verdict: None,
+        };
+        state.queue.push(DownloadJob {
+            id: 1,
+            search: Default::default(),
+            request: DownloadRequest::from_text("jane remover - push"),
+            attempt: 1,
+            resolved: None,
+            selected_file: None,
+            display_name: "jane remover - push".into(),
+            output_path: None,
+            quality: Mp3Quality::FlacLossless,
+            policy: AcquisitionPolicy::LosslessOnly,
+            phase: JobPhase::AwaitingSelection(vec![candidate], vec![]),
+            progress: 25.0,
+            speed: "Select".into(),
+            eta: "--:--".into(),
+            spectral_verdict: None,
+        });
+        state.handle_key(KeyCode::Enter);
+        state.handle_key(KeyCode::Char('u'));
+        for _ in 0..3 {
+            state.handle_key(KeyCode::Esc);
+            state.handle_key(KeyCode::Enter);
+            assert_eq!(state.picker.pending_job_id, Some(1));
+        }
+        tokio::task::yield_now().await;
+        assert!(log.lock().unwrap().is_empty());
+        assert!(native.queued_filenames.lock().unwrap().is_empty());
+        state.confirm_lossless_selection();
+        state.confirm_lossless_selection();
+        assert_eq!(state.queue.jobs[0].phase, JobPhase::Queued);
+        tokio::task::yield_now().await;
+        assert_eq!(native.queued_filenames.lock().unwrap().len(), 1);
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn soulseek_sharing_serializes_toggles_and_coalesces_refreshes() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let native = MockSoulseekBackend::new(SoulseekBackendKind::Native, log.clone());
+        let slskd = MockSoulseekBackend::new(SoulseekBackendKind::Slskd, log.clone());
+        let orch = SoulseekOrchestrator::with_backends(
+            native,
+            slskd,
+            temp_guard("sharing"),
+            Duration::ZERO,
+        );
+        let (a, b) = tokio::join!(orch.trigger_shares_scan(), orch.trigger_shares_scan());
+        a.unwrap();
+        b.unwrap();
+        orch.set_share_policy(SharePolicy::Off).await.unwrap();
+        let (on, off) = tokio::join!(
+            orch.set_share_policy(SharePolicy::default_polite()),
+            orch.set_share_policy(SharePolicy::Off)
+        );
+        on.unwrap();
+        off.unwrap();
+        orch.trigger_shares_scan().await.unwrap();
+        assert_eq!(orch.share_policy(), SharePolicy::Off);
+        assert_eq!(&*log.lock().unwrap(), &["scan", "off", "polite", "off"]);
     }
 
     #[tokio::test]
@@ -648,5 +763,26 @@ mod tests {
             .unwrap();
         assert!(orch.is_online());
         assert!(!orch.is_explicitly_logged_out());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_share_policy_retries_on_next_apply() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let native = MockSoulseekBackend::new(SoulseekBackendKind::Native, log.clone());
+        let slskd = MockSoulseekBackend::new(SoulseekBackendKind::Slskd, log.clone());
+        let orch = SoulseekOrchestrator::with_backends(
+            native.clone(),
+            slskd,
+            temp_guard("retry_policy"),
+            Duration::ZERO,
+        );
+
+        *native.policy_result.lock().unwrap() = Err(SoulseekError::Io("Missing folder".into()));
+        assert!(orch.set_share_policy(SharePolicy::Off).await.is_err());
+
+        // Retrying the same target policy after the transient error clears must still call backend!
+        *native.policy_result.lock().unwrap() = Ok(());
+        orch.set_share_policy(SharePolicy::Off).await.unwrap();
+        assert_eq!(&*log.lock().unwrap(), &["off", "off"]);
     }
 }

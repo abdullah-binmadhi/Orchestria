@@ -1,6 +1,6 @@
 [package]
 name = "orchestria"
-version = "1.5.4"
+version = "1.5.5"
 edition = "2021"
 authors = ["Orchestria Team"]
 description = "Tune your headphones across apps. Play and organize your music from the terminal."
@@ -14,7 +14,7 @@ categories = ["multimedia::audio", "command-line-utilities"]
 cpal = "0.15"
 rtrb = "0.3"
 rustfft = "6.2"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 ratatui = "0.29"
 crossterm = "0.28"
@@ -26,8 +26,11 @@ regex = "1.10"
 tungstenite = "0.30.0"
 sha2 = "0.11.1"
 minisign-verify = "0.3.0"
-soulseek-rs-lib = "22"
+soulseek-rs-lib = { path = "vendor/soulseek-rs-lib" }
 getrandom = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 rubato = "0.16.2"

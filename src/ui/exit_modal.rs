@@ -25,7 +25,10 @@ pub enum ExitConfirmAction {
 #[derive(Debug, Clone)]
 pub struct ExitConfirmState {
     pub is_open: bool,
-    /// `0` = Cancel · Stay (default safe), `1` = Exit Orchestria.
+    /// Stay, quit, or explicitly leave the native share online.
+    pub sharing: Option<String>,
+    pub keep_sharing: bool,
+    sharing_rect: Rect,
     pub cursor: usize,
     pub context: ExitConfirmContext,
     pub modal_rect: Rect,
@@ -45,6 +48,9 @@ impl ExitConfirmState {
             is_open: false,
             cursor: 0,
             context: ExitConfirmContext::default(),
+            sharing: None,
+            keep_sharing: false,
+            sharing_rect: Rect::default(),
             modal_rect: Rect::default(),
             cancel_rect: Rect::default(),
             exit_rect: Rect::default(),
@@ -55,6 +61,8 @@ impl ExitConfirmState {
         self.is_open = true;
         self.cursor = 0; // Default to safe Cancel · Stay
         self.context = context;
+        self.keep_sharing = false;
+        self.sharing = None;
     }
 
     pub fn close(&mut self) {
@@ -63,6 +71,13 @@ impl ExitConfirmState {
         self.modal_rect = Rect::default();
         self.cancel_rect = Rect::default();
         self.exit_rect = Rect::default();
+        self.sharing_rect = Rect::default();
+    }
+
+    fn confirm_sharing(&mut self) -> ExitConfirmAction {
+        self.keep_sharing = true;
+        self.close();
+        ExitConfirmAction::ConfirmExit
     }
 
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> ExitConfirmAction {
@@ -83,6 +98,7 @@ impl ExitConfirmState {
                 self.close();
                 ExitConfirmAction::Cancel
             }
+            KeyCode::Char('b' | 'B') if self.sharing.is_some() => self.confirm_sharing(),
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 self.close();
                 ExitConfirmAction::ConfirmExit
@@ -97,10 +113,18 @@ impl ExitConfirmState {
             | KeyCode::Char('l')
             | KeyCode::Char('j')
             | KeyCode::Char('k') => {
-                self.cursor = if self.cursor == 0 { 1 } else { 0 };
+                let count = if self.sharing.is_some() { 3 } else { 2 };
+                let backwards = matches!(
+                    code,
+                    KeyCode::Left | KeyCode::Up | KeyCode::BackTab | KeyCode::Char('h' | 'k')
+                );
+                self.cursor = (self.cursor + if backwards { count - 1 } else { 1 }) % count;
                 ExitConfirmAction::None
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
+                if self.cursor == 2 && self.sharing.is_some() {
+                    return self.confirm_sharing();
+                }
                 let confirm = self.cursor == 1;
                 self.close();
                 if confirm {
@@ -123,6 +147,8 @@ impl ExitConfirmState {
                     self.cursor = 0;
                 } else if rect_contains(self.exit_rect, col, row) {
                     self.cursor = 1;
+                } else if rect_contains(self.sharing_rect, col, row) {
+                    self.cursor = 2;
                 }
                 ExitConfirmAction::None
             }
@@ -133,6 +159,8 @@ impl ExitConfirmState {
                 } else if rect_contains(self.exit_rect, col, row) {
                     self.close();
                     ExitConfirmAction::ConfirmExit
+                } else if rect_contains(self.sharing_rect, col, row) {
+                    self.confirm_sharing()
                 } else if !rect_contains(self.modal_rect, col, row) {
                     self.close();
                     ExitConfirmAction::Cancel
@@ -161,6 +189,7 @@ impl ExitConfirmState {
             return;
         }
 
+        self.sharing_rect = Rect::default();
         let rect = Self::compute_modal_rect(area);
         self.modal_rect = rect;
 
@@ -219,18 +248,90 @@ impl ExitConfirmState {
             )
         };
 
-        let body = Paragraph::new(vec![
-            Line::from(Span::styled(
-                context_msg,
-                Style::default().fg(context_color),
-            )),
-            Line::from(Span::styled(
-                "Are you sure you want to leave?",
-                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-            )),
-        ])
-        .alignment(Alignment::Center);
-        f.render_widget(body, rows[0]);
+        if self.sharing.is_some() {
+            let body_lines = if rows[0].height > 2 {
+                vec![
+                    Line::from(Span::styled(
+                        context_msg,
+                        Style::default().fg(context_color),
+                    )),
+                    Line::from(Span::styled(
+                        self.sharing.as_deref().unwrap_or_default(),
+                        Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                    )),
+                ]
+            } else {
+                vec![Line::from(Span::styled(
+                    self.sharing.as_deref().unwrap_or(&context_msg),
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                ))]
+            };
+            let text_rows = body_lines.len() as u16;
+            f.render_widget(
+                Paragraph::new(body_lines).alignment(Alignment::Center),
+                Rect::new(
+                    rows[0].x,
+                    rows[0].y,
+                    rows[0].width,
+                    text_rows.min(rows[0].height),
+                ),
+            );
+
+            let btn_h = rows[0].height.saturating_sub(text_rows);
+            if btn_h > 0 {
+                let selected = self.cursor == 2;
+                let base_label = if inner.width >= 38 {
+                    "[B] Keep sharing in background"
+                } else {
+                    "[B] Keep sharing"
+                };
+                let label = if selected {
+                    format!("▸ {base_label}")
+                } else {
+                    base_label.to_string()
+                };
+                let width = (label.chars().count() as u16 + 2).min(inner.width);
+                self.sharing_rect = Rect::new(
+                    inner.x + (inner.width - width) / 2,
+                    rows[0].y + text_rows,
+                    width,
+                    btn_h,
+                );
+                let mut style = Style::default().fg(if selected {
+                    theme.accent
+                } else {
+                    theme.text_dim
+                });
+                if selected {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                let mut button = Paragraph::new(label)
+                    .alignment(Alignment::Center)
+                    .style(style);
+                if self.sharing_rect.height >= 3 {
+                    button = button.block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(style),
+                    );
+                }
+                f.render_widget(button, self.sharing_rect);
+            }
+        } else {
+            let body = Paragraph::new(vec![
+                Line::from(Span::styled(
+                    context_msg,
+                    Style::default().fg(context_color),
+                )),
+                Line::from(Span::styled(
+                    "Are you sure you want to leave?",
+                    Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+                )),
+            ])
+            .alignment(Alignment::Center);
+            f.render_widget(body, rows[0]);
+        }
 
         let btn_cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -289,7 +390,13 @@ impl ExitConfirmState {
         } else {
             Style::default().fg(exit_fg)
         };
-        let exit_label = if exit_selected {
+        let exit_label = if self.sharing.is_some() {
+            if exit_selected {
+                "▸ Stop sharing & quit (y)"
+            } else {
+                "Stop sharing & quit (y)"
+            }
+        } else if exit_selected {
             "▸ Exit Orchestria (y)"
         } else {
             "Exit Orchestria (y)"
@@ -305,7 +412,11 @@ impl ExitConfirmState {
         f.render_widget(exit_widget, exit_box);
 
         let hint = Paragraph::new(Line::from(Span::styled(
-            "←/→ Switch · Enter Confirm · y Exit · n/Esc Stay",
+            if self.sharing.is_some() {
+                "B Keep sharing · Y Stop & quit · Esc Stay"
+            } else {
+                "←/→ Switch · Enter Confirm · y Exit · n/Esc Stay"
+            },
             Style::default().fg(theme.text_dim),
         )))
         .alignment(Alignment::Center);
@@ -318,6 +429,49 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+
+    #[test]
+    fn background_sharing_requires_an_explicit_choice() {
+        let mut modal = ExitConfirmState::new();
+        modal.open(ExitConfirmContext::default());
+        assert_eq!(
+            modal.handle_key(KeyCode::Char('b'), KeyModifiers::NONE),
+            ExitConfirmAction::None
+        );
+        modal.sharing = Some("1 sending · 2 waiting".into());
+        assert_eq!(
+            modal.handle_key(KeyCode::Char('y'), KeyModifiers::NONE),
+            ExitConfirmAction::ConfirmExit
+        );
+        assert!(!modal.keep_sharing);
+        modal.open(ExitConfirmContext::default());
+        modal.sharing = Some("1 sending · 2 waiting".into());
+        assert_eq!(
+            modal.handle_key(KeyCode::Char('b'), KeyModifiers::NONE),
+            ExitConfirmAction::ConfirmExit
+        );
+        assert!(modal.keep_sharing);
+
+        modal.open(ExitConfirmContext::default());
+        assert!(!modal.keep_sharing);
+        modal.sharing = Some("1 sending · 2 waiting".into());
+        for height in [24u16, 8u16] {
+            let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+            terminal
+                .draw(|f| modal.render(f, f.area(), &ThemePalette::default()))
+                .unwrap();
+            assert!(
+                modal.sharing_rect.width > 0 && modal.sharing_rect.height > 0,
+                "Keep sharing button must stay visible and clickable at height {height}"
+            );
+        }
+        let button = modal.sharing_rect;
+        assert_eq!(
+            modal.handle_mouse(button.x, button.y, MouseEventKind::Down(MouseButton::Left)),
+            ExitConfirmAction::ConfirmExit
+        );
+        assert!(modal.keep_sharing);
+    }
 
     #[test]
     fn test_v1_2_1_exit_modal_keyboard_navigation_and_actions() {

@@ -310,7 +310,7 @@ pub struct SlskdApplicationInfo {
     pub server: Option<SlskdServerStatus>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SoulseekLoginStatus {
     Valid,
     InvalidCredentials(String),

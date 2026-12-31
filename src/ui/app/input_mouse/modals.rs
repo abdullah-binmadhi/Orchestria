@@ -362,6 +362,36 @@ impl App {
     pub(super) fn handle_download_modal_mouse(&mut self, mouse: MouseEvent) -> Option<bool> {
         let col = mouse.column;
         let row = mouse.row;
+        if self.active_mode == WorkstationMode::Downloader
+            && self.downloader.details_job_id.is_some()
+        {
+            let hb = &self.downloader.hitboxes;
+            let code = match mouse.kind {
+                MouseEventKind::ScrollUp => Some(KeyCode::Up),
+                MouseEventKind::ScrollDown => Some(KeyCode::Down),
+                MouseEventKind::Down(MouseButton::Right) => Some(KeyCode::Esc),
+                MouseEventKind::Down(MouseButton::Left)
+                    if rect_contains(hb.details_back, col, row) =>
+                {
+                    Some(KeyCode::Esc)
+                }
+                MouseEventKind::Down(MouseButton::Left)
+                    if rect_contains(hb.details_retry, col, row) =>
+                {
+                    Some(KeyCode::Char('r'))
+                }
+                MouseEventKind::Down(MouseButton::Left)
+                    if rect_contains(hb.details_results, col, row) =>
+                {
+                    Some(KeyCode::Char('u'))
+                }
+                _ => None,
+            };
+            if let Some(code) = code {
+                self.downloader.handle_key(code);
+            }
+            return Some(false);
+        }
         // 4. Unified Search & Download Modal (Picture 4)
         if self.active_mode == WorkstationMode::Downloader && self.downloader.adv_search.is_open {
             match mouse.kind {
@@ -466,19 +496,21 @@ impl App {
                     self.downloader.scroll_lossless_picker(3);
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
-                    if rect_contains(hb.picker_keybinds_btn, col, row) {
+                    if rect_contains(hb.picker_back, col, row) {
+                        self.downloader.close_picker();
+                    } else if rect_contains(hb.picker_clear_filter, col, row) {
+                        self.downloader.clear_picker_filter();
+                    } else if rect_contains(hb.picker_keybinds_btn, col, row) {
                         self.downloader.picker.is_filtering = false;
                         self.keybinds_modal.open(KeybindsCategory::ReleasePicker);
                     } else if rect_contains(hb.picker_scope_single, col, row) {
                         self.downloader.picker.is_filtering = false;
                         self.downloader.picker.download_entire_album = false;
-                        self.downloader.picker.selected_idx = 0;
-                        self.downloader.picker.list_state.select(Some(0));
+                        self.downloader.reset_picker_cursor();
                     } else if rect_contains(hb.picker_scope_album, col, row) {
                         self.downloader.picker.is_filtering = false;
                         self.downloader.picker.download_entire_album = true;
-                        self.downloader.picker.selected_idx = 0;
-                        self.downloader.picker.list_state.select(Some(0));
+                        self.downloader.reset_picker_cursor();
                     } else if rect_contains(hb.picker_sort_btn, col, row) {
                         self.downloader.picker.is_filtering = false;
                         self.downloader.handle_key(KeyCode::Char('s'));
@@ -527,6 +559,7 @@ impl App {
                 }
                 MouseEventKind::Down(MouseButton::Right) => {
                     self.downloader.picker.is_filtering = false;
+                    self.downloader.picker.bypass_fake_warning = false;
                     if let Some(idx) = self.downloader.picker_row_at(col, row) {
                         self.downloader.picker.selected_idx = idx;
                         self.downloader.picker.list_state.select(Some(idx));
@@ -559,7 +592,9 @@ impl App {
                     self.downloader.handle_key(KeyCode::Char('p'));
                 } else if rect_contains(hb.seed_btn_use, col, row) {
                     self.downloader.handle_key(KeyCode::Char('u'));
-                } else if rect_contains(hb.seed_btn_cancel, col, row)
+                } else if rect_contains(hb.seed_btn_cancel, col, row) {
+                    self.downloader.handle_key(KeyCode::Char('a'));
+                } else if rect_contains(hb.seed_back, col, row)
                     || !rect_contains(hb.seed_modal_rect, col, row)
                 {
                     self.downloader.handle_key(KeyCode::Esc);
@@ -574,8 +609,17 @@ impl App {
             && self.downloader.show_query_override_modal
         {
             let hb = self.downloader.hitboxes.clone();
-            if (matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-                && !rect_contains(hb.query_override_rect, col, row))
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && rect_contains(hb.query_results, col, row)
+            {
+                self.downloader.handle_key(KeyCode::F(1));
+            } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && rect_contains(hb.query_submit, col, row)
+            {
+                self.downloader.handle_key(KeyCode::Enter);
+            } else if (matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && (rect_contains(hb.query_back, col, row)
+                    || !rect_contains(hb.query_override_rect, col, row)))
                 || matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
             {
                 self.downloader.handle_key(KeyCode::Esc);

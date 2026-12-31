@@ -1,6 +1,6 @@
 use super::super::App;
 use crate::ui::context_menu::{ContextMenuState, ContextTarget};
-use crate::ui::downloader::{DownloaderTab, JobPhase};
+use crate::ui::downloader::DownloaderTab;
 use crate::ui::keybinds_modal::rect_contains;
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 
@@ -9,30 +9,6 @@ impl App {
         let col = mouse.column;
         let row = mouse.row;
         let hb = self.downloader.hitboxes.clone();
-        // Secondary Downloader Modals (Seed Expansion & Query Override)
-        if self.downloader.seed_expansion.is_open {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                if rect_contains(hb.seed_btn_expand, col, row) {
-                    self.downloader.handle_key(KeyCode::Char('p'));
-                } else if rect_contains(hb.seed_btn_use, col, row) {
-                    self.downloader.handle_key(KeyCode::Char('u'));
-                } else if rect_contains(hb.seed_btn_cancel, col, row)
-                    || !rect_contains(hb.seed_modal_rect, col, row)
-                {
-                    self.downloader.handle_key(KeyCode::Esc);
-                }
-            }
-            return;
-        }
-        if self.downloader.show_query_override_modal {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-                && !rect_contains(hb.query_override_rect, col, row)
-            {
-                self.downloader.handle_key(KeyCode::Esc);
-            }
-            return;
-        }
-
         if self.downloader.export_modal.is_open {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                 if rect_contains(hb.export_confirm_btn, col, row) {
@@ -122,24 +98,7 @@ impl App {
                 } else {
                     match self.downloader.active_tab {
                         DownloaderTab::Queue => {
-                            if let Some(idx) = self.downloader.queue_row_at(col, row) {
-                                self.downloader.queue.selected_idx = idx;
-                                self.downloader.queue.list_state.select(Some(idx));
-                                if self.is_double_click(col, row) {
-                                    if let Some(job) = self.downloader.queue.jobs.get(idx) {
-                                        match &job.phase {
-                                            JobPhase::AwaitingSelection(_, _) => {
-                                                self.downloader.open_picker_for_job(idx);
-                                            }
-                                            JobPhase::Completed => {
-                                                self.downloader.active_tab = DownloaderTab::Visuals;
-                                                self.downloader.load_selected_track_into_player();
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
+                            self.downloader.click_queue(col, row);
                         }
                         DownloaderTab::Library => {
                             if rect_contains(hb.mini_play_btn, col, row) {
@@ -350,8 +309,7 @@ impl App {
                 }
                 _ => {
                     if let Some(idx) = self.downloader.queue_row_at(col, row) {
-                        self.downloader.queue.selected_idx = idx;
-                        self.downloader.queue.list_state.select(Some(idx));
+                        self.downloader.queue.select(idx);
                         self.context_menu = Some(ContextMenuState::open(
                             ContextTarget::DownloadJob(idx),
                             col,

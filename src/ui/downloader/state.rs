@@ -8,9 +8,10 @@ mod picker;
 use super::editor::{EditorState, ExportModalState};
 use super::library::LibraryState;
 use super::types::{
-    AcquisitionPolicy, AlbumSortMode, DeepSearchUpdate, DownloadJob, DownloaderHitboxes,
-    DownloaderTab, JobPhase, Mp3Quality, SearchTargetEngine,
+    AcquisitionPolicy, AlbumSortMode, DeepSearchUpdate, DownloadJob, DownloadScope, DownloadTarget,
+    DownloaderHitboxes, DownloaderTab, Mp3Quality, SearchTargetEngine,
 };
+use super::worker::events::JobEvent;
 use crate::harvest::nicotine::NicotineCandidate;
 use ratatui::widgets::ListState;
 use std::sync::atomic::AtomicBool;
@@ -34,6 +35,7 @@ pub struct LosslessPickerState {
     pub download_entire_album: bool,
     pub album_sort_mode: AlbumSortMode,
     pub bypass_fake_warning: bool,
+    pub(super) warned_file: Option<(String, String)>,
     pub target_artist: String,
     pub target_title: String,
     pub pending_job_id: Option<usize>,
@@ -43,6 +45,7 @@ pub struct LosslessPickerState {
     pub deep_search_progress: String,
     pub deep_search_added_total: usize,
     pub deep_search_gen: u64,
+    pub(super) deep_search_attempt: Option<u64>,
     pub deep_search_cancel: Option<Arc<AtomicBool>>,
     pub deep_search_rx: Option<std::sync::mpsc::Receiver<DeepSearchUpdate>>,
 }
@@ -67,6 +70,7 @@ impl Default for LosslessPickerState {
             download_entire_album: false,
             album_sort_mode: AlbumSortMode::default(),
             bypass_fake_warning: false,
+            warned_file: None,
             target_artist: String::new(),
             target_title: String::new(),
             pending_job_id: None,
@@ -76,6 +80,7 @@ impl Default for LosslessPickerState {
             deep_search_progress: String::new(),
             deep_search_added_total: 0,
             deep_search_gen: 0,
+            deep_search_attempt: None,
             deep_search_cancel: None,
             deep_search_rx: None,
         }
@@ -83,6 +88,12 @@ impl Default for LosslessPickerState {
 }
 
 impl LosslessPickerState {
+    pub(super) fn set_target(&mut self, target: &DownloadTarget) {
+        self.target_artist.clone_from(&target.artist);
+        self.target_title = target.title().to_owned();
+        self.download_entire_album = target.scope == DownloadScope::Album;
+    }
+
     /// Cancels any active deep swarm search and drops its channel/token.
     /// Returns `true` if a running deep search was stopped.
     pub fn stop_deep_search(&mut self) -> bool {
@@ -97,6 +108,7 @@ impl LosslessPickerState {
         }
         self.deep_search_cancel = None;
         self.deep_search_rx = None;
+        self.deep_search_attempt = None;
         was_running
     }
 
@@ -108,6 +120,7 @@ impl LosslessPickerState {
         self.show_manual_entry_modal = false;
         self.show_swarm_dropdown = false;
         self.bypass_fake_warning = false;
+        self.warned_file = None;
     }
 
     /// Closes the picker and wipes all candidate lists, filters, and pending job IDs.
@@ -161,10 +174,6 @@ pub struct SeedExpansionState {
     pub time_input: String,
     pub is_open: bool,
     pub found_count: usize,
-    pub search_id: Option<String>,
-    pub query: String,
-    pub candidates: Vec<NicotineCandidate>,
-    pub all_files: Vec<crate::harvest::slskd::SlskdFileResult>,
     pub job_id: Option<usize>,
 }
 
@@ -178,10 +187,6 @@ impl Default for SeedExpansionState {
             time_input: "30".to_string(),
             is_open: false,
             found_count: 0,
-            search_id: None,
-            query: String::new(),
-            candidates: Vec::new(),
-            all_files: Vec::new(),
             job_id: None,
         }
     }
@@ -191,9 +196,6 @@ impl SeedExpansionState {
     pub fn close_and_clear(&mut self) {
         self.is_open = false;
         self.editing_time = false;
-        self.search_id = None;
-        self.candidates.clear();
-        self.all_files.clear();
         self.job_id = None;
         self.found_count = 0;
     }
@@ -220,25 +222,25 @@ impl Default for DownloadEqState {
     }
 }
 
-/// Download queue rows, selection state, monotonic ID counter, and tombstones.
+/// Download queue rows, selection state, and monotonic ID counter.
 pub struct BatchQueueState {
     pub jobs: Vec<DownloadJob>,
-    pub selected_idx: usize,
+    pub selected_id: Option<usize>,
+    pub(super) foreground: Option<usize>,
+    pub(super) last_click: Option<(std::time::Instant, usize, u16, u16)>,
     pub list_state: ListState,
     pub next_job_id: usize,
-    pub deleted_job_ids: std::collections::HashSet<usize>,
 }
 
 impl Default for BatchQueueState {
     fn default() -> Self {
-        let mut list_state = ListState::default();
-        list_state.select(Some(0));
         Self {
             jobs: Vec::new(),
-            selected_idx: 0,
-            list_state,
+            selected_id: None,
+            foreground: None,
+            last_click: None,
+            list_state: ListState::default(),
             next_job_id: 1,
-            deleted_job_ids: std::collections::HashSet::new(),
         }
     }
 }
@@ -267,6 +269,9 @@ pub struct DownloaderState {
     pub selected_quality: Mp3Quality,
     pub selected_policy: AcquisitionPolicy,
     pub queue: BatchQueueState,
+    pub(crate) soulseek: Arc<crate::harvest::soulseek::SoulseekOrchestrator>,
+    pub details_job_id: Option<usize>,
+    pub(super) details_scroll: u16,
     pub focused_field: usize, // 0: Input, 1: Quality, 2: Policy, 3: Lyrics, 4: Convert
     pub is_editing_url: bool,
     pub download_lyrics: bool,
@@ -289,8 +294,8 @@ pub struct DownloaderState {
     pub live_spectrum: [f32; 32],
     pub hitboxes: DownloaderHitboxes,
     pub(super) editor_prep_rx: Option<std::sync::mpsc::Receiver<EditorPrepUpdate>>,
-    pub(super) tx: Sender<(usize, JobPhase, f32, String, String, Option<String>)>,
-    pub(super) rx: Receiver<(usize, JobPhase, f32, String, String, Option<String>)>,
+    pub(super) tx: Sender<JobEvent>,
+    pub(super) rx: Receiver<JobEvent>,
 }
 
 impl DownloaderState {
@@ -312,6 +317,9 @@ impl DownloaderState {
             selected_quality: Mp3Quality::Mp3_320k, // Default to MP3 320k per user request
             selected_policy: AcquisitionPolicy::StandardMp3,
             queue: BatchQueueState::default(),
+            soulseek: crate::harvest::soulseek::SoulseekOrchestrator::shared().clone(),
+            details_job_id: None,
+            details_scroll: 0,
             focused_field: 0,
             is_editing_url: false,
             download_lyrics: true,
@@ -342,7 +350,8 @@ impl DownloaderState {
     /// Returns true if the downloader is actively capturing text input or has
     /// an interactive modal overlay open that must take exclusive precedence over global hotkeys.
     pub fn is_capturing_input(&self) -> bool {
-        self.is_editing_url
+        self.details_job_id.is_some()
+            || self.is_editing_url
             || self.picker.is_open
             || self.picker.show_manual_entry_modal
             || self.show_query_override_modal
@@ -353,6 +362,7 @@ impl DownloaderState {
     }
 
     pub fn open_search_modal(&mut self) {
+        self.queue.foreground = None;
         self.active_tab = DownloaderTab::Queue;
         self.adv_search.is_open = true;
         self.adv_search.focused_field = 0;
@@ -362,6 +372,7 @@ impl DownloaderState {
     }
 
     pub fn open_search_modal_with_text(&mut self, text: &str) {
+        self.queue.foreground = None;
         self.active_tab = DownloaderTab::Queue;
         self.adv_search.is_open = true;
         self.adv_search.focused_field = 0;
@@ -374,5 +385,24 @@ impl DownloaderState {
             "Ready to download: {} · Press Enter to start.",
             self.input_text
         );
+    }
+
+    pub fn open_search_for_job(&mut self, id: usize) {
+        let Some(job) = self.queue.job(id) else {
+            return;
+        };
+        let request = job.request.clone();
+        self.selected_policy = job.policy;
+        self.selected_quality = job.quality;
+        if request.kind == super::types::RequestKind::Fields {
+            self.open_search_modal();
+            self.input_text.clear();
+            self.adv_search.artist = request.target.artist;
+            self.adv_search.track = request.target.track;
+            self.adv_search.album = request.target.album;
+            self.adv_search.focused_field = 1;
+        } else {
+            self.open_search_modal_with_text(&request.source);
+        }
     }
 }

@@ -170,12 +170,12 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
             "Open quick actions menu on any track or empty area",
         ));
         r.push(HelpRow::Binding(
-            "↑ / ↓ / Scroll",
-            "Select a track in the download queue",
+            "↑ / ↓ / j / k / Click",
+            "Select a job in the download queue",
         ));
         r.push(HelpRow::Binding(
-            "Enter / Click",
-            "Play selected track or pick a download source",
+            "Enter / Double-click",
+            "Open the selected job or click its action button",
         ));
         r.push(HelpRow::Binding(
             "E",
@@ -239,10 +239,11 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
             "/",
             "Filter results by artist, title, or format",
         ));
+        r.push(HelpRow::Binding("C", "Clear the picker filter"));
         r.push(HelpRow::Binding("F2 / E", "Edit search query"));
         r.push(HelpRow::Binding(
             "Esc",
-            "Close picker and return to Downloads",
+            "Close editor or return to Queue with results saved",
         ));
     };
 

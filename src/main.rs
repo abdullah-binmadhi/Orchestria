@@ -24,6 +24,10 @@ Usage:
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Tui,
+    #[cfg(unix)]
+    SoulseekSession,
+    #[cfg(unix)]
+    StopSharing,
     Help,
     Version,
     Doctor(Vec<String>),
@@ -45,6 +49,10 @@ fn parse_command(args: &[String]) -> Command {
         Some("doctor") | Some("--doctor") => Command::Doctor(args[2..].to_vec()),
         Some("update") | Some("--update") => Command::Update,
         Some("--rollback") | Some("rollback") => Command::Rollback,
+        #[cfg(unix)]
+        Some("--soulseek-session") => Command::SoulseekSession,
+        #[cfg(unix)]
+        Some("sharing") if args.len() == 3 && args[2] == "stop" => Command::StopSharing,
         Some("driver") => Command::Driver(args[2..].to_vec()),
         Some("feed") => Command::Feed(args[2..].to_vec()),
         Some("stream") => Command::Stream(args.get(2).cloned()),
@@ -73,16 +81,36 @@ fn install_panic_hook() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let command = parse_command(&args);
+    #[cfg(unix)]
+    match command {
+        Command::SoulseekSession => return Ok(harvest::soulseek::background::run_helper().await?),
+        Command::StopSharing => {
+            if harvest::soulseek::background::stop()? {
+                println!("Background sharing stopped.");
+            } else {
+                println!("No background sharing session.");
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
     dsp::streamer::silence_platform_audio_stderr();
     harvest::updater::capture_launch_exe_path();
     install_panic_hook();
     harvest::updater::cleanup_legacy_update_files();
     harvest::bootstrap::ToolResolver::activate_user_tools_path();
-    let args: Vec<String> = std::env::args().collect();
-
-    match parse_command(&args) {
+    match command {
+        #[cfg(unix)]
+        Command::StopSharing | Command::SoulseekSession => unreachable!(),
         Command::Help => {
             println!("{USAGE}");
+            #[cfg(unix)]
+            println!(
+                "  orchestria sharing stop                  stop a background Soulseek session"
+            );
             return Ok(());
         }
         Command::Version => {
@@ -199,6 +227,19 @@ mod tests {
             parse_command(&args(&["orchestria", "--bogus"])),
             Command::Unknown("--bogus".to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sharing_stop_is_an_explicit_command() {
+        assert_eq!(
+            parse_command(&args(&["orchestria", "sharing", "stop"])),
+            Command::StopSharing
+        );
+        assert!(matches!(
+            parse_command(&args(&["orchestria", "sharing", "stop", "extra"])),
+            Command::Unknown(_)
+        ));
     }
 
     #[test]

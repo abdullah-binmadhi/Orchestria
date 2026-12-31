@@ -364,7 +364,7 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
             vec![
                 entry(
                     "Play Track",
-                    "Enter",
+                    "",
                     ContextAction::JobPlayTrack(*idx),
                     EntryTone::Primary,
                 ),
@@ -381,8 +381,8 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
                     EntryTone::Normal,
                 ),
                 entry(
-                    "Pick Another Source",
-                    "",
+                    "Open Job",
+                    "Enter",
                     ContextAction::JobOpenReleasePicker(*idx),
                     EntryTone::Normal,
                 ),

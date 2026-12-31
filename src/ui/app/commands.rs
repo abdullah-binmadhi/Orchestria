@@ -290,10 +290,12 @@ impl App {
         match action {
             // Release Picker (Picture 1)
             ContextAction::ReleaseDownloadTrack => {
+                self.downloader.picker.bypass_fake_warning = false;
                 self.downloader.picker.download_entire_album = false;
                 self.downloader.confirm_lossless_selection();
             }
             ContextAction::ReleaseDownloadAlbum => {
+                self.downloader.picker.bypass_fake_warning = false;
                 self.downloader.picker.download_entire_album = true;
                 self.downloader.confirm_lossless_selection();
             }
@@ -346,29 +348,39 @@ impl App {
 
             // Download Queue (Picture 2)
             ContextAction::JobPlayTrack(idx) => {
-                if idx < self.downloader.queue.jobs.len() {
-                    self.downloader.queue.selected_idx = idx;
-                    self.downloader.queue.list_state.select(Some(idx));
+                if self.downloader.queue.select(idx) {
                     self.downloader.active_tab = DownloaderTab::Visuals;
                     self.downloader.load_selected_track_into_player();
+                } else {
+                    let msg = format!("Job #{idx} is no longer in the queue.");
+                    self.downloader.status_message = msg.clone();
+                    self.set_status(&msg);
                 }
             }
             ContextAction::JobSendToEq(idx) => {
-                if let Some(job) = self.downloader.queue.jobs.get(idx).cloned() {
-                    if let Some(path) = self.downloader.find_audio_for_job(&job) {
+                if let Some(job) = self.downloader.queue.job(idx) {
+                    if let Some(path) = self.downloader.find_audio_for_job(job) {
                         self.downloader.send_path_to_eq_lab(&path);
                     } else {
                         self.set_status("Track file not yet downloaded or not found on disk.");
                     }
+                } else {
+                    let msg = format!("Job #{idx} is no longer in the queue.");
+                    self.downloader.status_message = msg.clone();
+                    self.set_status(&msg);
                 }
             }
             ContextAction::JobSendToEditor(idx) => {
-                if let Some(job) = self.downloader.queue.jobs.get(idx).cloned() {
-                    if let Some(path) = self.downloader.find_audio_for_job(&job) {
+                if let Some(job) = self.downloader.queue.job(idx) {
+                    if let Some(path) = self.downloader.find_audio_for_job(job) {
                         self.downloader.send_path_to_editor(&path);
                     } else {
                         self.set_status("Track file not yet downloaded or not found on disk.");
                     }
+                } else {
+                    let msg = format!("Job #{idx} is no longer in the queue.");
+                    self.downloader.status_message = msg.clone();
+                    self.set_status(&msg);
                 }
             }
 
@@ -546,37 +558,36 @@ impl App {
                 self.downloader.handle_key(KeyCode::Char('V'))
             }
             ContextAction::OpenExportModal => self.downloader.open_export_modal_for_context(),
-            ContextAction::JobOpenReleasePicker(idx) => {
-                if !self.downloader.open_picker_for_job(idx) {
-                    if let Some(job) = self.downloader.queue.jobs.get(idx) {
-                        let name = job.display_name.clone();
-                        self.downloader.open_search_modal_with_text(&name);
-                        self.set_status(
-                            "No cached picker list — opened Search & Download for this track.",
-                        );
-                    }
-                }
-            }
+            ContextAction::JobOpenReleasePicker(id) => self.downloader.open_job(id),
             ContextAction::JobEnhanceQuality(idx) => {
-                if idx < self.downloader.queue.jobs.len() {
-                    self.downloader.queue.selected_idx = idx;
-                    self.downloader.queue.list_state.select(Some(idx));
+                if self.downloader.queue.select(idx) {
                     self.downloader.trigger_enhancement();
+                } else {
+                    let msg = format!("Job #{idx} is no longer in the queue.");
+                    self.downloader.status_message = msg.clone();
+                    self.set_status(&msg);
                 }
             }
             ContextAction::JobSearchSameTrackAgain(idx) => {
-                if let Some(job) = self.downloader.queue.jobs.get(idx) {
-                    let query = job.display_name.clone();
-                    self.downloader.open_search_modal_with_text(&query);
+                if self.downloader.queue.job(idx).is_some() {
+                    self.downloader.open_search_for_job(idx);
+                } else {
+                    let msg = format!("Job #{idx} is no longer in the queue.");
+                    self.downloader.status_message = msg.clone();
+                    self.set_status(&msg);
                 }
             }
             ContextAction::JobCopyTrackTitle(idx) => {
-                if let Some(job) = self.downloader.queue.jobs.get(idx) {
+                if let Some(job) = self.downloader.queue.job(idx) {
                     let name = job.display_name.clone();
                     match copy_to_clipboard(&name) {
                         Ok(()) => self.set_status(&format!("Copied: {}", name)),
                         Err(e) => self.set_status(&e),
                     }
+                } else {
+                    let msg = format!("Job #{idx} is no longer in the queue.");
+                    self.downloader.status_message = msg.clone();
+                    self.set_status(&msg);
                 }
             }
             ContextAction::JobOpenDownloadsFolder | ContextAction::OpenDownloadsFolder => {
@@ -587,8 +598,7 @@ impl App {
                 }
             }
             ContextAction::JobRemoveFromQueue(idx) => {
-                self.downloader.delete_job_at(idx);
-                self.set_status("Removed track from queue.");
+                self.downloader.delete_job(idx);
             }
 
             // Downloader Canvas

@@ -3,7 +3,7 @@
 //! Runs `soulseek_rs::Client` inside a single-owner background actor thread bridged to
 //! async callers over bounded channels, providing:
 //! - Instant login (<0.5s) and ~10 MB RAM footprint without an external daemon binary
-//! - Live Polite Sharing toggle (`~/Music`, read-only, 1 upload slot) or Download-Only (`Off`)
+//! - Live Polite Sharing toggle (`~/Music`, read-only, configurable upload slots) or Download-Only (`Off`)
 //! - Exact verbatim `\` peer filename preservation and standard Soulseek attribute parsing
 //! - Two-stage non-blocking mid-stream Spectral v2 probing (`1.5 MB` & `5.0 MB` on `.part` files)
 //!   that calls `cancel_download` immediately on `SpectralConfidence::ConfirmedFake`
@@ -12,13 +12,14 @@ use crate::harvest::slskd::{
     SlskdClient, SlskdFileResult, SlskdServerStatus, SlskdTransferFile, SoulseekLoginStatus,
 };
 use crate::harvest::soulseek::backend::{
-    BoxFuture, ProgressCallback, SharePolicy, SoulseekBackend, SoulseekBackendKind, SoulseekError,
+    BoxFuture, ProgressCallback, SharePolicy, SharingSnapshot, SoulseekBackend,
+    SoulseekBackendKind, SoulseekError,
 };
 use crate::harvest::spectral::{self, SpectralAnalysisResult, SpectralConfidence};
 use soulseek_rs::{Client, ClientSettings, DownloadStatus, SessionLoss, SoulseekRs};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,6 +54,10 @@ struct TrackedDownload {
 
 enum ActorCmd {
     Connect {
+        preferred_port: u16,
+        upload_limit: u32,
+        #[cfg(test)]
+        server_address: Option<soulseek_rs::PeerAddress>,
         username: String,
         password: String,
         share_policy: SharePolicy,
@@ -98,6 +103,17 @@ enum ActorCmd {
     GetDownloadsDir {
         reply: tokio::sync::oneshot::Sender<Result<String, SoulseekError>>,
     },
+    SharingSnapshot {
+        preview: bool,
+        reply: tokio::sync::oneshot::Sender<SharingSnapshot>,
+    },
+    PrepareBackground {
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
+    SetUploadLimit {
+        kib_per_sec: u32,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
     SetSharePolicy {
         policy: SharePolicy,
         reply: tokio::sync::oneshot::Sender<Result<(), SoulseekError>>,
@@ -117,6 +133,10 @@ enum ActorCmd {
 pub struct NativeSoulseekBackend {
     cmd_tx: Mutex<Sender<ActorCmd>>,
     online: Arc<AtomicBool>,
+    preferred_port: AtomicU16,
+    upload_limit: std::sync::atomic::AtomicU32,
+    #[cfg(test)]
+    pub(super) server_address: Option<soulseek_rs::PeerAddress>,
 }
 
 impl Default for NativeSoulseekBackend {
@@ -175,7 +195,17 @@ impl NativeSoulseekBackend {
         Self {
             cmd_tx: Mutex::new(tx),
             online,
+            preferred_port: AtomicU16::new(2234),
+            upload_limit: Default::default(),
+            #[cfg(test)]
+            server_address: None,
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn prepare_background(&self) -> Result<(), SoulseekError> {
+        self.send_cmd(|reply| ActorCmd::PrepareBackground { reply })
+            .await
     }
 
     async fn send_cmd<T>(
@@ -329,6 +359,131 @@ fn map_login_error(err: SoulseekRs) -> SoulseekError {
     }
 }
 
+#[derive(Default)]
+struct NativeSharing {
+    policy: SharePolicy,
+    snapshot: SharingSnapshot,
+    history: Vec<soulseek_rs::UploadInfo>,
+}
+
+impl NativeSharing {
+    fn connected(&mut self, client: &Client, policy: SharePolicy, preferred_port: u16) {
+        *self = Self::default();
+        self.policy = policy;
+        self.snapshot.online = true;
+        self.snapshot.preferred_port = Some(preferred_port);
+        self.snapshot.port = client.listen_port();
+        self.snapshot.effective = Some(self.policy.clone());
+        self.snapshot.slots = Some(share_dirs_for_policy(&self.policy).1);
+        self.indexed(client);
+    }
+
+    fn indexed(&mut self, client: &Client) {
+        self.snapshot.folders = client.shared_directories();
+        self.snapshot.counts = Some(client.shared_counts());
+        self.snapshot.files = None;
+        self.snapshot.error = None;
+        if let SharePolicy::Polite { dir, .. } = &self.policy {
+            if self.snapshot.folders.is_empty() {
+                self.snapshot.effective = Some(SharePolicy::Off);
+                self.snapshot.error = Some(format!("Missing folder {}", dir.display()));
+                return;
+            }
+            if let Err(e) = std::fs::read_dir(dir) {
+                self.snapshot.error = Some(format!("Scan failed for {} — {}", dir.display(), e));
+                return;
+            }
+            self.snapshot.last_scan = Some(std::time::SystemTime::now());
+        }
+    }
+
+    fn apply(
+        &mut self,
+        client: &Client,
+        policy: SharePolicy,
+        refresh: bool,
+    ) -> Result<(), SoulseekError> {
+        let (dirs, slots) = share_dirs_for_policy(&policy);
+        if !refresh
+            && self.snapshot.error.is_none()
+            && self.snapshot.folders == dirs
+            && self.policy.is_polite() == policy.is_polite()
+        {
+            client.set_upload_slots(slots);
+        } else {
+            if let SharePolicy::Polite { dir, .. } = &policy {
+                if let Err(e) = std::fs::read_dir(dir) {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        client
+                            .set_shared_directories(Vec::new())
+                            .map_err(map_login_error)?;
+                        self.snapshot.folders.clear();
+                        self.snapshot.counts = Some((0, 0));
+                        self.snapshot.files = None;
+                        self.snapshot.effective = Some(SharePolicy::Off);
+                        let msg = format!("Missing folder {}", dir.display());
+                        self.policy = policy;
+                        return Err(SoulseekError::Io(msg));
+                    }
+                    self.policy = policy.clone();
+                    return Err(SoulseekError::Io(format!(
+                        "Scan failed for {} — {}",
+                        dir.display(),
+                        e
+                    )));
+                }
+            }
+            client
+                .set_shared_directories(dirs)
+                .map_err(map_login_error)?;
+            client.set_upload_slots(slots);
+            self.policy = policy.clone();
+            self.indexed(client);
+        }
+        self.policy = policy;
+        self.snapshot.slots = Some(slots);
+        if self.snapshot.error.is_none() {
+            self.snapshot.effective = Some(self.policy.clone());
+        }
+        Ok(())
+    }
+
+    fn snapshot(&mut self, client: &Client, preview: bool) -> SharingSnapshot {
+        if preview && self.snapshot.files.is_none() {
+            let mut paths = Vec::new();
+            for dir in client.shared_listing() {
+                paths.extend(
+                    dir.files
+                        .into_iter()
+                        .map(|file| format!("{}\\{}", dir.name, file.name)),
+                );
+            }
+            paths.sort_unstable();
+            self.snapshot.files = Some(paths.into());
+        }
+        let mut report = self.snapshot.clone();
+        report.occupied = client.occupied_upload_slots();
+        let mut uploads = client.uploads();
+        self.history.extend(
+            client
+                .take_upload_events()
+                .into_iter()
+                .filter(|event| event.status.is_terminal()),
+        );
+        if self.history.len() > 30 {
+            self.history.drain(..self.history.len() - 30);
+        }
+        uploads.extend(self.history.iter().rev().cloned());
+        uploads.sort_by_key(|upload| match upload.status {
+            soulseek_rs::UploadStatus::InProgress => 0,
+            soulseek_rs::UploadStatus::Queued(_) => 1,
+            _ => 2,
+        });
+        report.uploads = Some(uploads);
+        report
+    }
+}
+
 fn run_native_actor(
     rx: mpsc::Receiver<ActorCmd>,
     self_tx: Sender<ActorCmd>,
@@ -341,7 +496,7 @@ fn run_native_actor(
     let mut active_searches: HashMap<String, String> = HashMap::new(); // search_id -> query
     let mut search_seq: u64 = 0;
     let mut tracked_downloads: HashMap<(String, String), TrackedDownload> = HashMap::new();
-    let mut current_share_policy = SharePolicy::default_polite();
+    let mut sharing = NativeSharing::default();
 
     while let Ok(cmd) = rx.recv() {
         let step_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -351,7 +506,7 @@ fn run_native_actor(
                 &mut active_searches,
                 &mut search_seq,
                 &mut tracked_downloads,
-                &mut current_share_policy,
+                &mut sharing,
                 &mut downloads_dir,
                 &self_tx,
                 &online_flag,
@@ -381,13 +536,17 @@ fn handle_native_cmd(
     active_searches: &mut HashMap<String, String>,
     search_seq: &mut u64,
     tracked_downloads: &mut HashMap<(String, String), TrackedDownload>,
-    current_share_policy: &mut SharePolicy,
+    sharing: &mut NativeSharing,
     downloads_dir: &mut PathBuf,
     self_tx: &Sender<ActorCmd>,
     online_flag: &Arc<AtomicBool>,
 ) {
     match cmd {
         ActorCmd::Connect {
+            preferred_port,
+            upload_limit,
+            #[cfg(test)]
+            server_address,
             username,
             password,
             share_policy,
@@ -405,7 +564,7 @@ fn handle_native_cmd(
             downloads_dir.clear();
             downloads_dir.push(&dl_dir);
             let _ = std::fs::create_dir_all(&downloads_dir);
-            *current_share_policy = share_policy.clone();
+            *sharing = NativeSharing::default();
 
             on_progress(format!("Connecting to Soulseek as '{}'...", username));
 
@@ -413,17 +572,22 @@ fn handle_native_cmd(
 
             let build_client = |port: u16| {
                 let mut settings = ClientSettings::new(username.clone(), password.clone());
+                #[cfg(test)]
+                if let Some(address) = &server_address {
+                    settings.server_address = address.clone();
+                }
                 settings.enable_listen = true;
                 settings.listen_port = port;
                 settings.shared_directories = shared_dirs.clone();
                 settings.accept_children = false;
                 let c = Client::with_settings(settings);
                 c.set_upload_slots(max_slots);
+                c.set_upload_speed_limit(u64::from(upload_limit) * 1024);
                 c
             };
 
             // Prefer port 2234; if already in use (e.g. Nicotine+ running), fall back to OS ephemeral port (0).
-            let mut candidate = build_client(2234);
+            let mut candidate = build_client(preferred_port);
             let connect_res = match candidate.connect() {
                 Ok(()) => Ok(()),
                 Err(SoulseekRs::NetworkError(ref io_err))
@@ -444,6 +608,8 @@ fn handle_native_cmd(
             match candidate.login() {
                 Ok(true) => {
                     online_flag.store(true, Ordering::SeqCst);
+                    sharing.connected(&candidate, share_policy, preferred_port);
+                    sharing.snapshot.upload_kib_per_sec = Some(upload_limit);
                     *client = Some(candidate);
                     on_progress(format!("Verified & connected as '{}'!", username));
                     let _ = reply.send(Ok(()));
@@ -462,6 +628,7 @@ fn handle_native_cmd(
         }
 
         ActorCmd::Disconnect { reply } => {
+            *sharing = NativeSharing::default();
             if let Some(mut c) = client.take() {
                 c.disconnect();
             }
@@ -869,27 +1036,58 @@ fn handle_native_cmd(
             let _ = reply.send(Ok(downloads_dir.to_string_lossy().into_owned()));
         }
 
-        ActorCmd::SetSharePolicy { policy, reply } => {
-            *current_share_policy = policy.clone();
-            let (dirs, max_slots) = share_dirs_for_policy(&policy);
-            let res = if let Some(c) = client.as_ref() {
-                c.set_upload_slots(max_slots);
-                c.set_shared_directories(dirs).map_err(map_login_error)
-            } else {
-                Ok(())
+        ActorCmd::SharingSnapshot { preview, reply } => {
+            let report = match client.as_ref() {
+                Some(c) if c.session_loss().is_none() => sharing.snapshot(c, preview),
+                _ => {
+                    online_flag.store(false, Ordering::SeqCst);
+                    SharingSnapshot::default()
+                }
             };
-            let _ = reply.send(res);
+            let _ = reply.send(report);
         }
-
-        ActorCmd::TriggerSharesScan { reply } => {
-            let (dirs, max_slots) = share_dirs_for_policy(current_share_policy);
-            let res = if let Some(c) = client.as_ref() {
-                c.set_upload_slots(max_slots);
-                c.set_shared_directories(dirs).map_err(map_login_error)
-            } else {
-                Ok(())
+        ActorCmd::PrepareBackground { reply } => {
+            if let Some(c) = client.as_ref() {
+                for (_, query) in active_searches.drain() {
+                    let _ = c.forget_search(&query);
+                }
+                for download in c.get_all_downloads() {
+                    if !download.is_finished() {
+                        let _ = c.cancel_download(&download.username, &download.filename);
+                    }
+                }
+                tracked_downloads.clear();
+            }
+            let _ = reply.send(());
+        }
+        ActorCmd::SetUploadLimit { kib_per_sec, reply } => {
+            if let Some(c) = client.as_ref() {
+                c.set_upload_speed_limit(u64::from(kib_per_sec) * 1024);
+                sharing.snapshot.upload_kib_per_sec = Some(kib_per_sec);
+            }
+            let _ = reply.send(());
+        }
+        ActorCmd::SetSharePolicy { policy, reply } => {
+            let result = match client.as_ref() {
+                Some(c) => sharing.apply(c, policy, false),
+                None => Ok(()),
             };
-            let _ = reply.send(res);
+            if let Err(e) = &result {
+                sharing.snapshot.error = Some(e.to_string());
+            }
+            let _ = reply.send(result);
+        }
+        ActorCmd::TriggerSharesScan { reply } => {
+            let result = match client.as_ref() {
+                Some(c) if sharing.policy.is_polite() => {
+                    sharing.apply(c, sharing.policy.clone(), true)
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = &result {
+                sharing.snapshot.error = Some(e.to_string());
+            }
+            let _ = reply.send(result);
         }
     }
 }
@@ -911,6 +1109,10 @@ impl SoulseekBackend for NativeSoulseekBackend {
         let dl_dir = default_native_downloads_dir();
         Box::pin(async move {
             self.send_cmd(|reply| ActorCmd::Connect {
+                preferred_port: self.preferred_port.load(Ordering::SeqCst),
+                upload_limit: self.upload_limit.load(Ordering::SeqCst),
+                #[cfg(test)]
+                server_address: self.server_address.clone(),
                 username: u,
                 password: p,
                 share_policy,
@@ -1035,6 +1237,28 @@ impl SoulseekBackend for NativeSoulseekBackend {
         })
     }
 
+    fn set_preferred_port(&self, port: u16) {
+        self.preferred_port.store(port, Ordering::SeqCst);
+    }
+
+    fn set_upload_limit(&self, kib_per_sec: u32) -> BoxFuture<'_, Result<(), SoulseekError>> {
+        Box::pin(async move {
+            self.upload_limit.store(kib_per_sec, Ordering::SeqCst);
+            self.send_cmd(|reply| ActorCmd::SetUploadLimit { kib_per_sec, reply })
+                .await
+        })
+    }
+
+    fn sharing_snapshot(
+        &self,
+        preview: bool,
+    ) -> BoxFuture<'_, Result<SharingSnapshot, SoulseekError>> {
+        Box::pin(async move {
+            self.send_cmd(|reply| ActorCmd::SharingSnapshot { preview, reply })
+                .await
+        })
+    }
+
     fn trigger_shares_scan<'a>(&'a self) -> BoxFuture<'a, Result<(), SoulseekError>> {
         Box::pin(async move {
             self.send_cmd(|reply| ActorCmd::TriggerSharesScan { reply })
@@ -1056,6 +1280,140 @@ impl SoulseekBackend for NativeSoulseekBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soulseek_peer_browse_matches_preview_after_refresh_and_off() {
+        use soulseek_rs::message::{peer::parse_shared_file_list, server::MessageFactory, Message};
+        use soulseek_rs::{ConnectionType, PeerAddress};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        fn read_frame(stream: &mut TcpStream) -> Message {
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut data = vec![0; u32::from_le_bytes(length) as usize + 4];
+            data[..4].copy_from_slice(&length);
+            stream.read_exact(&mut data[4..]).unwrap();
+            Message::new_with_data(data)
+        }
+
+        fn browse(port: u16) -> Vec<String> {
+            let mut peer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            peer.write_all(
+                &MessageFactory::build_peer_init_message("peer", ConnectionType::P, 1).get_buffer(),
+            )
+            .unwrap();
+            peer.write_all(&MessageFactory::build_get_share_file_list().get_buffer())
+                .unwrap();
+            let mut reply = read_frame(&mut peer);
+            assert_eq!(reply.get_message_code(), 5);
+            reply.set_pointer(8);
+            let mut paths = Vec::new();
+            for dir in parse_shared_file_list(&mut reply) {
+                paths.extend(
+                    dir.files
+                        .iter()
+                        .map(|f| format!("{}\\{}", dir.name, f.name)),
+                );
+            }
+            paths.sort();
+            paths
+        }
+
+        let root = std::env::temp_dir().join(format!("orchestria-browse-{}", std::process::id()));
+        let music = root.join("Music");
+        std::fs::create_dir_all(music.join("album")).unwrap();
+        for name in [
+            "album/song.flac",
+            "playlist.m3u",
+            "pending.part",
+            ".song.flac.part.22.1",
+        ] {
+            std::fs::write(music.join(name), b"fixture").unwrap();
+        }
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let preferred = busy.local_addr().unwrap().port();
+        let server_thread = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            assert_eq!(read_frame(&mut socket).get_message_code(), 1);
+            socket
+                .write_all(
+                    &Message::new()
+                        .write_int32(1)
+                        .write_int8(1)
+                        .write_string("welcome")
+                        .get_buffer(),
+                )
+                .unwrap();
+            let _ = std::io::copy(&mut socket, &mut std::io::sink());
+        });
+        let mut settings = ClientSettings::new("tester", "pw");
+        settings.listen_port = preferred;
+        settings.server_address = PeerAddress::new("127.0.0.1".into(), address.port());
+        let mut client = Client::with_settings(settings);
+        client.connect().unwrap();
+        assert!(client.login().unwrap());
+        let port = client.listen_port().unwrap();
+        assert_ne!(port, preferred);
+        let mut sharing = NativeSharing::default();
+        sharing.connected(&client, SharePolicy::Off, preferred);
+        let polite = SharePolicy::Polite {
+            dir: music.clone(),
+            max_slots: 2,
+            max_kbps: 0,
+        };
+        sharing.apply(&client, polite.clone(), false).unwrap();
+        let first = sharing.snapshot(&client, true);
+        assert_eq!(first.counts, Some((2, 2)));
+        assert_eq!(
+            first.files.unwrap().as_ref(),
+            [r"Music\album\song.flac", r"Music\playlist.m3u"]
+        );
+        assert_eq!(
+            browse(port),
+            [r"Music\album\song.flac", r"Music\playlist.m3u"]
+        );
+        std::fs::remove_file(music.join("playlist.m3u")).unwrap();
+        std::fs::write(music.join("new.flac"), b"new").unwrap();
+        sharing.apply(&client, polite, true).unwrap();
+        let second = sharing.snapshot(&client, true);
+        assert_eq!(second.files.unwrap().as_ref(), browse(port));
+        assert_eq!(browse(port), [r"Music\album\song.flac", r"Music\new.flac"]);
+        sharing.apply(&client, SharePolicy::Off, false).unwrap();
+        assert!(browse(port).is_empty());
+        assert_eq!(sharing.snapshot(&client, true).counts, Some((0, 0)));
+
+        let missing = root.join("DoesNotExist");
+        let err = sharing
+            .apply(
+                &client,
+                SharePolicy::Polite {
+                    dir: missing.clone(),
+                    max_slots: 2,
+                    max_kbps: 0,
+                },
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Missing folder"),
+            "Expected missing folder error, got: {err}"
+        );
+        assert_eq!(
+            sharing.snapshot(&client, false).effective,
+            Some(SharePolicy::Off)
+        );
+        assert!(sharing.snapshot(&client, false).online);
+        client.disconnect();
+        server_thread.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn test_init_quiet_soulseek_logger_routes_to_file_at_error_level() {

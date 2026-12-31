@@ -1,10 +1,9 @@
 use super::super::events::DownloadEventReporter;
 use crate::harvest::nicotine::{score_candidate, NicotineCandidate};
-use crate::harvest::soulseek::SoulseekOrchestrator;
-use crate::harvest::title_cleaner::clean_title;
 use crate::ui::downloader::state::DownloaderState;
 use crate::ui::downloader::types::{
-    build_deep_swarm_queries, clean_album_track_title, safe_truncate, DeepSearchUpdate, JobPhase,
+    build_deep_swarm_queries, clean_album_track_title, safe_truncate, DeepSearchUpdate,
+    DownloadRequest, JobPhase,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -26,25 +25,23 @@ impl DownloaderState {
         self.picker.show_swarm_dropdown = false;
         self.stop_deep_swarm_search();
 
-        let mut artist = self.picker.target_artist.trim().to_string();
-        let mut title = self.picker.target_title.trim().to_string();
-        let mut album = if !self.picker.manual_entry_album.trim().is_empty() {
-            self.picker.manual_entry_album.trim().to_string()
-        } else {
-            self.adv_search.album.trim().to_string()
-        };
+        let target = self
+            .picker
+            .pending_job_id
+            .and_then(|id| self.queue.jobs.iter().find(|job| job.id == id))
+            .map(|job| job.target());
+        let artist = target
+            .map_or(self.picker.target_artist.as_str(), |t| &t.artist)
+            .trim();
+        let mut title = target
+            .map_or(self.picker.target_title.as_str(), |t| t.title())
+            .trim()
+            .to_owned();
+        let mut album = target
+            .map_or(self.picker.manual_entry_album.as_str(), |t| &t.album)
+            .trim()
+            .to_owned();
 
-        if artist.is_empty() && title.is_empty() {
-            if let Some(pid) = self.picker.pending_job_id {
-                if let Some(j) = self.queue.jobs.iter().find(|j| j.id == pid) {
-                    let cleaned = clean_title(&j.display_name);
-                    if let Some(a) = cleaned.artist {
-                        artist = a;
-                    }
-                    title = cleaned.title;
-                }
-            }
-        }
         if artist.is_empty() && title.is_empty() {
             if let Some(first) = self.picker.candidates.first() {
                 let dir = first.directory_name();
@@ -56,7 +53,7 @@ impl DownloaderState {
         }
 
         let swarm_count = self.picker.deep_search_swarm_count.clamp(1, 8);
-        let queries = build_deep_swarm_queries(&artist, &title, &album, swarm_count);
+        let queries = build_deep_swarm_queries(artist, &title, &album, swarm_count);
         if queries.is_empty() {
             self.status_message = "No active song or artist query to search deeper.".to_string();
             return;
@@ -72,6 +69,9 @@ impl DownloaderState {
         let (tx, rx) = std::sync::mpsc::channel::<DeepSearchUpdate>();
         let gen = self.picker.deep_search_gen;
         let bound_job_id = self.picker.pending_job_id;
+        self.picker.deep_search_attempt = bound_job_id
+            .and_then(|id| self.queue.job(id))
+            .map(|job| job.attempt);
 
         self.picker.deep_search_running = true;
         self.picker.deep_search_added_total = 0;
@@ -93,8 +93,9 @@ impl DownloaderState {
             _ => 7,
         };
 
+        let soulseek = self.soulseek.clone();
         handle.spawn(async move {
-            let slsk = SoulseekOrchestrator::global();
+            let slsk = &*soulseek;
             if !slsk.is_online() && !slsk.is_relogged_halted() && !slsk.is_explicitly_logged_out() {
                 if let Some(cfg) = crate::harvest::nicotine::NicotineConfig::detect_local() {
                     if let Some(pass) = cfg.password.filter(|p| !p.trim().is_empty()) {
@@ -233,24 +234,55 @@ impl DownloaderState {
         });
     }
 
+    pub(in crate::ui::downloader) fn refine_search(
+        &mut self,
+        job_id: usize,
+        request: DownloadRequest,
+    ) {
+        if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == job_id) {
+            let query = request.target.query();
+            job.search.expanding = false;
+            job.search.draft = None;
+            job.display_name = request.label();
+            if job.request.kind == crate::ui::downloader::RequestKind::Url {
+                // Keep the original link available for direct fallback.
+                job.resolved = Some(request.target);
+            } else {
+                job.resolved = None;
+                job.request = request;
+            }
+            self.rehunt_soulseek(job_id, query);
+        }
+    }
+
     /// Re-hunts the Soulseek swarm with a custom user-supplied search query.
     pub fn rehunt_soulseek(&mut self, job_id: usize, custom_query: String) {
-        let reporter = DownloadEventReporter::new(self.tx.clone());
-        let query = custom_query.clone();
-        let target_seeds = self.seed_expansion.target_seeds;
-        let search_duration_secs = self.seed_expansion.search_duration_secs;
-        if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == job_id) {
-            j.phase = JobPhase::Downloading;
-            j.progress = 12.0;
-            j.speed = "Re-hunting".into();
+        let Some(idx) = self.queue.index(job_id) else {
+            return;
+        };
+        let job = &mut self.queue.jobs[idx];
+        let query = custom_query;
+        let target_seeds = job.search.target_seeds;
+        let search_duration_secs = job.search.duration_secs;
+        job.attempt += 1;
+        let reporter = DownloadEventReporter::new(self.tx.clone(), job.attempt);
+        job.search.query = query.clone();
+        let old_phase = std::mem::replace(&mut job.phase, JobPhase::Searching(0));
+        if matches!(old_phase, JobPhase::AwaitingSelection(..)) {
+            job.search.saved = Some(old_phase);
         }
+        job.progress = 12.0;
+        job.speed = "Re-hunting".into();
+        job.spectral_verdict = None;
+        self.queue.foreground = Some(job_id);
         self.status_message = format!(
             "Re-hunting Soulseek swarm with refined query: '{}' (Target: {} seeds, {}s)...",
             query, target_seeds, search_duration_secs
         );
 
+        let soulseek = self.soulseek.clone();
         tokio::spawn(async move {
-            let slsk = SoulseekOrchestrator::global();
+            let slsk = &*soulseek;
             if !slsk.is_online() && !slsk.is_relogged_halted() && !slsk.is_explicitly_logged_out() {
                 if let Some(cfg) = crate::harvest::nicotine::NicotineConfig::detect_local() {
                     if let Some(pass) = cfg.password.filter(|p| !p.trim().is_empty()) {
@@ -285,7 +317,7 @@ impl DownloaderState {
                             reporter
                                 .report(
                                     Some(job_id),
-                                    JobPhase::Downloading,
+                                    JobPhase::Searching(lossless_count),
                                     15.0 + (attempt as f32)
                                         * (10.0 / search_duration_secs.max(1) as f32),
                                     format!("Swarm ({}/{}s)", attempt, search_duration_secs),
@@ -372,9 +404,10 @@ impl DownloaderState {
 
     pub fn trigger_soulseek_reconnect(&mut self) {
         self.status_message = "Reconnecting to Soulseek...".to_string();
-        let reporter = DownloadEventReporter::new(self.tx.clone());
+        let reporter = DownloadEventReporter::new(self.tx.clone(), 0);
+        let soulseek = self.soulseek.clone();
         tokio::spawn(async move {
-            let slsk = SoulseekOrchestrator::global();
+            let slsk = &*soulseek;
             if let Some(cfg) = crate::harvest::nicotine::NicotineConfig::detect_local() {
                 if let Some(pass) = cfg.password.filter(|p| !p.trim().is_empty()) {
                     match slsk.connect_and_verify(&cfg.username, &pass, |_| {}).await {

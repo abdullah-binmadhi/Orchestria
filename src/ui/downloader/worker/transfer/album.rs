@@ -1,8 +1,6 @@
-use super::super::events::DownloadEventReporter;
 use super::super::policy::select_best_peer_for_track;
 use super::super::tagging::enrich_and_tag_album_tracks;
 use super::atomic_stage_and_commit;
-use crate::harvest::soulseek::SoulseekOrchestrator;
 use crate::ui::downloader::state::DownloaderState;
 use crate::ui::downloader::types::{find_file_recursive, AcquisitionPolicy, JobPhase, Mp3Quality};
 use std::path::PathBuf;
@@ -33,37 +31,30 @@ pub(super) fn validate_album(
 }
 
 impl DownloaderState {
-    pub(super) fn confirm_album_selection(
-        &mut self,
-        job_id: Option<usize>,
-        reporter: DownloadEventReporter,
-    ) {
+    pub(super) fn confirm_album_selection(&mut self, id: usize) {
         let clusters = self.album_release_clusters();
-        if clusters.is_empty() {
-            self.picker.is_open = false;
+        let Some(chosen_cluster) = clusters.get(self.picker.selected_idx).cloned() else {
             return;
-        }
-        let chosen_cluster = clusters
-            .get(self.picker.selected_idx)
-            .cloned()
-            .unwrap_or_else(|| clusters[0].clone());
-        self.picker.is_open = false;
+        };
+        let all_peer_files_clone = self.picker.all_peer_files.clone();
+        let Some(reporter) = self.begin_transfer(id) else {
+            return;
+        };
+        let job_id = Some(id);
         let album_name = chosen_cluster.directory.clone();
-        if let Some(id) = job_id {
-            if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
-                j.display_name = format!("[ALBUM] {}", album_name);
-                j.quality = Mp3Quality::FlacLossless;
-                j.policy = AcquisitionPolicy::LosslessOnly;
-            }
+        if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
+            j.selected_file = Some(album_name.clone());
+            j.quality = Mp3Quality::FlacLossless;
+            j.policy = AcquisitionPolicy::LosslessOnly;
         }
         self.status_message = format!(
             "Queued entire album ({}) from peer '{}' via Soulseek",
             chosen_cluster.directory, chosen_cluster.username
         );
 
-        let all_peer_files_clone = self.picker.all_peer_files.clone();
+        let soulseek = self.soulseek.clone();
         tokio::spawn(async move {
-            let slsk = SoulseekOrchestrator::global();
+            let slsk = &*soulseek;
             let default_peer = chosen_cluster.username.clone();
 
             let mut all_to_download: Vec<(String, String, u64, bool)> = Vec::new();

@@ -184,8 +184,7 @@ impl DownloaderState {
             _ => {
                 let target = self.active_lab_track.clone().or_else(|| {
                     self.queue
-                        .jobs
-                        .get(self.queue.selected_idx)
+                        .selected()
                         .and_then(|j| self.find_audio_for_job(j))
                 });
                 if let Some(p) = target {

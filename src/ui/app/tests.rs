@@ -5,6 +5,95 @@ use crate::ui::keybinds_modal::{KeybindsCategory, KeybindsHit};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent};
 use ratatui::style::Modifier;
 
+#[tokio::test]
+async fn downloader_queue_routes_keyboard_mouse_and_context_to_the_same_job() {
+    use crate::ui::downloader::{
+        AcquisitionPolicy, DownloadJob, DownloadRequest, JobPhase, Mp3Quality,
+    };
+    use crossterm::event::{KeyEvent, MouseEventKind};
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::Downloader;
+    for id in [11, 22, 33] {
+        let candidate = crate::harvest::nicotine::NicotineCandidate {
+            username: format!("peer{id}"),
+            filename: "push.flac".into(),
+            size_bytes: 30_000_000,
+            bitrate_kbps: Some(1411),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            speed_kbps: Some(500.0),
+            in_queue: 0,
+            score: 90.0,
+            probed_verdict: None,
+        };
+        app.downloader.queue.push(DownloadJob {
+            id,
+            search: Default::default(),
+            request: DownloadRequest::from_text("jane remover - push"),
+            attempt: 1,
+            resolved: None,
+            selected_file: None,
+            display_name: format!("jane remover - push {id}"),
+            output_path: None,
+            quality: Mp3Quality::FlacLossless,
+            policy: AcquisitionPolicy::LosslessOnly,
+            phase: JobPhase::AwaitingSelection(vec![candidate], vec![]),
+            progress: 25.0,
+            speed: "Select Quality".into(),
+            eta: "--:--".into(),
+            spectral_verdict: None,
+        });
+    }
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    let click = |rect: ratatui::layout::Rect, button| MouseEvent {
+        kind: MouseEventKind::Down(button),
+        column: rect.x,
+        row: rect.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    let second = app.downloader.hitboxes.queue_row_rects[1].0;
+    app.handle_mouse_event(click(second, MouseButton::Left));
+    assert_eq!(app.downloader.queue.selected_id, Some(22));
+    for code in [KeyCode::Down, KeyCode::Up, KeyCode::Enter] {
+        app.handle_key_event(KeyEvent::new(code, KeyModifiers::NONE))
+            .await;
+    }
+    assert_eq!(app.downloader.seed_expansion.job_id, Some(22));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(app.downloader.picker.pending_job_id, Some(22));
+    terminal.draw(|f| app.render(f)).unwrap();
+    app.handle_mouse_event(click(
+        app.downloader.hitboxes.picker_back,
+        MouseButton::Left,
+    ));
+    assert!(!app.downloader.is_capturing_input());
+    terminal.draw(|f| app.render(f)).unwrap();
+    let action = app.downloader.hitboxes.queue_actions[1].0;
+    app.handle_mouse_event(click(action, MouseButton::Left));
+    assert_eq!(app.downloader.picker.pending_job_id, Some(22));
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .await;
+    terminal.draw(|f| app.render(f)).unwrap();
+    app.handle_mouse_event(click(second, MouseButton::Right));
+    terminal.draw(|f| app.render(f)).unwrap();
+    let open = app
+        .context_menu
+        .as_ref()
+        .unwrap()
+        .hitboxes
+        .iter()
+        .find(|(_, _, action)| *action == ContextAction::JobOpenReleasePicker(22))
+        .unwrap()
+        .0;
+    app.downloader.delete_job(11);
+    app.handle_mouse_event(click(open, MouseButton::Left));
+    assert_eq!(app.downloader.picker.pending_job_id, Some(22));
+    assert_eq!(app.downloader.queue.selected_index(), Some(0));
+}
+
 #[test]
 fn test_master_factory_reset() {
     let mut app = App::new_test();
@@ -1488,8 +1577,12 @@ fn test_full_mouse_support_on_all_four_workspaces_and_delete_job_cleanup() {
         .queue
         .jobs
         .push(crate::ui::downloader::DownloadJob {
+            search: Default::default(),
             id: 42,
-            source: "soulseek://test".to_string(),
+            request: crate::ui::downloader::DownloadRequest::from_text("soulseek://test"),
+            attempt: 0,
+            resolved: None,
+            selected_file: None,
             display_name: "Test Track".to_string(),
             quality: crate::ui::Mp3Quality::FlacLossless,
             policy: crate::ui::AcquisitionPolicy::LosslessOnly,
@@ -1500,7 +1593,7 @@ fn test_full_mouse_support_on_all_four_workspaces_and_delete_job_cleanup() {
             output_path: None,
             spectral_verdict: None,
         });
-    app.downloader.queue.selected_idx = 0;
+    app.downloader.queue.select(42);
     app.downloader.picker.pending_job_id = Some(42);
     app.downloader
         .picker
@@ -2015,7 +2108,7 @@ fn test_audit_regressions_utf8_command_bar_clean_quit_and_modal_isolation() {
 
     // 3. UTF-8 wrap_text_to_chunks must never panic on long non-ASCII words
     let wrapped = crate::ui::downloader::wrap_text_to_chunks("あいうえおかきくけこさしすせそ", 10);
-    assert_eq!(wrapped.len(), 2);
+    assert_eq!(wrapped.len(), 3);
 
     // 4. Open StreamingHub account_modal must block clicks to Top Header pills
     app.quit_requested = false;
@@ -2495,9 +2588,13 @@ fn test_v1_2_multi_swarm_search_more_queries_merge_and_dropdown() {
         .queue
         .jobs
         .push(crate::ui::downloader::DownloadJob {
+            search: Default::default(),
             id: 42,
             display_name: "Jane Remover - Cage Girl".to_string(),
-            source: "Jane Remover - Cage Girl".to_string(),
+            request: crate::ui::downloader::DownloadRequest::from_text("Jane Remover - Cage Girl"),
+            attempt: 0,
+            resolved: None,
+            selected_file: None,
             quality: crate::ui::downloader::Mp3Quality::FlacLossless,
             policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
             phase: JobPhase::AwaitingSelection(
@@ -3023,10 +3120,14 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
         score: 100.0,
         probed_verdict: None,
     };
-    app.downloader.queue.jobs.push(DownloadJob {
+    app.downloader.queue.push(DownloadJob {
+        search: Default::default(),
         id: 1,
         display_name: "Radiohead - Creep".to_string(),
-        source: "Radiohead - Creep".to_string(),
+        request: crate::ui::downloader::DownloadRequest::from_text("Radiohead - Creep"),
+        attempt: 0,
+        resolved: None,
+        selected_file: None,
         quality: crate::ui::downloader::Mp3Quality::FlacLossless,
         policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
         phase: JobPhase::AwaitingSelection(vec![c_job1.clone()], vec![]),
@@ -3036,10 +3137,14 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
         output_path: None,
         spectral_verdict: None,
     });
-    app.downloader.queue.jobs.push(DownloadJob {
+    app.downloader.queue.push(DownloadJob {
+        search: Default::default(),
         id: 2,
         display_name: "Pink Floyd - Time".to_string(),
-        source: "Pink Floyd - Time".to_string(),
+        request: crate::ui::downloader::DownloadRequest::from_text("Pink Floyd - Time"),
+        attempt: 0,
+        resolved: None,
+        selected_file: None,
         quality: crate::ui::downloader::Mp3Quality::FlacLossless,
         policy: crate::ui::downloader::AcquisitionPolicy::LosslessOnly,
         phase: JobPhase::AwaitingSelection(vec![c_job2.clone()], vec![]),
@@ -3051,11 +3156,11 @@ fn test_v1_2_audit_deep_search_stale_gen_disconnect_and_cjk_stop_alignment() {
     });
 
     // 1. Opening job 1 then switching to job 2 refreshes target_search_artist/title!
-    assert!(app.downloader.open_picker_for_job(0));
+    assert!(app.downloader.open_picker_for_job(1));
     assert_eq!(app.downloader.picker.target_artist, "Radiohead");
     assert_eq!(app.downloader.picker.target_title, "Creep");
 
-    assert!(app.downloader.open_picker_for_job(1));
+    assert!(app.downloader.open_picker_for_job(2));
     assert_eq!(app.downloader.picker.target_artist, "Pink Floyd");
     assert_eq!(app.downloader.picker.target_title, "Time");
     assert_eq!(app.downloader.picker.pending_job_id, Some(2));
@@ -3602,7 +3707,9 @@ fn test_routing_tab_reflects_injected_ring_overflow_and_drops() {
 
 #[tokio::test]
 async fn test_keyboard_and_mouse_equivalent_actions_produce_identical_state() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
 
@@ -3677,7 +3784,10 @@ async fn test_keyboard_and_mouse_equivalent_actions_produce_identical_state() {
         row: kb_btn.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app_key.keybinds_modal.is_open, app_mouse.keybinds_modal.is_open);
+    assert_eq!(
+        app_key.keybinds_modal.is_open,
+        app_mouse.keybinds_modal.is_open
+    );
     assert!(app_key.keybinds_modal.is_open);
 }
 

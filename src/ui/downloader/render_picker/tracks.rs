@@ -320,8 +320,12 @@ impl DownloaderState {
             ];
             f.render_widget(Paragraph::new(btn_lines), detail_chunks[1]);
         } else {
-            let empty_p = Paragraph::new(" Select a song on the left to view details.")
-                .style(Style::default().fg(theme.text_dim));
+            let msg = if !self.picker.filter_text.is_empty() {
+                " No matches for filter — press [Enter] or [C] to clear filter."
+            } else {
+                " Select a song on the left to view details."
+            };
+            let empty_p = Paragraph::new(msg).style(Style::default().fg(theme.text_dim));
             f.render_widget(empty_p, detail_inner);
         }
     }

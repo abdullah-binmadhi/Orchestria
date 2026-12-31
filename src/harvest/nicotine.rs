@@ -1,6 +1,7 @@
 //! Nicotine+ Local Configuration & Lossless P2P Integration for Orchestria.
 //! Reads active sessions from ~/.config/nicotine/config and ranks lossless FLAC candidates.
 
+use crate::harvest::soulseek::{SharePolicy, ShareSettings};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -206,75 +207,123 @@ impl NicotineConfig {
         config_dir.join("soulseek.ini")
     }
 
-    /// Reads the persisted `SharePolicy` (`polite` default | `off`) from `path`.
-    pub fn load_share_policy_from(path: &std::path::Path) -> crate::harvest::soulseek::SharePolicy {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if let Some((k, v)) = trimmed.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("share_policy") {
-                        return crate::harvest::soulseek::SharePolicy::from_ini_value(v);
+    pub fn load_share_settings(path: &std::path::Path) -> ShareSettings {
+        let mut settings = ShareSettings::default();
+        let mut section = "";
+        let content = std::fs::read_to_string(path).unwrap_or_default();
+        for line in content.lines().map(str::trim) {
+            if line.starts_with('[') {
+                section = line;
+                continue;
+            }
+            if !section.is_empty() && !section.eq_ignore_ascii_case("[orchestria]") {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=') {
+                let value = value.trim();
+                match key.trim().to_ascii_lowercase().as_str() {
+                    "share_policy" => settings.policy = SharePolicy::from_ini_value(value),
+                    "upload_slots" => {
+                        if let Ok(slots @ 1..=4) = value.parse::<usize>() {
+                            settings.slots = slots;
+                        }
                     }
+                    "upload_kib_per_sec" => {
+                        if let Ok(rate) = value.parse::<u32>() {
+                            if rate <= ShareSettings::MAX_UPLOAD_KIB_PER_SEC {
+                                settings.upload_kib_per_sec = rate;
+                            }
+                        }
+                    }
+                    "listen_port" => {
+                        if let Ok(port @ 1024..=65535) = value.parse::<u16>() {
+                            settings.preferred_port = port;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        crate::harvest::soulseek::SharePolicy::default_polite()
+        settings.set_slots(settings.slots);
+        settings
     }
 
-    /// Reads the persisted `SharePolicy` from `~/.config/orchestria/soulseek.ini`.
-    pub fn load_share_policy() -> crate::harvest::soulseek::SharePolicy {
+    pub fn load_share_policy_from(path: &std::path::Path) -> SharePolicy {
+        Self::load_share_settings(path).policy
+    }
+
+    pub fn load_share_policy() -> SharePolicy {
         Self::load_share_policy_from(&Self::orchestria_ini_path())
     }
 
-    /// Saves `policy` into `path` while preserving all existing `[server]` credentials.
-    pub fn save_share_policy_to(
+    fn sharing_ini(settings: &ShareSettings) -> String {
+        format!(
+            "share_policy = {}\nupload_slots = {}\nlisten_port = {}\nupload_kib_per_sec = {}\n",
+            settings.policy.to_ini_value(),
+            settings.slots,
+            settings.preferred_port,
+            settings.upload_kib_per_sec
+        )
+    }
+
+    pub fn save_share_settings(
         path: &std::path::Path,
-        policy: &crate::harvest::soulseek::SharePolicy,
+        settings: &ShareSettings,
     ) -> Result<PathBuf, String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create orchestria config directory: {}", e))?;
-        }
-
-        let existing = std::fs::read_to_string(path).unwrap_or_default();
-        let mut lines: Vec<String> = Vec::new();
-        let mut replaced = false;
-        let mut has_orchestria_section = false;
-
+        let existing = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut updated = String::new();
+        let mut in_section = true;
+        let mut written = false;
         for line in existing.lines() {
             let trimmed = line.trim();
-            if trimmed.eq_ignore_ascii_case("[orchestria]") {
-                has_orchestria_section = true;
-            }
-            if let Some((k, _)) = trimmed.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("share_policy") {
-                    lines.push(format!("share_policy = {}", policy.to_ini_value()));
-                    replaced = true;
+            if trimmed.starts_with('[') {
+                in_section = trimmed.eq_ignore_ascii_case("[orchestria]");
+                if in_section && !written {
+                    updated.push_str(line);
+                    updated.push('\n');
+                    updated.push_str(&Self::sharing_ini(settings));
+                    written = true;
                     continue;
                 }
             }
-            lines.push(line.to_string());
-        }
-
-        if !replaced {
-            if !has_orchestria_section {
-                if !lines.is_empty() {
-                    lines.push(String::new());
-                }
-                lines.push("[orchestria]".to_string());
+            if in_section
+                && trimmed.split_once('=').is_some_and(|(k, _)| {
+                    matches!(
+                        k.trim().to_ascii_lowercase().as_str(),
+                        "share_policy" | "upload_slots" | "listen_port" | "upload_kib_per_sec"
+                    )
+                })
+            {
+                continue;
             }
-            lines.push(format!("share_policy = {}", policy.to_ini_value()));
+            updated.push_str(line);
+            updated.push('\n');
         }
-
-        let content = lines.join("\n") + "\n";
-        crate::harvest::slskd::SlskdClient::write_secret_file(path, &content)?;
+        if !written {
+            updated.push_str("[orchestria]\n");
+            updated.push_str(&Self::sharing_ini(settings));
+        }
+        crate::harvest::slskd::SlskdClient::write_secret_file(path, &updated)?;
         Ok(path.to_path_buf())
     }
 
-    /// Persists the user's `SharePolicy` (`polite` | `off`) to `~/.config/orchestria/soulseek.ini`.
-    pub fn save_share_policy(
-        policy: &crate::harvest::soulseek::SharePolicy,
+    pub fn save_share_policy_to(
+        path: &std::path::Path,
+        policy: &SharePolicy,
     ) -> Result<PathBuf, String> {
+        let mut settings = Self::load_share_settings(path);
+        settings.policy = policy.clone();
+        if let SharePolicy::Polite { max_slots, .. } = policy {
+            settings.set_slots(*max_slots);
+        }
+        Self::save_share_settings(path, &settings)
+    }
+
+    pub fn save_share_policy(policy: &SharePolicy) -> Result<PathBuf, String> {
         Self::save_share_policy_to(&Self::orchestria_ini_path(), policy)
     }
 
@@ -286,17 +335,17 @@ impl NicotineConfig {
                 .map_err(|e| format!("Failed to create orchestria config directory: {}", e))?;
         }
 
-        let existing_policy = Self::load_share_policy_from(&file_path);
+        let settings = Self::load_share_settings(&file_path);
         let pass_line = match password {
             Some(p) => format!("passw = {}\n", p),
             None => String::new(),
         };
 
         let ini_content = format!(
-            "[server]\nlogin = {}\n{}server = server.slsknet.org\nport = 2242\n\n[orchestria]\nshare_policy = {}\n",
+            "[server]\nlogin = {}\n{}server = server.slsknet.org\nport = 2242\n\n[orchestria]\n{}",
             username,
             pass_line,
-            existing_policy.to_ini_value()
+            Self::sharing_ini(&settings)
         );
 
         crate::harvest::slskd::SlskdClient::write_secret_file(&file_path, &ini_content)?;
@@ -325,8 +374,8 @@ impl NicotineConfig {
                 .map(|cfg| cfg.username.eq_ignore_ascii_case(username))
                 .unwrap_or(false);
             if matches_user {
-                let policy = Self::load_share_policy_from(&ini_path);
-                let preserved = format!("[orchestria]\nshare_policy = {}\n", policy.to_ini_value());
+                let settings = Self::load_share_settings(&ini_path);
+                let preserved = format!("[orchestria]\n{}", Self::sharing_ini(&settings));
                 crate::harvest::slskd::SlskdClient::write_secret_file(&ini_path, &preserved)?;
             }
         }
@@ -660,7 +709,7 @@ impl NicotineCandidate {
                     if !probed.is_upsampled_hires =>
                 {
                     AuthenticityBadge::ProbedAuthentic(
-                        (probed.cutoff_freq_hz / 1000.0).round() as u32,
+                        (probed.cutoff_freq_hz / 1000.0).round() as u32
                     )
                 }
                 crate::harvest::spectral::QualityVerdict::FakeLossless(hz)
@@ -1180,6 +1229,36 @@ downloaddir = /Users/test/Music/NicotineDownloads
             instant_score,
             congested_score
         );
+    }
+
+    #[test]
+    fn soulseek_slot_and_port_preferences_survive_off_and_reload() {
+        let path =
+            std::env::temp_dir().join(format!("soulseek-settings-{}.ini", std::process::id()));
+        std::fs::write(&path, "[server]\nport = 2242\n[orchestria]\nshare_policy = off\nupload_slots = 9\nlisten_port = 0\nupload_kib_per_sec = 1000001\n").unwrap();
+        let mut settings = NicotineConfig::load_share_settings(&path);
+        assert_eq!(settings.slots, 2);
+        assert_eq!(settings.preferred_port, 2234);
+        assert_eq!(settings.upload_kib_per_sec, 0);
+        assert_eq!(settings.policy, SharePolicy::Off);
+        settings.set_slots(4);
+        settings.preferred_port = 49172;
+        settings.upload_kib_per_sec = 384;
+        NicotineConfig::save_share_settings(&path, &settings).unwrap();
+        let mut loaded = NicotineConfig::load_share_settings(&path);
+        assert_eq!(loaded, settings);
+        loaded.toggle();
+        assert!(matches!(
+            loaded.policy,
+            SharePolicy::Polite { max_slots: 4, .. }
+        ));
+        assert!(!loaded.policy.ui_label().contains("KB/s"));
+        NicotineConfig::save_share_settings(&path, &loaded).unwrap();
+        assert_eq!(NicotineConfig::load_share_settings(&path), loaded);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("port = 2242"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

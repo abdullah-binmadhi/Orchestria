@@ -1,9 +1,141 @@
-use super::DownloaderState;
-use crate::harvest::title_cleaner::clean_title;
+use super::{BatchQueueState, DownloaderState};
 use crate::ui::downloader::library::is_audio_file;
-use crate::ui::downloader::types::{DownloadJob, DownloaderTab};
+use crate::ui::downloader::types::{DownloadJob, DownloaderTab, JobPhase, RequestKind};
+
+impl BatchQueueState {
+    pub fn index(&self, id: usize) -> Option<usize> {
+        self.jobs.iter().position(|job| job.id == id)
+    }
+
+    pub fn job(&self, id: usize) -> Option<&DownloadJob> {
+        self.jobs.iter().find(|job| job.id == id)
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected_id.and_then(|id| self.index(id))
+    }
+
+    pub fn selected(&self) -> Option<&DownloadJob> {
+        self.selected_id.and_then(|id| self.job(id))
+    }
+
+    pub fn select(&mut self, id: usize) -> bool {
+        let Some(index) = self.index(id) else {
+            return false;
+        };
+        self.foreground = None;
+        self.selected_id = Some(id);
+        self.list_state.select(Some(index));
+        true
+    }
+
+    pub fn push(&mut self, job: DownloadJob) {
+        let id = job.id;
+        self.next_job_id = self.next_job_id.max(id + 1);
+        self.jobs.push(job);
+        self.select(id);
+        self.foreground = Some(id);
+    }
+}
 
 impl DownloaderState {
+    pub fn cancel_auto_open(&mut self) {
+        self.queue.foreground = None;
+    }
+
+    pub fn open_job(&mut self, id: usize) {
+        if self.queue.job(id).is_none() {
+            self.status_message = format!("Job #{id} is no longer in the queue.");
+            return;
+        }
+        if self.picker.is_open && self.picker.pending_job_id != Some(id) {
+            self.close_picker();
+        }
+        self.queue.select(id);
+        self.active_tab = DownloaderTab::Queue;
+        let Some(job) = self.queue.selected() else {
+            return;
+        };
+        match &job.phase {
+            JobPhase::AwaitingSelection(c, _)
+                if !c.is_empty()
+                    && (c.len() >= job.search.target_seeds || job.search.view.is_some()) =>
+            {
+                self.open_picker_for_job(id);
+            }
+            JobPhase::AwaitingSelection(c, _) if !c.is_empty() => {
+                let seed = &mut self.seed_expansion;
+                seed.is_open = true;
+                seed.job_id = Some(id);
+                seed.found_count = c.len();
+                seed.target_seeds = job.search.target_seeds;
+                seed.duration_secs = job.search.duration_secs;
+                seed.search_duration_secs = job.search.duration_secs;
+                seed.time_input = seed.duration_secs.to_string();
+            }
+            JobPhase::AwaitingSelection(_, _) | JobPhase::AwaitingQueryOverride(_) => {
+                self.show_query_override_modal = true;
+                self.query_override_job_id = Some(id);
+                let fallback_query = match &job.phase {
+                    JobPhase::AwaitingQueryOverride(q) if !q.trim().is_empty() => q.clone(),
+                    _ if !job.search.query.trim().is_empty() => job.search.query.clone(),
+                    _ => job.target().query(),
+                };
+                self.query_override_input = job.search.draft.clone().unwrap_or(fallback_query);
+            }
+            JobPhase::Completed => {
+                self.active_tab = DownloaderTab::Visuals;
+                self.load_selected_track_into_player();
+            }
+            JobPhase::Choosing(_) => {}
+            _ => {
+                self.details_job_id = Some(id);
+                self.details_scroll = 0;
+            }
+        }
+    }
+
+    pub(in crate::ui::downloader) fn restore_saved_results(&mut self, id: usize) {
+        let Some(idx) = self.queue.index(id) else {
+            return;
+        };
+        let job = &mut self.queue.jobs[idx];
+        let Some(saved) = job.search.saved.take() else {
+            return;
+        };
+        job.phase = saved;
+        job.spectral_verdict = None;
+        job.selected_file = None;
+        job.search.expanding = false;
+        self.details_job_id = None;
+        self.show_query_override_modal = false;
+        self.query_override_job_id = None;
+        self.open_job(id);
+    }
+
+    pub fn click_queue(&mut self, col: u16, row: u16) {
+        let Some(id) = self.queue_row_at(col, row) else {
+            self.queue.last_click = None;
+            return;
+        };
+        let now = std::time::Instant::now();
+        let double = self.queue.last_click.is_some_and(|(time, prev, x, y)| {
+            prev == id
+                && now.duration_since(time).as_millis() <= 450
+                && x.abs_diff(col) <= 2
+                && y == row
+        });
+        let action = self.hitboxes.queue_actions.iter().any(|&(rect, job)| {
+            job == id && crate::ui::keybinds_modal::rect_contains(rect, col, row)
+        });
+        if double || action {
+            self.queue.last_click = None;
+            self.open_job(id);
+        } else if self.queue.select(id) {
+            self.queue.last_click = Some((now, id, col, row));
+        }
+    }
+
     /// Deletes the currently selected search or download job from the queue.
     pub fn delete_selected_job(&mut self) {
         if self.queue.jobs.is_empty() {
@@ -11,9 +143,24 @@ impl DownloaderState {
             return;
         }
 
-        let idx = self.queue.selected_idx.min(self.queue.jobs.len() - 1);
+        if let Some(id) = self.queue.selected_id {
+            self.delete_job(id);
+        }
+    }
+
+    pub fn delete_job(&mut self, id: usize) {
+        let Some(idx) = self.queue.index(id) else {
+            self.status_message = format!("Job #{id} is no longer in the queue.");
+            return;
+        };
+        let selected = self.queue.selected_id;
+        if self.details_job_id == Some(id) {
+            self.details_job_id = None;
+        }
+        if self.queue.foreground == Some(id) {
+            self.queue.foreground = None;
+        }
         let removed = self.queue.jobs.remove(idx);
-        self.queue.deleted_job_ids.insert(removed.id);
 
         // If the deleted job was currently awaiting selection or seed expansion, dismiss the modal
         if self.picker.pending_job_id == Some(removed.id) {
@@ -28,14 +175,17 @@ impl DownloaderState {
             self.query_override_job_id = None;
         }
 
-        // Adjust selected index
-        if self.queue.jobs.is_empty() {
-            self.queue.selected_idx = 0;
-            self.queue.list_state.select(None);
-        } else {
-            self.queue.selected_idx = self.queue.selected_idx.min(self.queue.jobs.len() - 1);
-            self.queue.list_state.select(Some(self.queue.selected_idx));
+        if selected == Some(id) {
+            self.queue.selected_id = self
+                .queue
+                .jobs
+                .get(idx)
+                .or_else(|| self.queue.jobs.last())
+                .map(|job| job.id);
         }
+        self.queue.list_state.select(self.queue.selected_index());
+        self.hitboxes.queue_row_rects.retain(|&(_, job)| job != id);
+        self.hitboxes.queue_actions.retain(|&(_, job)| job != id);
 
         self.status_message = format!("Deleted job #{}: {}", removed.id, removed.display_name);
     }
@@ -49,21 +199,25 @@ impl DownloaderState {
         }
         let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         let music_dir = std::path::PathBuf::from(home).join("Music");
-        let clean_name = job.display_name.trim_start_matches("[ALBUM] ").trim();
-        let is_url = job.display_name.starts_with("http://")
-            || job.display_name.starts_with("https://")
-            || job.source.starts_with("http://")
-            || job.source.starts_with("https://");
+        let clean_name = job
+            .selected_file
+            .as_deref()
+            .map(|file| file.rsplit(['/', '\\']).next().unwrap_or(file))
+            .unwrap_or(&job.display_name)
+            .trim();
+        let is_url = job.request.kind == RequestKind::Url;
 
         // If job originated from a YouTube URL, extract the video ID (e.g. ?v=... or youtu.be/...)
-        let video_id_opt = if job.source.contains("watch?v=") {
-            job.source
+        let video_id_opt = if job.request.source.contains("watch?v=") {
+            job.request
+                .source
                 .split("watch?v=")
                 .nth(1)
                 .and_then(|v| v.split('&').next())
                 .filter(|id| !id.is_empty())
-        } else if job.source.contains("youtu.be/") {
-            job.source
+        } else if job.request.source.contains("youtu.be/") {
+            job.request
+                .source
                 .split("youtu.be/")
                 .nth(1)
                 .and_then(|v| v.split('?').next())
@@ -172,7 +326,7 @@ impl DownloaderState {
         }
 
         // 3. Fallback: check if source is an existing file path
-        let source_path = std::path::PathBuf::from(&job.source);
+        let source_path = std::path::PathBuf::from(&job.request.source);
         if source_path.exists() && source_path.is_file() {
             return Some(source_path);
         }
@@ -211,26 +365,14 @@ impl DownloaderState {
             return;
         }
 
-        let idx = self
-            .queue
-            .selected_idx
-            .min(self.queue.jobs.len().saturating_sub(1));
+        let Some(idx) = self.queue.selected_index() else {
+            return;
+        };
         let job = &self.queue.jobs[idx];
 
         if let Some(path) = self.find_audio_for_job(job) {
             self.queue.jobs[idx].output_path = Some(path.clone());
-            if self.queue.jobs[idx].display_name.starts_with("http://")
-                || self.queue.jobs[idx].display_name.starts_with("https://")
-            {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    let cleaned = clean_title(stem);
-                    self.queue.jobs[idx].display_name = if let Some(ref art) = cleaned.artist {
-                        format!("{} - {}", art, cleaned.title)
-                    } else {
-                        cleaned.title
-                    };
-                }
-            }
+            self.queue.jobs[idx].resolve_url_filename(&path);
             let display_name = self.queue.jobs[idx].display_name.clone();
             // Decode off the UI thread on a cancellable worker directly into the bounded PCM ring.
             self.active_lab_track = Some(path.clone());
@@ -263,14 +405,6 @@ impl DownloaderState {
         std::path::PathBuf::from(home).join("Music")
     }
 
-    pub fn delete_job_at(&mut self, idx: usize) {
-        if idx < self.queue.jobs.len() {
-            self.queue.selected_idx = idx;
-            self.queue.list_state.select(Some(idx));
-            self.delete_selected_job();
-        }
-    }
-
     pub fn queue_row_at(&self, col: u16, row: u16) -> Option<usize> {
         for &(rect, idx) in &self.hitboxes.queue_row_rects {
             if crate::ui::keybinds_modal::rect_contains(rect, col, row) {
@@ -284,10 +418,10 @@ impl DownloaderState {
         if self.queue.jobs.is_empty() {
             return;
         }
-        let next = (self.queue.selected_idx as i32 + delta)
+        let next = (self.queue.selected_index().unwrap_or(0) as i32 + delta)
             .clamp(0, (self.queue.jobs.len() - 1) as i32) as usize;
-        self.queue.selected_idx = next;
-        self.queue.list_state.select(Some(next));
+        self.queue.select(self.queue.jobs[next].id);
+        self.queue.last_click = None;
     }
 
     pub fn lib_row_at(&self, col: u16, row: u16) -> Option<usize> {

@@ -9,10 +9,11 @@ use crate::harvest::slskd::{
     SlskdFileResult, SlskdServerStatus, SlskdTransferFile, SoulseekLoginStatus,
 };
 use crate::harvest::soulseek::backend::{
-    EnginePreference, ProgressCallback, SharePolicy, SoulseekBackend, SoulseekBackendKind,
-    SoulseekError,
+    EnginePreference, ProgressCallback, SharePolicy, ShareSettings, SharingSnapshot,
+    SoulseekBackend, SoulseekBackendKind, SoulseekError,
 };
 use crate::harvest::soulseek::edge_guard::{EdgeGuard, RemediationAction, SoulseekAnomaly};
+#[cfg(any(not(unix), test))]
 use crate::harvest::soulseek::native::NativeSoulseekBackend;
 use crate::harvest::soulseek::slskd_backend::SlskdBackend;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,13 +24,25 @@ use std::time::{Duration, Instant};
 /// so `server.slsknet.org` releases the username cleanly without triggering `Relogged`.
 pub const DEFAULT_HANDOFF_SETTLE: Duration = Duration::from_millis(500);
 
+struct ListenerCheck {
+    session: u64,
+    port: u16,
+    route: Option<std::net::IpAddr>,
+    checked: Instant,
+    listening: bool,
+}
+
 pub struct SoulseekOrchestrator {
     native: Arc<dyn SoulseekBackend>,
     slskd: Arc<dyn SoulseekBackend>,
     guard: EdgeGuard,
     active: Mutex<SoulseekBackendKind>,
     preference: Mutex<EnginePreference>,
-    share_policy: Mutex<SharePolicy>,
+    sharing: Mutex<ShareSettings>,
+    policy_unconfirmed: AtomicBool,
+    scan: tokio::sync::Mutex<Result<(), SoulseekError>>,
+    sharing_session: std::sync::atomic::AtomicU64,
+    listener_check: Mutex<Option<ListenerCheck>>,
     credentials: Mutex<Option<(String, String)>>,
     relogged_halt: AtomicBool,
     explicitly_logged_out: AtomicBool,
@@ -43,21 +56,33 @@ pub struct SoulseekOrchestrator {
 impl SoulseekOrchestrator {
     /// Returns the process-wide singleton orchestrator used by the TUI & Downloader.
     pub fn global() -> &'static Self {
-        static ORCH: OnceLock<SoulseekOrchestrator> = OnceLock::new();
+        Self::shared()
+    }
+
+    pub(crate) fn shared() -> &'static Arc<Self> {
+        static ORCH: OnceLock<Arc<SoulseekOrchestrator>> = OnceLock::new();
         ORCH.get_or_init(|| {
-            let initial_policy = NicotineConfig::load_share_policy();
+            let settings =
+                NicotineConfig::load_share_settings(&NicotineConfig::orchestria_ini_path());
             let initial_backend = if SlskdBackend::has_external_env_config() {
                 SoulseekBackendKind::Slskd
             } else {
                 SoulseekBackendKind::Native
             };
-            Self {
+            Arc::new(Self {
+                #[cfg(any(not(unix), test))]
                 native: Arc::new(NativeSoulseekBackend::default()),
+                #[cfg(all(unix, not(test)))]
+                native: Arc::new(super::background::Session::default()),
                 slskd: Arc::new(SlskdBackend::new()),
                 guard: EdgeGuard::default(),
                 active: Mutex::new(initial_backend),
                 preference: Mutex::new(EnginePreference::Auto),
-                share_policy: Mutex::new(initial_policy),
+                sharing: Mutex::new(settings),
+                policy_unconfirmed: AtomicBool::new(false),
+                scan: tokio::sync::Mutex::new(Ok(())),
+                sharing_session: Default::default(),
+                listener_check: Default::default(),
                 credentials: Mutex::new(None),
                 relogged_halt: AtomicBool::new(false),
                 explicitly_logged_out: AtomicBool::new(false),
@@ -66,7 +91,7 @@ impl SoulseekOrchestrator {
                 session_handoff_lock: tokio::sync::Mutex::new(()),
                 handoff_settle: DEFAULT_HANDOFF_SETTLE,
                 persist_credentials: true,
-            }
+            })
         })
     }
 
@@ -83,7 +108,11 @@ impl SoulseekOrchestrator {
             guard,
             active: Mutex::new(SoulseekBackendKind::Native),
             preference: Mutex::new(EnginePreference::Auto),
-            share_policy: Mutex::new(SharePolicy::default_polite()),
+            sharing: Mutex::new(ShareSettings::default()),
+            policy_unconfirmed: AtomicBool::new(false),
+            scan: tokio::sync::Mutex::new(Ok(())),
+            sharing_session: Default::default(),
+            listener_check: Default::default(),
             credentials: Mutex::new(None),
             relogged_halt: AtomicBool::new(false),
             explicitly_logged_out: AtomicBool::new(false),
@@ -125,35 +154,169 @@ impl SoulseekOrchestrator {
         }
     }
 
+    pub fn share_settings(&self) -> ShareSettings {
+        self.sharing.lock().unwrap().clone()
+    }
+
     pub fn share_policy(&self) -> SharePolicy {
-        self.share_policy
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.share_settings().policy
     }
 
-    /// Updates and persists the user's `SharePolicy` (`Polite` <-> `Off`) and applies it live.
     pub async fn set_share_policy(&self, policy: SharePolicy) -> Result<(), SoulseekError> {
-        if let Ok(mut g) = self.share_policy.lock() {
-            *g = policy.clone();
+        let mut settings = self.share_settings();
+        settings.policy = policy;
+        if let SharePolicy::Polite { max_slots, .. } = settings.policy {
+            settings.set_slots(max_slots);
         }
-        if self.persist_credentials {
-            let _ = NicotineConfig::save_share_policy(&policy);
-        }
-        self.active_backend().set_share_policy(policy).await
+        self.apply_share_settings(settings).await
     }
 
-    /// Synchronous toggle helper for UI keybindings (`[S]` in Soulseek Manager):
-    /// updates in-memory state + persists to `soulseek.ini` immediately, and returns the new policy.
-    pub fn toggle_share_policy_sync(&self) -> SharePolicy {
-        let next = self.share_policy().toggled();
-        if let Ok(mut g) = self.share_policy.lock() {
-            *g = next.clone();
+    pub async fn apply_share_settings(&self, settings: ShareSettings) -> Result<(), SoulseekError> {
+        let _guard = self.session_handoff_lock.lock().await;
+        if settings.upload_kib_per_sec > ShareSettings::MAX_UPLOAD_KIB_PER_SEC {
+            return Err(SoulseekError::Other("Upload limit out of range".into()));
         }
+        let previous = self.share_settings();
         if self.persist_credentials {
-            let _ = NicotineConfig::save_share_policy(&next);
+            NicotineConfig::save_share_settings(&NicotineConfig::orchestria_ini_path(), &settings)
+                .map_err(SoulseekError::Io)?;
         }
-        next
+        self.native.set_preferred_port(settings.preferred_port);
+        if settings.upload_kib_per_sec != previous.upload_kib_per_sec {
+            self.native
+                .set_upload_limit(settings.upload_kib_per_sec)
+                .await?;
+        }
+        *self.sharing.lock().unwrap() = settings.clone();
+        if self.persist_credentials
+            && settings.policy != previous.policy
+            && !SlskdBackend::has_external_env_config()
+        {
+            let share_dir = match &settings.policy {
+                SharePolicy::Polite { dir, .. } => Some(dir.as_path()),
+                SharePolicy::Off => None,
+            };
+            let _ = crate::harvest::slskd::SlskdClient::apply_share_policy_to_config(share_dir);
+        }
+        if settings.policy != previous.policy || self.policy_unconfirmed.load(Ordering::SeqCst) {
+            if let Err(err) = self
+                .active_backend()
+                .set_share_policy(settings.policy)
+                .await
+            {
+                self.policy_unconfirmed.store(true, Ordering::SeqCst);
+                return Err(err);
+            }
+            self.policy_unconfirmed.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    pub fn sharing_session(&self) -> u64 {
+        self.sharing_session.load(Ordering::SeqCst)
+    }
+
+    pub async fn sharing_snapshot(&self, preview: bool) -> Result<SharingSnapshot, SoulseekError> {
+        let session = self.sharing_session();
+        let backend = self.active_backend();
+        let mut report = backend.sharing_snapshot(preview).await?;
+        report.backend = backend.kind();
+        report.online = self.is_online();
+        report.username = self.active_username().filter(|_| report.online);
+        report.session = session;
+        report.scanning |= self.scan.try_lock().is_err();
+        if session != self.sharing_session.load(Ordering::SeqCst)
+            || report.backend != self.active_backend_kind()
+        {
+            return Err(SoulseekError::NotConnected(
+                "Soulseek session changed".into(),
+            ));
+        }
+        if let Some(port) = report.port.filter(|_| report.online) {
+            let route = super::port_test::local_route();
+            report.local_route = route;
+            let mut cache = self.listener_check.lock().unwrap();
+            let valid = cache.as_ref().filter(|check| {
+                check.session == session
+                    && check.port == port
+                    && check.route == route
+                    && check.checked.elapsed() < Duration::from_secs(30)
+            });
+            let listening = valid.map(|check| check.listening).unwrap_or_else(|| {
+                let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                let listening =
+                    std::net::TcpStream::connect_timeout(&address, Duration::from_millis(300))
+                        .is_ok();
+                *cache = Some(ListenerCheck {
+                    session,
+                    port,
+                    route,
+                    checked: Instant::now(),
+                    listening,
+                });
+                listening
+            });
+            report.local_listener = Some(listening);
+        }
+        Ok(report)
+    }
+
+    /// Reclaim an explicitly detached native connection without another login.
+    pub async fn resume_sharing(&self) -> Result<Option<String>, SoulseekError> {
+        let _guard = self.session_handoff_lock.lock().await;
+        let Some(username) = self.native.resume().await? else {
+            return Ok(None);
+        };
+        let saved = std::fs::read_to_string(NicotineConfig::orchestria_ini_path())
+            .ok()
+            .and_then(|ini| NicotineConfig::parse_ini_content(&ini));
+        let settings = if self.persist_credentials {
+            let fresh = NicotineConfig::load_share_settings(&NicotineConfig::orchestria_ini_path());
+            *self.sharing.lock().unwrap() = fresh.clone();
+            fresh
+        } else {
+            self.share_settings()
+        };
+        let Some(password) = saved
+            .filter(|cfg| cfg.username.eq_ignore_ascii_case(&username))
+            .and_then(|cfg| cfg.password)
+            .filter(|_| settings.policy.is_polite())
+        else {
+            self.native.disconnect().await;
+            return Err(SoulseekError::NotConnected(
+                "Sharing stopped because the saved account or mode changed".into(),
+            ));
+        };
+        self.native.set_preferred_port(settings.preferred_port);
+        self.native
+            .set_upload_limit(settings.upload_kib_per_sec)
+            .await?;
+        self.native.set_share_policy(settings.policy).await?;
+        self.policy_unconfirmed.store(false, Ordering::SeqCst);
+        self.explicitly_logged_out.store(false, Ordering::SeqCst);
+        self.relogged_halt.store(false, Ordering::SeqCst);
+        self.set_active_kind(SoulseekBackendKind::Native);
+        *self.credentials.lock().unwrap() = Some((username.clone(), password));
+        self.sharing_session.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(username))
+    }
+
+    pub fn can_keep_sharing(&self) -> bool {
+        self.active_backend_kind() == SoulseekBackendKind::Native
+            && self.is_online()
+            && self.share_policy().is_polite()
+            && self.native.can_keep_sharing()
+    }
+
+    pub async fn keep_sharing(&self) -> Result<(), SoulseekError> {
+        let _guard = self.session_handoff_lock.lock().await;
+        if !self.can_keep_sharing() {
+            return Err(SoulseekError::NotConnected("No active share".into()));
+        }
+        self.native.keep_sharing().await?;
+        self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        self.explicitly_logged_out.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn is_online(&self) -> bool {
@@ -229,7 +392,10 @@ impl SoulseekOrchestrator {
         self.relogged_halt.store(false, Ordering::SeqCst);
 
         let cb: ProgressCallback = Arc::new(on_progress);
-        let policy = self.share_policy();
+        self.sharing_session.fetch_add(1, Ordering::SeqCst);
+        let settings = self.share_settings();
+        self.native.set_preferred_port(settings.preferred_port);
+        let policy = settings.policy;
         let pref = self.engine_preference();
 
         let circuit_open = self
@@ -249,6 +415,13 @@ impl SoulseekOrchestrator {
         };
 
         if use_slskd_directly {
+            // A second window must not displace a detached or attached native login.
+            if !self.native.is_online() && self.native.resume().await?.is_some() {
+                self.native.keep_sharing().await?;
+                return Err(SoulseekError::Other(
+                    "Soulseek already connected. Reopen Orchestria to resume.".into(),
+                ));
+            }
             // Ensure Native is disconnected before Slskd logs in (single-session rule).
             if self.native.is_online() || self.active_backend_kind() == SoulseekBackendKind::Native
             {
@@ -289,6 +462,9 @@ impl SoulseekOrchestrator {
         }
 
         // Primary path: NativeSoulseekBackend (Option 3).
+        self.native
+            .set_upload_limit(settings.upload_kib_per_sec)
+            .await?;
         // Make sure fallback `slskd` isn't holding a competing session for this username.
         if self.slskd.is_online() {
             self.slskd.disconnect().await;
@@ -380,6 +556,7 @@ impl SoulseekOrchestrator {
 
     fn on_login_verified(&self, kind: SoulseekBackendKind, username: &str, password: &str) {
         self.set_active_kind(kind);
+        self.policy_unconfirmed.store(false, Ordering::SeqCst);
         self.explicitly_logged_out.store(false, Ordering::SeqCst);
         if let Ok(mut creds) = self.credentials.lock() {
             *creds = Some((username.to_string(), password.to_string()));
@@ -436,6 +613,7 @@ impl SoulseekOrchestrator {
     /// tasks do not silently reconnect until the user signs in again.
     pub async fn logout(&self) {
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        self.sharing_session.fetch_add(1, Ordering::SeqCst);
         self.explicitly_logged_out.store(true, Ordering::SeqCst);
         let _handoff_guard = self.session_handoff_lock.lock().await;
         self.relogged_halt.store(false, Ordering::SeqCst);
@@ -449,6 +627,7 @@ impl SoulseekOrchestrator {
     /// Cleanly logs out of the active Soulseek session with an upper timeout bound.
     pub async fn logout_with_timeout(&self, timeout: Duration) {
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        self.sharing_session.fetch_add(1, Ordering::SeqCst);
         self.explicitly_logged_out.store(true, Ordering::SeqCst);
         if tokio::time::timeout(timeout, self.logout()).await.is_err() {
             self.relogged_halt.store(false, Ordering::SeqCst);
@@ -521,6 +700,7 @@ impl SoulseekOrchestrator {
         }
 
         // Strict Single-Session Handoff: disconnect Native -> settle -> connect Slskd.
+        self.sharing_session.fetch_add(1, Ordering::SeqCst);
         self.native.disconnect().await;
         tokio::time::sleep(self.handoff_settle).await;
 
@@ -544,6 +724,7 @@ impl SoulseekOrchestrator {
     /// Cleanly disconnects whichever backend is active with an upper timeout bound.
     pub async fn disconnect_with_timeout(&self, timeout: Duration) {
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        self.sharing_session.fetch_add(1, Ordering::SeqCst);
         if tokio::time::timeout(timeout, self.disconnect())
             .await
             .is_err()
@@ -824,7 +1005,16 @@ impl SoulseekOrchestrator {
     }
 
     pub async fn trigger_shares_scan(&self) -> Result<(), SoulseekError> {
-        self.active_backend().trigger_shares_scan().await
+        let mut scan = match self.scan.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return self.scan.lock().await.clone(),
+        };
+        let _guard = self.session_handoff_lock.lock().await;
+        if !self.share_policy().is_polite() {
+            return Ok(());
+        }
+        *scan = self.active_backend().trigger_shares_scan().await;
+        scan.clone()
     }
 }
 

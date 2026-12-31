@@ -2,25 +2,34 @@
 //! editor-preparation, and export workers.
 
 use crate::harvest::nicotine::{score_candidate, NicotineCandidate};
-use crate::harvest::title_cleaner::clean_title;
 use crate::ui::downloader::editor::ExportUpdate;
 use crate::ui::downloader::library::TrackOrigin;
 use crate::ui::downloader::state::{DownloaderState, EditorPrepUpdate};
-use crate::ui::downloader::types::{safe_truncate, DeepSearchUpdate, DownloaderTab, JobPhase};
+use crate::ui::downloader::types::{
+    safe_truncate, DeepSearchUpdate, DownloadTarget, DownloaderTab, JobPhase,
+};
 use tokio::sync::mpsc::Sender;
 
-pub type JobProgressTuple = (usize, JobPhase, f32, String, String, Option<String>);
+pub enum JobEvent {
+    Progress(usize, u64, JobPhase, f32, String, String, Option<String>),
+    Metadata {
+        id: usize,
+        attempt: u64,
+        target: DownloadTarget,
+    },
+}
 
 /// Thin typed wrapper over the downloader's job-progress channel so transfer workers
 /// report structured status without touching UI state directly.
 #[derive(Clone)]
 pub struct DownloadEventReporter {
-    tx: Sender<JobProgressTuple>,
+    tx: Sender<JobEvent>,
+    attempt: u64,
 }
 
 impl DownloadEventReporter {
-    pub fn new(tx: Sender<JobProgressTuple>) -> Self {
-        Self { tx }
+    pub fn new(tx: Sender<JobEvent>, attempt: u64) -> Self {
+        Self { tx, attempt }
     }
 
     pub async fn report(
@@ -35,7 +44,15 @@ impl DownloadEventReporter {
         if let Some(id) = job_id {
             let _ = self
                 .tx
-                .send((id, phase, progress, speed.into(), eta.into(), verdict))
+                .send(JobEvent::Progress(
+                    id,
+                    self.attempt,
+                    phase,
+                    progress,
+                    speed.into(),
+                    eta.into(),
+                    verdict,
+                ))
                 .await;
         }
     }
@@ -54,7 +71,8 @@ impl DownloadEventReporter {
     pub async fn report_system(&self, phase: JobPhase, progress: f32, verdict: impl Into<String>) {
         let _ = self
             .tx
-            .send((
+            .send(JobEvent::Progress(
+                0,
                 0,
                 phase,
                 progress,
@@ -244,7 +262,15 @@ impl DownloaderState {
                 | DeepSearchUpdate::Error { gen, job_id, .. } => (*gen, *job_id),
             };
             // Strictly ignore stale updates from cancelled/previous deep searches or different jobs
-            if !self.picker.is_open || upd_gen != expected_gen || upd_job != expected_job {
+            if !self.picker.is_open
+                || upd_gen != expected_gen
+                || upd_job != expected_job
+                || self.picker.deep_search_attempt.is_some_and(|attempt| {
+                    upd_job
+                        .and_then(|id| self.queue.job(id))
+                        .is_none_or(|job| job.attempt != attempt)
+                })
+            {
                 continue;
             }
             match upd {
@@ -322,7 +348,28 @@ impl DownloaderState {
             self.picker.deep_search_rx = None;
         }
 
-        while let Ok((id, phase, prog, speed, eta, verdict)) = self.rx.try_recv() {
+        while let Ok(event) = self.rx.try_recv() {
+            let (id, attempt, mut phase, prog, speed, eta, verdict) = match event {
+                JobEvent::Progress(id, attempt, phase, prog, speed, eta, verdict) => {
+                    (id, attempt, phase, prog, speed, eta, verdict)
+                }
+                JobEvent::Metadata {
+                    id,
+                    attempt,
+                    target,
+                } => {
+                    if let Some(job) = self
+                        .queue
+                        .jobs
+                        .iter_mut()
+                        .find(|j| j.id == id && j.attempt == attempt)
+                    {
+                        job.apply_metadata(target);
+                        job.search.query = job.target().query();
+                    }
+                    continue;
+                }
+            };
             // Daemon lifecycle control events dispatched with job id 0
             if id == 0 {
                 if let Some(ref msg) = verdict {
@@ -344,76 +391,62 @@ impl DownloaderState {
                 continue;
             }
 
-            // Ignore asynchronous background events for jobs that were explicitly deleted from the queue
-            if self.queue.deleted_job_ids.contains(&id) {
+            let Some(index) = self.queue.index(id) else {
+                continue;
+            };
+            let job = &mut self.queue.jobs[index];
+            if job.attempt != attempt
+                || matches!(
+                    job.phase,
+                    JobPhase::Choosing(_)
+                        | JobPhase::AwaitingSelection(..)
+                        | JobPhase::AwaitingQueryOverride(_)
+                )
+            {
                 continue;
             }
-            if let JobPhase::AwaitingSelection(ref candidates, ref all_files) = phase {
-                self.stop_deep_swarm_search();
-                self.picker.show_swarm_dropdown = false;
-                if candidates.len() >= self.seed_expansion.target_seeds {
-                    let switching_job = self.picker.pending_job_id != Some(id);
-                    self.picker.candidates = candidates.clone();
-                    self.picker.all_peer_files = all_files.clone();
-                    self.picker.selected_idx = 0;
-                    self.picker.list_state.select(Some(0));
-                    self.picker.filter_text.clear();
-                    self.picker.is_filtering = false;
-                    self.picker.show_manual_entry_modal = false;
-                    self.picker.manual_entry_artist.clear();
-                    self.picker.manual_entry_album.clear();
-                    self.picker.manual_entry_track.clear();
-                    self.picker.manual_entry_focused_field = 0;
-                    let is_album_job = self
-                        .queue
-                        .jobs
-                        .iter()
-                        .find(|j| j.id == id)
-                        .map(|j| j.display_name.starts_with("[ALBUM]"))
-                        .unwrap_or(false);
-                    if is_album_job {
-                        self.picker.download_entire_album = true;
+            let waiting = matches!(
+                phase,
+                JobPhase::AwaitingSelection(..) | JobPhase::AwaitingQueryOverride(_)
+            );
+            if let JobPhase::AwaitingSelection(candidates, files) = &mut phase {
+                if job.search.expanding {
+                    if let Some(JobPhase::AwaitingSelection(mut previous, mut peer_files)) =
+                        job.search.saved.take()
+                    {
+                        merge_results(
+                            &mut previous,
+                            &mut peer_files,
+                            std::mem::take(candidates),
+                            std::mem::take(files),
+                        );
+                        *candidates = previous;
+                        *files = peer_files;
                     }
-                    if switching_job || self.picker.target_title.is_empty() {
-                        if let Some(j) = self.queue.jobs.iter().find(|j| j.id == id) {
-                            let cleaned = clean_title(&j.display_name);
-                            self.picker.target_artist = cleaned.artist.unwrap_or_default();
-                            self.picker.target_title = cleaned.title;
-                        }
-                    }
-                    self.picker.pending_job_id = Some(id);
-                    self.picker.is_open = true;
-                    self.seed_expansion.is_open = false;
-                    self.status_message = format!(
-                        "Found {} lossless version(s) in Soulseek swarm. Choose quality and scope in modal.",
-                        self.picker.candidates.len()
-                    );
-                } else {
-                    self.seed_expansion.is_open = true;
-                    self.picker.is_open = false;
-                    self.seed_expansion.found_count = candidates.len();
-                    self.seed_expansion.candidates = candidates.clone();
-                    self.seed_expansion.all_files = all_files.clone();
-                    self.seed_expansion.job_id = Some(id);
-                    if let Some(j) = self.queue.jobs.iter().find(|j| j.id == id) {
-                        self.seed_expansion.query = clean_title(&j.display_name).title;
-                    }
-                    self.status_message = format!(
-                        "Found {} lossless seed(s) (Target: {}). Choose Proceed, Use Current, or Abort in modal.",
-                        candidates.len(),
-                        self.seed_expansion.target_seeds
-                    );
                 }
-            } else if let JobPhase::AwaitingQueryOverride(ref failed_query) = phase {
-                self.show_query_override_modal = true;
-                self.query_override_input = failed_query.clone();
-                self.query_override_job_id = Some(id);
-                self.status_message = format!(
-                    "No lossless seeds found for '{}'. Enter refined query in modal.",
-                    failed_query
-                );
+                if candidates.is_empty() {
+                    phase = JobPhase::AwaitingQueryOverride(job.search.query.clone());
+                } else {
+                    job.search.found_at = Some(std::time::SystemTime::now());
+                    job.search.saved = None;
+                    if !job.search.expanding {
+                        job.search.view = None;
+                    }
+                }
+                job.search.expanding = false;
             }
-            if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
+            if matches!(phase, JobPhase::Completed) {
+                job.search.saved = None;
+                job.search.view = None;
+            }
+            if matches!(phase, JobPhase::Failed(_)) {
+                job.search.expanding = false;
+            }
+            if waiting {
+                job.search.draft = None;
+                job.spectral_verdict = None;
+            }
+            {
                 let became_complete = !matches!(job.phase, JobPhase::Completed)
                     && matches!(phase, JobPhase::Completed);
                 job.phase = phase;
@@ -422,40 +455,22 @@ impl DownloaderState {
                 job.eta = eta;
                 let mut completed_path_for_lib: Option<std::path::PathBuf> = None;
                 let mut completed_album_dir: Option<std::path::PathBuf> = None;
-                if let Some(ref v) = verdict {
-                    if let Some(title) = v.strip_prefix("RESOLVED_TITLE:") {
-                        job.display_name = title.to_string();
-                    } else {
-                        job.spectral_verdict = Some(v.clone());
-                        if let Some(after) = v.strip_prefix("Album saved to ") {
-                            let dir_str = after.split(" (").next().unwrap_or(after).trim();
-                            let d = std::path::PathBuf::from(dir_str);
-                            if d.is_dir() {
-                                completed_album_dir = Some(d);
-                            }
-                        } else if let Some(saved_idx) = v.find("(Saved to ") {
-                            let after = &v[saved_idx + 10..];
-                            if let Some(end_idx) = after.find(')') {
-                                let path = std::path::PathBuf::from(&after[..end_idx]);
-                                if path.exists() {
-                                    if job.display_name.starts_with("http://")
-                                        || job.display_name.starts_with("https://")
-                                    {
-                                        if let Some(stem) =
-                                            path.file_stem().and_then(|s| s.to_str())
-                                        {
-                                            let cleaned = clean_title(stem);
-                                            job.display_name = if let Some(ref art) = cleaned.artist
-                                            {
-                                                format!("{} - {}", art, cleaned.title)
-                                            } else {
-                                                cleaned.title
-                                            };
-                                        }
-                                    }
-                                    completed_path_for_lib = Some(path.clone());
-                                    job.output_path = Some(path);
-                                }
+                if let Some(ref v) = verdict.filter(|_| !waiting) {
+                    job.spectral_verdict = Some(v.clone());
+                    if let Some(after) = v.strip_prefix("Album saved to ") {
+                        let dir_str = after.split(" (").next().unwrap_or(after).trim();
+                        let d = std::path::PathBuf::from(dir_str);
+                        if d.is_dir() {
+                            completed_album_dir = Some(d);
+                        }
+                    } else if let Some(saved_idx) = v.find("(Saved to ") {
+                        let after = &v[saved_idx + 10..];
+                        if let Some(end_idx) = after.find(')') {
+                            let path = std::path::PathBuf::from(&after[..end_idx]);
+                            if path.exists() {
+                                job.resolve_url_filename(&path);
+                                completed_path_for_lib = Some(path.clone());
+                                job.output_path = Some(path);
                             }
                         }
                     }
@@ -470,46 +485,32 @@ impl DownloaderState {
                     }
                 }
             }
+            if waiting
+                && self.queue.foreground == Some(id)
+                && self.queue.selected_id == Some(id)
+                && self.active_tab == DownloaderTab::Queue
+                && !self.is_capturing_input()
+            {
+                self.open_job(id);
+            }
         }
 
-        // Auto-heal any completed jobs with raw URL display_name or missing output_path
-        let to_heal: Vec<(usize, std::path::PathBuf, String)> = self
+        // Bind completed jobs to their files when the worker did not supply a path.
+        let to_heal: Vec<_> = self
             .queue
             .jobs
             .iter()
-            .filter(|j| {
-                matches!(j.phase, JobPhase::Completed)
-                    && (j.output_path.is_none()
-                        || j.display_name.starts_with("http://")
-                        || j.display_name.starts_with("https://"))
+            .filter(|job| {
+                matches!(job.phase, JobPhase::Completed)
+                    && (job.output_path.is_none() || job.needs_url_title())
             })
-            .filter_map(|j| {
-                self.find_audio_for_job(j).map(|path| {
-                    let new_name = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(|stem| {
-                            let c = clean_title(stem);
-                            if let Some(ref a) = c.artist {
-                                format!("{} - {}", a, c.title)
-                            } else {
-                                c.title
-                            }
-                        })
-                        .unwrap_or_else(|| j.display_name.clone());
-                    (j.id, path, new_name)
-                })
-            })
+            .filter_map(|job| self.find_audio_for_job(job).map(|path| (job.id, path)))
             .collect();
 
-        for (id, path, new_name) in to_heal {
+        for (id, path) in to_heal {
             if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
+                job.resolve_url_filename(&path);
                 job.output_path = Some(path);
-                if job.display_name.starts_with("http://")
-                    || job.display_name.starts_with("https://")
-                {
-                    job.display_name = new_name;
-                }
             }
         }
     }
@@ -521,98 +522,71 @@ impl DownloaderState {
         new_candidates: Vec<NicotineCandidate>,
         new_files: Vec<crate::harvest::slskd::SlskdFileResult>,
     ) -> usize {
-        let selected_album_key = if self.picker.download_entire_album {
-            self.album_release_clusters()
-                .get(self.picker.selected_idx)
-                .map(|c| (c.username.to_lowercase(), c.directory.to_lowercase()))
-        } else {
-            None
-        };
-        let selected_key = if !self.picker.download_entire_album {
-            self.filtered_lossless_indices()
-                .get(self.picker.selected_idx)
-                .and_then(|&real_idx| self.picker.candidates.get(real_idx))
-                .map(|c| (c.username.to_lowercase(), c.filename.to_lowercase()))
-        } else {
-            None
-        };
-
-        let mut seen_cand: std::collections::HashSet<(String, String)> = self
+        let key = self.picker_selection();
+        let index = self.picker.selected_idx;
+        let added = merge_results(
+            &mut self.picker.candidates,
+            &mut self.picker.all_peer_files,
+            new_candidates,
+            new_files,
+        );
+        self.restore_picker_selection(key, index);
+        if let Some(idx) = self
             .picker
-            .candidates
-            .iter()
-            .map(|c| (c.username.to_lowercase(), c.filename.to_lowercase()))
-            .collect();
-
-        let mut added_candidates = 0usize;
-        for mut c in new_candidates {
-            let lower_fn = c.filename.to_lowercase();
-            if !(c.is_flac() || lower_fn.ends_with(".flac") || lower_fn.ends_with(".wav")) {
-                continue;
-            }
-            let key = (c.username.to_lowercase(), lower_fn);
-            if seen_cand.insert(key) {
-                c.score = score_candidate(&c);
-                self.picker.candidates.push(c);
-                added_candidates += 1;
+            .pending_job_id
+            .and_then(|id| self.queue.index(id))
+        {
+            if let JobPhase::Choosing(count) = &mut self.queue.jobs[idx].phase {
+                *count = self.picker.candidates.len();
             }
         }
-
-        if added_candidates > 0 {
-            self.picker.candidates.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-
-        let mut seen_files: std::collections::HashSet<(String, String)> = self
-            .picker
-            .all_peer_files
-            .iter()
-            .map(|f| (f.username.to_lowercase(), f.filename.to_lowercase()))
-            .collect();
-        for f in new_files {
-            let key = (f.username.to_lowercase(), f.filename.to_lowercase());
-            if seen_files.insert(key) {
-                self.picker.all_peer_files.push(f);
-            }
-        }
-
-        // Sync updated candidate pool back into the active AwaitingSelection job
-        if let Some(pid) = self.picker.pending_job_id {
-            if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == pid) {
-                if matches!(j.phase, JobPhase::AwaitingSelection(_, _)) {
-                    j.phase = JobPhase::AwaitingSelection(
-                        self.picker.candidates.clone(),
-                        self.picker.all_peer_files.clone(),
-                    );
-                }
-            }
-        }
-
-        // Restore cursor onto the song or album the user was already inspecting
-        if self.picker.download_entire_album {
-            if let Some(album_key) = selected_album_key {
-                let clusters = self.album_release_clusters();
-                if let Some(new_idx) = clusters.iter().position(|c| {
-                    (c.username.to_lowercase(), c.directory.to_lowercase()) == album_key
-                }) {
-                    self.picker.selected_idx = new_idx;
-                    self.picker.list_state.select(Some(new_idx));
-                }
-            }
-        } else if let Some(sel_key) = selected_key {
-            let filtered = self.filtered_lossless_indices();
-            if let Some(new_disp_idx) = filtered.iter().position(|&real_idx| {
-                let c = &self.picker.candidates[real_idx];
-                (c.username.to_lowercase(), c.filename.to_lowercase()) == sel_key
-            }) {
-                self.picker.selected_idx = new_disp_idx;
-                self.picker.list_state.select(Some(new_disp_idx));
-            }
-        }
-
-        added_candidates
+        added
     }
+}
+
+fn merge_results(
+    candidates: &mut Vec<NicotineCandidate>,
+    files: &mut Vec<crate::harvest::slskd::SlskdFileResult>,
+    new_candidates: Vec<NicotineCandidate>,
+    new_files: Vec<crate::harvest::slskd::SlskdFileResult>,
+) -> usize {
+    let mut seen_cand: std::collections::HashSet<(String, String)> = candidates
+        .iter()
+        .map(|c| (c.username.to_lowercase(), c.filename.to_lowercase()))
+        .collect();
+
+    let mut added_candidates = 0usize;
+    for mut c in new_candidates {
+        let lower_fn = c.filename.to_lowercase();
+        if !(c.is_flac() || lower_fn.ends_with(".flac") || lower_fn.ends_with(".wav")) {
+            continue;
+        }
+        let key = (c.username.to_lowercase(), lower_fn);
+        if seen_cand.insert(key) {
+            c.score = score_candidate(&c);
+            candidates.push(c);
+            added_candidates += 1;
+        }
+    }
+
+    if added_candidates > 0 {
+        candidates.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+
+    let mut seen_files: std::collections::HashSet<(String, String)> = files
+        .iter()
+        .map(|f| (f.username.to_lowercase(), f.filename.to_lowercase()))
+        .collect();
+    for f in new_files {
+        let key = (f.username.to_lowercase(), f.filename.to_lowercase());
+        if seen_files.insert(key) {
+            files.push(f);
+        }
+    }
+
+    added_candidates
 }

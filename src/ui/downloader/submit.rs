@@ -3,17 +3,19 @@
 use crate::harvest::lyrics::resolve_and_save_lyrics;
 use crate::harvest::musicbrainz::{build_nicotine_query, fetch_cover_art_archive, lookup_metadata};
 use crate::harvest::nicotine::{score_candidate, NicotineCandidate};
-use crate::harvest::soulseek::SoulseekOrchestrator;
 use crate::harvest::spectral::analyze_file;
 use crate::harvest::tagger::{write_tags, AudioTrackInfo};
-use crate::harvest::title_cleaner::clean_title;
 use crate::harvest::yt_dlp::{
     download_audio, download_audio_to_path, expand_album_tracks, fetch_video_title,
-    get_album_track_path, is_playlist_or_album,
+    get_album_track_path,
 };
 
 use super::state::DownloaderState;
-use super::types::{safe_truncate, AcquisitionPolicy, DownloadJob, JobPhase};
+use super::types::{
+    AcquisitionPolicy, DownloadJob, DownloadRequest, DownloadScope, DownloadTarget, JobPhase,
+    RequestKind,
+};
+use super::worker::events::JobEvent;
 
 impl DownloaderState {
     pub fn submit_current(&mut self) {
@@ -23,20 +25,48 @@ impl DownloaderState {
             return;
         }
 
-        let cleaned = clean_title(text);
-        if let Some(art) = cleaned.artist {
-            self.picker.target_artist = art;
+        self.submit_request(DownloadRequest::from_text(text));
+    }
+
+    pub(super) fn retry_job(&mut self, id: usize) {
+        let Some(idx) = self.queue.index(id) else {
+            return;
+        };
+        let job = &mut self.queue.jobs[idx];
+        if !matches!(job.phase, JobPhase::Failed(_)) {
+            return;
         }
-        self.picker.target_title = cleaned.title;
+        job.attempt += 1;
+        job.phase = JobPhase::Queued;
+        job.progress = 0.0;
+        job.speed = "Starting".into();
+        job.eta = "--:--".into();
+        job.selected_file = None;
+        job.spectral_verdict = None;
+        job.search.expanding = false;
+        self.queue.select(id);
+        self.start_job(idx);
+    }
 
+    fn submit_request(&mut self, request: DownloadRequest) {
+        if self.picker.is_open {
+            self.close_picker();
+        }
         let id = self.queue.next_job_id;
-        self.queue.next_job_id += 1;
 
-        let display_name = safe_truncate(text, 40);
+        let display_name = request.label();
+        let attempt = 1;
 
         let job = DownloadJob {
+            search: super::types::JobSearch {
+                query: request.target.query(),
+                ..Default::default()
+            },
             id,
-            source: text.to_string(),
+            request: request.clone(),
+            attempt,
+            resolved: None,
+            selected_file: None,
             display_name: display_name.clone(),
             output_path: None,
             quality: self.selected_quality,
@@ -48,27 +78,36 @@ impl DownloaderState {
             spectral_verdict: None,
         };
 
-        self.queue.jobs.push(job);
-        self.queue
-            .list_state
-            .select(Some(self.queue.jobs.len().saturating_sub(1)));
-        let url = text.to_string();
-        let format = self.selected_quality.to_audio_format();
-        let policy = self.selected_policy;
+        self.queue.push(job);
+        self.input_text.clear();
+        self.adv_search.artist.clear();
+        self.adv_search.track.clear();
+        self.adv_search.album.clear();
+        self.start_job(self.queue.jobs.len() - 1);
+    }
+
+    fn start_job(&mut self, idx: usize) {
+        let job = &self.queue.jobs[idx];
+        let id = job.id;
+        let attempt = job.attempt;
+        let display_name = job.display_name.clone();
+        let request = job.request.clone();
+        let url = request.source.clone();
+        let target_seeds = job.search.target_seeds;
+        let search_duration_secs = job.search.duration_secs;
+        let format = job.quality.to_audio_format();
+        let policy = job.policy;
+        self.queue.foreground = Some(id);
         let download_lyrics = self.download_lyrics;
         let tx = self.tx.clone();
-
-        self.input_text.clear();
         self.status_message = format!("Queued job #{}: {}", id, url);
 
-        if is_playlist_or_album(&url) {
-            if let Some(j) = self.queue.jobs.last_mut() {
-                j.display_name = format!("[ALBUM] {}", display_name);
-            }
+        if request.kind == RequestKind::Url && request.target.scope == DownloadScope::Album {
             tokio::spawn(async move {
                 let _ = tx
-                    .send((
+                    .send(JobEvent::Progress(
                         id,
+                        attempt,
                         JobPhase::Downloading,
                         5.0,
                         "Resolving".into(),
@@ -81,8 +120,21 @@ impl DownloaderState {
                     Ok(album_info) => {
                         let total = album_info.track_count;
                         let _ = tx
-                            .send((
+                            .send(JobEvent::Metadata {
                                 id,
+                                attempt,
+                                target: DownloadTarget {
+                                    artist: album_info.artist.clone(),
+                                    track: String::new(),
+                                    album: album_info.title.clone(),
+                                    scope: DownloadScope::Album,
+                                },
+                            })
+                            .await;
+                        let _ = tx
+                            .send(JobEvent::Progress(
+                                id,
+                                attempt,
                                 JobPhase::Downloading,
                                 10.0,
                                 format!("Found {} tracks", total),
@@ -100,8 +152,9 @@ impl DownloaderState {
                         for (idx, track) in album_info.tracks.iter().enumerate() {
                             let prog = 10.0 + ((idx as f32) / (total as f32)) * 85.0;
                             let _ = tx
-                                .send((
+                                .send(JobEvent::Progress(
                                     id,
+                                    attempt,
                                     JobPhase::Downloading,
                                     prog,
                                     format!("Track {}/{}: {}", idx + 1, total, track.title),
@@ -132,8 +185,9 @@ impl DownloaderState {
                         }
 
                         let _ = tx
-                            .send((
+                            .send(JobEvent::Progress(
                                 id,
+                                attempt,
                                 JobPhase::Completed,
                                 100.0,
                                 format!(
@@ -147,8 +201,9 @@ impl DownloaderState {
                     }
                     Err(e) => {
                         let _ = tx
-                            .send((
+                            .send(JobEvent::Progress(
                                 id,
+                                attempt,
                                 JobPhase::Failed(e),
                                 0.0,
                                 "Failed".into(),
@@ -162,9 +217,8 @@ impl DownloaderState {
             return;
         }
 
+        let soulseek = self.soulseek.clone();
         let display_for_tag = display_name.clone();
-        let target_seeds = self.seed_expansion.target_seeds;
-        let search_duration_secs = self.seed_expansion.search_duration_secs;
 
         // Spawn background tokio download worker for single track
         tokio::spawn(async move {
@@ -178,9 +232,10 @@ impl DownloaderState {
                 AcquisitionPolicy::LosslessOnly | AcquisitionPolicy::Fallback
             ) {
                 let _ = tx
-                    .send((
+                    .send(JobEvent::Progress(
                         id,
-                        JobPhase::Downloading,
+                        attempt,
+                        JobPhase::Searching(0),
                         10.0,
                         "Soulseek Hunt".into(),
                         "--:--".into(),
@@ -188,43 +243,32 @@ impl DownloaderState {
                     ))
                     .await;
 
-                // Pre-resolve YouTube title if a web URL was passed, or use direct text query from Smart Omnibox
-                let search_query_title =
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        fetch_video_title(&url)
-                            .await
-                            .unwrap_or_else(|_| display_for_tag.clone())
-                    } else {
-                        url.clone()
-                    };
-
-                let cleaned_meta = clean_title(&search_query_title);
-                let mb_meta = lookup_metadata(cleaned_meta.artist.as_deref(), &cleaned_meta.title)
+                let mut target = request.target.clone();
+                if request.kind == RequestKind::Url {
+                    if let Ok(title) = fetch_video_title(&url).await {
+                        target = DownloadTarget::from_title(&title);
+                    }
+                }
+                if target.scope == DownloadScope::Track && !target.track.is_empty() {
+                    if let Ok(meta) = lookup_metadata(
+                        (!target.artist.is_empty()).then_some(target.artist.as_str()),
+                        &target.track,
+                    )
                     .await
-                    .ok();
-                let artist = mb_meta
-                    .as_ref()
-                    .map(|m| m.artist.clone())
-                    .or(cleaned_meta.artist)
-                    .unwrap_or_else(|| "Unknown".to_string());
-                let title = mb_meta
-                    .as_ref()
-                    .map(|m| m.title.clone())
-                    .unwrap_or(cleaned_meta.title);
-                let resolved_title = format!("{} - {}", artist, title);
+                    {
+                        target.enrich(&meta.artist, meta.album.as_deref().unwrap_or_default());
+                    }
+                }
+                let query = target.query();
                 let _ = tx
-                    .send((
+                    .send(JobEvent::Metadata {
                         id,
-                        JobPhase::Downloading,
-                        12.0,
-                        "Identified".into(),
-                        "--:--".into(),
-                        Some(format!("RESOLVED_TITLE:{}", resolved_title)),
-                    ))
+                        attempt,
+                        target: target.clone(),
+                    })
                     .await;
-                let query = build_nicotine_query(&artist, &title);
 
-                let slsk = SoulseekOrchestrator::global();
+                let slsk = &*soulseek;
 
                 // Auto-connect saved credentials seamlessly if session is not yet active
                 if !slsk.is_online()
@@ -240,9 +284,10 @@ impl DownloaderState {
 
                 // 1. Fallback Detector: Pre-flight Soulseek connectivity ping
                 let _ = tx
-                    .send((
+                    .send(JobEvent::Progress(
                         id,
-                        JobPhase::Downloading,
+                        attempt,
+                        JobPhase::Searching(0),
                         12.0,
                         "Pre-Flight".into(),
                         "--:--".into(),
@@ -257,8 +302,8 @@ impl DownloaderState {
                     Ok(status) => {
                         if policy == AcquisitionPolicy::LosslessOnly {
                             let _ = tx
-                                .send((
-                                    id,
+                                .send(JobEvent::Progress(
+                                    id, attempt,
                                     JobPhase::Failed("Soulseek server disconnected or not logged in. Press [A] to sign in. Web fallback disabled in Lossless Only mode.".into()),
                                     0.0,
                                     "Disconnected".into(),
@@ -269,8 +314,8 @@ impl DownloaderState {
                             return;
                         } else {
                             let _ = tx
-                                .send((
-                                    id,
+                                .send(JobEvent::Progress(
+                                    id, attempt,
                                     JobPhase::Downloading,
                                     15.0,
                                     "Fallback Stream".into(),
@@ -283,8 +328,8 @@ impl DownloaderState {
                     Err(err) => {
                         if policy == AcquisitionPolicy::LosslessOnly {
                             let _ = tx
-                                .send((
-                                    id,
+                                .send(JobEvent::Progress(
+                                    id, attempt,
                                     JobPhase::Failed(format!("Soulseek unavailable ({}). Web fallback disabled in Lossless Only mode.", err)),
                                     0.0,
                                     "Offline".into(),
@@ -295,8 +340,8 @@ impl DownloaderState {
                             return;
                         } else {
                             let _ = tx
-                                .send((
-                                    id,
+                                .send(JobEvent::Progress(
+                                    id, attempt,
                                     JobPhase::Downloading,
                                     15.0,
                                     "Fallback Stream".into(),
@@ -310,7 +355,7 @@ impl DownloaderState {
 
                 // 2. Initiate paced search (specific artist+title, broad title, and album) and run progressive polling
                 let specific_query = query.clone();
-                let broad_title_query = title.trim().to_string();
+                let broad_title_query = target.title().to_owned();
                 let search_id_1 = slsk.start_search(&specific_query).await;
                 let search_id_2 = if broad_title_query.len() >= 3
                     && broad_title_query.to_lowercase() != specific_query.to_lowercase()
@@ -319,19 +364,18 @@ impl DownloaderState {
                 } else {
                     None
                 };
-                let search_id_3 =
-                    if let Some(ref alb) = mb_meta.as_ref().and_then(|m| m.album.as_ref()) {
-                        let album_q = format!("{} {}", artist, alb).trim().to_string();
-                        if album_q.to_lowercase() != specific_query.to_lowercase()
-                            && album_q.to_lowercase() != broad_title_query.to_lowercase()
-                        {
-                            slsk.start_search(&album_q).await.ok()
-                        } else {
-                            None
-                        }
+                let search_id_3 = if !target.album.is_empty() {
+                    let album_q = build_nicotine_query(&target.artist, &target.album);
+                    if album_q.to_lowercase() != specific_query.to_lowercase()
+                        && album_q.to_lowercase() != broad_title_query.to_lowercase()
+                    {
+                        slsk.start_search(&album_q).await.ok()
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
 
                 match search_id_1 {
                     Ok(search_id) => {
@@ -340,7 +384,7 @@ impl DownloaderState {
                         // Adaptive progressive polling loop (up to search_duration_secs, breaks as soon as results stabilize or target seeds met)
                         let mut last_count = 0;
                         let mut plateau_ticks = 0;
-                        for attempt in 1..=search_duration_secs {
+                        for tick in 1..=search_duration_secs {
                             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
                             let mut current_results = Vec::new();
@@ -380,19 +424,19 @@ impl DownloaderState {
                             last_count = lossless_count;
 
                             let _ = tx
-                                .send((
-                                    id,
-                                    JobPhase::Downloading,
-                                    15.0 + (attempt as f32) * (10.0 / search_duration_secs.max(1) as f32),
-                                    format!("Swarm ({}/{}s)", attempt, search_duration_secs),
+                                .send(JobEvent::Progress(
+                                    id, attempt,
+                                    JobPhase::Searching(lossless_count),
+                                    15.0 + (tick as f32) * (10.0 / search_duration_secs.max(1) as f32),
+                                    format!("Swarm ({}/{}s)", tick, search_duration_secs),
                                     "--:--".into(),
-                                    Some(format!("Hunting Soulseek peers for '{}' ({}/{}s, {} lossless seeds)...", query, attempt, search_duration_secs, lossless_count)),
+                                    Some(format!("Hunting Soulseek peers for '{}' ({}/{}s, {} lossless seeds)...", query, tick, search_duration_secs, lossless_count)),
                                 ))
                                 .await;
 
-                            // Early break: if target seeds reached, or if at least 1 seed found and count has plateaued for 2 consecutive ticks after attempt 5
+                            // Early break: if target seeds reached, or if at least 1 seed found and count has plateaued for 2 consecutive ticks after tick 5
                             if (lossless_count >= target_seeds)
-                                || (attempt >= 5 && lossless_count >= 1 && plateau_ticks >= 2)
+                                || (tick >= 5 && lossless_count >= 1 && plateau_ticks >= 2)
                             {
                                 break;
                             }
@@ -446,8 +490,9 @@ impl DownloaderState {
                                 .collect();
 
                             let _ = tx
-                                .send((
+                                .send(JobEvent::Progress(
                                     id,
+                                    attempt,
                                     JobPhase::AwaitingSelection(lossless, results),
                                     25.0,
                                     "Select Quality".into(),
@@ -472,8 +517,8 @@ impl DownloaderState {
                                         )
                                         .await;
                                     let _ = tx
-                                        .send((
-                                            id,
+                                        .send(JobEvent::Progress(
+                                            id, attempt,
                                             JobPhase::Completed,
                                             100.0,
                                             "P2P Queued".into(),
@@ -487,8 +532,8 @@ impl DownloaderState {
 
                             // Automatic fallback to high-speed line-rate streaming download!
                             let _ = tx
-                                .send((
-                                    id,
+                                .send(JobEvent::Progress(
+                                    id, attempt,
                                     JobPhase::Downloading,
                                     25.0,
                                     "Fallback Stream".into(),
@@ -501,8 +546,8 @@ impl DownloaderState {
                     Err(err) => {
                         if policy == AcquisitionPolicy::LosslessOnly {
                             let _ = tx
-                                .send((
-                                    id,
+                                .send(JobEvent::Progress(
+                                    id, attempt,
                                     JobPhase::Failed(format!("Failed to start Soulseek search: {}. Lossless Only mode cannot proceed.", err)),
                                     0.0,
                                     "Search Error".into(),
@@ -513,8 +558,8 @@ impl DownloaderState {
                             return;
                         } else {
                             let _ = tx
-                                .send((
-                                    id,
+                                .send(JobEvent::Progress(
+                                    id, attempt,
                                     JobPhase::Downloading,
                                     20.0,
                                     "Fallback Stream".into(),
@@ -527,8 +572,9 @@ impl DownloaderState {
                 }
             } else {
                 let _ = tx
-                    .send((
+                    .send(JobEvent::Progress(
                         id,
+                        attempt,
                         JobPhase::Downloading,
                         10.0,
                         "Connecting".into(),
@@ -547,8 +593,9 @@ impl DownloaderState {
             match download_audio(&download_source, &music_dir, format).await {
                 Ok(path_str) => {
                     let _ = tx
-                        .send((
+                        .send(JobEvent::Progress(
                             id,
+                            attempt,
                             JobPhase::Auditing,
                             70.0,
                             "Identifying".into(),
@@ -563,43 +610,67 @@ impl DownloaderState {
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or(&display_for_tag);
-                    let cleaned = clean_title(raw_stem);
+                    let cleaned = DownloadTarget::from_title(raw_stem);
 
-                    let mut tag_info = AudioTrackInfo {
-                        title: Some(cleaned.title.clone()),
-                        artist: cleaned.artist.clone(),
-                        ..Default::default()
+                    let mut tag_info = if request.kind == RequestKind::Fields {
+                        AudioTrackInfo {
+                            title: (!request.target.track.is_empty())
+                                .then(|| request.target.track.clone())
+                                .or_else(|| Some(cleaned.track.clone())),
+                            artist: (!request.target.artist.is_empty())
+                                .then(|| request.target.artist.clone())
+                                .or_else(|| {
+                                    (!cleaned.artist.is_empty()).then(|| cleaned.artist.clone())
+                                }),
+                            album: (!request.target.album.is_empty())
+                                .then(|| request.target.album.clone()),
+                            ..Default::default()
+                        }
+                    } else {
+                        AudioTrackInfo {
+                            title: Some(cleaned.track.clone()),
+                            artist: (!cleaned.artist.is_empty()).then(|| cleaned.artist.clone()),
+                            ..Default::default()
+                        }
                     };
 
                     let mut release_mbid_opt = None;
-                    if let Ok(mb) = lookup_metadata(cleaned.artist.as_deref(), &cleaned.title).await
+                    let lookup = if request.kind == RequestKind::Fields {
+                        &request.target
+                    } else {
+                        &cleaned
+                    };
+                    if let Ok(mb) = lookup_metadata(
+                        (!lookup.artist.is_empty()).then_some(lookup.artist.as_str()),
+                        lookup.title(),
+                    )
+                    .await
                     {
-                        tag_info.title = Some(mb.title);
-                        tag_info.artist = Some(mb.artist);
-                        tag_info.album = mb.album;
+                        if request.kind != RequestKind::Fields || request.target.track.is_empty() {
+                            tag_info.title = Some(mb.title);
+                        }
+                        if request.kind != RequestKind::Fields || request.target.artist.is_empty() {
+                            tag_info.artist = Some(mb.artist);
+                        }
+                        if tag_info.album.is_none() {
+                            tag_info.album = mb.album;
+                        }
                         tag_info.year = mb.year;
                         tag_info.track_number = mb.track_number;
                         release_mbid_opt = mb.release_mbid;
                     }
 
-                    let resolved_track_title = if let Some(ref art) = tag_info.artist {
-                        format!(
-                            "{} - {}",
-                            art,
-                            tag_info.title.as_deref().unwrap_or(&cleaned.title)
-                        )
-                    } else {
-                        cleaned.title.clone()
-                    };
                     let _ = tx
-                        .send((
+                        .send(JobEvent::Metadata {
                             id,
-                            JobPhase::Auditing,
-                            75.0,
-                            "Identified".into(),
-                            "00:02".into(),
-                            Some(format!("RESOLVED_TITLE:{}", resolved_track_title)),
-                        ))
+                            attempt,
+                            target: DownloadTarget {
+                                artist: tag_info.artist.clone().unwrap_or_default(),
+                                track: tag_info.title.clone().unwrap_or_default(),
+                                album: tag_info.album.clone().unwrap_or_default(),
+                                scope: DownloadScope::Track,
+                            },
+                        })
                         .await;
 
                     // 1. Fetch high-res Cover Art Archive front cover if MBID is available
@@ -652,8 +723,9 @@ impl DownloaderState {
                     }
 
                     let _ = tx
-                        .send((
+                        .send(JobEvent::Progress(
                             id,
+                            attempt,
                             JobPhase::Auditing,
                             85.0,
                             "Auditing".into(),
@@ -671,8 +743,9 @@ impl DownloaderState {
                     let verdict_str = format!("{} (Saved to {})", verdict_msg, path_str);
 
                     let _ = tx
-                        .send((
+                        .send(JobEvent::Progress(
                             id,
+                            attempt,
                             JobPhase::Completed,
                             100.0,
                             "Done".into(),
@@ -683,8 +756,9 @@ impl DownloaderState {
                 }
                 Err(e) => {
                     let _ = tx
-                        .send((
+                        .send(JobEvent::Progress(
                             id,
+                            attempt,
                             JobPhase::Failed(e),
                             0.0,
                             "Failed".into(),
@@ -704,12 +778,18 @@ impl DownloaderState {
             return;
         }
 
-        let job_idx = self
-            .queue
-            .selected_idx
-            .min(self.queue.jobs.len().saturating_sub(1));
+        let Some(job_idx) = self.queue.selected_index() else {
+            return;
+        };
+        if !matches!(self.queue.jobs[job_idx].phase, JobPhase::Completed) {
+            self.status_message = "Select a completed download to enhance it.".into();
+            return;
+        }
+        let resolved_job_file = self.find_audio_for_job(&self.queue.jobs[job_idx]);
         let job = &mut self.queue.jobs[job_idx];
         let job_id = job.id;
+        job.attempt += 1;
+        let attempt = job.attempt;
         let gains = self.eq.band_gains;
         let hpf = self.eq.hpf_30hz;
         let air = self.eq.air_boost;
@@ -722,8 +802,9 @@ impl DownloaderState {
 
         tokio::spawn(async move {
             let _ = tx
-                .send((
+                .send(JobEvent::Progress(
                     job_id,
+                    attempt,
                     JobPhase::Auditing,
                     50.0,
                     "Enhancing".into(),
@@ -732,47 +813,7 @@ impl DownloaderState {
                 ))
                 .await;
 
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            let music_dir = std::path::PathBuf::from(home).join("Music");
-
-            // Locate downloaded audio file
-            let mut matched_file = None;
-            if let Ok(entries) = std::fs::read_dir(&music_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        if matches!(ext, "mp3" | "m4a" | "aac" | "opus" | "flac" | "wav") {
-                            matched_file = Some(path);
-                            break;
-                        }
-                    } else if path.is_dir() {
-                        if let Ok(sub_entries) = std::fs::read_dir(&path) {
-                            for sub in sub_entries.flatten() {
-                                let sub_path = sub.path();
-                                if sub_path.is_dir() {
-                                    if let Ok(track_entries) = std::fs::read_dir(&sub_path) {
-                                        for track in track_entries.flatten() {
-                                            let track_path = track.path();
-                                            let ext = track_path
-                                                .extension()
-                                                .and_then(|e| e.to_str())
-                                                .unwrap_or("");
-                                            if matches!(
-                                                ext,
-                                                "mp3" | "m4a" | "aac" | "opus" | "flac" | "wav"
-                                            ) {
-                                                matched_file = Some(track_path);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let matched_file = resolved_job_file;
 
             if let Some(src_path) = matched_file {
                 let stem = src_path
@@ -786,8 +827,9 @@ impl DownloaderState {
                 ) {
                     Ok(saved) => {
                         let _ = tx
-                            .send((
+                            .send(JobEvent::Progress(
                                 job_id,
+                                attempt,
                                 JobPhase::Completed,
                                 100.0,
                                 "Enhanced".into(),
@@ -798,8 +840,9 @@ impl DownloaderState {
                     }
                     Err(e) => {
                         let _ = tx
-                            .send((
+                            .send(JobEvent::Progress(
                                 job_id,
+                                attempt,
                                 JobPhase::Completed,
                                 100.0,
                                 "Complete".into(),
@@ -811,8 +854,9 @@ impl DownloaderState {
                 }
             } else {
                 let _ = tx
-                    .send((
+                    .send(JobEvent::Progress(
                         job_id,
+                        attempt,
                         JobPhase::Completed,
                         100.0,
                         "Ready".into(),
@@ -827,75 +871,25 @@ impl DownloaderState {
     }
 
     pub fn submit_unified_search_modal(&mut self) {
-        let link_query = self.input_text.trim().to_string();
-        let artist = self.adv_search.artist.trim().to_string();
-        let track = self.adv_search.track.trim().to_string();
-        let album = self.adv_search.album.trim().to_string();
-
-        let has_structured = !artist.is_empty() || !track.is_empty() || !album.is_empty();
-        let use_link =
-            !link_query.is_empty() && (!has_structured || self.adv_search.focused_field == 0);
-
-        if use_link {
-            self.selected_policy = self.adv_search.target_engine;
-            self.adv_search.is_open = false;
-            self.status_message = format!(
-                "Starting download for '{}' ({} · {})",
-                safe_truncate(&link_query, 36),
-                self.selected_quality.label(),
-                self.selected_policy.label()
-            );
-            self.submit_current();
+        let link = self.input_text.trim();
+        let fields = DownloadRequest::from_fields(
+            &self.adv_search.artist,
+            &self.adv_search.track,
+            &self.adv_search.album,
+        );
+        let request = if !link.is_empty()
+            && (fields.source.is_empty() || self.adv_search.focused_field == 0)
+        {
+            DownloadRequest::from_text(link)
+        } else {
+            fields
+        };
+        if request.source.is_empty() {
+            self.status_message = "Enter a link or song/artist name before searching.".to_string();
             return;
         }
-
-        let is_album_search = !album.is_empty() && track.is_empty();
-        let target_artist = artist.clone();
-        let target_title = if is_album_search {
-            album.clone()
-        } else if !track.is_empty() {
-            track.clone()
-        } else {
-            album.clone()
-        };
-
-        let query = if !artist.is_empty() && !track.is_empty() {
-            format!("{} {}", artist, track)
-        } else if !artist.is_empty() && !album.is_empty() {
-            format!("{} {}", artist, album)
-        } else if !track.is_empty() {
-            track
-        } else if !artist.is_empty() {
-            artist
-        } else if !album.is_empty() {
-            album
-        } else {
-            link_query
-        };
-
-        if !query.is_empty() {
-            self.selected_policy = self.adv_search.target_engine;
-            self.adv_search.is_open = false;
-            self.status_message = format!(
-                "Searching for '{}' ({} · {})",
-                safe_truncate(&query, 36),
-                self.selected_quality.label(),
-                self.selected_policy.label()
-            );
-            self.input_text = query;
-            self.submit_current();
-
-            if is_album_search {
-                self.picker.download_entire_album = true;
-            }
-            if !target_artist.is_empty() {
-                self.picker.target_artist = target_artist;
-            }
-            if !target_title.is_empty() {
-                self.picker.target_title = target_title;
-            }
-        } else {
-            self.status_message = "Enter a link or song/artist name before searching.".to_string();
-        }
+        self.selected_policy = self.adv_search.target_engine;
+        self.adv_search.is_open = false;
+        self.submit_request(request);
     }
 }

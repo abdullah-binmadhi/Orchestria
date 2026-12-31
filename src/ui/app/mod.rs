@@ -523,6 +523,7 @@ impl App {
                 matches!(
                     j.phase,
                     crate::ui::downloader::JobPhase::Queued
+                        | crate::ui::downloader::JobPhase::Searching(_)
                         | crate::ui::downloader::JobPhase::Downloading
                         | crate::ui::downloader::JobPhase::Auditing
                 )
@@ -540,6 +541,10 @@ impl App {
                 active_downloads,
                 system_eq_active,
             });
+        if self.downloader.soulseek.can_keep_sharing() {
+            let _ = self.nicotine_modal.poll_with_sharing(true);
+            self.exit_confirm.sharing = Some(self.nicotine_modal.exit_activity());
+        }
     }
 
     /// Returns `true` only when an overlay that highlights items on pointer hover is open.
@@ -554,6 +559,15 @@ impl App {
         let stdout = stdout();
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
+
+        match self.downloader.soulseek.resume_sharing().await {
+            Ok(Some(user)) => {
+                self.downloader.active_soulseek_user = Some(user.clone());
+                self.set_status(&format!("Resumed Soulseek sharing as '@{user}'."));
+            }
+            Ok(None) => {}
+            Err(e) => self.set_status(&e.to_string()),
+        }
 
         let active_tick_rate = Duration::from_millis(33); // 30 FPS when audio/workers are active
         let idle_tick_rate = Duration::from_millis(200); // 5 FPS when silent & idle (keypresses still wake immediately)
@@ -600,6 +614,9 @@ impl App {
             }
 
             // Poll any background downloader worker updates
+            if self.active_mode != WorkstationMode::Downloader || self.active_modal().is_some() {
+                self.downloader.cancel_auto_open();
+            }
             self.downloader.poll_updates();
 
             // Single authoritative dispatch point for end-of-track completions.
@@ -609,14 +626,19 @@ impl App {
             self.streaming_hub.poll_stream_worker();
 
             // Poll Soulseek live login worker (Native primary + silent slskd fallback)
-            if let Some(NicotineModalAction::SelectAccount(acc)) =
-                self.nicotine_modal.poll_connect_worker()
+            if let Some(NicotineModalAction::SelectAccount(acc)) = self
+                .nicotine_modal
+                .poll_with_sharing(self.exit_confirm.is_open && self.exit_confirm.sharing.is_some())
             {
                 self.downloader.active_soulseek_user = Some(acc.username.clone());
                 self.set_status(&format!(
                     "Verified & connected to Soulseek as '@{}'.",
                     acc.username
                 ));
+            }
+
+            if self.exit_confirm.is_open && self.exit_confirm.sharing.is_some() {
+                self.exit_confirm.sharing = Some(self.nicotine_modal.exit_activity());
             }
 
             // Poll guided Setup & Sound Engine background worker
@@ -813,9 +835,15 @@ impl App {
         }
 
         // Clean teardown
-        crate::harvest::soulseek::SoulseekOrchestrator::global()
-            .disconnect_with_timeout(Duration::from_secs(2))
-            .await;
+        let orch = &self.downloader.soulseek;
+        let background = if self.exit_confirm.keep_sharing {
+            Some(orch.keep_sharing().await)
+        } else {
+            None
+        };
+        if !matches!(background, Some(Ok(()))) {
+            orch.disconnect_with_timeout(Duration::from_secs(2)).await;
+        }
         self.streamer.stop();
         disable_raw_mode()?;
         execute!(
@@ -826,6 +854,10 @@ impl App {
         )?;
         terminal.show_cursor()?;
         drop(_terminal_guard);
+        if let Some(result) = background {
+            result?;
+            println!("Soulseek sharing continues. Run `orchestria sharing stop` to stop.");
+        }
 
         if self.restart_requested_after_exit {
             crate::harvest::updater::restart_into_updated_binary()?;

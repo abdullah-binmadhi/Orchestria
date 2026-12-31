@@ -4,6 +4,7 @@
 use super::events::DownloadEventReporter;
 use super::verification::{verify_downloaded_file_size, FileIntegrityVerdict};
 use crate::ui::downloader::state::DownloaderState;
+use crate::ui::downloader::types::JobPhase;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -121,17 +122,52 @@ fn transfer_succeeded(state: &str) -> bool {
 }
 
 impl DownloaderState {
-    pub fn confirm_lossless_selection(&mut self) {
-        self.stop_deep_swarm_search();
-        self.picker.show_swarm_dropdown = false;
-        let entire_album = self.picker.download_entire_album;
-        let job_id = self.picker.pending_job_id;
-        let reporter = DownloadEventReporter::new(self.tx.clone());
+    pub(super) fn begin_transfer(&mut self, id: usize) -> Option<DownloadEventReporter> {
+        let idx = self.queue.index(id)?;
+        if !self.picker.is_open
+            || self.picker.pending_job_id != Some(id)
+            || !matches!(self.queue.jobs[idx].phase, JobPhase::Choosing(_))
+        {
+            return None;
+        }
+        self.close_picker();
+        let job = &mut self.queue.jobs[idx];
+        job.attempt += 1;
+        job.search.saved = Some(std::mem::replace(&mut job.phase, JobPhase::Queued));
+        job.progress = 0.0;
+        job.speed = "Queuing".into();
+        job.eta = "--:--".into();
+        Some(DownloadEventReporter::new(self.tx.clone(), job.attempt))
+    }
 
-        if entire_album {
-            self.confirm_album_selection(job_id, reporter);
+    pub fn confirm_lossless_selection(&mut self) {
+        if !self.picker.is_open {
+            return;
+        }
+        let Some(id) = self.picker.pending_job_id else {
+            self.status_message = "Select a job in the queue first.".into();
+            return;
+        };
+        if !self
+            .queue
+            .job(id)
+            .is_some_and(|job| matches!(job.phase, JobPhase::Choosing(_)))
+        {
+            self.status_message = "This job is no longer waiting for a release.".into();
+            return;
+        }
+        if self.picker.selected_idx >= self.filtered_lossless_indices().len() {
+            self.status_message = if self.picker.filter_text.is_empty() {
+                "No matching release. Switch scope or search more.".into()
+            } else {
+                "No matches · Clear filter or edit the search.".into()
+            };
+            return;
+        }
+        if self.picker.download_entire_album {
+            self.confirm_album_selection(id);
         } else {
-            self.confirm_single_selection(job_id, reporter);
+            self.confirm_single_selection(id);
         }
     }
 }

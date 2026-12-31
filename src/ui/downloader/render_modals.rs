@@ -10,18 +10,94 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 impl DownloaderState {
+    pub(super) fn render_job_details(
+        &mut self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        theme: &ThemePalette,
+    ) {
+        let Some(job) = self.details_job_id.and_then(|id| self.queue.job(id)) else {
+            return;
+        };
+        let popup = centered_rect(85, 70, area);
+        f.render_widget(Clear, popup);
+        let block = Block::default()
+            .title(format!(" Download #{} ", job.id))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(theme.accent));
+        let mut body = block.inner(popup);
+        f.render_widget(block, popup);
+        if body.height == 0 || body.width == 0 {
+            return;
+        }
+        body.height -= 1;
+        let (status, _) = job.queue_status();
+        let query = if job.search.query.is_empty() {
+            job.target().query()
+        } else {
+            job.search.query.clone()
+        };
+        let mut text = format!("{}\n{}\nQuery  {}", job.display_name, status, query);
+        if let Some(file) = &job.selected_file {
+            text.push_str(&format!("\nFile  {file}"));
+        }
+        if let Some(message) = &job.spectral_verdict {
+            if !status.contains(message) {
+                text.push_str(&format!("\n{message}"));
+            }
+        }
+
+        let lines = super::types::wrap_text_to_chunks(&text, body.width as usize);
+        self.details_scroll = self
+            .details_scroll
+            .min(lines.len().saturating_sub(body.height as usize) as u16);
+        f.render_widget(
+            Paragraph::new(lines.join("\n")).scroll((self.details_scroll, 0)),
+            body,
+        );
+        let mut x = body.x;
+        let mut button = |label: &str| {
+            let avail = body.right().saturating_sub(x);
+            if avail == 0 {
+                return Rect::default();
+            }
+            let width = (label.len() as u16).min(avail);
+            if width < label.len() as u16 && x > body.x {
+                return Rect::default();
+            }
+            let rect = Rect::new(x, body.bottom(), width, 1);
+            f.render_widget(
+                Paragraph::new(label).style(Style::default().fg(theme.secondary)),
+                rect,
+            );
+            x = x.saturating_add(width + 2);
+            rect
+        };
+        self.hitboxes.details_back = button("[Esc Back]");
+        if matches!(job.phase, super::types::JobPhase::Failed(_)) {
+            self.hitboxes.details_retry = button("[R Retry]");
+            if job.search.saved.is_some() {
+                self.hitboxes.details_results = button("[U Saved results]");
+            }
+        }
+    }
+
     pub(super) fn render_query_override_modal(
         &mut self,
         f: &mut ratatui::Frame,
         area: Rect,
         theme: &ThemePalette,
     ) {
-        let popup_area = centered_rect(65, 30, area);
+        let popup_area = centered_rect(80, 60, area);
         self.hitboxes.query_override_rect = popup_area;
         f.render_widget(Clear, popup_area);
 
+        let job = self.query_override_job_id.and_then(|id| self.queue.job(id));
+        let title = job
+            .map(|job| format!(" #{} · {} · Refine search ", job.id, job.display_name))
+            .unwrap_or_else(|| " Refine search ".into());
         let block = Block::default()
-            .title(" SOULSEEK SWARM QUERY OVERRIDE (NO LOSSLESS SEEDS FOUND) ")
+            .title(title)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.warning));
         let inner = block.inner(popup_area);
@@ -38,7 +114,7 @@ impl DownloaderState {
 
         let info = Paragraph::new(vec![
             Line::from(Span::styled(
-                "Initial automated Soulseek search returned 0 lossless seeds.",
+                "Soulseek found no lossless releases for this search.",
                 Style::default().fg(Color::Yellow),
             )),
             Line::from(Span::styled(
@@ -62,24 +138,36 @@ impl DownloaderState {
             );
         f.render_widget(input_box, chunks[1]);
 
-        let guide = Paragraph::new(Line::from(vec![
-            Span::styled(
-                " [Enter] ",
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("Re-hunt Swarm  |  ", Style::default().fg(theme.text)),
-            Span::styled(
-                " [Esc] ",
-                Style::default()
-                    .fg(theme.text_dim)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("Cancel / Abort", Style::default().fg(theme.text_dim)),
-        ]))
-        .alignment(Alignment::Center);
-        f.render_widget(guide, chunks[2]);
+        let submit = "[Enter Search]";
+        let back = "[Esc Back to queue]";
+        let width = (submit.len() + back.len() + 2) as u16;
+        let x = chunks[2].x + chunks[2].width.saturating_sub(width) / 2;
+        let y = chunks[2].y;
+        if chunks[2].height > 0 {
+            let buttons = Line::from(vec![
+                Span::styled(submit, Style::default().fg(theme.accent)),
+                Span::raw("  "),
+                Span::styled(back, Style::default().fg(theme.secondary)),
+            ]);
+            self.hitboxes.query_submit =
+                Rect::new(x, y, submit.len() as u16, 1).intersection(chunks[2]);
+            self.hitboxes.query_back =
+                Rect::new(x + submit.len() as u16 + 2, y, back.len() as u16, 1)
+                    .intersection(chunks[2]);
+            f.render_widget(
+                Paragraph::new(buttons).alignment(Alignment::Center),
+                chunks[2],
+            );
+            if chunks[2].height > 1 && job.is_some_and(|job| job.search.saved.is_some()) {
+                let saved = "[F1 Saved results]";
+                self.hitboxes.query_results =
+                    Rect::new(chunks[2].x, y + 1, saved.len() as u16, 1).intersection(chunks[2]);
+                f.render_widget(
+                    Paragraph::new(saved).style(Style::default().fg(theme.secondary)),
+                    self.hitboxes.query_results,
+                );
+            }
+        }
     }
 
     pub(super) fn render_seed_expansion_modal(
@@ -101,8 +189,14 @@ impl DownloaderState {
 
         f.render_widget(Clear, popup_area);
 
+        let title = self
+            .seed_expansion
+            .job_id
+            .and_then(|id| self.queue.job(id))
+            .map(|job| format!(" #{} · {} · Review ", job.id, job.display_name))
+            .unwrap_or_else(|| " Soulseek results ".into());
         let border_block = Block::default()
-            .title(" [ SOULSEEK SEED AVAILABILITY ] ")
+            .title(title)
             .borders(Borders::ALL)
             .border_style(
                 Style::default()
@@ -212,10 +306,18 @@ impl DownloaderState {
         };
         f.render_widget(Paragraph::new(duration_line), chunks[2]);
 
-        let lbl_expand = format!("[P] Expand (+10, {}s)", duration);
-        let lbl_use = format!("[U] Use Found ({})", found);
-        let lbl_cancel = "[Esc] Abort";
-        let gap = "   ";
+        let lbl_expand = if chunks[3].width < 58 {
+            "[P] More".into()
+        } else {
+            format!("[P] Search more (+10, {}s)", duration)
+        };
+        let lbl_use = if chunks[3].width < 58 {
+            "[U] Use".into()
+        } else {
+            format!("[U] Use current ({})", found)
+        };
+        let lbl_cancel = "[A] Abort";
+        let gap = if chunks[3].width < 58 { " " } else { "   " };
         let gap_w = gap.chars().count() as u16;
         let mut actions = vec![Span::styled(
             lbl_expand.clone(),
@@ -237,7 +339,7 @@ impl DownloaderState {
         let max_ax = chunks[3].x.saturating_add(chunks[3].width);
 
         let exp_w = (lbl_expand.chars().count() as u16).min(max_ax.saturating_sub(ax));
-        self.hitboxes.seed_btn_expand = Rect::new(ax, act_y, exp_w, 1);
+        self.hitboxes.seed_btn_expand = Rect::new(ax, act_y, exp_w, 1).intersection(chunks[3]);
         ax = ax.saturating_add(exp_w + gap_w);
 
         if found > 0 {
@@ -249,7 +351,7 @@ impl DownloaderState {
                     .add_modifier(Modifier::BOLD),
             ));
             let use_w = (lbl_use.chars().count() as u16).min(max_ax.saturating_sub(ax));
-            self.hitboxes.seed_btn_use = Rect::new(ax, act_y, use_w, 1);
+            self.hitboxes.seed_btn_use = Rect::new(ax, act_y, use_w, 1).intersection(chunks[3]);
             ax = ax.saturating_add(use_w + gap_w);
         } else {
             self.hitboxes.seed_btn_use = Rect::default();
@@ -261,10 +363,21 @@ impl DownloaderState {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ));
         let can_w = (lbl_cancel.chars().count() as u16).min(max_ax.saturating_sub(ax));
-        self.hitboxes.seed_btn_cancel = Rect::new(ax, act_y, can_w, 1);
+        self.hitboxes.seed_btn_cancel = Rect::new(ax, act_y, can_w, 1).intersection(chunks[3]);
 
         let actions_p = Paragraph::new(Line::from(actions)).alignment(Alignment::Center);
         f.render_widget(actions_p, chunks[3]);
+        if chunks[3].height > 1 {
+            let back = "[Esc] Back to queue";
+            self.hitboxes.seed_back =
+                Rect::new(chunks[3].x, act_y + 1, back.len() as u16, 1).intersection(chunks[3]);
+            if self.hitboxes.seed_back.width > 0 {
+                f.render_widget(
+                    Paragraph::new(back).style(Style::default().fg(theme.secondary)),
+                    self.hitboxes.seed_back,
+                );
+            }
+        }
     }
 
     pub(super) fn render_advanced_search_modal(

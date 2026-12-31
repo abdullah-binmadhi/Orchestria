@@ -22,9 +22,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type ProgressCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Which underlying Soulseek protocol engine is currently handling a session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SoulseekBackendKind {
     /// Pure-Rust native Soulseek protocol client (`soulseek-rs-lib`).
+    #[default]
     Native,
     /// Managed `slskd` daemon over local HTTP API.
     Slskd,
@@ -70,6 +71,65 @@ impl fmt::Display for EnginePreference {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareSettings {
+    pub policy: SharePolicy,
+    pub slots: usize,
+    pub preferred_port: u16,
+    /// Total across all native uploads. Zero means unlimited.
+    pub upload_kib_per_sec: u32,
+}
+
+impl Default for ShareSettings {
+    fn default() -> Self {
+        Self {
+            policy: SharePolicy::default_polite(),
+            slots: SharePolicy::DEFAULT_MAX_SLOTS,
+            preferred_port: 2234,
+            upload_kib_per_sec: 0,
+        }
+    }
+}
+
+impl ShareSettings {
+    pub const MAX_UPLOAD_KIB_PER_SEC: u32 = 1_000_000;
+
+    pub fn set_slots(&mut self, slots: usize) {
+        self.slots = slots.clamp(1, 4);
+        if let SharePolicy::Polite { max_slots, .. } = &mut self.policy {
+            *max_slots = self.slots;
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        self.policy = self.policy.toggled();
+        self.set_slots(self.slots);
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SharingSnapshot {
+    pub backend: SoulseekBackendKind,
+    pub session: u64,
+    pub username: Option<String>,
+    pub online: bool,
+    pub effective: Option<SharePolicy>,
+    pub folders: Vec<String>,
+    pub counts: Option<(u32, u32)>,
+    pub last_scan: Option<std::time::SystemTime>,
+    pub scanning: bool,
+    pub error: Option<String>,
+    pub port: Option<u16>,
+    pub preferred_port: Option<u16>,
+    pub slots: Option<usize>,
+    pub upload_kib_per_sec: Option<u32>,
+    pub occupied: usize,
+    pub uploads: Option<Vec<soulseek_rs::UploadInfo>>,
+    pub files: Option<Arc<[String]>>,
+    pub local_listener: Option<bool>,
+    pub local_route: Option<std::net::IpAddr>,
+}
+
 /// User-controlled sharing policy persisted in `~/.config/orchestria/soulseek.ini`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SharePolicy {
@@ -90,7 +150,7 @@ impl Default for SharePolicy {
 }
 
 impl SharePolicy {
-    pub const DEFAULT_MAX_SLOTS: usize = 1;
+    pub const DEFAULT_MAX_SLOTS: usize = 2;
     pub const DEFAULT_MAX_KBPS: u32 = 250;
 
     /// Returns the default `~/Music` directory used for Polite Sharing.
@@ -137,11 +197,7 @@ impl SharePolicy {
 
     pub fn ui_label(&self) -> String {
         match self {
-            Self::Polite {
-                dir,
-                max_slots,
-                max_kbps,
-            } => {
+            Self::Polite { dir, max_slots, .. } => {
                 let dir_display = if let Ok(home) =
                     std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
                 {
@@ -155,8 +211,10 @@ impl SharePolicy {
                     dir.to_string_lossy().into_owned()
                 };
                 format!(
-                    "Polite ({}, {} slot, {} KB/s)",
-                    dir_display, max_slots, max_kbps
+                    "Polite ({}, {} slot{})",
+                    dir_display,
+                    max_slots,
+                    if *max_slots == 1 { "" } else { "s" }
                 )
             }
             Self::Off => "Off (Download-Only)".to_string(),
@@ -166,7 +224,7 @@ impl SharePolicy {
 
 /// Typed Soulseek error so the edge-case detector can distinguish auth rejections,
 /// relog kicks, peer rejections, and backend transport faults deterministically.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SoulseekError {
     /// Server rejected username or password (`INVALIDPASS` / `INVALIDUSERNAME`).
     /// Guardrail: 0 retries, never fall back to another backend.
@@ -317,6 +375,35 @@ pub trait SoulseekBackend: Send + Sync {
 
     /// Returns the local filesystem directory where completed downloads are stored.
     fn get_downloads_dir<'a>(&'a self) -> BoxFuture<'a, Result<String, SoulseekError>>;
+
+    fn set_preferred_port(&self, _port: u16) {}
+
+    fn can_keep_sharing(&self) -> bool {
+        false
+    }
+
+    fn resume(&self) -> BoxFuture<'_, Result<Option<String>, SoulseekError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn keep_sharing(&self) -> BoxFuture<'_, Result<(), SoulseekError>> {
+        Box::pin(async {
+            Err(SoulseekError::Other(
+                "Background sharing unavailable".into(),
+            ))
+        })
+    }
+
+    fn set_upload_limit(&self, _kib_per_sec: u32) -> BoxFuture<'_, Result<(), SoulseekError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn sharing_snapshot(
+        &self,
+        _preview: bool,
+    ) -> BoxFuture<'_, Result<SharingSnapshot, SoulseekError>> {
+        Box::pin(async { Ok(SharingSnapshot::default()) })
+    }
 
     /// Triggers a refresh of shared directories (no-op when `SharePolicy::Off`).
     fn trigger_shares_scan<'a>(&'a self) -> BoxFuture<'a, Result<(), SoulseekError>>;

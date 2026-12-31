@@ -212,7 +212,14 @@ impl SlskdClient {
 
     /// Fetches all currently active download transfers across all peers.
     pub async fn get_active_transfers(&self) -> Result<Vec<SlskdTransferFile>, String> {
-        let url = format!("{}/api/v0/transfers/downloads", self.base_url);
+        self.transfers("downloads").await
+    }
+
+    pub(crate) async fn transfers(
+        &self,
+        direction: &str,
+    ) -> Result<Vec<SlskdTransferFile>, String> {
+        let url = format!("{}/api/v0/transfers/{}", self.base_url, direction);
         let resp = self
             .get(&url)
             .send()
@@ -301,6 +308,18 @@ impl SlskdClient {
         std::path::PathBuf::from(&home).join("Music")
     }
 
+    pub(crate) async fn sharing_data(&self, endpoint: &str) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/v0/{}", self.base_url, endpoint);
+        self.get(&url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// Triggers a re-scan of configured shares in slskd to update published file count.
     pub async fn trigger_shares_scan(&self) -> Result<(), String> {
         let url = format!("{}/api/v0/shares", self.base_url);
@@ -310,7 +329,7 @@ impl SlskdClient {
             .await
             .map_err(|e| format!("Trigger shares scan error: {}", e))?;
 
-        if resp.status().is_success() {
+        if resp.status().is_success() || resp.status() == reqwest::StatusCode::CONFLICT {
             Ok(())
         } else {
             Err(format!(

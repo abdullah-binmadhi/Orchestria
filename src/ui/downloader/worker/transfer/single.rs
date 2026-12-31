@@ -1,36 +1,29 @@
-use super::super::events::DownloadEventReporter;
 use super::super::policy::select_failover_candidate;
-use super::super::tagging::{clean_display_title_from_filename, enrich_and_tag_single_track};
+use super::super::tagging::enrich_and_tag_single_track;
 use super::super::verification::{
     format_spectral_verdict, verify_downloaded_file_size, FileIntegrityVerdict,
 };
 use super::atomic_stage_and_commit;
-use crate::harvest::soulseek::{RemediationAction, SoulseekOrchestrator};
+use crate::harvest::soulseek::RemediationAction;
 use crate::ui::downloader::state::DownloaderState;
 use crate::ui::downloader::types::{find_file_recursive, AcquisitionPolicy, JobPhase, Mp3Quality};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 impl DownloaderState {
-    pub(super) fn confirm_single_selection(
-        &mut self,
-        job_id: Option<usize>,
-        reporter: DownloadEventReporter,
-    ) {
+    pub(super) fn confirm_single_selection(&mut self, id: usize) {
         let matching = self.filtered_lossless_indices();
-        if matching.is_empty() {
-            self.picker.is_open = false;
+        let Some(&chosen_actual_idx) = matching.get(self.picker.selected_idx) else {
             return;
-        }
-
-        let chosen_actual_idx = matching
-            .get(self.picker.selected_idx)
-            .copied()
-            .unwrap_or(matching[0]);
+        };
         let chosen = self.picker.candidates[chosen_actual_idx].clone();
 
         let auth = chosen.evaluate_authenticity();
-        if auth.is_suspect_or_fake() && !self.picker.bypass_fake_warning {
+        let key = (chosen.username.clone(), chosen.filename.clone());
+        if auth.is_suspect_or_fake()
+            && (!self.picker.bypass_fake_warning || self.picker.warned_file.as_ref() != Some(&key))
+        {
+            self.picker.warned_file = Some(key);
             self.picker.bypass_fake_warning = true;
             self.status_message = format!(
                 "WARNING: {}! Press [Enter] again to force queue, or [Esc] to select another.",
@@ -41,21 +34,23 @@ impl DownloaderState {
         self.picker.bypass_fake_warning = false;
 
         let candidates = self.picker.candidates.clone();
-        self.picker.is_open = false;
+        let Some(reporter) = self.begin_transfer(id) else {
+            return;
+        };
+        let job_id = Some(id);
 
-        let display_title = clean_display_title_from_filename(&chosen.filename);
-        if let Some(id) = job_id {
-            if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
-                j.display_name = display_title;
-                j.quality = Mp3Quality::FlacLossless;
-                j.policy = AcquisitionPolicy::LosslessOnly;
-            }
+        if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
+            j.selected_file = Some(chosen.filename.clone());
+            j.resolve_url_filename(std::path::Path::new(super::remote_leaf(&chosen.filename)));
+            j.quality = Mp3Quality::FlacLossless;
+            j.policy = AcquisitionPolicy::LosslessOnly;
         }
 
         let chosen_clone = chosen.clone();
+        let soulseek = self.soulseek.clone();
         tokio::spawn(async move {
             let mut chosen = chosen_clone;
-            let slsk = SoulseekOrchestrator::global();
+            let slsk = &*soulseek;
             let queued_at = std::time::SystemTime::now();
             let mut attempted_peers: Vec<String> = vec![chosen.username.clone()];
             let mut failover_count: usize = 0;

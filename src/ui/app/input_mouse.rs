@@ -33,6 +33,9 @@ impl App {
     /// Handles all mouse interactions (Left-Click, Right-Click Context Menus, Hover, Scroll Wheel).
     /// Returns `true` if the user clicked Quit.
     pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> bool {
+        if !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_)) {
+            self.downloader.cancel_auto_open();
+        }
         if let Some(quit) = self.handle_blocking_modal_mouse(mouse) {
             return quit;
         }

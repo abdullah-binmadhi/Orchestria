@@ -335,7 +335,7 @@ impl DownloaderState {
                 if self.picker.is_filtering {
                     "(Press [Esc] to exit filter mode, [Enter] to queue)"
                 } else {
-                    "(Press [/] to refine filter, [Esc] to clear)"
+                    "(Press [/] to edit, [C] to clear)"
                 },
                 Style::default().fg(theme.text_dim),
             ),
@@ -350,6 +350,19 @@ impl DownloaderState {
                 }));
         let filter_p = Paragraph::new(filter_line).block(filter_block);
         f.render_widget(filter_p, f_chunk);
+        let clear = "[Clear filter]";
+        if f_chunk.width > clear.len() as u16 + 2 && f_chunk.height >= 3 {
+            self.hitboxes.picker_clear_filter = Rect::new(
+                f_chunk.right() - clear.len() as u16 - 1,
+                f_chunk.y + 1,
+                clear.len() as u16,
+                1,
+            );
+            f.render_widget(
+                Paragraph::new(clear).style(Style::default().fg(theme.secondary)),
+                self.hitboxes.picker_clear_filter,
+            );
+        }
     }
 
     pub(super) fn render_picker_actions(
@@ -371,7 +384,14 @@ impl DownloaderState {
             "   Right-click any song for more actions"
         };
 
+        let back = if footer_chunk.width < 60 {
+            "[Esc Back]"
+        } else {
+            "[Esc Back to queue]"
+        };
         let mut fx = footer_chunk.x + 1;
+        self.hitboxes.picker_back = Rect::new(fx, footer_chunk.y, back.len() as u16, 1);
+        fx += back.len() as u16 + 3;
         let dl_w = dl_lbl.chars().count() as u16;
         self.hitboxes.picker_download_btn = Rect::new(fx, footer_chunk.y, dl_w, 1);
         fx = fx.saturating_add(dl_w + 3);
@@ -382,6 +402,8 @@ impl DownloaderState {
 
         let mut footer_spans = vec![
             Span::raw(" "),
+            Span::styled(back, Style::default().fg(theme.accent)),
+            Span::raw("   "),
             Span::styled(
                 dl_lbl,
                 Style::default()
@@ -410,6 +432,15 @@ impl DownloaderState {
         }
 
         footer_spans.push(Span::styled(hint_lbl, Style::default().fg(theme.text_dim)));
+        self.hitboxes.picker_back = self.hitboxes.picker_back.intersection(footer_chunk);
+        self.hitboxes.picker_download_btn =
+            self.hitboxes.picker_download_btn.intersection(footer_chunk);
+        self.hitboxes.picker_fast_web_btn =
+            self.hitboxes.picker_fast_web_btn.intersection(footer_chunk);
+        self.hitboxes.picker_check_quality_btn = self
+            .hitboxes
+            .picker_check_quality_btn
+            .intersection(footer_chunk);
         f.render_widget(Paragraph::new(Line::from(footer_spans)), footer_chunk);
     }
 }

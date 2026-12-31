@@ -84,6 +84,7 @@ impl App {
     }
 
     pub(super) fn clear_workspace_text_edit_flags(&mut self) {
+        self.downloader.cancel_auto_open();
         self.downloader.is_editing_url = false;
         self.downloader.picker.is_filtering = false;
         self.downloader.seed_expansion.editing_time = false;

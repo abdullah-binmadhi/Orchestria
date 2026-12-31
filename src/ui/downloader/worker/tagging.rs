@@ -7,25 +7,6 @@ use crate::harvest::tagger::{write_tags, AudioTrackInfo};
 use crate::harvest::title_cleaner::clean_title;
 use std::path::{Path, PathBuf};
 
-/// Produces a clean `"Artist - Title"` display label from a raw peer filename.
-pub fn clean_display_title_from_filename(filename: &str) -> String {
-    let clean_fname = filename.replace('\\', "/");
-    let leaf = clean_fname
-        .rsplit_once('/')
-        .map(|(_, l)| l)
-        .unwrap_or(&clean_fname);
-    let raw_stem = Path::new(leaf)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(leaf);
-    let cleaned = clean_title(raw_stem);
-    if let Some(ref art) = cleaned.artist {
-        format!("{} - {}", art, cleaned.title)
-    } else {
-        cleaned.title
-    }
-}
-
 /// Resolves MusicBrainz tags and cover art for a single downloaded file and writes them in place.
 pub async fn enrich_and_tag_single_track(
     file_path: &Path,

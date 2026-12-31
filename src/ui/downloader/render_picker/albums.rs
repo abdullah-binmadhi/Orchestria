@@ -351,14 +351,18 @@ impl DownloaderState {
             );
             f.render_widget(assets_p, right_chunks[1]);
         } else {
-            let empty_p = Paragraph::new(" Select an album on the left to preview its tracks.")
-                .block(
-                    Block::default()
-                        .title(" Album Tracks ")
-                        .borders(Borders::ALL)
-                        .border_type(BorderType::Rounded)
-                        .border_style(Style::default().fg(theme.text_dim)),
-                );
+            let msg = if !self.picker.filter_text.is_empty() {
+                " No matches for filter — press [Enter] or [C] to clear filter."
+            } else {
+                " Select an album on the left to preview its tracks."
+            };
+            let empty_p = Paragraph::new(msg).block(
+                Block::default()
+                    .title(" Album Tracks ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(theme.text_dim)),
+            );
             f.render_widget(empty_p, album_panes[1]);
         }
     }

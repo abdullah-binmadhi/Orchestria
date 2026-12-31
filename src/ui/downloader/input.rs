@@ -2,13 +2,32 @@
 
 use crossterm::event::KeyCode;
 
-use crate::harvest::title_cleaner::clean_title;
-
 use super::state::DownloaderState;
-use super::types::{DownloaderTab, JobPhase, SwarmDepthPreset};
+use super::types::{DownloadRequest, DownloaderTab, JobPhase, SwarmDepthPreset};
 
 impl DownloaderState {
     pub fn handle_key(&mut self, code: KeyCode) {
+        self.cancel_auto_open();
+        self.queue.last_click = None;
+        if let Some(id) = self.details_job_id {
+            match code {
+                KeyCode::Esc => self.details_job_id = None,
+                KeyCode::Up => self.details_scroll = self.details_scroll.saturating_sub(1),
+                KeyCode::Down => self.details_scroll = self.details_scroll.saturating_add(1),
+                KeyCode::Char('r' | 'R')
+                    if self
+                        .queue
+                        .job(id)
+                        .is_some_and(|job| matches!(job.phase, JobPhase::Failed(_))) =>
+                {
+                    self.details_job_id = None;
+                    self.retry_job(id);
+                }
+                KeyCode::Char('u' | 'U') => self.restore_saved_results(id),
+                _ => {}
+            }
+            return;
+        }
         if self.export_modal.is_open {
             self.handle_export_modal_key(code);
             return;
@@ -123,75 +142,50 @@ impl DownloaderState {
                     self.seed_expansion.target_seeds += 10;
                     self.seed_expansion.search_duration_secs = self.seed_expansion.duration_secs;
                     self.seed_expansion.is_open = false;
-                    let target = self.seed_expansion.target_seeds;
-                    let duration = self.seed_expansion.search_duration_secs;
-                    if let Some(id) = self.seed_expansion.job_id {
-                        let raw_query = if !self.seed_expansion.query.is_empty() {
-                            self.seed_expansion.query.clone()
-                        } else if let Some(j) = self.queue.jobs.iter().find(|j| j.id == id) {
-                            clean_title(&j.display_name).title
-                        } else {
-                            String::new()
-                        };
-                        let query = if self.seed_expansion.found_count == 0 || target >= 30 {
-                            let cleaned = clean_title(&raw_query);
-                            if let Some(ref art) = cleaned.artist {
-                                format!("{} {}", art, cleaned.title).trim().to_string()
-                            } else {
-                                cleaned.title
-                            }
-                        } else {
-                            raw_query
-                        };
-                        self.status_message = format!(
-                            "Expanding Soulseek search target to {} seeds ({}s) for '{}'...",
-                            target, duration, query
-                        );
+                    if let Some(idx) = self
+                        .seed_expansion
+                        .job_id
+                        .and_then(|id| self.queue.index(id))
+                    {
+                        let job = &mut self.queue.jobs[idx];
+                        job.search.target_seeds = self.seed_expansion.target_seeds;
+                        job.search.duration_secs = self.seed_expansion.duration_secs;
+                        job.search.expanding = true;
+                        let query = job.target().query();
+                        let id = job.id;
+                        self.seed_expansion.close_and_clear();
                         self.rehunt_soulseek(id, query);
-                    } else {
-                        self.status_message =
-                            format!("Expanded seed target to {} ({}s).", target, duration);
                     }
                 }
-                KeyCode::Char('u') | KeyCode::Char('U') | KeyCode::Enter => {
-                    if !self.seed_expansion.candidates.is_empty() {
-                        self.stop_deep_swarm_search();
-                        self.picker.show_swarm_dropdown = false;
-                        self.seed_expansion.is_open = false;
-                        self.picker.candidates =
-                            std::mem::take(&mut self.seed_expansion.candidates);
-                        self.picker.all_peer_files =
-                            std::mem::take(&mut self.seed_expansion.all_files);
-                        self.picker.selected_idx = 0;
-                        self.picker.list_state.select(Some(0));
-                        self.picker.pending_job_id = self.seed_expansion.job_id;
-                        if let Some(pid) = self.picker.pending_job_id {
-                            if let Some(j) = self.queue.jobs.iter().find(|j| j.id == pid) {
-                                let cleaned = clean_title(&j.display_name);
-                                self.picker.target_artist = cleaned.artist.unwrap_or_default();
-                                self.picker.target_title = cleaned.title;
-                            }
-                        }
-                        self.picker.is_open = true;
-                        self.status_message = format!(
-                            "Opened lossless selector with {} discovered seed(s).",
-                            self.picker.candidates.len()
-                        );
-                    }
-                }
-                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Esc => {
-                    self.seed_expansion.is_open = false;
+                KeyCode::Char('u' | 'U') | KeyCode::Enter => {
                     if let Some(id) = self.seed_expansion.job_id {
-                        if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
-                            j.phase =
-                                JobPhase::Failed("Soulseek search aborted by user.".to_string());
-                        }
+                        self.open_picker_for_job(id);
                     }
-                    self.seed_expansion.candidates.clear();
-                    self.seed_expansion.all_files.clear();
-                    self.seed_expansion.job_id = None;
-                    self.status_message =
-                        "[SEARCH CANCELLED: Seed expansion aborted by user.]".to_string();
+                }
+                KeyCode::Esc => {
+                    if let Some(idx) = self
+                        .seed_expansion
+                        .job_id
+                        .and_then(|id| self.queue.index(id))
+                    {
+                        self.queue.jobs[idx].search.duration_secs =
+                            self.seed_expansion.duration_secs;
+                        self.queue.select(self.queue.jobs[idx].id);
+                    }
+                    self.seed_expansion.close_and_clear();
+                    self.status_message = "Results saved · Enter to review".into();
+                }
+                KeyCode::Char('a' | 'A') => {
+                    if let Some(idx) = self
+                        .seed_expansion
+                        .job_id
+                        .and_then(|id| self.queue.index(id))
+                    {
+                        self.queue.jobs[idx].phase =
+                            JobPhase::Failed("Soulseek search aborted by user.".into());
+                    }
+                    self.seed_expansion.close_and_clear();
+                    self.status_message = "Soulseek search aborted.".into();
                 }
                 _ => {}
             }
@@ -200,25 +194,39 @@ impl DownloaderState {
 
         if self.show_query_override_modal {
             match code {
+                KeyCode::F(1) => {
+                    if let Some(id) = self.query_override_job_id {
+                        self.restore_saved_results(id);
+                    }
+                }
                 KeyCode::Enter => {
                     let query = self.query_override_input.trim().to_string();
-                    if !query.is_empty() {
-                        if let Some(id) = self.query_override_job_id {
-                            self.rehunt_soulseek(id, query);
+                    if query.is_empty() {
+                        self.status_message = "Enter a search query.".into();
+                    } else if let Some(id) = self.query_override_job_id.take() {
+                        self.show_query_override_modal = false;
+                        let mut req = DownloadRequest::from_text(&query);
+                        if self.queue.job(id).is_some_and(|job| {
+                            job.target().scope == super::types::DownloadScope::Album
+                        }) && req.kind == super::types::RequestKind::Text
+                        {
+                            req.target.album = std::mem::take(&mut req.target.track);
+                            req.target.scope = super::types::DownloadScope::Album;
                         }
+                        self.refine_search(id, req);
                     }
-                    self.show_query_override_modal = false;
                 }
                 KeyCode::Esc => {
                     self.show_query_override_modal = false;
-                    if let Some(id) = self.query_override_job_id {
-                        if let Some(j) = self.queue.jobs.iter_mut().find(|j| j.id == id) {
-                            j.phase = JobPhase::Failed(
-                                "No lossless seeds found. Web fallback disabled.".into(),
-                            );
-                        }
+                    if let Some(idx) = self
+                        .query_override_job_id
+                        .take()
+                        .and_then(|id| self.queue.index(id))
+                    {
+                        self.queue.jobs[idx].search.draft = Some(self.query_override_input.clone());
+                        self.queue.select(self.queue.jobs[idx].id);
                     }
-                    self.status_message = "Cancelled Soulseek search query override.".to_string();
+                    self.status_message = "Draft saved · Enter to refine".into();
                 }
                 KeyCode::Backspace => {
                     self.query_override_input.pop();
@@ -319,25 +327,15 @@ impl DownloaderState {
                             format!("Filtered current results by '{}'", self.picker.filter_text);
                     }
                     KeyCode::Enter => {
-                        // Re-hunt Soulseek swarm with constructed query
-                        let mut tokens = Vec::new();
-                        if !self.picker.manual_entry_artist.trim().is_empty() {
-                            tokens.push(self.picker.manual_entry_artist.trim().to_string());
-                        }
-                        if !self.picker.manual_entry_album.trim().is_empty() {
-                            tokens.push(self.picker.manual_entry_album.trim().to_string());
-                        }
-                        if !self.picker.manual_entry_track.trim().is_empty() {
-                            tokens.push(self.picker.manual_entry_track.trim().to_string());
-                        }
-                        let query = tokens.join(" ");
-                        if !query.is_empty() {
-                            self.stop_deep_swarm_search();
-                            self.picker.show_swarm_dropdown = false;
-                            self.picker.show_manual_entry_modal = false;
-                            self.picker.is_open = false;
+                        let request = DownloadRequest::from_fields(
+                            &self.picker.manual_entry_artist,
+                            &self.picker.manual_entry_track,
+                            &self.picker.manual_entry_album,
+                        );
+                        if !request.source.is_empty() {
                             if let Some(id) = self.picker.pending_job_id {
-                                self.rehunt_soulseek(id, query);
+                                self.close_picker();
+                                self.refine_search(id, request);
                             }
                         }
                     }
@@ -347,25 +345,18 @@ impl DownloaderState {
             }
 
             if self.picker.is_filtering {
+                self.picker.bypass_fake_warning = false;
                 match code {
                     KeyCode::Esc => {
-                        if !self.picker.filter_text.is_empty() {
-                            self.picker.filter_text.clear();
-                            self.picker.selected_idx = 0;
-                            self.picker.list_state.select(Some(0));
-                        } else {
-                            self.picker.is_filtering = false;
-                        }
+                        self.picker.is_filtering = false;
                     }
                     KeyCode::Backspace => {
                         self.picker.filter_text.pop();
-                        self.picker.selected_idx = 0;
-                        self.picker.list_state.select(Some(0));
+                        self.reset_picker_cursor();
                     }
                     KeyCode::Char(c) => {
                         self.picker.filter_text.push(c);
-                        self.picker.selected_idx = 0;
-                        self.picker.list_state.select(Some(0));
+                        self.reset_picker_cursor();
                     }
                     KeyCode::Up => {
                         if self.picker.selected_idx > 0 {
@@ -415,11 +406,18 @@ impl DownloaderState {
                     }
                     KeyCode::Tab => {
                         self.picker.download_entire_album = !self.picker.download_entire_album;
-                        self.picker.selected_idx = 0;
-                        self.picker.list_state.select(Some(0));
+                        self.reset_picker_cursor();
                     }
                     KeyCode::Enter => {
-                        self.confirm_lossless_selection();
+                        if !self.picker.filter_text.is_empty()
+                            && self.filtered_lossless_indices().is_empty()
+                        {
+                            self.picker.is_filtering = false;
+                            self.status_message =
+                                "No matches · Press [Enter] or [C] to clear filter.".into();
+                        } else {
+                            self.confirm_lossless_selection();
+                        }
                     }
                     _ => {}
                 }
@@ -476,6 +474,7 @@ impl DownloaderState {
                             .select(Some(self.picker.selected_idx));
                     }
                 }
+                KeyCode::Char('c' | 'C') => self.clear_picker_filter(),
                 KeyCode::Char('/') => {
                     self.picker.is_filtering = true;
                 }
@@ -485,14 +484,12 @@ impl DownloaderState {
                 }
                 KeyCode::Tab | KeyCode::Char(' ') => {
                     self.picker.download_entire_album = !self.picker.download_entire_album;
-                    self.picker.selected_idx = 0;
-                    self.picker.list_state.select(Some(0));
-                    self.picker.bypass_fake_warning = false;
+                    self.reset_picker_cursor();
                 }
                 KeyCode::Char('s') | KeyCode::Char('S') => {
+                    let key = self.picker_selection();
                     self.picker.album_sort_mode = self.picker.album_sort_mode.next();
-                    self.picker.selected_idx = 0;
-                    self.picker.list_state.select(Some(0));
+                    self.restore_picker_selection(key, self.picker.selected_idx);
                     self.picker.bypass_fake_warning = false;
                     self.status_message = format!(
                         "Switched sort mode to: {}",
@@ -516,22 +513,19 @@ impl DownloaderState {
                     self.picker.show_swarm_dropdown = !self.picker.show_swarm_dropdown;
                 }
                 KeyCode::Enter => {
-                    self.stop_deep_swarm_search();
-                    self.confirm_lossless_selection();
-                }
-                KeyCode::Esc => {
-                    self.picker.bypass_fake_warning = false;
-                    if !self.picker.filter_text.is_empty() {
-                        self.picker.filter_text.clear();
-                        self.picker.selected_idx = 0;
-                        self.picker.list_state.select(Some(0));
+                    if !self.picker.filter_text.is_empty()
+                        && self.filtered_lossless_indices().is_empty()
+                    {
+                        self.clear_picker_filter();
+                        self.status_message = format!(
+                            "Cleared filter · {} lossless results.",
+                            self.picker.candidates.len()
+                        );
                     } else {
-                        self.stop_deep_swarm_search();
-                        self.picker.show_swarm_dropdown = false;
-                        self.picker.is_open = false;
-                        self.status_message = "Cancelled lossless version selection.".to_string();
+                        self.confirm_lossless_selection();
                     }
                 }
+                KeyCode::Esc => self.close_picker(),
                 _ => {}
             }
             return;
@@ -596,6 +590,7 @@ impl DownloaderState {
 
     /// Paste a URL or search text into the unified Search & Download modal or active modal.
     pub fn paste(&mut self, text: &str) {
+        self.cancel_auto_open();
         let clean = text.trim();
         if clean.is_empty() {
             return;
@@ -659,19 +654,8 @@ impl DownloaderState {
                 self.delete_selected_job();
             }
             KeyCode::Enter => {
-                if let Some(job) = self.queue.jobs.get(self.queue.selected_idx) {
-                    match &job.phase {
-                        JobPhase::AwaitingSelection(_, _) => {
-                            self.open_picker_for_job(self.queue.selected_idx);
-                        }
-                        JobPhase::Completed => {
-                            self.active_tab = DownloaderTab::Visuals;
-                            self.load_selected_track_into_player();
-                        }
-                        _ => {
-                            self.open_search_modal();
-                        }
-                    }
+                if let Some(id) = self.queue.selected_id {
+                    self.open_job(id);
                 } else {
                     self.open_search_modal();
                 }

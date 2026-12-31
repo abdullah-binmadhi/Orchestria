@@ -228,23 +228,17 @@ impl SlskdClient {
             }
         };
 
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
-        let music_dir = PathBuf::from(&home).join("Music");
+        let policy = crate::harvest::nicotine::NicotineConfig::load_share_policy();
+        let share_dir = match &policy {
+            crate::harvest::soulseek::SharePolicy::Polite { dir, .. } => Some(dir.as_path()),
+            crate::harvest::soulseek::SharePolicy::Off => None,
+        };
         let downloads_dir = Self::app_data_dir().join("downloads");
         let incomplete_dir = Self::app_data_dir().join("incomplete");
         let _ = std::fs::create_dir_all(&downloads_dir);
         let _ = std::fs::create_dir_all(&incomplete_dir);
 
-        let shares_block = if music_dir.is_dir() {
-            format!(
-                "shares:\n  directories:\n    - {}\n",
-                Self::yaml_quote(&music_dir.to_string_lossy())
-            )
-        } else {
-            String::new()
-        };
+        let shares_block = Self::shares_block(share_dir);
 
         let yaml_content = format!(
             "# Auto-provisioned by Orchestria\nsoulseek:\n  username: {}\n  password: {}\n  listen_port: 50300\nweb:\n  port: {}\n  ip_address: 127.0.0.1\n  https:\n    disabled: true\n  authentication:\n    disabled: false\n    api_keys:\n      orchestria:\n        key: {}\n        role: administrator\n        cidr: 127.0.0.1/32,::1/128\n  url_base: /\nremote_configuration: true\ndirectories:\n  downloads: {}\n  incomplete: {}\n{}",
@@ -349,6 +343,20 @@ impl SlskdClient {
         None
     }
 
+    pub(crate) const PART_FILTER: &'static str =
+        r"(?i)(\.part(\.[0-9]+\.[0-9]+|-frag[0-9]+)?|\.ytdl)$";
+
+    fn shares_block(dir: Option<&Path>) -> String {
+        let directories = dir
+            .filter(|d| d.is_dir())
+            .map(|d| format!("[{}]", Self::yaml_quote(&d.to_string_lossy())))
+            .unwrap_or_else(|| "[]".to_string());
+        format!(
+            "shares:\n  directories: {directories}\n  filters:\n    - '{}'\n",
+            Self::PART_FILTER
+        )
+    }
+
     /// Updates the `shares:` block inside `~/.config/orchestria/slskd.yml` to match Polite vs. Off.
     pub fn apply_share_policy_to_config(share_dir: Option<&Path>) -> Result<(), String> {
         let path = Self::canonical_config_path();
@@ -379,15 +387,10 @@ impl SlskdClient {
         if !updated.ends_with('\n') {
             updated.push('\n');
         }
-        if let Some(dir) = share_dir {
-            if dir.is_dir() {
-                updated.push_str(&format!(
-                    "shares:\n  directories:\n    - {}\n",
-                    Self::yaml_quote(&dir.to_string_lossy())
-                ));
-            }
+        updated.push_str(&Self::shares_block(share_dir));
+        if updated != content {
+            Self::write_secret_file(&path, &updated)?;
         }
-
-        std::fs::write(&path, updated).map_err(|e| format!("Failed writing slskd.yml: {}", e))
+        Ok(())
     }
 }

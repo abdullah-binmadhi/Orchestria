@@ -118,5 +118,4 @@ impl App {
             f.render_widget(p_rail, col_chunks[1]);
         }
     }
-
 }
