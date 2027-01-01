@@ -157,11 +157,11 @@ pub enum ContextAction {
     StreamingPrevTrack,
     StreamingToggleShuffle,
     StreamingToggleLoop,
-    StreamingOpenSearch,
     StreamingOpenAccounts,
     StreamingRemoveTrack(usize),
 
     // Global
+    OpenSettings,
     OpenLayout,
     SwitchWorkspace,
     CycleTheme,
@@ -212,6 +212,12 @@ impl ContextMenuState {
                 "Layout & Scaling…",
                 ":layout",
                 ContextAction::OpenLayout,
+                EntryTone::Accent,
+            ));
+            items.push(entry(
+                "Settings…",
+                "\\",
+                ContextAction::OpenSettings,
                 EntryTone::Accent,
             ));
         }
@@ -1150,12 +1156,6 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
                     EntryTone::Normal,
                 ),
                 entry(
-                    "Search Music",
-                    "S",
-                    ContextAction::StreamingOpenSearch,
-                    EntryTone::Accent,
-                ),
-                entry(
                     "Connected Accounts",
                     "L",
                     ContextAction::StreamingOpenAccounts,
@@ -1180,16 +1180,10 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
             " Streaming ".to_string(),
             vec![
                 entry(
-                    "Search Music",
-                    "S",
-                    ContextAction::StreamingOpenSearch,
-                    EntryTone::Primary,
-                ),
-                entry(
                     "Play / Pause",
                     "Space",
                     ContextAction::StreamingTogglePause,
-                    EntryTone::Normal,
+                    EntryTone::Primary,
                 ),
                 entry(
                     "Connected Accounts",
@@ -1238,6 +1232,12 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
                     "T",
                     ContextAction::CycleTheme,
                     EntryTone::Normal,
+                ),
+                entry(
+                    "Settings…",
+                    "\\",
+                    ContextAction::OpenSettings,
+                    EntryTone::Accent,
                 ),
                 entry(
                     "Keybinds",
@@ -1562,5 +1562,73 @@ mod tests {
             menu.hit_test(third_rect.x + 1, third_rect.y),
             Some(third_action)
         );
+    }
+
+    #[test]
+    fn test_streaming_context_menus_exclude_search_music() {
+        let theme = ThemePalette::for_kind(ThemeKind::TokyoNight);
+
+        for (target, expected_first) in [
+            (
+                ContextTarget::StreamingTrack(0),
+                ContextAction::StreamingPlayTrack(0),
+            ),
+            (
+                ContextTarget::StreamingCanvas,
+                ContextAction::StreamingTogglePause,
+            ),
+        ] {
+            let mut menu = ContextMenuState::open(target.clone(), 12, 6);
+            assert_eq!(menu.selected_action(), Some(expected_first));
+
+            for item in &menu.items {
+                if let ContextMenuItem::Entry { label, .. } = item {
+                    assert!(
+                        !label.eq_ignore_ascii_case("Search Music"),
+                        "Unexpected 'Search Music' item in {:?} context menu",
+                        target
+                    );
+                }
+            }
+
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|f| {
+                    render_context_menu(f, f.area(), &mut menu, &theme);
+                })
+                .unwrap();
+
+            let buf = terminal.backend().buffer();
+            let rendered: String = (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !rendered.contains("Search Music"),
+                "Rendered {:?} menu must not contain 'Search Music':\n{}",
+                target,
+                rendered
+            );
+        }
+
+        // Canvas menus include Settings… (`\`)
+        for canvas in [ContextTarget::StreamingCanvas, ContextTarget::GlobalCanvas] {
+            let menu = ContextMenuState::open(canvas.clone(), 12, 6);
+            assert!(
+                menu.items.iter().any(|item| matches!(
+                    item,
+                    ContextMenuItem::Entry {
+                        action: ContextAction::OpenSettings,
+                        ..
+                    }
+                )),
+                "{:?} context menu must expose Settings…",
+                canvas
+            );
+        }
     }
 }

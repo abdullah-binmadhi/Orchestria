@@ -31,7 +31,11 @@ impl TrackPlayer {
         let cur = self.position.load(Ordering::SeqCst);
         let total = self.total_frames_current();
         if total > 0 {
-            (cur.min(total), total)
+            if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING && cur > total {
+                (cur, cur)
+            } else {
+                (cur.min(total), total)
+            }
         } else {
             (cur, 0)
         }
@@ -108,7 +112,10 @@ impl TrackPlayer {
             }
         };
         if let Some((path, owner, entry_id, ctx_id)) = reopen_target {
-            self.start_streaming_session(path, 0.0, true, owner, entry_id, ctx_id);
+            let hint = self.streaming_duration_hint.lock().ok().and_then(|g| *g);
+            self.start_streaming_session_with_duration_hint(
+                path, 0.0, true, owner, entry_id, ctx_id, hint,
+            );
         }
     }
 
@@ -139,8 +146,12 @@ impl TrackPlayer {
             self.advance_session_locked(&mut state, Some((PlaybackOwner::None, 0, 0)), Some(false));
         self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
         self.stream_ring.clear();
+        self.stream_ring.set_total_frames_hint(0);
         if let Ok(mut sp) = self.streaming_path.lock() {
             *sp = None;
+        }
+        if let Ok(mut dh) = self.streaming_duration_hint.lock() {
+            *dh = None;
         }
         self.position.store(0, Ordering::SeqCst);
         if let Ok(mut a) = self.position_anchor.lock() {
@@ -224,7 +235,10 @@ impl TrackPlayer {
             }
         };
         if let Some((path, owner, entry_id, ctx_id)) = reopen_target {
-            self.start_streaming_session(path, 0.0, true, owner, entry_id, ctx_id);
+            let hint = self.streaming_duration_hint.lock().ok().and_then(|g| *g);
+            self.start_streaming_session_with_duration_hint(
+                path, 0.0, true, owner, entry_id, ctx_id, hint,
+            );
         }
         next
     }
@@ -236,7 +250,10 @@ impl TrackPlayer {
                 (state.owner, state.owner_entry_id, state.owner_context_id)
             };
             if let Some(path) = self.streaming_path.lock().ok().and_then(|g| g.clone()) {
-                self.start_streaming_session(path, 0.0, true, owner, entry_id, ctx_id);
+                let hint = self.streaming_duration_hint.lock().ok().and_then(|g| *g);
+                self.start_streaming_session_with_duration_hint(
+                    path, 0.0, true, owner, entry_id, ctx_id, hint,
+                );
                 return;
             }
         }
@@ -251,7 +268,11 @@ impl TrackPlayer {
             let sr = self.sample_rate().max(1.0);
             let cur_secs = self.position.load(Ordering::SeqCst) as f32 / sr;
             let total_secs = self.total_frames_current() as f32 / sr;
-            let target = (cur_secs + delta_secs).clamp(0.0, total_secs.max(0.0));
+            let target = if total_secs > 0.0 {
+                (cur_secs + delta_secs).clamp(0.0, total_secs.max(cur_secs))
+            } else {
+                (cur_secs + delta_secs).max(0.0)
+            };
             self.seek_to_secs(target);
             return;
         }
@@ -290,13 +311,15 @@ impl TrackPlayer {
                 )
             };
             if let Some(path) = self.streaming_path.lock().ok().and_then(|g| g.clone()) {
-                self.start_streaming_session(
+                let hint = self.streaming_duration_hint.lock().ok().and_then(|g| *g);
+                self.start_streaming_session_with_duration_hint(
                     path,
                     target_secs.max(0.0),
                     was_playing,
                     owner,
                     entry_id,
                     ctx_id,
+                    hint,
                 );
             }
             return;
@@ -355,7 +378,14 @@ impl TrackPlayer {
         let total = self.total_frames_current();
         let sr = self.sample_rate();
         let cur_secs = cur as f32 / sr;
-        let total_secs = total as f32 / sr;
+        let total_secs = if self.playback_mode.load(Ordering::Acquire) == MODE_STREAMING_RING
+            && total > 0
+            && cur > total
+        {
+            cur_secs
+        } else {
+            total as f32 / sr
+        };
         (cur_secs, total_secs)
     }
 

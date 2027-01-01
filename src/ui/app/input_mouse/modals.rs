@@ -1,4 +1,5 @@
 use super::super::actions::AppAction;
+use super::super::modals::ActiveModal;
 use super::super::App;
 use crate::ui::context_menu::{ContextMenuState, ContextTarget};
 use crate::ui::keybinds_modal::{rect_contains, KeybindsCategory, KeybindsHit};
@@ -88,8 +89,7 @@ impl App {
                                 self.nicotine_modal.open_accounts();
                             }
                             KeybindsHit::QuickTheme => {
-                                self.theme.cycle();
-                                self.set_status(&format!("Theme: {}", self.theme.name));
+                                self.dispatch_action(AppAction::CycleTheme { forward: true });
                             }
                             KeybindsHit::QuickQuit => {
                                 self.keybinds_modal.close();
@@ -105,7 +105,17 @@ impl App {
             return Some(false);
         }
 
-        // 3. Global bottom `[ Keybinds ]` button click
+        // 3. Global bottom `[ \ Settings ]` and `[ Keybinds ]` button clicks
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && rect_contains(self.settings_btn_rect, col, row)
+            && matches!(
+                self.active_modal(),
+                None | Some(ActiveModal::Settings) | Some(ActiveModal::ModeSelector)
+            )
+        {
+            self.dispatch_action(AppAction::OpenSettings);
+            return Some(false);
+        }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && rect_contains(self.keybinds_btn_rect, col, row)
         {
@@ -658,6 +668,70 @@ impl App {
         let col = mouse.column;
         let row = mouse.row;
         if self.active_mode == WorkstationMode::StreamingHub
+            && self.streaming_hub.match_picker_open
+        {
+            let mhb = self.streaming_hub.match_picker_hitboxes.clone();
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    self.streaming_hub.move_match_picker_selection(-1);
+                }
+                MouseEventKind::ScrollDown => {
+                    self.streaming_hub.move_match_picker_selection(1);
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    self.streaming_hub.close_match_picker();
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if rect_contains(mhb.btn_close, col, row)
+                        || (mhb.modal_rect.width > 0 && !rect_contains(mhb.modal_rect, col, row))
+                    {
+                        self.streaming_hub.close_match_picker();
+                    } else if rect_contains(mhb.query_rect, col, row)
+                        || rect_contains(mhb.btn_refine, col, row)
+                    {
+                        self.streaming_hub.match_picker_editing_query = true;
+                    } else if rect_contains(mhb.btn_search, col, row)
+                        || rect_contains(mhb.btn_retry, col, row)
+                    {
+                        self.streaming_hub.trigger_match_picker_search();
+                    } else if rect_contains(mhb.btn_copy_url, col, row) {
+                        self.streaming_hub.copy_selected_match_url();
+                    } else if rect_contains(mhb.btn_play, col, row) {
+                        if let Some(cand) = self
+                            .streaming_hub
+                            .match_picker_candidates
+                            .get(self.streaming_hub.match_picker_selected)
+                            .cloned()
+                        {
+                            self.streaming_hub.select_alternate_match(cand);
+                        }
+                    } else if let Some((_, idx)) = mhb
+                        .candidate_rows
+                        .iter()
+                        .find(|(r, _)| rect_contains(*r, col, row))
+                    {
+                        let idx = *idx;
+                        self.streaming_hub.match_picker_editing_query = false;
+                        self.streaming_hub.match_picker_selected = idx;
+                        if self.is_double_click(col, row) {
+                            if let Some(cand) = self
+                                .streaming_hub
+                                .match_picker_candidates
+                                .get(idx)
+                                .cloned()
+                            {
+                                self.streaming_hub.select_alternate_match(cand);
+                            }
+                        }
+                    } else {
+                        self.streaming_hub.match_picker_editing_query = false;
+                    }
+                }
+                _ => {}
+            }
+            return Some(false);
+        }
+        if self.active_mode == WorkstationMode::StreamingHub
             && self.streaming_hub.saved_playlists_modal.is_open
         {
             let dbl = matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
@@ -884,6 +958,20 @@ impl App {
             return Some(false);
         }
 
+        None
+    }
+
+    pub(super) fn handle_unified_settings_modal_mouse(&mut self, mouse: MouseEvent) -> Option<bool> {
+        if self.settings_modal.is_some() {
+            let snap = self.build_settings_snapshot();
+            let action = if let Some(ref mut modal) = self.settings_modal {
+                modal.handle_mouse(mouse, &snap)
+            } else {
+                crate::ui::settings_modal::SettingsAction::None
+            };
+            self.handle_settings_action(action);
+            return Some(false);
+        }
         None
     }
 }

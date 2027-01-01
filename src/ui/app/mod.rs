@@ -9,6 +9,7 @@ use crate::dsp::biquad::{BiquadFilter, BiquadFilterType};
 use crate::dsp::enhancer::{AcousticGearProfile, MasteringPreset};
 use crate::dsp::streamer::AudioStreamer;
 use crate::dsp::AudioPipeline;
+use crate::ui::app_settings::AppSettingsStore;
 use crate::ui::context_menu::{render_context_menu, ContextMenuState};
 use crate::ui::downloader::DownloaderState;
 use crate::ui::gear_modal::GearWizardModal;
@@ -18,6 +19,7 @@ use crate::ui::layout_settings::{LayoutSettings, LayoutTarget, Preset};
 use crate::ui::mode_modal::{ModeModal, WorkstationMode};
 use crate::ui::nicotine_modal::{NicotineModal, NicotineModalAction};
 use crate::ui::preset_modal::{render_preset_modal, PresetModalState};
+use crate::ui::settings_modal::SettingsModal;
 use crate::ui::theme::ThemePalette;
 use crate::ui::visuals::VisualsDashboard;
 use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, Event, MouseEventKind};
@@ -47,6 +49,7 @@ mod render_eq;
 mod render_header;
 pub(crate) use render_header::friendly_device_name;
 mod render_routing;
+mod settings;
 use render_routing::layout;
 
 #[cfg(test)]
@@ -162,6 +165,8 @@ pub struct App {
     pub(super) routing_device_cache: Option<(Instant, String, String, Vec<String>)>,
     layout_settings: LayoutSettings,
     layout_modal: Option<LayoutModal>,
+    pub app_settings: AppSettingsStore,
+    pub settings_modal: Option<SettingsModal>,
     scaled_workspace: Option<(Rect, Rect)>,
     awaiting_live_frame: bool,
     routing_cell_aspect: f32,
@@ -177,6 +182,7 @@ pub struct App {
     pub exit_confirm: crate::ui::exit_modal::ExitConfirmState,
     pub context_menu: Option<ContextMenuState>,
     pub keybinds_btn_rect: Rect,
+    pub settings_btn_rect: Rect,
     pub header_mode_hitboxes: Vec<(Rect, WorkstationMode)>,
     pub header_hitboxes: HeaderHitboxes,
     pub system_eq_hitboxes: SystemEqHitboxes,
@@ -341,6 +347,18 @@ impl App {
         };
 
         let layout_settings = LayoutSettings::load();
+        let app_settings = AppSettingsStore::load();
+        let saved_app_data = *app_settings.data();
+        downloader.selected_policy = saved_app_data.download_policy;
+        downloader.selected_quality = saved_app_data.mp3_quality;
+        downloader.download_lyrics = saved_app_data.download_lyrics;
+        streaming_hub.viz_mode = saved_app_data.stream_viz_mode;
+        let startup_theme = ThemePalette::for_kind(saved_app_data.theme);
+        let startup_notice = layout_settings
+            .warning()
+            .or_else(|| app_settings.warning())
+            .map(str::to_owned)
+            .unwrap_or(status);
         let mut app = Self {
             active_tab: 0,
             selected_band: 5, // default to 1 kHz
@@ -350,13 +368,10 @@ impl App {
             selected_profile_idx: 0,
             profiles,
             streamer,
-            status_message: layout_settings
-                .warning()
-                .map(str::to_owned)
-                .unwrap_or(status),
+            status_message: startup_notice,
             status_time: Instant::now(),
             profile_list_state: list_state,
-            theme: ThemePalette::default(),
+            theme: startup_theme,
             mode_modal: ModeModal::new(), // Starts open with startup popup question
             nicotine_modal: NicotineModal::new(),
             preset_modal: PresetModalState::Hidden,
@@ -403,6 +418,8 @@ impl App {
             routing_device_cache: None,
             layout_settings,
             layout_modal: None,
+            app_settings,
+            settings_modal: None,
             scaled_workspace: None,
             awaiting_live_frame: false,
             routing_cell_aspect: layout::FALLBACK_ASPECT,
@@ -418,6 +435,7 @@ impl App {
             exit_confirm: crate::ui::exit_modal::ExitConfirmState::new(),
             context_menu: None,
             keybinds_btn_rect: Rect::default(),
+            settings_btn_rect: Rect::default(),
             header_mode_hitboxes: Vec::new(),
             header_hitboxes: HeaderHitboxes::default(),
             system_eq_hitboxes: SystemEqHitboxes::default(),
@@ -514,6 +532,8 @@ impl App {
             routing_device_cache: None,
             layout_settings: LayoutSettings::load(),
             layout_modal: None,
+            app_settings: AppSettingsStore::new_isolated(),
+            settings_modal: None,
             scaled_workspace: None,
             awaiting_live_frame: false,
             routing_cell_aspect: layout::FALLBACK_ASPECT,
@@ -529,6 +549,7 @@ impl App {
             exit_confirm: crate::ui::exit_modal::ExitConfirmState::new(),
             context_menu: None,
             keybinds_btn_rect: Rect::default(),
+            settings_btn_rect: Rect::default(),
             header_mode_hitboxes: Vec::new(),
             header_hitboxes: HeaderHitboxes::default(),
             system_eq_hitboxes: SystemEqHitboxes::default(),
@@ -664,6 +685,13 @@ impl App {
             // Poll background streaming hub worker updates
             self.streaming_hub.poll_stream_worker();
 
+            // Poll non-blocking Settings popup cache scan / clear background worker
+            if let Some(ref mut modal) = self.settings_modal {
+                if let Some(msg) = modal.poll_background() {
+                    self.set_status(&msg);
+                }
+            }
+
             // Poll Soulseek live login worker (Native primary + silent slskd fallback)
             if let Some(NicotineModalAction::SelectAccount(acc)) = self
                 .nicotine_modal
@@ -740,7 +768,8 @@ impl App {
                 || self.nicotine_modal.is_open
                 || self.audio_settings_modal.is_some()
                 || self.audio_diagnostics_modal.is_open
-                || self.layout_modal.is_some();
+                || self.layout_modal.is_some()
+                || self.settings_modal.is_some();
             let busy_for_auto_relaunch = self.streamer.player.is_playing()
                 || self.downloader.queue.jobs.iter().any(|j| {
                     !matches!(
@@ -822,32 +851,43 @@ impl App {
             if let Some(ev) = next_event {
                 match ev {
                     Event::Resize(_, _) => self.routing_cell_aspect = layout::cell_aspect(),
-                    Event::Paste(_)
-                        if self.layout_modal.is_some()
-                            || self.audio_settings_modal.is_some()
-                            || self.audio_diagnostics_modal.is_open => {}
                     Event::Paste(text) => {
-                        if self.nicotine_modal.is_open && !self.nicotine_modal.is_connecting {
-                            let clean = text.trim();
-                            if self.nicotine_modal.view_mode
-                                == crate::ui::nicotine_modal::NicotineModalView::ManualEntry
-                            {
-                                if self.nicotine_modal.manual_field == 0 {
-                                    self.nicotine_modal.manual_username.push_str(clean);
-                                } else {
-                                    self.nicotine_modal.manual_password.push_str(clean);
+                        match self.active_modal() {
+                            Some(
+                                ActiveModal::Layout
+                                | ActiveModal::AudioSettings
+                                | ActiveModal::AudioDiagnostics,
+                            ) => {}
+                            Some(ActiveModal::Settings) => {
+                                if let Some(ref mut modal) = self.settings_modal {
+                                    modal.paste_filter(&text);
                                 }
-                            } else if self.nicotine_modal.view_mode
-                                == crate::ui::nicotine_modal::NicotineModalView::Candidates
-                            {
-                                self.nicotine_modal.query_input.push_str(clean);
                             }
-                        } else if self.preset_modal.is_active() {
-                            self.preset_modal.paste_text(&text);
-                        } else if self.active_mode == WorkstationMode::Downloader {
-                            self.downloader.paste(&text);
-                        } else if self.active_mode == WorkstationMode::StreamingHub {
-                            self.streaming_hub.paste(&text);
+                            _ => {
+                                if self.nicotine_modal.is_open && !self.nicotine_modal.is_connecting
+                                {
+                                    let clean = text.trim();
+                                    if self.nicotine_modal.view_mode
+                                        == crate::ui::nicotine_modal::NicotineModalView::ManualEntry
+                                    {
+                                        if self.nicotine_modal.manual_field == 0 {
+                                            self.nicotine_modal.manual_username.push_str(clean);
+                                        } else {
+                                            self.nicotine_modal.manual_password.push_str(clean);
+                                        }
+                                    } else if self.nicotine_modal.view_mode
+                                        == crate::ui::nicotine_modal::NicotineModalView::Candidates
+                                    {
+                                        self.nicotine_modal.query_input.push_str(clean);
+                                    }
+                                } else if self.preset_modal.is_active() {
+                                    self.preset_modal.paste_text(&text);
+                                } else if self.active_mode == WorkstationMode::Downloader {
+                                    self.downloader.paste(&text);
+                                } else if self.active_mode == WorkstationMode::StreamingHub {
+                                    self.streaming_hub.paste(&text);
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1047,12 +1087,34 @@ impl App {
 
         if let Some(modal) = &mut self.layout_modal {
             self.keybinds_btn_rect = Rect::default();
+            self.settings_btn_rect = Rect::default();
             modal.render(f, chunks[2], &self.theme, self.hearing_safety.zone);
         }
 
         // Render Mode Modal on top if open
         if self.mode_modal.is_open {
             self.mode_modal.render(f, f.area(), &self.theme);
+        }
+
+        // Render Unified Settings Popup below specialized wizards (and temporarily hidden
+        // while Layout live preview or workspace overlays like Stream Accounts are open).
+        let hide_settings_for_workspace_overlay = self.layout_modal.is_some()
+            || (self.active_mode == WorkstationMode::StreamingHub
+                && self.streaming_hub.is_capturing_input())
+            || (self.active_mode == WorkstationMode::Downloader
+                && self.downloader.is_capturing_input());
+        if self.settings_modal.is_some() && !hide_settings_for_workspace_overlay {
+            let notice = self
+                .settings_modal
+                .as_mut()
+                .and_then(|m| m.poll_background());
+            if let Some(msg) = notice {
+                self.set_status(&msg);
+            }
+            let snap = self.build_settings_snapshot();
+            if let Some(ref mut modal) = self.settings_modal {
+                modal.render(f, f.area(), &self.theme, &snap);
+            }
         }
 
         // Render Nicotine Modal on top if open

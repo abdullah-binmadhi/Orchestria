@@ -650,3 +650,178 @@ fn test_cancel_decode_streaming_reopens_cleanly_on_play() {
     test_support::wait_for_workers_idle(&player);
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn test_streaming_duration_hint_and_progress_never_underreport_total() {
+    let tmp = std::env::temp_dir().join(format!(
+        "orchestria_dur_hint_test_{}.wav",
+        std::process::id()
+    ));
+    // 0.5s WAV fixture to verify streaming progress clamping when position exceeds total_frames_hint.
+    let samples: Vec<i16> = (0..24_000)
+        .map(|i| {
+            ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() * 12_000.0) as i16
+        })
+        .collect();
+    test_support::write_wav(&tmp, 48_000, &samples);
+
+    let player = TrackPlayer::new(48_000.0);
+    // Gate decode worker so we can verify immediate duration hint pre-seeding before prefill.
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    *player.async_gate.lock().unwrap() = Some(test_support::DecodeGate {
+        entered: entered_tx,
+        resume: resume_rx,
+    });
+    let gen = player.start_streaming_session_with_duration_hint(
+        tmp.clone(),
+        0.0,
+        false,
+        PlaybackOwner::StreamingHub,
+        7,
+        1,
+        Some(215.0),
+    );
+    let _ = entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("decode worker must enter gate");
+    let (_, pre_total) = player.progress();
+    assert!(
+        (pre_total - 215.0).abs() < 0.2,
+        "duration hint must be visible immediately while loading (got {})",
+        pre_total
+    );
+
+    // Simulate a streaming clock advancing past a tiny total_frames_hint: total must never be < cur.
+    player.stream_ring.set_total_frames_hint(48_000 * 4);
+    player.position.store(48_000 * 12, Ordering::SeqCst);
+    let (cur, total) = player.progress();
+    assert!(
+        total >= cur && cur >= 11.9,
+        "streaming progress must never report total < cur (got cur={}, total={})",
+        cur,
+        total
+    );
+    let (cur_f, total_f) = player.position_frame();
+    assert_eq!(cur_f, 48_000 * 12);
+    assert_eq!(total_f, 48_000 * 12);
+
+    let _ = resume_tx.send(());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(res) = player.poll_async_load() {
+            if res.generation == gen {
+                assert!(res.result.is_ok());
+                break;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let _ = player.cancel_decode();
+    test_support::wait_for_workers_idle(&player);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn test_streaming_webm_opus_reports_full_duration_immediately_and_survives_seek() {
+    let has_ffmpeg = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_ffmpeg {
+        return;
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "orchestria_stream_webm_dur_test_{}.webm",
+        std::process::id()
+    ));
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=200",
+            "-ac",
+            "2",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "32k",
+        ])
+        .arg(&tmp)
+        .status()
+        .expect("ffmpeg create webm");
+    if !st.success() {
+        return;
+    }
+
+    let player = TrackPlayer::new(48_000.0);
+    let gen = player.start_streaming_session_with_duration_hint(
+        tmp.clone(),
+        0.0,
+        true,
+        PlaybackOwner::StreamingHub,
+        1,
+        1,
+        None,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let info = loop {
+        if let Some(res) = player.poll_async_load() {
+            if res.generation == gen {
+                break res.result.expect("webm stream must load");
+            }
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    assert!(
+        (info.duration_secs - 200.0).abs() <= 2.0,
+        "WebM/Opus TrackInfo duration must be ~200s immediately on ready (got {}s)",
+        info.duration_secs
+    );
+    let (_, total_before_seek) = player.progress();
+    assert!(
+        (total_before_seek - 200.0).abs() <= 2.0,
+        "WebM/Opus player.progress() total must be ~200s (got {}s)",
+        total_before_seek
+    );
+
+    // Seeking mid-track must preserve the full ~200s total duration and position near 90s.
+    player.seek_to_secs(90.0);
+    let seek_gen = player.current_generation();
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(res) = player.poll_async_load() {
+            if res.generation == seek_gen {
+                assert!(res.result.is_ok());
+                break;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline2);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (cur_after_seek, total_after_seek) = player.progress();
+    assert!(
+        (cur_after_seek - 90.0).abs() <= 1.0,
+        "seek position must be ~90s (got {}s)",
+        cur_after_seek
+    );
+    assert!(
+        (total_after_seek - 200.0).abs() <= 2.0,
+        "total duration after seek must remain ~200s (got {}s)",
+        total_after_seek
+    );
+
+    let _ = player.cancel_decode();
+    test_support::wait_for_workers_idle(&player);
+    let _ = std::fs::remove_file(&tmp);
+}

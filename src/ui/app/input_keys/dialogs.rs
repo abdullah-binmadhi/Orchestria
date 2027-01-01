@@ -357,9 +357,24 @@ impl App {
             return Some(KeyOutcome::Continue);
         }
 
+        // 2e. If Unified Settings Popup is open, intercept keys below specialized wizards
+        if self.active_modal() == Some(ActiveModal::Settings) {
+            let snap = self.build_settings_snapshot();
+            let action = if let Some(ref mut modal) = self.settings_modal {
+                modal.handle_key(key, &snap)
+            } else {
+                crate::ui::settings_modal::SettingsAction::None
+            };
+            self.handle_settings_action(action);
+            return Some(KeyOutcome::Continue);
+        }
+
         // 3. If Startup Mode Modal is open, intercept selection keys
         if self.active_modal() == Some(ActiveModal::ModeSelector) {
             match key.code {
+                KeyCode::Char('\\') => {
+                    self.dispatch_action(AppAction::OpenSettings);
+                }
                 KeyCode::Char('1') => {
                     self.dispatch_action(AppAction::SwitchWorkspace(WorkstationMode::Downloader));
                 }

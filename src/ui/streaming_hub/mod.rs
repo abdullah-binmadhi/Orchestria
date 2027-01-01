@@ -29,7 +29,7 @@ use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -120,6 +120,19 @@ pub fn pad_display_str(s: &str, target_w: usize) -> String {
     }
 }
 
+/// Formats a playback timestamp as `MM:SS`, or `H:MM:SS` for tracks >= 1 hour.
+pub fn format_track_time(secs: f32) -> String {
+    let total_secs = secs.max(0.0).floor() as u64;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let rem = total_secs % 60;
+    if hours > 0 {
+        format!("{}:{:02}:{:02}", hours, mins, rem)
+    } else {
+        format!("{:02}:{:02}", mins, rem)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DspTelemetryInfo {
     pub active_preset_name: String,
@@ -158,6 +171,19 @@ impl NowPlayingVizMode {
             NowPlayingVizMode::Mirror => NowPlayingVizMode::Wave,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MatchPickerHitboxes {
+    pub modal_rect: Rect,
+    pub query_rect: Rect,
+    pub btn_search: Rect,
+    pub candidate_rows: Vec<(Rect, usize)>,
+    pub btn_play: Rect,
+    pub btn_refine: Rect,
+    pub btn_retry: Rect,
+    pub btn_copy_url: Rect,
+    pub btn_close: Rect,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -257,8 +283,14 @@ pub struct StreamingHubState {
     pub match_picker_entry_id: u64,
     pub match_picker_candidates: Vec<StreamMatchCandidate>,
     pub match_picker_selected: usize,
+    pub match_picker_scroll: usize,
+    pub match_picker_visible_slots: usize,
+    pub match_picker_query: String,
+    pub match_picker_editing_query: bool,
     pub match_picker_loading: bool,
     pub match_picker_error: Option<String>,
+    pub match_picker_hitboxes: MatchPickerHitboxes,
+    pub(super) match_picker_search_seq: Arc<AtomicU64>,
     pub alt_match_tx: Sender<(u64, Result<Vec<StreamMatchCandidate>, String>)>,
     pub alt_match_rx: Receiver<(u64, Result<Vec<StreamMatchCandidate>, String>)>,
 }
@@ -335,8 +367,14 @@ impl StreamingHubState {
             match_picker_entry_id: 0,
             match_picker_candidates: Vec::new(),
             match_picker_selected: 0,
+            match_picker_scroll: 0,
+            match_picker_visible_slots: 5,
+            match_picker_query: String::new(),
+            match_picker_editing_query: false,
             match_picker_loading: false,
             match_picker_error: None,
+            match_picker_hitboxes: MatchPickerHitboxes::default(),
+            match_picker_search_seq: Arc::new(AtomicU64::new(0)),
             alt_match_tx,
             alt_match_rx,
         }
@@ -445,6 +483,25 @@ impl StreamingHubState {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if self.match_picker_open {
+            let clean: String = text
+                .trim()
+                .chars()
+                .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+                .collect();
+            let clean = clean.trim();
+            if clean.is_empty() {
+                return;
+            }
+            if !self.match_picker_editing_query {
+                self.match_picker_editing_query = true;
+                self.match_picker_query.clear();
+            }
+            self.match_picker_query.push_str(clean);
+            self.status_message =
+                "Pasted query into Refine box. Press [Enter] to search.".to_string();
+            return;
+        }
         if self.account_modal.is_open {
             self.account_modal.paste(text);
             return;

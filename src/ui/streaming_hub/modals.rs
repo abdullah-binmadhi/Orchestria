@@ -1,7 +1,11 @@
-use super::{truncate_display_str, unicode_display_width, StreamingHubState};
+use super::{
+    format_track_time, pad_display_str, truncate_display_str, unicode_display_width,
+    MatchPickerHitboxes, StreamingHubState,
+};
 use crate::harvest::library_sync::{
     DividerPlatformPriority, DividerSubSort, PlatformColorMode, TrackSortMode,
 };
+use crate::harvest::playlist_parser::StreamingService;
 use crate::ui::theme::ThemePalette;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -348,8 +352,15 @@ impl StreamingHubState {
         area: Rect,
         theme: &ThemePalette,
     ) {
-        let popup_w = 78u16.min(area.width.saturating_sub(2));
-        let popup_h = 18u16.min(area.height.saturating_sub(2));
+        self.match_picker_hitboxes = MatchPickerHitboxes::default();
+
+        let avail_w = area.width.saturating_sub(2);
+        let avail_h = area.height.saturating_sub(2);
+        let desired_w = (((area.width as u32) * 82) / 100).clamp(60, 96) as u16;
+        let desired_h = (((area.height as u32) * 76) / 100).clamp(18, 28) as u16;
+        let popup_w = desired_w.min(avail_w).max(area.width.min(24));
+        let popup_h = desired_h.min(avail_h).max(area.height.min(10));
+
         let modal_area = Rect::new(
             area.x
                 .saturating_add(area.width.saturating_sub(popup_w) / 2),
@@ -358,10 +369,17 @@ impl StreamingHubState {
             popup_w,
             popup_h,
         );
+        self.match_picker_hitboxes.modal_rect = modal_area;
         f.render_widget(Clear, modal_area);
+
+        let title_str = if popup_w >= 66 {
+            " Playback Source & Alternative Matches "
+        } else {
+            " Playback Source & Matches "
+        };
         let block = Block::default()
             .title(Span::styled(
-                " Playback Source & Alternative Matches ",
+                title_str,
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
@@ -371,123 +389,728 @@ impl StreamingHubState {
             .border_style(Style::default().fg(theme.accent));
         let inner = block.inner(modal_area);
         f.render_widget(block, modal_area);
-        if inner.width < 16 || inner.height < 6 {
+
+        if inner.width < 20 || inner.height < 8 {
             return;
         }
-        let max_w = inner.width as usize;
-        let item_opt = self
+
+        let inner_w = inner.width as usize;
+        let inner_h = inner.height as usize;
+        let pad: usize = if inner_w >= 36 { 1 } else { 0 };
+        let content_x = inner.x.saturating_add(pad as u16);
+        let content_w = inner_w.saturating_sub(pad * 2);
+        let pad_str = if pad > 0 { " " } else { "" };
+
+        let wide = content_w >= 68 && inner_h >= 17;
+        let spacious = wide && inner_h >= 21;
+
+        let item_snapshot = self
             .find_index_by_entry_id(self.match_picker_entry_id)
-            .and_then(|i| self.queue.get(i));
-        let mut lines: Vec<Line> = Vec::new();
-        if let Some(item) = item_opt {
-            let meta = self.match_metadata.get(&item.entry_id);
-            let origin = format!("{} · {}", item.service.label(), item.library_name);
-            let src = meta
-                .map(|m| m.playback_source.as_str())
-                .unwrap_or("Not yet resolved (uses yt-dlp helper)");
-            let rec = meta
-                .map(|m| m.matched_recording.as_str())
-                .unwrap_or("—");
-            let meas = item
+            .and_then(|i| self.queue.get(i))
+            .cloned();
+        let meta_snapshot = item_snapshot
+            .as_ref()
+            .and_then(|it| self.match_metadata.get(&it.entry_id).cloned());
+
+        let target_dur_secs: Option<u32> = item_snapshot.as_ref().and_then(|it| {
+            it.duration_secs.filter(|&d| d > 0).or_else(|| {
+                it.media_info
+                    .as_ref()
+                    .and_then(|m| m.duration_secs)
+                    .filter(|&d| d > 0)
+                    .map(|d| d as u32)
+            })
+        });
+
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner_h);
+
+        if spacious {
+            lines.push(Line::from(""));
+        }
+
+        // ── 1. Header Row 1: Track Identity + Right-Aligned Origin Pill ─────────
+        if let Some(ref item) = item_snapshot {
+            let clean_artist = item.artist.trim();
+            let track_label = if !clean_artist.is_empty()
+                && !clean_artist.eq_ignore_ascii_case("search query")
+                && !clean_artist.eq_ignore_ascii_case("unknown artist")
+            {
+                format!("{} — {}", clean_artist, item.title.trim())
+            } else {
+                item.title.trim().to_string()
+            };
+            let (origin_pill, origin_color) = match item.service {
+                StreamingService::Spotify => (
+                    if wide { "[ Spotify Origin ]" } else { "[Spotify]" },
+                    Color::Rgb(30, 215, 96),
+                ),
+                StreamingService::AppleMusic => (
+                    if wide { "[ Apple Origin ]" } else { "[Apple]" },
+                    Color::Rgb(255, 80, 120),
+                ),
+                StreamingService::YouTubeMusic => (
+                    if wide { "[ YouTube Origin ]" } else { "[YouTube]" },
+                    Color::LightRed,
+                ),
+                StreamingService::LocalM3u => (
+                    if wide { "[ Local M3U ]" } else { "[M3U]" },
+                    theme.primary,
+                ),
+                StreamingService::Unknown => (
+                    if wide { "[ Direct Search ]" } else { "[Search]" },
+                    theme.secondary,
+                ),
+            };
+            let pill_w = unicode_display_width(origin_pill);
+            let title_max = content_w.saturating_sub(pill_w + 2);
+            let title_cell = pad_display_str(&track_label, title_max);
+            lines.push(Line::from(vec![
+                Span::raw(pad_str.to_string()),
+                Span::styled(
+                    title_cell,
+                    Style::default()
+                        .fg(theme.text)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    origin_pill.to_string(),
+                    Style::default()
+                        .fg(origin_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+
+            // ── 2. Header Row 2: Source · Format · Target Duration ──────────────
+            let raw_src = meta_snapshot
+                .as_ref()
+                .map(|m| short_source_label(&m.playback_source, m.from_cache))
+                .unwrap_or_else(|| "Not resolved yet".to_string());
+            let fmt_opt = item
                 .media_info
                 .as_ref()
                 .map(|m| m.format_label())
-                .unwrap_or_else(|| "Unknown".to_string());
+                .filter(|s| !s.is_empty() && s != "Unknown");
+            let target_opt = target_dur_secs.map(|d| format_track_time(d as f32));
+
+            let mut meta_parts: Vec<String> = Vec::new();
+            if wide {
+                meta_parts.push(format!("Source: {}", raw_src));
+                if let Some(fmt) = fmt_opt {
+                    meta_parts.push(format!("Format: {}", fmt));
+                }
+                if let Some(t) = target_opt {
+                    meta_parts.push(format!("Target: {}", t));
+                }
+            } else {
+                meta_parts.push(raw_src);
+                if let Some(fmt) = fmt_opt {
+                    meta_parts.push(fmt);
+                } else if let Some(t) = target_opt {
+                    meta_parts.push(format!("Target {}", t));
+                }
+            }
+            let meta_line = meta_parts.join("  │  ");
             lines.push(Line::from(vec![
-                Span::styled(" Playlist Origin : ", Style::default().fg(theme.text_dim)),
+                Span::raw(pad_str.to_string()),
                 Span::styled(
-                    truncate_display_str(&origin, max_w.saturating_sub(20)),
-                    Style::default().fg(theme.accent),
+                    truncate_display_str(&meta_line, content_w),
+                    Style::default().fg(theme.text_dim),
                 ),
             ]));
+        } else {
             lines.push(Line::from(vec![
-                Span::styled(" Playback Source : ", Style::default().fg(theme.text_dim)),
+                Span::raw(pad_str.to_string()),
                 Span::styled(
-                    truncate_display_str(src, max_w.saturating_sub(20)),
-                    Style::default().fg(theme.secondary),
+                    "Track no longer in queue.",
+                    Style::default().fg(theme.text_dim),
                 ),
             ]));
-            lines.push(Line::from(vec![
-                Span::styled(" Matched Track   : ", Style::default().fg(theme.text_dim)),
-                Span::styled(
-                    truncate_display_str(rec, max_w.saturating_sub(20)),
-                    Style::default().fg(theme.text),
-                ),
-            ]));
-            lines.push(Line::from(vec![
-                Span::styled(" Measured Format : ", Style::default().fg(theme.text_dim)),
-                Span::styled(
-                    truncate_display_str(&meas, max_w.saturating_sub(20)),
-                    Style::default().fg(theme.success),
-                ),
-            ]));
-            lines.push(Line::from(Span::styled(
-                truncate_display_str(
-                    " Helpers: yt-dlp/ffmpeg (optional browser cookies for private lists) · cache <=500 MB",
-                    max_w,
-                ),
-                Style::default().fg(theme.text_dim),
-            )));
-            lines.push(Line::from(Span::styled(
-                format!(" {}", "─".repeat(max_w.saturating_sub(2))),
-                Style::default().fg(theme.border),
-            )));
+            lines.push(Line::from(""));
         }
 
-        if self.match_picker_loading {
-            lines.push(Line::from(Span::styled(
-                " Searching alternative recordings via yt-dlp...",
-                Style::default().fg(theme.accent),
-            )));
-        } else if let Some(ref err) = self.match_picker_error {
-            lines.push(Line::from(Span::styled(
-                truncate_display_str(&format!(" Search error: {}", err), max_w),
-                Style::default().fg(theme.error),
-            )));
-        } else if self.match_picker_candidates.is_empty() {
-            lines.push(Line::from(Span::styled(
-                " No alternate recordings loaded yet.",
-                Style::default().fg(theme.text_dim),
-            )));
+        if spacious {
+            lines.push(Line::from(""));
+        }
+
+        // ── 3. Inline Refine Query Bar + Search Button ──────────────────────────
+        let refine_y = inner.y.saturating_add(lines.len() as u16);
+        let label_txt = if wide { "Refine [/]  " } else { "[/] " };
+        let search_btn_txt = if wide { "[ ↻ Search ]" } else { "[ ↻ ]" };
+        let label_w = unicode_display_width(label_txt);
+        let search_btn_w = unicode_display_width(search_btn_txt);
+        let box_outer_w = content_w.saturating_sub(label_w + 1 + search_btn_w);
+        if box_outer_w >= 8 {
+            let box_inner_w = box_outer_w.saturating_sub(4);
+            let (query_display, query_style, bracket_style) = if self.match_picker_editing_query {
+                let tail = tail_display_str(&self.match_picker_query, box_inner_w.saturating_sub(1));
+                let with_cursor = format!("{}▌", tail);
+                (
+                    pad_display_str(&with_cursor, box_inner_w),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if self.match_picker_query.is_empty() {
+                (
+                    pad_display_str("Press [/] to refine search query…", box_inner_w),
+                    Style::default().fg(theme.text_dim),
+                    Style::default().fg(theme.border),
+                )
+            } else {
+                (
+                    pad_display_str(&self.match_picker_query, box_inner_w),
+                    Style::default().fg(theme.text),
+                    Style::default().fg(theme.secondary),
+                )
+            };
+
+            let box_x = content_x.saturating_add(label_w as u16);
+            self.match_picker_hitboxes.query_rect =
+                Rect::new(box_x, refine_y, box_outer_w as u16, 1);
+            let btn_x = box_x.saturating_add((box_outer_w + 1) as u16);
+            self.match_picker_hitboxes.btn_search =
+                Rect::new(btn_x, refine_y, search_btn_w as u16, 1);
+
+            lines.push(Line::from(vec![
+                Span::raw(pad_str.to_string()),
+                Span::styled(
+                    label_txt.to_string(),
+                    if self.match_picker_editing_query {
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text_dim)
+                    },
+                ),
+                Span::styled("[ ", bracket_style),
+                Span::styled(query_display, query_style),
+                Span::styled(" ]", bracket_style),
+                Span::raw(" "),
+                Span::styled(
+                    search_btn_txt.to_string(),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
         } else {
-            let remaining = (inner.height as usize).saturating_sub(lines.len() + 1);
-            for (idx, cand) in self
-                .match_picker_candidates
-                .iter()
-                .take(remaining)
-                .enumerate()
-            {
+            lines.push(Line::from(""));
+        }
+
+        if spacious && inner_h >= 22 {
+            lines.push(Line::from(""));
+        }
+
+        // ── 4. Compute Candidate Viewport & Scroll Pagination ───────────────────
+        let footer_rows = 2usize; // thin separator + action bar
+        let section_hdr_rows = 1usize;
+        let used_above = lines.len();
+        let candidate_area_h = inner_h.saturating_sub(used_above + section_hdr_rows + footer_rows);
+        let card_stride = if wide {
+            if candidate_area_h >= 8 {
+                3
+            } else {
+                2
+            }
+        } else {
+            1
+        };
+        let visible_slots = if wide && card_stride == 3 {
+            ((candidate_area_h + 1) / 3).max(1)
+        } else if wide {
+            (candidate_area_h / 2).max(1)
+        } else {
+            candidate_area_h.max(1)
+        };
+        self.match_picker_visible_slots = visible_slots;
+        self.ensure_match_picker_selection_visible(visible_slots);
+
+        let total = self.match_picker_candidates.len();
+        let can_up = self.match_picker_scroll > 0;
+        let can_down = self.match_picker_scroll + visible_slots < total;
+
+        let hdr_prefix = if self.match_picker_loading {
+            if wide {
+                "── Searching Alternative Recordings… ".to_string()
+            } else {
+                "── Searching… ".to_string()
+            }
+        } else if total == 0 {
+            if wide {
+                "── Alternative Recordings ".to_string()
+            } else {
+                "── Matches ".to_string()
+            }
+        } else {
+            let first = self.match_picker_scroll + 1;
+            let last = (self.match_picker_scroll + visible_slots).min(total);
+            if wide {
+                format!("── Alternative Recordings ({}–{} of {}) ", first, last, total)
+            } else {
+                format!("── Matches ({}–{} of {}) ", first, last, total)
+            }
+        };
+
+        let show_arrows = can_up || can_down;
+        let arrow_suffix_w = if show_arrows { 7 } else { 0 }; // " ▲ ▼ ──"
+        let hdr_prefix_trunc = truncate_display_str(
+            &hdr_prefix,
+            content_w.saturating_sub(arrow_suffix_w + 1),
+        );
+        let fill_w = content_w
+            .saturating_sub(unicode_display_width(&hdr_prefix_trunc) + arrow_suffix_w);
+        let mut hdr_spans = vec![
+            Span::raw(pad_str.to_string()),
+            Span::styled(
+                hdr_prefix_trunc,
+                Style::default()
+                    .fg(theme.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("─".repeat(fill_w), Style::default().fg(theme.border)),
+        ];
+        if show_arrows {
+            hdr_spans.push(Span::raw(" "));
+            hdr_spans.push(Span::styled(
+                "▲",
+                if can_up {
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.border)
+                },
+            ));
+            hdr_spans.push(Span::raw(" "));
+            hdr_spans.push(Span::styled(
+                "▼",
+                if can_down {
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.border)
+                },
+            ));
+            hdr_spans.push(Span::styled(" ──", Style::default().fg(theme.border)));
+        }
+        lines.push(Line::from(hdr_spans));
+
+        // ── 5. Candidate Cards (Wide 2-line) or Aligned Columns (Compact 1-line) ─
+        let list_start_len = lines.len();
+        if self.match_picker_loading {
+            if spacious {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(vec![
+                Span::raw(pad_str.to_string()),
+                Span::styled(
+                    truncate_display_str(
+                        "Searching alternative recordings via yt-dlp…",
+                        content_w,
+                    ),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::raw(pad_str.to_string()),
+                Span::styled(
+                    truncate_display_str(
+                        "Tip: Press [/] to customize the search terms or paste a direct YouTube URL.",
+                        content_w,
+                    ),
+                    Style::default().fg(theme.text_dim),
+                ),
+            ]));
+        } else if let Some(ref err) = self.match_picker_error {
+            if spacious {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(vec![
+                Span::raw(pad_str.to_string()),
+                Span::styled(
+                    truncate_display_str(&format!("Search error: {}", err), content_w),
+                    Style::default()
+                        .fg(theme.error)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::raw(pad_str.to_string()),
+                Span::styled(
+                    truncate_display_str(
+                        "Press [R] to retry or [/] to refine the query.",
+                        content_w,
+                    ),
+                    Style::default().fg(theme.text_dim),
+                ),
+            ]));
+        } else if self.match_picker_candidates.is_empty() {
+            if spacious {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(vec![
+                Span::raw(pad_str.to_string()),
+                Span::styled(
+                    truncate_display_str(
+                        "No alternative recordings loaded yet. Press [R] to search or [/] to refine.",
+                        content_w,
+                    ),
+                    Style::default().fg(theme.text_dim),
+                ),
+            ]));
+        } else {
+            let active_url = item_snapshot
+                .as_ref()
+                .map(|it| it.source_query.trim().to_string())
+                .unwrap_or_default();
+            let active_rec = meta_snapshot
+                .as_ref()
+                .map(|m| m.matched_recording.clone())
+                .unwrap_or_default();
+
+            let end_idx = (self.match_picker_scroll + visible_slots).min(total);
+            for idx in self.match_picker_scroll..end_idx {
+                let cand = &self.match_picker_candidates[idx];
                 let is_sel = idx == self.match_picker_selected;
-                let dur = cand
+                let is_active = (!active_url.is_empty() && active_url == cand.url.trim())
+                    || (!active_rec.is_empty()
+                        && !cand.title.is_empty()
+                        && active_rec.contains(cand.title.as_str()));
+                let is_time_match = match (target_dur_secs, cand.duration_secs) {
+                    (Some(t), Some(c)) if t > 0 && c > 0 => t.abs_diff(c) <= 4,
+                    _ => false,
+                };
+                let dur_str = cand
                     .duration_secs
-                    .map(|d| format!("{:02}:{:02}", d / 60, d % 60))
+                    .filter(|&d| d > 0)
+                    .map(|d| format_track_time(d as f32))
                     .unwrap_or_else(|| "--:--".to_string());
-                let text = format!(
-                    "{}{} [{}] — {}",
-                    if is_sel { "▸ " } else { "  " },
-                    cand.title,
-                    dur,
-                    cand.uploader
-                );
-                lines.push(Line::from(Span::styled(
-                    truncate_display_str(&text, max_w),
-                    if is_sel {
+                let dur_col = format!("{:>7}", dur_str);
+                let prefix = format!("{}{:>2}. ", if is_sel { "▸ " } else { "  " }, idx + 1);
+                let prefix_w = unicode_display_width(&prefix);
+
+                let row_y = inner.y.saturating_add(lines.len() as u16);
+
+                if wide {
+                    let (badge_txt, badge_style) = if is_active {
+                        (
+                            "[● Active]",
+                            Style::default()
+                                .fg(theme.success)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else if is_time_match {
+                        ("[✓ Time]  ", Style::default().fg(theme.accent))
+                    } else {
+                        ("", Style::default())
+                    };
+                    let badge_w = unicode_display_width(badge_txt);
+                    let badge_block_w = if badge_w > 0 { badge_w + 2 } else { 0 };
+                    let title_max = content_w.saturating_sub(prefix_w + badge_block_w + 2 + 7);
+                    let title_cell = pad_display_str(&cand.title, title_max);
+
+                    let title_style = if is_sel {
                         Style::default()
                             .fg(theme.accent)
                             .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(theme.text)
-                    },
-                )));
+                    };
+                    let dur_style = if is_sel {
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else if is_time_match {
+                        Style::default().fg(theme.success)
+                    } else {
+                        Style::default().fg(theme.text_dim)
+                    };
+
+                    let mut line1 = vec![
+                        Span::raw(pad_str.to_string()),
+                        Span::styled(
+                            prefix,
+                            if is_sel {
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(theme.text_dim)
+                            },
+                        ),
+                        Span::styled(title_cell, title_style),
+                    ];
+                    if badge_w > 0 {
+                        line1.push(Span::raw("  "));
+                        line1.push(Span::styled(badge_txt.to_string(), badge_style));
+                    }
+                    line1.push(Span::raw("  "));
+                    line1.push(Span::styled(dur_col, dur_style));
+                    lines.push(Line::from(line1));
+
+                    let src_clean = short_source_label(&cand.source_label, false);
+                    let sub_text = format!("{}  ·  {}", cand.uploader, src_clean);
+                    let sub_max = content_w.saturating_sub(prefix_w);
+                    lines.push(Line::from(vec![
+                        Span::raw(pad_str.to_string()),
+                        Span::raw(" ".repeat(prefix_w)),
+                        Span::styled(
+                            truncate_display_str(&sub_text, sub_max),
+                            if is_sel {
+                                Style::default().fg(theme.secondary)
+                            } else {
+                                Style::default().fg(theme.text_dim)
+                            },
+                        ),
+                    ]));
+
+                    self.match_picker_hitboxes
+                        .candidate_rows
+                        .push((Rect::new(content_x, row_y, content_w as u16, 2), idx));
+
+                    if card_stride == 3 && idx + 1 < end_idx {
+                        lines.push(Line::from(""));
+                    }
+                } else {
+                    // Compact 1-line aligned columns: prefix + title + badge + uploader + duration
+                    let (badge_txt, badge_style) = if is_active {
+                        (
+                            "● ",
+                            Style::default()
+                                .fg(theme.success)
+                                .add_modifier(Modifier::BOLD),
+                        )
+                    } else if is_time_match {
+                        ("✓ ", Style::default().fg(theme.accent))
+                    } else {
+                        ("  ", Style::default().fg(theme.text_dim))
+                    };
+                    let fixed_w = prefix_w + 2 + 1 + 7; // prefix + badge + space + dur(7)
+                    let rem = content_w.saturating_sub(fixed_w);
+
+                    let title_style = if is_sel {
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    let dur_style = if is_sel {
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.text_dim)
+                    };
+
+                    let mut row_spans = vec![
+                        Span::raw(pad_str.to_string()),
+                        Span::styled(
+                            prefix,
+                            if is_sel {
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(theme.text_dim)
+                            },
+                        ),
+                    ];
+                    if rem >= 22 {
+                        let uploader_w = (rem / 3).clamp(8, 18);
+                        let title_w = rem.saturating_sub(uploader_w + 1);
+                        row_spans.push(Span::styled(
+                            pad_display_str(&cand.title, title_w),
+                            title_style,
+                        ));
+                        row_spans.push(Span::raw(" "));
+                        row_spans.push(Span::styled(badge_txt.to_string(), badge_style));
+                        row_spans.push(Span::styled(
+                            pad_display_str(&cand.uploader, uploader_w),
+                            if is_sel {
+                                Style::default().fg(theme.secondary)
+                            } else {
+                                Style::default().fg(theme.text_dim)
+                            },
+                        ));
+                    } else {
+                        row_spans.push(Span::styled(badge_txt.to_string(), badge_style));
+                        row_spans.push(Span::styled(
+                            pad_display_str(&cand.title, rem),
+                            title_style,
+                        ));
+                    }
+                    row_spans.push(Span::raw(" "));
+                    row_spans.push(Span::styled(dur_col, dur_style));
+                    lines.push(Line::from(row_spans));
+
+                    self.match_picker_hitboxes
+                        .candidate_rows
+                        .push((Rect::new(content_x, row_y, content_w as u16, 1), idx));
+                }
             }
         }
-        while lines.len() + 1 < inner.height as usize {
+
+        // Pad remaining viewport lines so footer is pinned cleanly to the bottom 2 rows
+        let target_before_footer = inner_h.saturating_sub(footer_rows);
+        if lines.len() > target_before_footer {
+            lines.truncate(target_before_footer.max(list_start_len));
+        }
+        while lines.len() < target_before_footer {
             lines.push(Line::from(""));
         }
-        lines.push(Line::from(Span::styled(
-            " [↑/↓] Choose  [Enter] Play selected match  [Esc/A] Close",
-            Style::default().fg(theme.secondary),
-        )));
+
+        // ── 6. Footer Separator + Clickable Action Bar ──────────────────────────
+        lines.push(Line::from(vec![
+            Span::raw(pad_str.to_string()),
+            Span::styled("─".repeat(content_w), Style::default().fg(theme.border)),
+        ]));
+
+        let footer_y = inner.y.saturating_add(lines.len() as u16);
+        let has_cand = !self.match_picker_candidates.is_empty();
+
+        let (lbl_play, lbl_refine, lbl_retry, lbl_copy, lbl_close, gap) = if content_w >= 76 {
+            (
+                "[ ▶ Play Match ]",
+                "[ / Refine ]",
+                "[ ↻ Retry ]",
+                "[ Copy URL ]",
+                "[ Close (Esc) ]",
+                "  ",
+            )
+        } else if content_w >= 54 {
+            (
+                "[ ▶ Play ]",
+                "[ / Refine ]",
+                "[ ↻ ]",
+                "[ Copy URL ]",
+                "[ Close ]",
+                " ",
+            )
+        } else {
+            (
+                "[ ▶ Play ]",
+                "[ / ]",
+                "[ ↻ ]",
+                "[ URL ]",
+                "[ Esc ]",
+                " ",
+            )
+        };
+        let gap_w = unicode_display_width(gap);
+        let close_w = unicode_display_width(lbl_close);
+        let play_style = if has_cand {
+            Style::default()
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text_dim)
+        };
+        let refine_style = if self.match_picker_editing_query {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        };
+        let sec_style = Style::default().fg(theme.secondary);
+        let close_style = Style::default()
+            .fg(theme.text_dim)
+            .add_modifier(Modifier::BOLD);
+
+        let left_buttons: [(&str, Style, u8); 4] = [
+            (lbl_play, play_style, 0),
+            (lbl_refine, refine_style, 1),
+            (lbl_retry, sec_style, 2),
+            (lbl_copy, sec_style, 3),
+        ];
+
+        let mut footer_spans: Vec<Span<'static>> = vec![Span::raw(pad_str.to_string())];
+        let mut used_left = 0usize;
+        let max_left = content_w.saturating_sub(close_w + 1);
+        for (i, (lbl, st, kind)) in left_buttons.iter().enumerate() {
+            let bw = unicode_display_width(lbl);
+            let need = if i == 0 { bw } else { gap_w + bw };
+            if used_left + need > max_left {
+                break;
+            }
+            if i > 0 {
+                footer_spans.push(Span::raw(gap.to_string()));
+                used_left += gap_w;
+            }
+            let bx = content_x.saturating_add(used_left as u16);
+            let rect = Rect::new(bx, footer_y, bw as u16, 1);
+            match kind {
+                0 => self.match_picker_hitboxes.btn_play = rect,
+                1 => self.match_picker_hitboxes.btn_refine = rect,
+                2 => self.match_picker_hitboxes.btn_retry = rect,
+                3 => self.match_picker_hitboxes.btn_copy_url = rect,
+                _ => {}
+            }
+            footer_spans.push(Span::styled((*lbl).to_string(), *st));
+            used_left += bw;
+        }
+
+        if content_w >= used_left + close_w {
+            let spacer = content_w - used_left - close_w;
+            if spacer > 0 {
+                footer_spans.push(Span::raw(" ".repeat(spacer)));
+            }
+            let close_x = content_x.saturating_add((used_left + spacer) as u16);
+            self.match_picker_hitboxes.btn_close = Rect::new(close_x, footer_y, close_w as u16, 1);
+            footer_spans.push(Span::styled(lbl_close.to_string(), close_style));
+        }
+
+        lines.push(Line::from(footer_spans));
         f.render_widget(Paragraph::new(lines), inner);
     }
+}
+
+fn short_source_label(raw: &str, from_cache: bool) -> String {
+    let base = raw
+        .replace(" (yt-dlp)", "")
+        .replace(" · local cache", "")
+        .trim()
+        .to_string();
+    let label = if base.is_empty() {
+        "YouTube Audio".to_string()
+    } else {
+        base
+    };
+    if from_cache || raw.contains("local cache") {
+        format!("{} · Cached", label)
+    } else {
+        label
+    }
+}
+
+fn tail_display_str(s: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    if unicode_display_width(s) <= max_w {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out_rev = Vec::new();
+    let mut w = 0usize;
+    for &c in chars.iter().rev() {
+        let cw = unicode_display_width(&c.to_string());
+        if w + cw > max_w {
+            break;
+        }
+        w += cw;
+        out_rev.push(c);
+    }
+    out_rev.into_iter().rev().collect()
 }

@@ -16,6 +16,7 @@ impl TrackPlayer {
         path: &Path,
         target_sr: u32,
         start_secs: f32,
+        duration_hint_secs: Option<f32>,
         push_chunk: &impl Fn(&[[f32; 2]]) -> Option<usize>,
         is_cancelled: &impl Fn() -> bool,
         mark_eof: &impl Fn(),
@@ -26,7 +27,14 @@ impl TrackPlayer {
             .and_then(|m| m.duration_secs)
             .map(|d| d as f32)
             .unwrap_or(0.0);
-        let mut info = build_track_info(path, probed_dur, target_sr);
+        let initial_dur = if probed_dur > 0.01 {
+            probed_dur
+        } else {
+            duration_hint_secs
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(0.0)
+        };
+        let mut info = build_track_info(path, initial_dur, target_sr);
 
         let sr_str = format!("{}", target_sr);
         let mut cmd = Command::new(ffmpeg_bin);
@@ -185,8 +193,11 @@ impl TrackPlayer {
                 "ffmpeg decoding returned empty or error exit status".to_string(),
             ));
         }
-        if info.duration_secs <= 0.01 && start_secs <= 0.05 {
-            info.duration_secs = total_out_frames as f32 / (target_sr.max(1) as f32);
+        if start_secs <= 0.05 && total_out_frames > 0 {
+            let actual_dur = total_out_frames as f32 / (target_sr.max(1) as f32);
+            if info.duration_secs <= 0.01 || (actual_dur - info.duration_secs).abs() > 1.0 {
+                info.duration_secs = actual_dur;
+            }
         }
         mark_eof();
         on_ready(&info);

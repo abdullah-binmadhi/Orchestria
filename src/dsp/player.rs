@@ -133,6 +133,7 @@ struct DecodeRequest {
     path: PathBuf,
     start_secs: f32,
     target_sr: u32,
+    duration_hint_secs: Option<f32>,
 }
 
 struct DecodePoolState {
@@ -187,6 +188,8 @@ pub struct TrackPlayer {
     pending_completion_gen: Arc<AtomicU64>,
     /// Path of the currently streaming file (used for seek / rate-switch re-open).
     streaming_path: Arc<Mutex<Option<PathBuf>>>,
+    /// Known/probed duration hint in seconds for the currently streaming file (preserved across seeks & rate switches).
+    streaming_duration_hint: Arc<Mutex<Option<f32>>>,
     /// Non-blocking bounded queue of completed async load reports polled by UI event loops.
     async_load_results: Arc<Mutex<VecDeque<AsyncLoadResult>>>,
     /// Bounded decode worker pool state (`active_workers <= MAX_DECODE_WORKERS`) with coalesced pending request.
@@ -273,6 +276,7 @@ impl TrackPlayer {
             active_session_rx,
             pending_completion_gen: Arc::new(AtomicU64::new(NO_COMPLETION)),
             streaming_path: Arc::new(Mutex::new(None)),
+            streaming_duration_hint: Arc::new(Mutex::new(None)),
             async_load_results: Arc::new(Mutex::new(VecDeque::new())),
             decode_pool: Arc::new(Mutex::new(DecodePoolState {
                 active_workers: 0,

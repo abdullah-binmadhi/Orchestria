@@ -1,4 +1,6 @@
-use super::super::{LoopMode, PendingResolveRequest, StreamItemStatus, StreamingHubState};
+use super::super::{
+    format_track_time, LoopMode, PendingResolveRequest, StreamItemStatus, StreamingHubState,
+};
 use super::AsyncPlayRequest;
 use crate::dsp::{PlaybackErrorKind, PlaybackOwner, TrackCompletion};
 use crate::harvest::stream_resolver::{
@@ -33,11 +35,59 @@ impl StreamingHubState {
         is_app_owned_cache_path(path)
     }
 
+    /// Returns the unified `(current_secs, total_secs)` for the active Stream track.
+    /// Prefers the player's measured timeline while defending against missing or truncated
+    /// container headers using probed `media_info` and queue metadata, and never returns
+    /// `total < current` while playing.
+    pub fn active_track_time(&self) -> (f32, f32) {
+        let (cur_raw, player_total) = self
+            .player
+            .as_ref()
+            .map(|p| p.position())
+            .unwrap_or((0.0, 0.0));
+        let cur = cur_raw.max(0.0);
+        let meta_total = self
+            .currently_playing_idx
+            .and_then(|idx| self.queue.get(idx))
+            .and_then(|item| {
+                item.media_info
+                    .as_ref()
+                    .and_then(|m| m.duration_secs)
+                    .filter(|&d| d > 0)
+                    .map(|d| d as f32)
+                    .or_else(|| item.duration_secs.filter(|&d| d > 0).map(|d| d as f32))
+            });
+        let total = if player_total > 0.0 {
+            if let Some(meta) = meta_total {
+                if player_total < 15.0 && meta >= player_total * 2.0 {
+                    meta
+                } else {
+                    player_total
+                }
+            } else {
+                player_total
+            }
+        } else {
+            meta_total.unwrap_or(0.0)
+        };
+        let total = if cur > 0.0 { total.max(cur) } else { total.max(0.0) };
+        (cur, total)
+    }
+
     pub fn seek_active_track_by(&mut self, delta_secs: f32) {
+        if self.player.is_none() {
+            return;
+        }
+        let (cur_before, total_before) = self.active_track_time();
+        let target = if total_before > 0.0 {
+            (cur_before + delta_secs).clamp(0.0, total_before)
+        } else {
+            (cur_before + delta_secs).max(0.0)
+        };
         let Some(ref p) = self.player else {
             return;
         };
-        p.seek_by(delta_secs);
+        p.seek_to_secs(target);
         if p.is_streaming_mode() {
             let new_gen = p.current_generation();
             self.active_playback_gen = Some(new_gen);
@@ -55,11 +105,13 @@ impl StreamingHubState {
                 }
             }
         }
-        let (cur, total) = p.position();
+        let (cur, total) = self.active_track_time();
         let sign = if delta_secs >= 0.0 { "+" } else { "" };
         self.status_message = format!(
-            "Seek {sign}{:.0}s [{:.0}s / {:.0}s]",
-            delta_secs, cur, total
+            "Seek {sign}{:.0}s [{} / {}]",
+            delta_secs,
+            format_track_time(cur),
+            format_track_time(total)
         );
     }
 
@@ -73,12 +125,22 @@ impl StreamingHubState {
             fmt_label,
             from_cache,
         } = req;
-        let (query, artist, title) = match self.queue.get(idx) {
-            Some(item) => (
-                item.source_query.clone(),
-                item.artist.clone(),
-                item.title.clone(),
-            ),
+        let (query, artist, title, duration_hint_secs) = match self.queue.get(idx) {
+            Some(item) => {
+                let dur_hint = item
+                    .media_info
+                    .as_ref()
+                    .and_then(|m| m.duration_secs)
+                    .filter(|&d| d > 0)
+                    .map(|d| d as f32)
+                    .or_else(|| item.duration_secs.filter(|&d| d > 0).map(|d| d as f32));
+                (
+                    item.source_query.clone(),
+                    item.artist.clone(),
+                    item.title.clone(),
+                    dur_hint,
+                )
+            }
             None => return,
         };
         let (playback_source, matched_recording) =
@@ -96,13 +158,14 @@ impl StreamingHubState {
             });
 
         if let Some(ref p) = self.player {
-            let gen = p.start_streaming_session(
+            let gen = p.start_streaming_session_with_duration_hint(
                 path.clone(),
                 0.0,
                 true,
                 PlaybackOwner::StreamingHub,
                 entry_id,
                 queue_gen,
+                duration_hint_secs,
             );
             // Ownership transferred to the player's bounded async decode session.
             self.active_play_op_id = None;
@@ -436,9 +499,12 @@ impl StreamingHubState {
             self.clear_active_playback_tracking();
 
             match res.result {
-                Ok(_info) => {
+                Ok(info) => {
                     let (artist, title) = {
                         let item = &mut self.queue[idx];
+                        if info.duration_secs >= 1.0 && item.duration_secs.unwrap_or(0) == 0 {
+                            item.duration_secs = Some(info.duration_secs.round() as u32);
+                        }
                         item.status = if res.autoplay {
                             StreamItemStatus::Playing
                         } else {

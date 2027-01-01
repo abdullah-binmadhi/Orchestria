@@ -4936,3 +4936,293 @@ fn audio_recovery_ui_renders_all_geometries_and_readings_28x8() {
         }
     }
 }
+
+#[test]
+fn match_picker_mouse_clicks_scroll_double_click_and_blocks_background_queue() {
+    use crate::harvest::playlist_parser::StreamingService;
+    use crate::harvest::stream_resolver::StreamMatchCandidate;
+    use crate::queue::StreamQueueItem;
+    use crossterm::event::{MouseButton, MouseEventKind};
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.queue.push(StreamQueueItem {
+        title: "Instant Crush".to_string(),
+        artist: "Daft Punk".to_string(),
+        service: StreamingService::Spotify,
+        source_query: "Daft Punk - Instant Crush".to_string(),
+        duration_secs: Some(337),
+        ..Default::default()
+    });
+    app.streaming_hub.queue.push(StreamQueueItem {
+        title: "Genesis".to_string(),
+        artist: "Justice".to_string(),
+        service: StreamingService::Spotify,
+        source_query: "Justice - Genesis".to_string(),
+        duration_secs: Some(234),
+        ..Default::default()
+    });
+    app.streaming_hub.ensure_unique_entry_ids();
+    app.streaming_hub.selected_idx = 0;
+    let entry_id = app.streaming_hub.queue[0].entry_id;
+
+    app.streaming_hub.open_match_picker();
+    let candidates: Vec<StreamMatchCandidate> = (0..6)
+        .map(|i| StreamMatchCandidate {
+            id: format!("vid{i}"),
+            title: format!("Instant Crush Take {}", i + 1),
+            uploader: "Daft Punk".to_string(),
+            duration_secs: Some(337 + i as u32),
+            url: format!("https://www.youtube.com/watch?v=vid{i}"),
+            source_label: "YouTube Audio (yt-dlp)".to_string(),
+        })
+        .collect();
+    let _ = app.streaming_hub.alt_match_tx.send((entry_id, Ok(candidates)));
+    app.streaming_hub.poll_stream_worker();
+
+    let _ = routing_frame(&mut app, 120, 34);
+    let mhb = app.streaming_hub.match_picker_hitboxes.clone();
+    assert!(mhb.candidate_rows.len() >= 2);
+
+    // 1. Clicking second candidate row selects candidate index 1 without changing background queue selection
+    let (row1_rect, row1_idx) = mhb.candidate_rows[1];
+    assert_eq!(row1_idx, 1);
+    layout_mouse(
+        &mut app,
+        row1_rect,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert_eq!(app.streaming_hub.match_picker_selected, 1);
+    assert_eq!(app.streaming_hub.selected_idx, 0);
+
+    // 2. Scroll wheel moves match picker selection, not background queue
+    layout_mouse(
+        &mut app,
+        mhb.modal_rect,
+        MouseEventKind::ScrollDown,
+    );
+    assert_eq!(app.streaming_hub.match_picker_selected, 2);
+    assert_eq!(app.streaming_hub.selected_idx, 0);
+
+    // 3. Clicking [ / Refine ] activates inline query edit mode
+    layout_mouse(
+        &mut app,
+        mhb.btn_refine,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert!(app.streaming_hub.match_picker_editing_query);
+
+    // 4. Clicking [ Copy URL ] copies candidate #2's URL
+    layout_mouse(
+        &mut app,
+        mhb.btn_copy_url,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert!(app.streaming_hub.status_message.contains("vid2"));
+
+    // 5. Clicking outside modal closes it without leaking to background queue
+    layout_mouse(
+        &mut app,
+        Rect::new(0, 0, 1, 1),
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert!(!app.streaming_hub.match_picker_open);
+    assert_eq!(app.streaming_hub.selected_idx, 0);
+
+    // 6. Re-open and double-click candidate #1 to switch match & close modal
+    app.streaming_hub.open_match_picker();
+    let candidates2: Vec<StreamMatchCandidate> = (0..3)
+        .map(|i| StreamMatchCandidate {
+            id: format!("alt{i}"),
+            title: format!("Alt Recording {}", i + 1),
+            uploader: "Daft Punk - Topic".to_string(),
+            duration_secs: Some(337),
+            url: format!("https://www.youtube.com/watch?v=alt{i}"),
+            source_label: "YouTube Audio (yt-dlp)".to_string(),
+        })
+        .collect();
+    let _ = app
+        .streaming_hub
+        .alt_match_tx
+        .send((entry_id, Ok(candidates2)));
+    app.streaming_hub.poll_stream_worker();
+    let _ = routing_frame(&mut app, 120, 34);
+    let mhb2 = app.streaming_hub.match_picker_hitboxes.clone();
+    let (cand1_rect, _) = mhb2.candidate_rows[1];
+    app.last_click = None;
+    layout_mouse(
+        &mut app,
+        cand1_rect,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert!(app.streaming_hub.match_picker_open);
+    layout_mouse(
+        &mut app,
+        cand1_rect,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert!(!app.streaming_hub.match_picker_open);
+    assert_eq!(
+        app.streaming_hub.queue[0].source_query,
+        "https://www.youtube.com/watch?v=alt1"
+    );
+}
+
+#[tokio::test]
+async fn unified_settings_popup_backslash_tabs_inline_controls_filter_and_z_order() {
+    use crate::dsp::streamer::buffering::BufferingMode;
+    use crate::ui::app_settings::AppSettingsStore;
+    use crate::ui::context_menu::ContextAction;
+    use crate::ui::settings_modal::{SettingsAction, SettingsTab};
+    use crate::ui::theme::ThemeKind;
+    use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
+
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+
+    // 1. Pressing `\` opens Settings on the active workstation's subtab
+    for (mode, expected_tab) in [
+        (WorkstationMode::SystemEq, SettingsTab::EqSound),
+        (WorkstationMode::Downloader, SettingsTab::Downloads),
+        (WorkstationMode::StreamingHub, SettingsTab::Stream),
+    ] {
+        app.active_mode = mode;
+        app.settings_modal = None;
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('\\')))
+            .await;
+        assert_eq!(app.active_modal(), Some(ActiveModal::Settings));
+        assert_eq!(
+            app.settings_modal.as_ref().unwrap().active_tab,
+            expected_tab
+        );
+        // Pressing `\` again toggles closed
+        app.handle_key_event(KeyEvent::from(KeyCode::Char('\\')))
+            .await;
+        assert_eq!(app.active_modal(), None);
+    }
+
+    // 2. Typing `\` inside Stream search input must type `\` and NOT open Settings
+    app.active_mode = WorkstationMode::StreamingHub;
+    app.streaming_hub.is_editing_search = true;
+    app.streaming_hub.search_input.clear();
+    app.handle_key_event(KeyEvent::from(KeyCode::Char('\\')))
+        .await;
+    assert!(app.settings_modal.is_none());
+    assert_eq!(app.streaming_hub.search_input, "\\");
+    app.streaming_hub.is_editing_search = false;
+
+    // 3. Context menu `OpenSettings` & `:settings` & bottom `[ \ Settings ]` button all open Settings
+    app.execute_context_action(ContextAction::OpenSettings);
+    assert_eq!(app.active_modal(), Some(ActiveModal::Settings));
+    app.handle_key_event(KeyEvent::from(KeyCode::Esc)).await;
+    assert_eq!(app.active_modal(), None);
+
+    app.execute_command(":settings");
+    assert_eq!(app.active_modal(), Some(ActiveModal::Settings));
+    app.handle_key_event(KeyEvent::from(KeyCode::Esc)).await;
+
+    let _ = routing_frame(&mut app, 110, 32);
+    let settings_btn = app.settings_btn_rect;
+    assert!(settings_btn.width > 0);
+    layout_mouse(
+        &mut app,
+        settings_btn,
+        MouseEventKind::Down(MouseButton::Left),
+    );
+    assert_eq!(app.active_modal(), Some(ActiveModal::Settings));
+
+    // 4. Switch subtabs with 1-4 and render both wide and narrow (44x14) without panics
+    for (ch, tab) in [
+        ('1', SettingsTab::General),
+        ('2', SettingsTab::EqSound),
+        ('3', SettingsTab::Downloads),
+        ('4', SettingsTab::Stream),
+    ] {
+        app.handle_key_event(KeyEvent::from(KeyCode::Char(ch))).await;
+        assert_eq!(app.settings_modal.as_ref().unwrap().active_tab, tab);
+        let _ = routing_frame(&mut app, 110, 32);
+        let _ = routing_frame(&mut app, 44, 14);
+    }
+
+    // 5. Inline live toggles & persistence: Theme, Buffering (0 hardware restarts), Game Mode,
+    //    DAC Flavor, Hearing Safe Limit, Downloader Policy/Lyrics, and Stream Visualizer/Shuffle
+    let prev_theme = app.theme.kind;
+    app.handle_settings_action(SettingsAction::CycleTheme { forward: true });
+    assert_ne!(app.theme.kind, prev_theme);
+    assert_eq!(app.app_settings.data().theme, app.theme.kind);
+    let reloaded = AppSettingsStore::load_from(app.app_settings.path().to_path_buf());
+    assert_eq!(reloaded.data().theme, app.theme.kind);
+
+    let before_route_gen = app.streamer.engine_snapshot().generation;
+    app.handle_settings_action(SettingsAction::ToggleBufferingMode);
+    let after_snap = app.streamer.engine_snapshot();
+    assert_eq!(after_snap.policy.mode, BufferingMode::Manual);
+    assert_eq!(
+        after_snap.generation, before_route_gen,
+        "Live buffering toggle from Settings must cause 0 hardware restarts"
+    );
+
+    let prev_game = app.streamer.is_game_mode_enabled();
+    app.handle_settings_action(SettingsAction::ToggleGameMode);
+    assert_ne!(app.streamer.is_game_mode_enabled(), prev_game);
+
+    let prev_dac = app.streamer.current_dac_flavor();
+    app.handle_settings_action(SettingsAction::CycleDacFlavor { forward: true });
+    assert_ne!(app.streamer.current_dac_flavor(), prev_dac);
+
+    let prev_limit = app.hearing_safety.config.safe_limit_db;
+    app.handle_settings_action(SettingsAction::AdjustHearingSafeLimit(5));
+    assert_eq!(
+        app.hearing_safety.config.safe_limit_db,
+        prev_limit.saturating_add(5).min(95)
+    );
+
+    let prev_policy = app.downloader.selected_policy;
+    let prev_lyrics = app.downloader.download_lyrics;
+    app.handle_settings_action(SettingsAction::CycleDownloadPolicy { forward: true });
+    app.handle_settings_action(SettingsAction::ToggleDownloadLyrics);
+    assert_ne!(app.downloader.selected_policy, prev_policy);
+    assert_ne!(app.downloader.download_lyrics, prev_lyrics);
+
+    let prev_viz = app.streaming_hub.viz_mode;
+    let prev_shuffle = app.streaming_hub.shuffle;
+    app.handle_settings_action(SettingsAction::CycleStreamVizMode { forward: true });
+    app.handle_settings_action(SettingsAction::ToggleStreamShuffle);
+    assert_ne!(app.streaming_hub.viz_mode, prev_viz);
+    assert_ne!(app.streaming_hub.shuffle, prev_shuffle);
+
+    // 6. Deep-linked modals open cleanly ON TOP of Settings and return to Settings on Esc
+    app.handle_settings_action(SettingsAction::OpenHearingCalibration);
+    assert_eq!(app.active_modal(), Some(ActiveModal::HearingSafety));
+    let _ = routing_frame(&mut app, 110, 32);
+    app.handle_key_event(KeyEvent::from(KeyCode::Esc)).await;
+    assert_eq!(app.active_modal(), Some(ActiveModal::Settings));
+
+    app.handle_settings_action(SettingsAction::OpenAudioDiagnostics);
+    assert_eq!(app.active_modal(), Some(ActiveModal::AudioDiagnostics));
+    app.handle_key_event(KeyEvent::from(KeyCode::Esc)).await;
+    assert_eq!(app.active_modal(), Some(ActiveModal::Settings));
+
+    app.handle_settings_action(SettingsAction::OpenLayoutEditor);
+    assert_eq!(app.active_modal(), Some(ActiveModal::Layout));
+    let _ = routing_frame(&mut app, 110, 32);
+    app.handle_key_event(KeyEvent::from(KeyCode::Esc)).await;
+    assert_eq!(app.active_modal(), Some(ActiveModal::Settings));
+
+    // 7. `/` cross-tab filter finds Theme from any subtab and cycles it via Enter
+    app.handle_key_event(KeyEvent::from(KeyCode::Char('4'))).await;
+    let theme_before_filter = app.theme.kind;
+    app.handle_key_event(KeyEvent::from(KeyCode::Char('/'))).await;
+    for c in "theme".chars() {
+        app.handle_key_event(KeyEvent::from(KeyCode::Char(c))).await;
+    }
+    app.handle_key_event(KeyEvent::from(KeyCode::Enter)).await;
+    let _ = routing_frame(&mut app, 110, 32);
+    app.handle_key_event(KeyEvent::from(KeyCode::Enter)).await;
+    assert_ne!(app.theme.kind, theme_before_filter);
+    assert_ne!(app.theme.kind, ThemeKind::CyberpunkNeon);
+
+    // Clean up temp settings file created by test
+    let _ = std::fs::remove_file(app.app_settings.path());
+}

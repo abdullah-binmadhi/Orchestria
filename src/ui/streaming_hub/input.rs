@@ -15,18 +15,73 @@ impl StreamingHubState {
             return;
         }
         if self.match_picker_open {
+            if self.match_picker_editing_query {
+                match code {
+                    KeyCode::Esc => {
+                        self.match_picker_editing_query = false;
+                    }
+                    KeyCode::Enter => {
+                        self.trigger_match_picker_search();
+                    }
+                    KeyCode::Backspace => {
+                        self.match_picker_query.pop();
+                    }
+                    KeyCode::Char(c) => {
+                        self.match_picker_query.push(c);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            let page = self.match_picker_visible_slots.max(1) as isize;
             match code {
                 KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('A') => {
-                    self.match_picker_open = false;
+                    self.close_match_picker();
+                }
+                KeyCode::Char('/') => {
+                    self.match_picker_editing_query = true;
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.trigger_match_picker_search();
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    self.copy_selected_match_url();
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    if self.match_picker_selected > 0 {
-                        self.match_picker_selected -= 1;
-                    }
+                    self.move_match_picker_selection(-1);
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    if self.match_picker_selected + 1 < self.match_picker_candidates.len() {
-                        self.match_picker_selected += 1;
+                    self.move_match_picker_selection(1);
+                }
+                KeyCode::PageUp => {
+                    self.move_match_picker_selection(-page);
+                }
+                KeyCode::PageDown => {
+                    self.move_match_picker_selection(page);
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    if !self.match_picker_candidates.is_empty() {
+                        self.match_picker_selected = 0;
+                        self.ensure_match_picker_selection_visible(
+                            self.match_picker_visible_slots.max(1),
+                        );
+                    }
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    if !self.match_picker_candidates.is_empty() {
+                        self.match_picker_selected = self.match_picker_candidates.len() - 1;
+                        self.ensure_match_picker_selection_visible(
+                            self.match_picker_visible_slots.max(1),
+                        );
+                    }
+                }
+                KeyCode::Char(c @ '1'..='9') => {
+                    let idx = (c as usize) - ('1' as usize);
+                    if idx < self.match_picker_candidates.len() {
+                        self.match_picker_selected = idx;
+                        self.ensure_match_picker_selection_visible(
+                            self.match_picker_visible_slots.max(1),
+                        );
                     }
                 }
                 KeyCode::Enter => {

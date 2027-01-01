@@ -127,6 +127,30 @@ fn container_from_extension(path: &Path) -> Option<String> {
     }
 }
 
+/// Computes exact track duration in seconds from Symphonia `CodecParameters`.
+/// Always prefers `time_base.calc_time(n_frames)` because containers like Matroska/WebM
+/// (where `time_base` is typically 1/1000 s) and MP4 (`mdhd.timescale`) express `n_frames`
+/// in `time_base` ticks rather than `sample_rate` audio frames.
+pub(crate) fn symphonia_duration_secs(
+    cp: &symphonia::core::codecs::CodecParameters,
+) -> Option<f64> {
+    let n_frames = cp.n_frames.filter(|&n| n > 0)?;
+    if let Some(tb) = cp.time_base {
+        let time = tb.calc_time(n_frames);
+        let secs = time.seconds as f64 + time.frac;
+        if secs.is_finite() && secs > 0.0 {
+            return Some(secs);
+        }
+    }
+    let sr = cp.sample_rate.filter(|&r| r > 0)?;
+    let secs = n_frames as f64 / sr as f64;
+    if secs.is_finite() && secs > 0.0 {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
 fn probe_with_symphonia(path: &Path, props: &mut MediaProperties) {
     use symphonia::core::codecs::{
         CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL,
@@ -205,9 +229,9 @@ fn probe_with_symphonia(path: &Path, props: &mut MediaProperties) {
             props.channels = Some(cnt as u8);
         }
     }
-    if let (Some(n_frames), Some(sr)) = (cp.n_frames, cp.sample_rate) {
-        if sr > 0 {
-            props.duration_secs = Some(n_frames / sr as u64);
+    if let Some(dur_f) = symphonia_duration_secs(cp) {
+        if dur_f >= 1.0 {
+            props.duration_secs = Some(dur_f.round() as u64);
         }
     }
 }
@@ -275,10 +299,14 @@ fn probe_with_lofty(path: &Path, props: &mut MediaProperties) {
             }
         }
     }
-    if props.duration_secs.is_none() {
-        let secs = ap.duration().as_secs();
-        if secs > 0 {
-            props.duration_secs = Some(secs);
+    let lofty_secs = ap.duration().as_secs();
+    if lofty_secs > 0 {
+        let should_upgrade = match props.duration_secs {
+            None | Some(0) => true,
+            Some(existing) => existing < 15 && lofty_secs >= existing.saturating_mul(2),
+        };
+        if should_upgrade {
+            props.duration_secs = Some(lofty_secs);
         }
     }
 }
@@ -291,7 +319,7 @@ fn probe_with_ffprobe(path: &Path, props: &mut MediaProperties) {
             "-select_streams",
             "a:0",
             "-show_entries",
-            "format=format_name,bit_rate,duration:stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample,bit_rate,channels",
+            "format=format_name,bit_rate,duration:stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample,bit_rate,channels,duration",
             "-of",
             "json",
         ])
@@ -400,15 +428,29 @@ fn probe_with_ffprobe(path: &Path, props: &mut MediaProperties) {
             props.container = Some(norm.to_string());
         }
     }
-    if props.duration_secs.is_none() {
-        if let Some(dur) = format
-            .and_then(|f| f.get("duration"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<f64>().ok())
-        {
-            if dur >= 0.0 {
-                props.duration_secs = Some(dur.floor() as u64);
+    let ff_dur = format
+        .and_then(|f| f.get("duration"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .or_else(|| {
+            stream
+                .and_then(|st| st.get("duration"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|d| d.is_finite() && *d >= 0.0)
+        });
+    if let Some(dur) = ff_dur {
+        let secs = if dur >= 1.0 { dur.round() as u64 } else { 0 };
+        let should_upgrade = match props.duration_secs {
+            None | Some(0) => true,
+            Some(existing) => {
+                (existing < 15 && secs >= existing.saturating_mul(2))
+                    || (props.is_lossless != Some(true) && secs > existing.saturating_add(2))
             }
+        };
+        if should_upgrade {
+            props.duration_secs = Some(secs);
         }
     }
 }
@@ -505,8 +547,14 @@ pub fn probe_media(path: &Path) -> Option<MediaProperties> {
         }
     }
 
+    let duration_missing_or_suspect = props.duration_secs.is_none()
+        || props.duration_secs == Some(0)
+        || (props.is_lossless != Some(true)
+            && meta.len() > 64 * 1024
+            && props.duration_secs.unwrap_or(0) < 15);
     let needs_ffprobe = props.codec.is_none()
         || props.sample_rate_hz.is_none()
+        || duration_missing_or_suspect
         || (props.is_lossless == Some(true) && props.bit_depth.is_none())
         || (props.is_lossless == Some(false) && props.bitrate_kbps.is_none());
     if needs_ffprobe {

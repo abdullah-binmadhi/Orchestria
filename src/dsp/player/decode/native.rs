@@ -11,10 +11,12 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 impl TrackPlayer {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn stream_with_symphonia(
         path: &Path,
         target_sr: u32,
         start_secs: f32,
+        duration_hint_secs: Option<f32>,
         push_chunk: &impl Fn(&[[f32; 2]]) -> Option<usize>,
         is_cancelled: &impl Fn() -> bool,
         mark_eof: &impl Fn(),
@@ -47,12 +49,29 @@ impl TrackPlayer {
         let track_id = track.id;
         let codec_params = track.codec_params.clone();
         let mut original_rate = codec_params.sample_rate.unwrap_or(44_100).max(8_000);
-        let expected_frames = codec_params.n_frames;
+        let expected_duration_secs =
+            crate::harvest::stream_resolver::symphonia_duration_secs(&codec_params);
         let channels = codec_params.channels.map(|c| c.count() as u32).unwrap_or(2);
 
-        let est_duration = expected_frames
-            .map(|nf| nf as f32 / original_rate as f32)
-            .unwrap_or(0.0);
+        let mut est_duration = expected_duration_secs.map(|d| d as f32).unwrap_or(0.0);
+        if est_duration <= 0.01 || est_duration < 15.0 {
+            if let Some(probed_dur) = crate::harvest::stream_resolver::probe_media(path)
+                .and_then(|m| m.duration_secs)
+                .map(|d| d as f32)
+            {
+                if probed_dur > 0.01
+                    && (est_duration <= 0.01
+                        || (est_duration < 15.0 && probed_dur >= est_duration * 2.0))
+                {
+                    est_duration = probed_dur;
+                }
+            }
+        }
+        if est_duration <= 0.01 {
+            if let Some(hint) = duration_hint_secs.filter(|d| d.is_finite() && *d > 0.0) {
+                est_duration = hint;
+            }
+        }
 
         if start_secs > 0.05 {
             let secs = start_secs.floor() as u64;
@@ -168,15 +187,16 @@ impl TrackPlayer {
         }
 
         if start_secs <= 0.05 {
-            if let Some(expected) = expected_frames {
-                if expected > 0 && (total_src_frames as f64) < (expected as f64) * 0.95 {
+            let decoded_dur = total_src_frames as f64 / (original_rate.max(1) as f64);
+            if let Some(expected_dur) = expected_duration_secs {
+                if expected_dur > 0.0 && decoded_dur < expected_dur * 0.95 {
                     return Err(format!(
-                        "Symphonia decoded incomplete stream ({} of {} frames)",
-                        total_src_frames, expected
+                        "Symphonia decoded incomplete stream ({:.2}s of {:.2}s)",
+                        decoded_dur, expected_dur
                     ));
                 }
             }
-            info.duration_secs = total_src_frames as f32 / (original_rate.max(1) as f32);
+            info.duration_secs = decoded_dur as f32;
         }
         // Mark EOF before publishing ready so short tracks (< STREAM_PREFILL_WATERMARK) drain cleanly.
         mark_eof();
@@ -209,7 +229,8 @@ impl TrackPlayer {
 
         let track_id = track.id;
         let mut original_rate = track.codec_params.sample_rate.unwrap_or(44100);
-        let expected_frames = track.codec_params.n_frames;
+        let expected_duration_secs =
+            crate::harvest::stream_resolver::symphonia_duration_secs(&track.codec_params);
         let channels = track
             .codec_params
             .channels
@@ -270,12 +291,12 @@ impl TrackPlayer {
             return Err("Decoded zero audio samples from track".to_string());
         }
 
-        if let Some(expected) = expected_frames {
-            if expected > 0 && (decoded_stereo.len() as f64) < (expected as f64) * 0.95 {
+        if let Some(expected_dur) = expected_duration_secs {
+            let decoded_dur = decoded_stereo.len() as f64 / (original_rate.max(1) as f64);
+            if expected_dur > 0.0 && decoded_dur < expected_dur * 0.95 {
                 return Err(format!(
-                    "Symphonia decoded incomplete stream ({} of {} frames)",
-                    decoded_stereo.len(),
-                    expected
+                    "Symphonia decoded incomplete stream ({:.2}s of {:.2}s)",
+                    decoded_dur, expected_dur
                 ));
             }
         }

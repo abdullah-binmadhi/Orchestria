@@ -27,6 +27,7 @@ pub enum AppAction {
     CycleVisualMode,
     OpenAudioSettings,
     OpenAudioDiagnostics,
+    OpenSettings,
     RecoverAudio,
     RetryCapture,
     ResetAllSettings,
@@ -68,6 +69,7 @@ impl App {
                 } else {
                     self.theme.cycle_reverse();
                 }
+                self.persist_app_settings();
                 self.set_status(&format!("Theme: {}", self.theme.name));
             }
             AppAction::CycleDacFlavor { forward } => {
@@ -125,6 +127,9 @@ impl App {
             }
             AppAction::OpenAudioDiagnostics => {
                 self.open_audio_diagnostics();
+            }
+            AppAction::OpenSettings => {
+                self.open_settings();
             }
             AppAction::RecoverAudio => match self.streamer.recover_audio() {
                 Ok(msg) => {

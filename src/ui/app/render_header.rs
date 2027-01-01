@@ -308,6 +308,7 @@ impl App {
 
     pub(super) fn render_bottom_bar(&mut self, f: &mut ratatui::Frame, area: Rect) {
         self.keybinds_btn_rect = Rect::default();
+        self.settings_btn_rect = Rect::default();
 
         if self.command_bar.is_open {
             let cmd_text = format!(" :{}█   [Enter] Run · [Esc] Cancel", self.command_bar.input);
@@ -335,10 +336,18 @@ impl App {
 
         let keybinds_btn = " [ Keybinds ] ";
         let kb_w = keybinds_btn.chars().count() as u16;
+        let show_settings_btn = area.width >= 58;
+        let settings_btn = if show_settings_btn {
+            " [ \\ Settings ] "
+        } else {
+            ""
+        };
+        let set_w = settings_btn.chars().count() as u16;
+        let right_w = kb_w + set_w;
         let hint = " · Right-click for actions";
 
         let total_w = area.width as usize;
-        let avail_left = total_w.saturating_sub(kb_w as usize + 2);
+        let avail_left = total_w.saturating_sub(right_w as usize + 2);
         let full_left = if avail_left > hint.len() + 18 {
             let status_budget = avail_left.saturating_sub(hint.len() + 1);
             format!(" {}{}", truncate_text(status_src, status_budget), hint)
@@ -350,23 +359,36 @@ impl App {
         };
 
         let left_chars = full_left.chars().count();
-        let gap = total_w.saturating_sub(left_chars + kb_w as usize + 1);
+        let gap = total_w.saturating_sub(left_chars + right_w as usize + 1);
 
         if area.width > kb_w + 1 {
-            self.keybinds_btn_rect = Rect::new(area.x + area.width - kb_w - 1, area.y, kb_w, 1);
+            let kb_x = area.x + area.width - kb_w - 1;
+            self.keybinds_btn_rect = Rect::new(kb_x, area.y, kb_w, 1);
+            if show_settings_btn && kb_x >= area.x + set_w {
+                self.settings_btn_rect = Rect::new(kb_x - set_w, area.y, set_w, 1);
+            }
         }
 
-        let line = Line::from(vec![
+        let mut spans = vec![
             Span::styled(full_left, Style::default().fg(self.theme.accent)),
             Span::raw(" ".repeat(gap)),
-            Span::styled(
-                keybinds_btn,
+        ];
+        if show_settings_btn {
+            spans.push(Span::styled(
+                settings_btn,
                 Style::default()
-                    .fg(self.theme.secondary)
+                    .fg(self.theme.primary)
                     .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-        ]);
+            ));
+        }
+        spans.push(Span::styled(
+            keybinds_btn,
+            Style::default()
+                .fg(self.theme.secondary)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::raw(" "));
+        let line = Line::from(spans);
 
         f.render_widget(Paragraph::new(line), area);
     }

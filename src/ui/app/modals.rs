@@ -28,6 +28,7 @@ pub enum ActiveModal {
     DownloaderOverlay,
     StreamingOverlay,
     Nicotine,
+    Settings,
     ModeSelector,
 }
 
@@ -74,6 +75,8 @@ impl App {
             Some(ActiveModal::StreamingOverlay)
         } else if self.nicotine_modal.is_open {
             Some(ActiveModal::Nicotine)
+        } else if self.settings_modal.is_some() {
+            Some(ActiveModal::Settings)
         } else if self.mode_modal.is_open {
             Some(ActiveModal::ModeSelector)
         } else {
@@ -233,5 +236,6 @@ impl App {
         self.downloader.picker.is_filtering = false;
         self.downloader.seed_expansion.editing_time = false;
         self.streaming_hub.is_editing_search = false;
+        self.streaming_hub.match_picker_editing_query = false;
     }
 }

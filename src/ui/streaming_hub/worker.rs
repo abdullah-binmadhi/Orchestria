@@ -1,6 +1,7 @@
 use super::{PendingResolveRequest, StreamItemStatus, StreamOperationKind, StreamingHubState};
 use crate::harvest::stream_resolver::{AudioQualityTier, StreamResolver};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::thread;
 
 mod import;
@@ -47,6 +48,7 @@ impl StreamingHubState {
                 Ok(candidates) => {
                     self.match_picker_candidates = candidates;
                     self.match_picker_selected = 0;
+                    self.match_picker_scroll = 0;
                     self.match_picker_error = None;
                 }
                 Err(err) => {
@@ -95,6 +97,11 @@ impl StreamingHubState {
             match ev.outcome {
                 Ok((path, media_props, tier, fmt_label)) => {
                     let query_for_meta = self.queue[idx].source_query.clone();
+                    if self.queue[idx].duration_secs.unwrap_or(0) == 0 {
+                        if let Some(dur) = media_props.duration_secs.filter(|&d| d > 0) {
+                            self.queue[idx].duration_secs = Some(dur as u32);
+                        }
+                    }
                     self.queue[idx].audio_file_path = Some(path.clone());
                     self.queue[idx].media_info = Some(media_props);
                     self.queue[idx].quality_tier = tier;
@@ -140,6 +147,22 @@ impl StreamingHubState {
         }
     }
 
+    pub(super) fn default_match_picker_query(artist: &str, title: &str) -> String {
+        let clean_artist = artist.trim();
+        let clean_title = title.trim();
+        if !clean_artist.is_empty()
+            && !clean_artist.eq_ignore_ascii_case("search query")
+            && !clean_artist.eq_ignore_ascii_case("unknown artist")
+            && !clean_title.is_empty()
+        {
+            format!("{} - {}", clean_artist, clean_title)
+        } else if !clean_title.is_empty() {
+            clean_title.to_string()
+        } else {
+            clean_artist.to_string()
+        }
+    }
+
     /// Opens the Playback Source & Alternative Matches modal for the playing (or selected) track.
     pub fn open_match_picker(&mut self) {
         if self.queue.is_empty() {
@@ -156,16 +179,119 @@ impl StreamingHubState {
         let title = self.queue[target_idx].title.clone();
         self.match_picker_open = true;
         self.match_picker_entry_id = entry_id;
+        self.match_picker_query = Self::default_match_picker_query(&artist, &title);
+        self.match_picker_editing_query = false;
+        self.trigger_match_picker_search();
+    }
+
+    /// Closes the match picker modal and invalidates any in-flight search request.
+    pub fn close_match_picker(&mut self) {
+        self.match_picker_open = false;
+        self.match_picker_editing_query = false;
+        self.match_picker_search_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Launches (or retries) an alternative recording search using `match_picker_query`.
+    pub fn trigger_match_picker_search(&mut self) {
+        let entry_id = self.match_picker_entry_id;
+        let mut query = self.match_picker_query.trim().to_string();
+        if query.is_empty() {
+            if let Some(item) = self
+                .find_index_by_entry_id(entry_id)
+                .and_then(|i| self.queue.get(i))
+            {
+                query = Self::default_match_picker_query(&item.artist, &item.title);
+                self.match_picker_query = query.clone();
+            }
+        }
+        let seq = self.match_picker_search_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.match_picker_candidates.clear();
         self.match_picker_selected = 0;
+        self.match_picker_scroll = 0;
         self.match_picker_error = None;
+        self.match_picker_editing_query = false;
+        if query.is_empty() {
+            self.match_picker_loading = false;
+            self.match_picker_error =
+                Some("Enter a search query to find alternative matches.".to_string());
+            return;
+        }
         self.match_picker_loading = !cfg!(test);
         if !cfg!(test) {
             let tx = self.alt_match_tx.clone();
+            let seq_arc = std::sync::Arc::clone(&self.match_picker_search_seq);
             thread::spawn(move || {
-                let res = StreamResolver::search_alternative_matches(&artist, &title, 6);
-                let _ = tx.send((entry_id, res));
+                let res = StreamResolver::search_alternative_matches_query(&query, 8);
+                if seq_arc.load(Ordering::SeqCst) == seq {
+                    let _ = tx.send((entry_id, res));
+                }
             });
+        }
+    }
+
+    /// Moves the match picker selection by `delta` and keeps it visible in the scroll window.
+    pub fn move_match_picker_selection(&mut self, delta: isize) {
+        let len = self.match_picker_candidates.len();
+        if len == 0 {
+            self.match_picker_selected = 0;
+            self.match_picker_scroll = 0;
+            return;
+        }
+        let next = (self.match_picker_selected as isize + delta).clamp(0, (len - 1) as isize);
+        self.match_picker_selected = next as usize;
+        self.ensure_match_picker_selection_visible(self.match_picker_visible_slots.max(1));
+    }
+
+    /// Clamps selection and scroll offset so the selected candidate is always visible.
+    pub fn ensure_match_picker_selection_visible(&mut self, visible_slots: usize) {
+        let len = self.match_picker_candidates.len();
+        if len == 0 {
+            self.match_picker_selected = 0;
+            self.match_picker_scroll = 0;
+            return;
+        }
+        let slots = visible_slots.max(1);
+        if self.match_picker_selected >= len {
+            self.match_picker_selected = len - 1;
+        }
+        if self.match_picker_selected < self.match_picker_scroll {
+            self.match_picker_scroll = self.match_picker_selected;
+        } else if self.match_picker_selected >= self.match_picker_scroll + slots {
+            self.match_picker_scroll = self.match_picker_selected + 1 - slots;
+        }
+        let max_scroll = len.saturating_sub(slots);
+        if self.match_picker_scroll > max_scroll {
+            self.match_picker_scroll = max_scroll;
+        }
+    }
+
+    /// Copies the selected candidate's stream URL (or the track's direct URL) to the clipboard.
+    pub fn copy_selected_match_url(&mut self) {
+        let url = self
+            .match_picker_candidates
+            .get(self.match_picker_selected)
+            .map(|c| c.url.clone())
+            .or_else(|| {
+                self.find_index_by_entry_id(self.match_picker_entry_id)
+                    .and_then(|i| self.queue.get(i))
+                    .map(|it| it.source_query.trim().to_string())
+                    .filter(|q| q.starts_with("http://") || q.starts_with("https://"))
+            });
+        let Some(url) = url else {
+            self.status_message = "No stream URL available to copy yet.".to_string();
+            return;
+        };
+        #[cfg(test)]
+        let copy_res: Result<(), String> = Ok(());
+        #[cfg(not(test))]
+        let copy_res = crate::ui::context_menu::copy_to_clipboard(&url);
+        match copy_res {
+            Ok(()) => {
+                self.status_message = format!("Copied stream URL: {}", url);
+            }
+            Err(err) => {
+                self.status_message = format!("Clipboard copy failed: {}", err);
+            }
         }
     }
 
@@ -175,13 +301,16 @@ impl StreamingHubState {
         candidate: crate::harvest::stream_resolver::StreamMatchCandidate,
     ) {
         let Some(idx) = self.find_index_by_entry_id(self.match_picker_entry_id) else {
-            self.match_picker_open = false;
+            self.close_match_picker();
             return;
         };
         let entry_id = self.queue[idx].entry_id;
         let artist = self.queue[idx].artist.clone();
         let title = self.queue[idx].title.clone();
         self.queue[idx].source_query = candidate.url.clone();
+        if let Some(dur) = candidate.duration_secs.filter(|&d| d > 0) {
+            self.queue[idx].duration_secs = Some(dur);
+        }
         self.queue[idx].audio_file_path = None;
         self.queue[idx].media_info = None;
         self.queue[idx].quality_tier = AudioQualityTier::Unknown;
@@ -193,7 +322,7 @@ impl StreamingHubState {
                 from_cache: false,
             },
         );
-        self.match_picker_open = false;
+        self.close_match_picker();
 
         if let Some(ref p) = self.player {
             p.clear();

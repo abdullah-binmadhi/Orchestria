@@ -18,6 +18,7 @@ impl App {
         }
         let command = parts[0].to_lowercase();
         match command.as_str() {
+            "settings" | "prefs" | "preferences" => self.open_settings(),
             "layout" => self.open_layout(),
             "audio" => self.open_audio_settings(),
             "audio-details" | "audiodetails" => self.open_audio_diagnostics(),
@@ -234,7 +235,7 @@ impl App {
                 self.quit_requested = true;
             }
             "help" => {
-                self.set_status("Commands: :audio  :audio-details  :recover  :layout  :save <name>  :gear [...]  :dac [...]  :mic [on|off]  :bypass  :resync  :q");
+                self.set_status("Commands: :settings (\\)  :audio  :audio-details  :recover  :layout  :save <name>  :gear [...]  :dac [...]  :mic [on|off]  :bypass  :resync  :q");
             }
             "save" => {
                 if let Some(name) = parts.get(1) {
@@ -769,9 +770,6 @@ impl App {
             ContextAction::StreamingToggleLoop => {
                 self.streaming_hub.handle_key(KeyCode::Char('r'));
             }
-            ContextAction::StreamingOpenSearch => {
-                self.streaming_hub.handle_key(KeyCode::Char('s'));
-            }
             ContextAction::StreamingOpenAccounts => {
                 self.streaming_hub.handle_key(KeyCode::Char('l'));
             }
@@ -783,12 +781,14 @@ impl App {
             }
 
             // Shared / Global
+            ContextAction::OpenSettings => self.open_settings(),
             ContextAction::OpenLayout => self.open_layout(),
             ContextAction::SwitchWorkspace => {
                 self.mode_modal.toggle();
             }
             ContextAction::CycleTheme => {
                 self.theme.cycle();
+                self.persist_app_settings();
                 self.set_status(&format!("Theme: {}", self.theme.name));
             }
             ContextAction::OpenKeybinds => {

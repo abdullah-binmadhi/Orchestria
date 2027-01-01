@@ -705,7 +705,7 @@ fn analyze_media_source_inner(
             sample_rate
         ));
     }
-    let total_frames = track.codec_params.n_frames;
+    let total_secs = crate::harvest::stream_resolver::symphonia_duration_secs(&track.codec_params);
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -716,7 +716,6 @@ fn analyze_media_source_inner(
     let mut samples_r: Vec<f32> = Vec::new();
 
     // Full-file multi-window sampling (15%, 50%, 80%, 12s each) when total duration > 45s.
-    let total_secs = total_frames.map(|n| n as f64 / sample_rate as f64);
     let mut any_seek_ok = false;
     let used_multi_window = if !graceful_partial {
         if let Some(dur) = total_secs.filter(|&d| d > 45.0) {

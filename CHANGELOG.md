@@ -96,6 +96,22 @@ All notable changes to `harvester` are documented here. Versioning follows
 - **AcoustID `meta` is posted as a repeated form field** (`meta=recordings&meta=releases&…`) instead of one `+`-joined string, which URL-encoded to a literal `+` and silently returned results with no recordings block (no title/artist resolution). Verified against the live API on a real track (title + artist + MusicBrainz recording id + 0.98 confidence).
 - **Local secret file for API keys:** a gitignored `.env` (or `ORCHESTRIA_ENV_FILE`) is loaded into the process environment at startup, so GUI launches that do not inherit shell exports still find `ACOUSTID_API_KEY`; real environment variables still win and values are never logged or written back. `.env.example` documents the keys.
 
+## [1.6.1] — 2027-01-01
+
+### Added
+
+- **Dedicated Unified Settings Center (`\`) with Workstation Subtabs** — Press `\` from anywhere (or click `[ \ Settings ]` in the bottom bar, run `:settings`, or right-click → **Settings…**) to manage Orchestria preferences across four workstation subtabs (`1. General`, `2. EQ & Sound`, `3. Downloads`, `4. Stream`). Includes instant live inline controls (theme, automatic/manual buffering with zero stream restarts, resampling, game mode, DAC flavor, hearing safe limit, download format/lyrics, Soulseek backend, Stream queue sort/visualizer/loop/paste mode), ranked cross-tab `/` search filtering with clipboard paste support, off-thread Stream cache sizing and safe clearing, two-step Factory Defaults confirmation, 1-click deep-links into all specialized wizards, and atomic persistence at `~/.config/orchestria/app-settings.json`.
+
+### Changed
+
+- **Redesigned *Playback Source & Alternative Matches* modal (`A` in Stream)** — Rebuilt with responsive 2-line cards on wide windows and aligned 1-line columns on compact macOS terminals, origin pills, fixed-width duration columns, `[● Active]` / `[✓ Time]` badges, scroll pagination (`1–5 of N`), inline `/` query refinement with `[ ↻ Search ]` and stale-response guarding, and full mouse/keyboard input isolation blocking background queue clicks.
+- **Stream right-click context menu cleanup** — Removed the out-of-place `"Search Music"` entry from Stream track and canvas context menus (keeping the top search bar and `S` shortcut intact) and promoted `"Play / Pause"` to the primary action on the Stream canvas menu.
+
+### Fixed
+
+- **Stream `00:04` song duration & seek bug** — Fixed Symphonia duration probing and decoding across MKV/WebM/Opus and MP4 containers by computing durations via `time_base.calc_time(n_frames)` (with `sample_rate` fallback), bumped the stream cache probe schema version to `3` to re-probe mis-cached entries, threaded `duration_hint_secs` through `TrackPlayer` across seeks and sample-rate switches, and unified Stream Now Playing time display and click-to-seek calculations on `active_track_time()`.
+- **Settings UI & z-order edge cases** — Moved post-clear Stream cache re-measurement onto the background worker (zero UI-thread disk I/O), dynamically adapted Settings subtab width so all 4 subtabs stay visible on `80×24` terminals, preserved `Event::Paste` routing for deep-linked wizards (Soulseek login, Stream playlist paste), guarded bottom `[ \ Settings ]` clicks behind higher-z-order modals, persisted theme changes from Keybinds `QuickTheme`, and fixed `abbreviate_home_path` path-boundary handling on Unix and Windows.
+
 ## [1.6.0] — 2027-01-01
 
 ### Added

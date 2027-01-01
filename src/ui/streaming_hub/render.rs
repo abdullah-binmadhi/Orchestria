@@ -887,11 +887,7 @@ impl StreamingHubState {
 
         // ── 3. Seek Bar, Transport Controls & Volume ─────────────────────────────
         let ctrl_area = sections[2];
-        let (cur_secs, total_secs) = if let Some(ref p) = self.player {
-            p.position()
-        } else {
-            (0.0, 0.0)
-        };
+        let (cur_secs, total_secs) = self.active_track_time();
         let vol_pct = if let Some(ref p) = self.player {
             p.volume_pct()
         } else {
@@ -903,27 +899,20 @@ impl StreamingHubState {
             0.0
         };
 
-        let cur_str = format!(
-            "{:02}:{:02}",
-            (cur_secs as u32) / 60,
-            (cur_secs as u32) % 60
-        );
-        let total_str = format!(
-            "{:02}:{:02}",
-            (total_secs as u32) / 60,
-            (total_secs as u32) % 60
-        );
+        let cur_str = super::format_track_time(cur_secs);
+        let total_str = super::format_track_time(total_secs);
 
         let mut ctrl_lines: Vec<Line> = Vec::with_capacity(ctrl_h as usize);
 
         // Row 0: Sleek clickable seek bar (` 01:24  ━━━━━━●────────  03:45 `)
-        let seek_bar_w = w.saturating_sub(17).clamp(8, 60);
+        let chrome_w = cur_str.len() + total_str.len() + 7;
+        let seek_bar_w = w.saturating_sub(chrome_w).clamp(8, 60);
         let knob_idx = ((progress_pct * seek_bar_w.saturating_sub(1) as f32).round() as usize)
             .min(seek_bar_w.saturating_sub(1));
         let filled_str = "━".repeat(knob_idx);
         let empty_str = "─".repeat(seek_bar_w.saturating_sub(knob_idx + 1));
         let seek_y = ctrl_area.y;
-        let seek_x = ctrl_area.x.saturating_add(8); // " " + "00:00" + "  "
+        let seek_x = ctrl_area.x.saturating_add((cur_str.len() + 3) as u16); // " " + cur_str + "  "
         self.hitboxes.progress_bar = Rect::new(seek_x, seek_y, seek_bar_w as u16, 1);
 
         ctrl_lines.push(Line::from(vec![

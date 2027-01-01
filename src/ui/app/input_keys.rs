@@ -185,6 +185,10 @@ impl App {
                 self.command_bar.open();
                 return KeyOutcome::Continue;
             }
+            KeyCode::Char('\\') if !self.is_capturing_text_input() => {
+                self.dispatch_action(AppAction::OpenSettings);
+                return KeyOutcome::Continue;
+            }
             KeyCode::F(4) if self.active_mode != WorkstationMode::Downloader => {
                 self.nicotine_modal.is_open = !self.nicotine_modal.is_open;
                 self.set_status("Toggled Nicotine+ Lossless Candidate Browser.");

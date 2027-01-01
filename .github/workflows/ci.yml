@@ -70,10 +70,13 @@ jobs:
             src/harvest/updater/state_machine.rs
             src/ui/app/actions.rs
             src/ui/app/render_routing/layout.rs
+            src/ui/app/settings.rs
+            src/ui/app_settings.rs
             src/ui/audio_diagnostics_modal.rs
             src/ui/audio_settings_modal.rs
             src/ui/layout_modal.rs
             src/ui/layout_settings.rs
+            src/ui/settings_modal.rs
             src/release_facts.rs
             tests/architecture_boundaries.rs
             tests/release_qualification.rs

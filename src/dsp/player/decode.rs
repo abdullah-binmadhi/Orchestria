@@ -157,10 +157,36 @@ impl TrackPlayer {
         owner_entry_id: u64,
         owner_context_id: u64,
     ) -> u64 {
+        self.start_streaming_session_with_duration_hint(
+            path,
+            start_secs,
+            autoplay,
+            owner,
+            owner_entry_id,
+            owner_context_id,
+            None,
+        )
+    }
+
+    /// Starts a streaming session with an optional known duration hint (e.g. from playlist/search
+    /// metadata or prior media probe) so the seek bar and total time are accurate immediately even
+    /// for fragmented or header-poor containers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_streaming_session_with_duration_hint(
+        &self,
+        path: PathBuf,
+        start_secs: f32,
+        autoplay: bool,
+        owner: PlaybackOwner,
+        owner_entry_id: u64,
+        owner_context_id: u64,
+        duration_hint_secs: Option<f32>,
+    ) -> u64 {
         let target_sr = self.target_sample_rate.load(Ordering::Relaxed).max(8_000);
         let start_frame = (start_secs.max(0.0) * target_sr as f32).round() as usize;
+        let clean_hint = duration_hint_secs.filter(|d| d.is_finite() && *d > 0.0);
 
-        let session = {
+        let (session, effective_hint) = {
             let mut state = self.session_state.lock().unwrap_or_else(|e| e.into_inner());
             let session = self.advance_session_locked(
                 &mut state,
@@ -174,11 +200,31 @@ impl TrackPlayer {
                 .store(MODE_STREAMING_RING, Ordering::Release);
             self.stream_ring.clear();
             self.position.store(start_frame, Ordering::SeqCst);
-            if let Ok(mut sp) = self.streaming_path.lock() {
-                if sp.as_deref() != Some(path.as_path()) {
+            let same_path = if let Ok(mut sp) = self.streaming_path.lock() {
+                let same = sp.as_deref() == Some(path.as_path());
+                if !same {
                     self.stream_ring.set_total_frames_hint(0);
                 }
                 *sp = Some(path.clone());
+                same
+            } else {
+                false
+            };
+            let resolved_hint = if let Ok(mut dh) = self.streaming_duration_hint.lock() {
+                if !same_path || clean_hint.is_some() {
+                    *dh = clean_hint;
+                }
+                *dh
+            } else {
+                clean_hint
+            };
+            if let Some(hint_secs) = resolved_hint {
+                if !same_path || self.stream_ring.total_frames_hint() == 0 {
+                    let hint_frames = (hint_secs * target_sr as f32).round() as usize;
+                    if hint_frames > 0 {
+                        self.stream_ring.set_total_frames_hint(hint_frames);
+                    }
+                }
             }
             // Clear whole-buffer slot and metadata so stale audio/tags cannot remain visible.
             self.pcm_bank.clear();
@@ -188,7 +234,7 @@ impl TrackPlayer {
             if let Ok(mut ti) = self.track_info.lock() {
                 *ti = None;
             }
-            session
+            (session, resolved_hint)
         };
         let gen = session.generation;
 
@@ -197,6 +243,7 @@ impl TrackPlayer {
             path: path.clone(),
             start_secs,
             target_sr,
+            duration_hint_secs: effective_hint,
         };
         let spawn_shared = {
             let mut pool = self.decode_pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -300,6 +347,7 @@ impl TrackPlayer {
             path,
             start_secs,
             target_sr,
+            duration_hint_secs,
         } = req;
         let ring = &shared.stream_ring;
         let gen_arc = &shared.decode_generation;
@@ -363,7 +411,9 @@ impl TrackPlayer {
                 }
                 notified_ready.store(true, Ordering::Relaxed);
                 let total_f = (info.duration_secs.max(0.0) * target_sr as f32).round() as usize;
-                ring.set_total_frames_hint(total_f);
+                if total_f > 0 {
+                    ring.set_total_frames_hint(total_f);
+                }
                 if let Ok(mut ti) = track_info_arc.lock() {
                     *ti = Some(info.clone());
                 }
@@ -400,6 +450,7 @@ impl TrackPlayer {
             &path,
             target_sr,
             start_secs,
+            duration_hint_secs,
             &push_chunk,
             &is_cancelled,
             &mark_eof_if_current,
@@ -435,6 +486,7 @@ impl TrackPlayer {
                         &path,
                         target_sr,
                         start_secs,
+                        duration_hint_secs,
                         &push_chunk,
                         &is_cancelled,
                         &mark_eof_if_current,

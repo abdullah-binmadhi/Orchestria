@@ -1752,3 +1752,279 @@ fn prefetch_during_play_respects_poll_limits_and_keeps_play_request() {
     assert_eq!(state.currently_playing_idx, Some(0));
     assert_eq!(player.current_session(), session);
 }
+
+#[test]
+fn format_track_time_and_active_track_time_render_full_duration_and_align_seek_hitbox() {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    assert_eq!(format_track_time(0.0), "00:00");
+    assert_eq!(format_track_time(4.0), "00:04");
+    assert_eq!(format_track_time(222.9), "03:42");
+    assert_eq!(format_track_time(3665.0), "1:01:05");
+
+    let mut state = StreamingHubState::new_clean();
+    let player = Arc::new(TrackPlayer::new(48_000.0));
+    state.player = Some(Arc::clone(&player));
+    state.queue.push(StreamQueueItem {
+        title: "Instant Crush".to_string(),
+        artist: "Daft Punk".to_string(),
+        duration_secs: Some(337),
+        service: StreamingService::Spotify,
+        status: StreamItemStatus::Playing,
+        media_info: Some(MediaProperties {
+            codec: Some("Opus".to_string()),
+            sample_rate_hz: Some(48_000),
+            bitrate_kbps: Some(160),
+            duration_secs: Some(337),
+            is_lossless: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    state.currently_playing_idx = Some(0);
+
+    // Even before the player finishes decoding (player total == 0.0), active_track_time()
+    // reports the known track duration (05:37) instead of 00:00 / 00:04.
+    let (cur, total) = state.active_track_time();
+    assert_eq!(cur, 0.0);
+    assert_eq!(total, 337.0);
+
+    // Render Now Playing and assert 05:37 appears and progress bar hitbox is aligned.
+    let theme = crate::ui::theme::ThemePalette::for_kind(crate::ui::theme::ThemeKind::TokyoNight);
+    let backend = TestBackend::new(110, 32);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|f| state.render(f, f.area(), &theme))
+        .unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let full_text: String = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        full_text.contains("05:37"),
+        "Now Playing must display full duration 05:37:\n{}",
+        full_text
+    );
+    assert!(state.hitboxes.progress_bar.width >= 8);
+
+    // Long set >= 1 hour formats as H:MM:SS and adjusts progress_bar.x cleanly.
+    state.queue[0].duration_secs = Some(3725);
+    state.queue[0].media_info.as_mut().unwrap().duration_secs = Some(3725);
+    terminal
+        .draw(|f| state.render(f, f.area(), &theme))
+        .unwrap();
+    let buf_long = terminal.backend().buffer().clone();
+    let long_text: String = (0..buf_long.area.height)
+        .map(|y| {
+            (0..buf_long.area.width)
+                .map(|x| buf_long[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        long_text.contains("1:02:05"),
+        "Now Playing must display H:MM:SS duration 1:02:05:\n{}",
+        long_text
+    );
+}
+
+#[test]
+fn match_picker_redesigned_renders_wide_medium_compact_without_cutoff_and_scrolls() {
+    use crate::harvest::stream_resolver::StreamMatchCandidate;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    let mut state = StreamingHubState::new_clean();
+    state.enqueue_plain_query("Daft Punk - Instant Crush", StreamingService::Spotify);
+    let entry_id = state.queue[0].entry_id;
+    state.queue[0].duration_secs = Some(337);
+    state.queue[0].source_query = "https://www.youtube.com/watch?v=cand0".to_string();
+    state.queue[0].media_info = Some(MediaProperties {
+        codec: Some("Opus".to_string()),
+        sample_rate_hz: Some(48_000),
+        bitrate_kbps: Some(160),
+        duration_secs: Some(337),
+        is_lossless: Some(false),
+        ..Default::default()
+    });
+    state.match_metadata.insert(
+        entry_id,
+        StreamMatchMeta {
+            playback_source: "YouTube Audio (yt-dlp) · local cache".to_string(),
+            matched_recording: "Daft Punk - Instant Crush (Official Video)".to_string(),
+            from_cache: true,
+        },
+    );
+
+    state.open_match_picker();
+    assert!(state.match_picker_open);
+    assert_eq!(state.match_picker_query, "Daft Punk - Instant Crush");
+    assert!(!state.match_picker_editing_query);
+
+    let candidates: Vec<StreamMatchCandidate> = vec![
+        StreamMatchCandidate {
+            id: "cand0".into(),
+            title: "Daft Punk - Instant Crush (Official Video) ft. Julian Casablancas".into(),
+            uploader: "Daft Punk".into(),
+            duration_secs: Some(339),
+            url: "https://www.youtube.com/watch?v=cand0".into(),
+            source_label: "YouTube Audio (yt-dlp)".into(),
+        },
+        StreamMatchCandidate {
+            id: "cand1".into(),
+            title: "Instant Crush (feat. Julian Casablancas)".into(),
+            uploader: "Daft Punk - Topic".into(),
+            duration_secs: Some(337),
+            url: "https://www.youtube.com/watch?v=cand1".into(),
+            source_label: "YouTube Audio (yt-dlp)".into(),
+        },
+        StreamMatchCandidate {
+            id: "cand2".into(),
+            title: "Daft Punk - Instant Crush (Audio)".into(),
+            uploader: "Random Access Memories".into(),
+            duration_secs: Some(338),
+            url: "https://www.youtube.com/watch?v=cand2".into(),
+            source_label: "YouTube Audio (yt-dlp)".into(),
+        },
+        StreamMatchCandidate {
+            id: "cand3".into(),
+            title: "Daft Punk - Instant Crush (Live at Coachella)".into(),
+            uploader: "Live Sessions HD".into(),
+            duration_secs: Some(372),
+            url: "https://www.youtube.com/watch?v=cand3".into(),
+            source_label: "YouTube Audio (yt-dlp)".into(),
+        },
+        StreamMatchCandidate {
+            id: "cand4".into(),
+            title: "Instant Crush (Slowed + Reverb)".into(),
+            uploader: "Nightwave Audio".into(),
+            duration_secs: Some(408),
+            url: "https://www.youtube.com/watch?v=cand4".into(),
+            source_label: "YouTube Audio (yt-dlp)".into(),
+        },
+        StreamMatchCandidate {
+            id: "cand5".into(),
+            title: "Instant Crush (Extended 1-Hour Mix)".into(),
+            uploader: "Synth Vault".into(),
+            duration_secs: Some(3912),
+            url: "https://www.youtube.com/watch?v=cand5".into(),
+            source_label: "YouTube Audio (yt-dlp)".into(),
+        },
+        StreamMatchCandidate {
+            id: "cand6".into(),
+            title: "Instant Crush (Acoustic Cover)".into(),
+            uploader: "Acoustic Hub".into(),
+            duration_secs: Some(295),
+            url: "https://www.youtube.com/watch?v=cand6".into(),
+            source_label: "YouTube Audio (yt-dlp)".into(),
+        },
+        StreamMatchCandidate {
+            id: "cand7".into(),
+            title: "Instant Crush (Instrumental)".into(),
+            uploader: "Backing Tracks".into(),
+            duration_secs: Some(336),
+            url: "https://www.youtube.com/watch?v=cand7".into(),
+            source_label: "YouTube Audio (yt-dlp)".into(),
+        },
+    ];
+    let _ = state.alt_match_tx.send((entry_id, Ok(candidates)));
+    state.poll_stream_worker();
+    assert_eq!(state.match_picker_candidates.len(), 8);
+
+    let theme = crate::ui::theme::ThemePalette::for_kind(crate::ui::theme::ThemeKind::TokyoNight);
+    let render_text = |st: &mut StreamingHubState, w: u16, h: u16| -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| st.render(f, f.area(), &theme)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1. Wide MacBook terminal (120x34): 2-line spacious cards, badges, right-aligned durations, pagination
+    let wide_txt = render_text(&mut state, 120, 34);
+    assert!(wide_txt.contains("[ Spotify Origin ]"), "wide:\n{}", wide_txt);
+    assert!(wide_txt.contains("[● Active]"), "wide:\n{}", wide_txt);
+    assert!(wide_txt.contains("[✓ Time]"), "wide:\n{}", wide_txt);
+    assert!(wide_txt.contains("05:39"), "wide:\n{}", wide_txt);
+    assert!(wide_txt.contains("05:37"), "wide:\n{}", wide_txt);
+    assert!(wide_txt.contains("1–5 of 8"), "wide:\n{}", wide_txt);
+    assert!(wide_txt.contains("[ ▶ Play Match ]"), "wide:\n{}", wide_txt);
+    assert!(wide_txt.contains("[ Close (Esc) ]"), "wide:\n{}", wide_txt);
+    let hb = state.match_picker_hitboxes.clone();
+    assert!(hb.modal_rect.width >= 80 && hb.modal_rect.height >= 20);
+    assert_eq!(hb.candidate_rows.len(), 5);
+    assert!(hb.query_rect.width > 10);
+    assert!(hb.btn_search.width > 0);
+    assert!(hb.btn_play.width > 0);
+    assert!(hb.btn_refine.width > 0);
+    assert!(hb.btn_retry.width > 0);
+    assert!(hb.btn_copy_url.width > 0);
+    assert!(hb.btn_close.width > 0);
+    for r in [
+        hb.query_rect,
+        hb.btn_search,
+        hb.btn_play,
+        hb.btn_refine,
+        hb.btn_retry,
+        hb.btn_copy_url,
+        hb.btn_close,
+    ] {
+        assert!(r.x >= hb.modal_rect.x && r.right() <= hb.modal_rect.right());
+        assert!(r.y >= hb.modal_rect.y && r.bottom() <= hb.modal_rect.bottom());
+    }
+
+    // 2. Scroll down past page 1 and verify item #6 (1:05:12) comes into view cleanly
+    state.handle_key(KeyCode::PageDown);
+    assert_eq!(state.match_picker_selected, 5);
+    let scrolled_txt = render_text(&mut state, 120, 34);
+    assert!(scrolled_txt.contains("1:05:12"), "scrolled:\n{}", scrolled_txt);
+    assert!(state.match_picker_scroll > 0);
+
+    // 3. Copy URL via 'c' copies candidate #6's URL
+    state.handle_key(KeyCode::Char('c'));
+    assert!(state.status_message.contains("cand5"));
+
+    // 4. Medium (80x24), Compact (64x16), and Tiny (36x12) render cleanly with zero panics
+    state.match_picker_selected = 0;
+    state.match_picker_scroll = 0;
+    let med_txt = render_text(&mut state, 80, 24);
+    assert!(med_txt.contains("05:39"), "med:\n{}", med_txt);
+    let compact_txt = render_text(&mut state, 64, 16);
+    assert!(compact_txt.contains("[Spotify]"), "compact:\n{}", compact_txt);
+    assert!(compact_txt.contains("05:39"), "compact:\n{}", compact_txt);
+    assert!(compact_txt.contains("[ ▶ Play ]"), "compact:\n{}", compact_txt);
+    let _tiny_txt = render_text(&mut state, 36, 12);
+
+    // 5. Inline refine query editing: '/' enters edit mode, 'Esc' exits edit mode without closing modal
+    state.handle_key(KeyCode::Char('/'));
+    assert!(state.match_picker_editing_query);
+    state.handle_key(KeyCode::Char(' '));
+    state.handle_key(KeyCode::Char('a')); // 'a' must type into query, NOT close modal!
+    assert!(state.match_picker_open);
+    assert!(state.match_picker_query.ends_with(" a"));
+    state.handle_key(KeyCode::Esc);
+    assert!(state.match_picker_open);
+    assert!(!state.match_picker_editing_query);
+
+    // 6. Pasting while match picker is open routes into match_picker_query, never background search_input
+    state.search_input = "keep-background-search".to_string();
+    state.paste("Daft Punk Instant Crush official audio");
+    assert_eq!(state.search_input, "keep-background-search");
+    assert_eq!(state.match_picker_query, "Daft Punk Instant Crush official audio");
+    assert!(state.match_picker_editing_query);
+    state.handle_key(KeyCode::Enter);
+    assert!(!state.match_picker_editing_query);
+}

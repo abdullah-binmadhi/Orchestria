@@ -461,3 +461,89 @@ fn describe_playback_source_and_parse_alt_matches() {
     assert_eq!(parsed[1].url, "https://www.youtube.com/watch?v=vid2");
     assert_eq!(parsed[1].uploader, "LiveCh");
 }
+
+#[test]
+fn symphonia_duration_secs_respects_container_time_base() {
+    use symphonia::core::codecs::CodecParameters;
+    use symphonia::core::units::TimeBase;
+
+    // MKV / WebM uses timestamp_scale = 1_000_000 ns (1 ms ticks) while sample_rate is 48 kHz.
+    // Dividing n_frames by sample_rate wrongly yielded 210_000 / 48_000 = 4.375s ("00:04").
+    let mut webm_cp = CodecParameters::new();
+    webm_cp
+        .with_sample_rate(48_000)
+        .with_time_base(TimeBase::new(1_000_000, 1_000_000_000))
+        .with_n_frames(210_000);
+    let webm_dur = symphonia_duration_secs(&webm_cp).expect("webm duration");
+    assert!(
+        (webm_dur - 210.0).abs() < 0.01,
+        "WebM/MKV duration must use time_base (expected 210s, got {})",
+        webm_dur
+    );
+
+    // MP4 with 90 kHz timescale and 44.1 kHz audio.
+    let mut mp4_cp = CodecParameters::new();
+    mp4_cp
+        .with_sample_rate(44_100)
+        .with_time_base(TimeBase::new(1, 90_000))
+        .with_n_frames(18_000_000);
+    let mp4_dur = symphonia_duration_secs(&mp4_cp).expect("mp4 duration");
+    assert!(
+        (mp4_dur - 200.0).abs() < 0.01,
+        "MP4 duration must use mdhd time_base (expected 200s, got {})",
+        mp4_dur
+    );
+}
+
+#[test]
+fn probe_media_webm_opus_reports_exact_duration_for_short_and_long_tracks() {
+    if !has_ffmpeg_and_ffprobe() {
+        return;
+    }
+
+    let unique = format!(
+        "orchestria_webm_dur_probe_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    fs::create_dir_all(&root).unwrap();
+
+    for target_secs in [45u64, 200u64] {
+        let path = root.join(format!("orchestria_stream_test_{}s.webm", target_secs));
+        let st = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:sample_rate=48000:duration={}", target_secs),
+                "-ac",
+                "2",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "32k",
+            ])
+            .arg(&path)
+            .status()
+            .expect("ffmpeg webm opus");
+        assert!(st.success(), "ffmpeg must create {}s webm fixture", target_secs);
+
+        let props = probe_media(&path).expect("probe_media must succeed on webm opus");
+        let dur = props.duration_secs.expect("duration_secs must be present");
+        assert!(
+            dur.abs_diff(target_secs) <= 2,
+            "WebM/Opus {}s track probed as {}s (regression to ~00:04 bug!)",
+            target_secs,
+            dur
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

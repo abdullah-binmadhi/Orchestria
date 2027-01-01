@@ -17,10 +17,11 @@ pub use cache::{
     StreamCacheStore,
 };
 pub use matches::{describe_playback_source, parse_ytdlp_search_json_lines, StreamMatchCandidate};
+pub(crate) use probe::symphonia_duration_secs;
 pub use probe::{probe_media, AudioQualityTier, MediaProperties};
 
 const STREAM_CACHE_MAX_BYTES: u64 = 500 * 1024 * 1024;
-pub const STREAM_CACHE_PROBE_SCHEMA_VERSION: u32 = 2;
+pub const STREAM_CACHE_PROBE_SCHEMA_VERSION: u32 = 3;
 
 pub fn normalize_query(query: &str) -> String {
     query
@@ -257,18 +258,36 @@ impl StreamResolver {
         title: &str,
         limit: usize,
     ) -> Result<Vec<StreamMatchCandidate>, String> {
-        let count = limit.clamp(1, 10);
         let clean_artist = artist.trim();
         let clean_title = title.trim();
-        let search_expr = if !clean_artist.is_empty()
+        let raw_query = if !clean_artist.is_empty()
             && !clean_artist.eq_ignore_ascii_case("search query")
             && !clean_title.is_empty()
         {
-            format!("ytsearch{}:{} - {}", count, clean_artist, clean_title)
+            format!("{} - {}", clean_artist, clean_title)
         } else if !clean_title.is_empty() {
-            format!("ytsearch{}:{}", count, clean_title)
+            clean_title.to_string()
         } else {
             return Err("No track query available to search alternative matches.".to_string());
+        };
+        Self::search_alternative_matches_query(&raw_query, limit)
+    }
+
+    /// Queries `yt-dlp` on demand for selectable alternative recordings matching an arbitrary
+    /// user-refined query (or direct stream URL).
+    pub fn search_alternative_matches_query(
+        raw_query: &str,
+        limit: usize,
+    ) -> Result<Vec<StreamMatchCandidate>, String> {
+        let count = limit.clamp(1, 12);
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() {
+            return Err("Enter a search query to find alternative matches.".to_string());
+        }
+        let search_expr = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            format!("ytsearch{}:{}", count, trimmed)
         };
         let mut cmd = crate::harvest::yt_dlp::build_ytdlp_command();
         cmd.args([
@@ -293,7 +312,7 @@ impl StreamResolver {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let matches = parse_ytdlp_search_json_lines(&stdout);
         if matches.is_empty() {
-            return Err("No alternative recordings found for this track.".to_string());
+            return Err("No alternative recordings found for this query.".to_string());
         }
         Ok(matches)
     }

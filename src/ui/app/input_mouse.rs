@@ -78,6 +78,7 @@ impl App {
             .or_else(|| self.handle_settings_modal_mouse(mouse))
             .or_else(|| self.handle_download_modal_mouse(mouse))
             .or_else(|| self.handle_streaming_modal_mouse(mouse))
+            .or_else(|| self.handle_unified_settings_modal_mouse(mouse))
     }
 
     fn handle_header_mouse(&mut self, mouse: MouseEvent) -> bool {

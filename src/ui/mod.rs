@@ -2,6 +2,7 @@
 
 pub mod account_modal;
 pub mod app;
+pub mod app_settings;
 pub mod audio_diagnostics_modal;
 pub mod audio_settings_modal;
 pub mod context_menu;
@@ -19,6 +20,7 @@ pub mod nicotine_modal;
 mod phase1_baseline;
 pub mod preset_modal;
 pub mod saved_playlists_modal;
+pub mod settings_modal;
 pub mod setup_modal;
 pub mod streaming_hub;
 pub mod theme;

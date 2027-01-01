@@ -358,6 +358,10 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
             "Switch workspace (Downloads, EQ & Sound, Stream)",
         ));
         r.push(HelpRow::Binding(
+            "\\ / :settings",
+            "Open Settings popup with workstation subtabs",
+        ));
+        r.push(HelpRow::Binding(
             "? / [ Keybinds ]",
             "Open or close this shortcuts window",
         ));

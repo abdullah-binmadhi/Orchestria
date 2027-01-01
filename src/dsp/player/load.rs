@@ -82,8 +82,12 @@ impl TrackPlayer {
 
         self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
         self.stream_ring.clear();
+        self.stream_ring.set_total_frames_hint(0);
         if let Ok(mut sp) = self.streaming_path.lock() {
             *sp = None;
+        }
+        if let Ok(mut dh) = self.streaming_duration_hint.lock() {
+            *dh = None;
         }
         if let Ok(mut src_guard) = self.source_samples.lock() {
             *src_guard = Some((decoded_stereo, original_rate));
@@ -153,8 +157,12 @@ impl TrackPlayer {
         Self::set_playing_for_gen(&self.session_play_state, state.generation, false);
         self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
         self.stream_ring.clear();
+        self.stream_ring.set_total_frames_hint(0);
         if let Ok(mut sp) = self.streaming_path.lock() {
             *sp = None;
+        }
+        if let Ok(mut dh) = self.streaming_duration_hint.lock() {
+            *dh = None;
         }
         if let Ok(mut src_guard) = self.source_samples.lock() {
             *src_guard = Some((samples, src_rate));
@@ -211,9 +219,28 @@ impl TrackPlayer {
             };
             let old_pos = self.position.load(Ordering::SeqCst);
             let pos_secs = (old_pos as f64 / old_rate as f64) as f32;
+            let dur_hint = self
+                .streaming_duration_hint
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .or_else(|| {
+                    let tf = self.stream_ring.total_frames_hint();
+                    (tf > 0).then_some(tf as f32 / old_rate as f32)
+                });
+            // Rescale total_frames_hint to the new target rate cleanly on reopen.
+            self.stream_ring.set_total_frames_hint(0);
             let path_opt = self.streaming_path.lock().ok().and_then(|g| g.clone());
             if let Some(path) = path_opt {
-                self.start_streaming_session(path, pos_secs, was_playing, owner, entry_id, ctx_id);
+                self.start_streaming_session_with_duration_hint(
+                    path,
+                    pos_secs,
+                    was_playing,
+                    owner,
+                    entry_id,
+                    ctx_id,
+                    dur_hint,
+                );
             }
             return;
         }
@@ -333,6 +360,10 @@ impl TrackPlayer {
         self.is_loading.store(false, Ordering::Release);
         self.playback_mode.store(MODE_IN_MEMORY, Ordering::Release);
         self.stream_ring.clear();
+        self.stream_ring.set_total_frames_hint(0);
+        if let Ok(mut dh) = self.streaming_duration_hint.lock() {
+            *dh = None;
+        }
         let sr = self.target_sample_rate.load(Ordering::Relaxed).max(8000);
         if let Ok(mut src_guard) = self.source_samples.lock() {
             *src_guard = Some((samples.clone(), sr));
