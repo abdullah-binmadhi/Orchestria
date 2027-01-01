@@ -2,6 +2,8 @@
 
 pub mod account_modal;
 pub mod app;
+pub mod audio_diagnostics_modal;
+pub mod audio_settings_modal;
 pub mod context_menu;
 pub mod downloader;
 pub mod exit_modal;

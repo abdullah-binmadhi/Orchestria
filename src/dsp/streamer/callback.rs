@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{Device, Stream, StreamConfig};
 
-use super::types::{now_epoch_ms, TestToneMode};
+use super::types::{monotonic_ms_from, now_epoch_ms, CallbackLiveness, TestToneMode};
 use super::AudioStreamer;
 use crate::dsp::analysis_worker::AnalysisProducer;
 use crate::dsp::callback_metrics::{CallbackMetrics, SnapshotWriter};
@@ -99,10 +99,18 @@ pub struct OutputCallbackFactory {
 }
 
 impl OutputCallbackFactory {
-    /// Builds the production real-time output callback closure.
-    /// Moves owned DSP/ring resources out of handoff slots BEFORE returning the closure so
-    /// zero mutex locks occur inside the callback.
+    /// Builds the production real-time output callback closure with a default generation-1 liveness tracker.
     pub fn build_cb(&self) -> impl FnMut(&mut [f32]) + Send + 'static {
+        self.build_cb_with_liveness(Arc::new(CallbackLiveness::new(1)))
+    }
+
+    /// Builds the production real-time output callback closure bound to a generation-scoped
+    /// [`CallbackLiveness`] tracker. Moves owned DSP/ring resources out of handoff slots BEFORE
+    /// returning the closure so zero mutex locks occur inside the callback.
+    pub fn build_cb_with_liveness(
+        &self,
+        liveness: Arc<CallbackLiveness>,
+    ) -> impl FnMut(&mut [f32]) + Send + 'static {
         let reader = self.reader_handoff.lock().ok().and_then(|mut g| g.take());
         let pipe = self.pipe_handoff.lock().ok().and_then(|mut g| g.take());
         let param_rx = self.param_rx_handoff.lock().ok().and_then(|mut g| g.take());
@@ -155,7 +163,12 @@ impl OutputCallbackFactory {
         move |data: &mut [f32]| {
             // Measure the COMPLETE callback starting BEFORE parameter bank application.
             let cb_t0 = std::time::Instant::now();
+            let mono_now = monotonic_ms_from(cb_t0);
             res.active = true;
+            // Tick generation-scoped liveness BEFORE pause early-return so both paused streams
+            // and silent tracks prove real hardware clocking for this exact stream generation.
+            liveness.record_callback(mono_now);
+            last_cb_arc.store(mono_now, Ordering::Release);
 
             if !rt_promoted {
                 crate::dsp::rt_priority::promote_audio_thread_realtime(10.0);
@@ -286,7 +299,6 @@ impl OutputCallbackFactory {
             let elapsed_ns = cb_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             callback_metrics.record(elapsed_ns, budget_ns);
             dsp_load_arc.store(callback_metrics.load_per_mille().max(1), Ordering::Relaxed);
-            last_cb_arc.store(now_ms, Ordering::Release);
         }
     }
 }

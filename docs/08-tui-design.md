@@ -36,6 +36,17 @@ If another instance is saving, the editor keeps your draft. Retry **Apply** afte
 the current default for every workstation. Invalid entries fall back to Original and
 the editor reports a warning so the file can be repaired before saving.
 
+## Automatic Audio Buffering & Recovery UI (v1.6.0)
+
+Audio Output reads exclusively from immutable `EngineSnapshot` and `DiagnosticSnapshot` data
+with device enumeration moved off the UI thread. The **Responsiveness & Health** card surfaces
+**Healthy / Paused / Connecting**, **Recovering**, **Output Unavailable**, and **System Capture
+Unavailable** states across wide, narrow (`<48` cols wrapped), `Stacked`, and `Readings` (`28×8`)
+geometries. Press `s` (`:audio`) for **Advanced Audio Settings** (local draft until **Apply**,
+atomic `audio-buffering.json` persistence, zero hardware stream restarts) and `d` (`:audio-details`)
+for **Audio Diagnostics & Recovery Details** with a bounded anonymized event ring and clipboard
+summary export.
+
 ## Historical Textual design
 
 > **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).

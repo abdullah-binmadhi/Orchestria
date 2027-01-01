@@ -2,7 +2,6 @@
 
 use super::actions::AppAction;
 use super::App;
-use crate::dsp::streamer::AudioStreamer;
 use crate::ui::mode_modal::WorkstationMode;
 use crate::ui::preset_modal::PresetModalState;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -260,10 +259,10 @@ impl App {
             }
             KeyCode::Char('s')
                 if self.active_mode == WorkstationMode::SystemEq
-                    && self.active_tab != 3
+                    && self.active_tab == 2
                     && !key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
-                self.dispatch_action(AppAction::CycleSyncMode);
+                self.dispatch_action(AppAction::OpenAudioSettings);
                 return KeyOutcome::Continue;
             }
             KeyCode::Char('b') | KeyCode::Char('B')
@@ -313,6 +312,15 @@ impl App {
             }
             KeyCode::Char('d')
                 if self.active_mode == WorkstationMode::SystemEq
+                    && self.active_tab == 2
+                    && !key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                self.dispatch_action(AppAction::OpenAudioDiagnostics);
+                return KeyOutcome::Continue;
+            }
+            KeyCode::Char('d')
+                if self.active_mode == WorkstationMode::SystemEq
+                    && self.active_tab != 2
                     && !key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
                 let dev = self.streamer.cycle_output_device();
@@ -328,6 +336,7 @@ impl App {
             {
                 let (dev, changed) = self.streamer.rescan_output_devices(true);
                 self.sync_active_transducer_gear();
+                let count = self.streamer.engine_snapshot().available_outputs.len();
                 if changed {
                     self.set_status(&format!(
                         "Rescanned hardware bus -> Active Output switched to [{}]",
@@ -336,8 +345,7 @@ impl App {
                 } else {
                     self.set_status(&format!(
                         "Hardware bus rescanned: [{}] active ({} outputs detected)",
-                        dev,
-                        AudioStreamer::available_output_names().len()
+                        dev, count
                     ));
                 }
                 return KeyOutcome::Continue;
@@ -366,10 +374,17 @@ impl App {
                     && self.active_tab == 2
                     && !key.modifiers.contains(KeyModifiers::SHIFT) =>
             {
-                self.streamer.force_resync();
-                self.set_status(
-                    "Pure Rust Master Clock PLL forced re-sync (Phase & Cushion reset)",
-                );
+                let snap = self.streamer.engine_snapshot();
+                if matches!(snap.phase, crate::dsp::streamer::EnginePhase::Unavailable) {
+                    self.dispatch_action(AppAction::RecoverAudio);
+                } else if snap.is_capture_fallback() {
+                    self.dispatch_action(AppAction::RetryCapture);
+                } else {
+                    self.streamer.force_resync();
+                    self.set_status(
+                        "Software buffer re-synced cleanly (hardware stream untouched).",
+                    );
+                }
                 return KeyOutcome::Continue;
             }
             _ => {}

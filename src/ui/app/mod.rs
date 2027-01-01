@@ -91,7 +91,12 @@ pub struct SystemEqHitboxes {
     pub routing_device_rows: Vec<(String, Rect)>,
     pub routing_auto_btn: Rect,
     pub routing_refresh_btn: Rect,
-    pub routing_sync_btns: [Rect; 4],
+    pub routing_advanced_btn: Rect,
+    pub routing_details_btn: Rect,
+    pub routing_recover_btn: Rect,
+    pub routing_choose_output_btn: Rect,
+    pub routing_retry_capture_btn: Rect,
+    pub routing_use_auto_btn: Rect,
     pub routing_resync_btn: Rect,
     pub routing_pause_btn: Rect,
     pub routing_hearing_limit_btn: Rect,
@@ -162,6 +167,9 @@ pub struct App {
     routing_cell_aspect: f32,
     pub hearing_safety: crate::dsp::hearing_safety::HearingSafetyTracker,
     pub hearing_modal: crate::ui::hearing_modal::HearingSafetyModal,
+    pub audio_settings_modal: Option<crate::ui::audio_settings_modal::AudioSettingsModal>,
+    pub audio_diagnostics_modal: crate::ui::audio_diagnostics_modal::AudioDiagnosticsModal,
+    pub(super) audio_settings_dialog_seq: u64,
     pub(super) cached_os_volume: (Option<Instant>, f32),
     #[cfg(all(target_os = "linux", not(test)))]
     pub(super) os_vol_rx: Option<std::sync::mpsc::Receiver<f32>>,
@@ -400,6 +408,9 @@ impl App {
             routing_cell_aspect: layout::FALLBACK_ASPECT,
             hearing_safety: crate::dsp::hearing_safety::HearingSafetyTracker::load(),
             hearing_modal: crate::ui::hearing_modal::HearingSafetyModal::new(),
+            audio_settings_modal: None,
+            audio_diagnostics_modal: crate::ui::audio_diagnostics_modal::AudioDiagnosticsModal::default(),
+            audio_settings_dialog_seq: 0,
             cached_os_volume: (None, 0.70),
             #[cfg(all(target_os = "linux", not(test)))]
             os_vol_rx: None,
@@ -508,6 +519,9 @@ impl App {
             routing_cell_aspect: layout::FALLBACK_ASPECT,
             hearing_safety: crate::dsp::hearing_safety::HearingSafetyTracker::default(),
             hearing_modal: crate::ui::hearing_modal::HearingSafetyModal::new(),
+            audio_settings_modal: None,
+            audio_diagnostics_modal: crate::ui::audio_diagnostics_modal::AudioDiagnosticsModal::default(),
+            audio_settings_dialog_seq: 0,
             cached_os_volume: (None, 0.70),
             #[cfg(all(target_os = "linux", not(test)))]
             os_vol_rx: None,
@@ -724,6 +738,8 @@ impl App {
                 || self.gear_modal.is_open
                 || self.preset_modal.is_active()
                 || self.nicotine_modal.is_open
+                || self.audio_settings_modal.is_some()
+                || self.audio_diagnostics_modal.is_open
                 || self.layout_modal.is_some();
             let busy_for_auto_relaunch = self.streamer.player.is_playing()
                 || self.downloader.queue.jobs.iter().any(|j| {
@@ -806,7 +822,10 @@ impl App {
             if let Some(ev) = next_event {
                 match ev {
                     Event::Resize(_, _) => self.routing_cell_aspect = layout::cell_aspect(),
-                    Event::Paste(_) if self.layout_modal.is_some() => {}
+                    Event::Paste(_)
+                        if self.layout_modal.is_some()
+                            || self.audio_settings_modal.is_some()
+                            || self.audio_diagnostics_modal.is_open => {}
                     Event::Paste(text) => {
                         if self.nicotine_modal.is_open && !self.nicotine_modal.is_connecting {
                             let clean = text.trim();
@@ -1083,6 +1102,20 @@ impl App {
                 &gear,
                 os_vol,
             );
+        }
+
+        // Render Advanced Audio Settings modal (below Details so Details can open on top)
+        if let Some(ref mut modal) = self.audio_settings_modal {
+            let snap = self.streamer.engine_snapshot();
+            modal.sync_snapshot(&snap);
+            modal.render(f, f.area(), &self.theme, &snap);
+        }
+
+        // Render Audio Diagnostics & Recovery Details modal on top of Audio Settings
+        if self.audio_diagnostics_modal.is_open {
+            let snap = self.streamer.engine_snapshot();
+            self.audio_diagnostics_modal
+                .render(f, f.area(), &self.theme, &snap);
         }
 
         // Render Keybinds Popup above all modals if open

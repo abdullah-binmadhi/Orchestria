@@ -5,24 +5,35 @@
 //! - Windows: Isolated virtual audio endpoint + WASAPI capture & playback (zero echo).
 //! - Linux: User-space PipeWire/PulseAudio null-sink (`Orchestria_Audio.monitor`, zero echo, zero sudo).
 
+pub mod buffering;
 pub mod callback;
 mod capture;
 mod devices;
 mod health;
 mod platform;
+pub mod recovery;
+pub mod snapshot;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
+pub use buffering::{
+    BufferingMode, BufferingPolicy, BufferingPreference, ResolvedTarget, RouteConstraints,
+};
 pub use platform::{
     get_macos_default_output_id, get_macos_device_id_by_keyword, restore_system_output,
     set_macos_system_output_to_blackhole, set_macos_system_output_to_device_id,
     set_macos_system_output_to_hardware,
 };
+pub use recovery::{
+    CaptureStatus, DiagnosticEvent, EnginePhase, ErrorStage, RecoveryConfig, StageError,
+};
+pub use snapshot::EngineSnapshot;
 pub use types::{
-    is_external_usb_dac_name, AudioEngineType, AudioHealthState, AudioSourcePriority,
-    CaptureBackendKind, IpcListenerStatus, NegotiatedFormat, SyncMode, TestToneMode,
+    is_external_usb_dac_name, monotonic_ms, AudioEngineType, AudioHealthState, AudioSourcePriority,
+    CallbackLiveness, CaptureBackendKind, IpcListenerStatus, NegotiatedFormat, SyncMode,
+    TestToneMode,
 };
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -32,6 +43,7 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{Stream, StreamConfig};
 
 use super::analysis_worker::AnalysisWorker;
+use super::buffering_storage::{load_buffering_policy, BufferingLoadSource};
 use super::callback_metrics::{create_snapshot_channel, CallbackMetrics, SnapshotReader};
 use super::servo::{create_servo_ring_buffer, ServoControl, ServoWriter};
 use super::shm_capture::ShmCaptureHandle;
@@ -39,7 +51,35 @@ use super::{
     create_param_slot_channel, AudioPipeline, DiagnosticSnapshot, ParamSlotProducer,
     TelemetrySnapshot,
 };
-use types::now_epoch_ms;
+
+/// Transactional staging bundle built BEFORE replacing any live `AudioStreamer` state.
+/// If stream open fails at any stage, `Drop` cleanly tears down the staged analysis worker
+/// and resampler worker without touching the active route or leaking resources.
+struct CandidateSession {
+    committed: bool,
+    generation: u64,
+    sample_rate: u32,
+    servo_ctrl: ServoControl,
+    param_tx: Option<ParamSlotProducer>,
+    analysis_worker: Option<AnalysisWorker>,
+    ipc_server: Option<Arc<super::transport::IpcAudioServer>>,
+    telemetry_rx: Option<SnapshotReader<TelemetrySnapshot>>,
+    liveness: Arc<CallbackLiveness>,
+}
+
+impl Drop for CandidateSession {
+    fn drop(&mut self) {
+        if !self.committed {
+            if let Some(mut worker) = self.analysis_worker.take() {
+                worker.stop();
+            }
+            if let Some(ipc) = self.ipc_server.take() {
+                ipc.stop();
+            }
+            self.servo_ctrl.shutdown_resampler_worker();
+        }
+    }
+}
 
 pub struct AudioStreamer {
     pub sync_mode: SyncMode,
@@ -62,8 +102,10 @@ pub struct AudioStreamer {
     pub selected_output_name: Option<String>,
     pub user_pinned_output: bool,
     known_output_devices: Vec<String>,
+    active_output_label: String,
     last_hotplug_probe_ms: u64,
     last_retry_ms: u64,
+    last_capture_retry_mono_ms: u64,
     retry_backoff_ms: u64,
     pub saved_physical_output_id: Option<u32>,
     pub ipc_server: Option<Arc<super::transport::IpcAudioServer>>,
@@ -80,10 +122,21 @@ pub struct AudioStreamer {
     telemetry_reader: SnapshotReader<TelemetrySnapshot>,
     callback_metrics: Arc<CallbackMetrics>,
     analysis_worker: Option<AnalysisWorker>,
+    active_liveness: Option<Arc<CallbackLiveness>>,
+    route_generation: u64,
+    recovery: recovery::RecoveryStateMachine,
+    buffering: buffering::AdaptiveBufferingController,
+    buffering_load_source: BufferingLoadSource,
+    buffering_storage_warning: Option<String>,
+    probe_worker: snapshot::DeviceProbeWorker,
+    last_probe_revision: u64,
+    last_health_tick_mono_ms: u64,
+    last_obs_underruns: u64,
+    last_obs_overflows: u64,
+    last_obs_deadline_misses: u64,
     health_state: AudioHealthState,
     pending_health_notice: Option<String>,
     started_at_epoch_ms: u64,
-    fast_boot_retries: u8,
     last_underrun_sample: (u64, u64),
     recent_underrun_buckets: [(u64, u64); 5],
     recent_underrun_cursor: usize,
@@ -104,15 +157,40 @@ impl AudioStreamer {
     pub fn new(mut pipeline: AudioPipeline) -> Self {
         platform::silence_audio_stderr();
         let sr = pipeline.sample_rate;
+        let sr_u32 = sr.round().max(8000.0) as u32;
         let saved_flavor = crate::dsp::volume_storage::load_dac_flavor_setting();
         pipeline.set_dac_flavor(saved_flavor);
         let initial_outputs = Self::available_output_names();
         let default_output = initial_outputs.first().cloned();
+        let initial_os_default = platform::live_os_default_output_name();
+        let active_output_label = default_output
+            .clone()
+            .unwrap_or_else(|| "Default Output".to_string());
         let initial_chip =
             super::hardware_detect::HardwareChipProfile::detect(default_output.as_deref());
-        let now_ms = now_epoch_ms();
+        let now_mono = monotonic_ms();
+
+        let loaded_buffering = load_buffering_policy();
+        let initial_sync_mode = loaded_buffering.policy.approx_sync_mode();
+        let initial_constraints = RouteConstraints {
+            input_sample_rate: sr_u32,
+            output_sample_rate: sr_u32,
+            platform_floor_frames: platform::min_safe_target_frames(),
+            observed_hw_frames: 512,
+            producer_block_frames: 256,
+            ring_capacity_frames: 32_768,
+            game_mode_active: pipeline.enhancer.game_mode,
+        };
+        let buffering_ctrl = buffering::AdaptiveBufferingController::new(
+            loaded_buffering.policy,
+            initial_constraints,
+            active_output_label.clone(),
+            now_mono,
+        );
+        let pending_notice = loaded_buffering.warning.clone();
+
         Self {
-            sync_mode: crate::dsp::volume_storage::load_sync_mode_setting(),
+            sync_mode: initial_sync_mode,
             engine_type: AudioEngineType::PureRustIpc,
             is_running: Arc::new(AtomicBool::new(false)),
             want_running: Arc::new(AtomicBool::new(false)),
@@ -134,9 +212,11 @@ impl AudioStreamer {
             selected_input_name: None,
             selected_output_name: None,
             user_pinned_output: false,
-            known_output_devices: initial_outputs,
-            last_hotplug_probe_ms: now_ms,
+            known_output_devices: initial_outputs.clone(),
+            active_output_label,
+            last_hotplug_probe_ms: now_mono,
             last_retry_ms: 0,
+            last_capture_retry_mono_ms: 0,
             retry_backoff_ms: 2000,
             saved_physical_output_id: None,
             ipc_server: None,
@@ -153,10 +233,21 @@ impl AudioStreamer {
             telemetry_reader: create_snapshot_channel(TelemetrySnapshot::default()).1,
             callback_metrics: Arc::new(CallbackMetrics::new()),
             analysis_worker: None,
+            active_liveness: None,
+            route_generation: 0,
+            recovery: recovery::RecoveryStateMachine::default(),
+            buffering: buffering_ctrl,
+            buffering_load_source: loaded_buffering.source,
+            buffering_storage_warning: loaded_buffering.warning,
+            probe_worker: snapshot::DeviceProbeWorker::spawn(initial_outputs, initial_os_default),
+            last_probe_revision: 1,
+            last_health_tick_mono_ms: now_mono,
+            last_obs_underruns: 0,
+            last_obs_overflows: 0,
+            last_obs_deadline_misses: 0,
             health_state: AudioHealthState::Connecting,
-            pending_health_notice: None,
+            pending_health_notice: pending_notice,
             started_at_epoch_ms: 0,
-            fast_boot_retries: 0,
             last_underrun_sample: (0, 0),
             recent_underrun_buckets: [(0, 0); 5],
             recent_underrun_cursor: 0,
@@ -193,6 +284,22 @@ impl AudioStreamer {
 
     pub fn negotiated_format(&self) -> NegotiatedFormat {
         self.negotiated_format
+    }
+
+    pub fn route_generation(&self) -> u64 {
+        self.route_generation
+    }
+
+    pub fn buffering_policy(&self) -> BufferingPolicy {
+        self.buffering.policy()
+    }
+
+    pub fn buffering_load_source(&self) -> &BufferingLoadSource {
+        &self.buffering_load_source
+    }
+
+    pub fn request_device_refresh(&self) {
+        self.probe_worker.request_probe();
     }
 
     /// Prepares all biquad and enhancer filter coefficients OFF-THREAD on the control thread
@@ -271,7 +378,7 @@ impl AudioStreamer {
             } else {
                 (
                     0,
-                    self.sync_mode.target_frames(),
+                    self.buffering.current_target_frames(),
                     0,
                     0.0,
                     super::servo::FrameAccountingSnapshot {
@@ -405,6 +512,8 @@ impl AudioStreamer {
         TestToneMode::from_u8(self.test_tone_mode.load(Ordering::Relaxed))
     }
 
+    /// Toggles pause cleanly without synthesizing fake callback timestamps.
+    /// Real hardware callbacks update [`CallbackLiveness`] before pause early-return.
     pub fn toggle_pause(&self) -> bool {
         let next = !self.is_paused.load(Ordering::SeqCst);
         self.is_paused.store(next, Ordering::SeqCst);
@@ -412,10 +521,6 @@ impl AudioStreamer {
             self.player.pause();
         } else {
             self.player.play();
-            // Seed with current time on resume so poll_health grants a fresh startup grace
-            // window instead of treating last_cb == 0 as a never-started stall.
-            self.last_callback_epoch_ms
-                .store(now_epoch_ms(), Ordering::SeqCst);
         }
         next
     }
@@ -452,30 +557,87 @@ impl AudioStreamer {
         platform::sync_master_volume(self, safe_vol);
     }
 
-    /// Start native real-time audio output stream and (only if `input_capture_enabled`) system capture.
+    /// Start native real-time audio output stream transactionally (building a `CandidateSession`
+    /// and opening the OS stream BEFORE mutating active streamer state) and attach system capture
+    /// only if `input_capture_enabled`.
     pub fn start(&mut self) -> Result<(), String> {
         if self.is_running.load(Ordering::SeqCst) {
             self.want_running.store(true, Ordering::SeqCst);
             return Ok(());
         }
+        let now_mono = monotonic_ms();
         self.want_running.store(true, Ordering::SeqCst);
 
+        let avail_snapshot = self.probe_worker.snapshot().outputs;
+        let (gen, req_id) = match self.recovery.request_start(
+            now_mono,
+            self.selected_output_name.clone(),
+            self.user_pinned_output,
+            &avail_snapshot,
+        ) {
+            recovery::RecoveryAction::OpenCandidate {
+                generation,
+                request_id,
+                ..
+            } => (generation, request_id),
+            recovery::RecoveryAction::EnterUnavailable { error }
+            | recovery::RecoveryAction::QuarantineHungOpen { error, .. } => {
+                self.health_state = AudioHealthState::Unavailable(error.summary());
+                return Err(error.summary());
+            }
+            _ => (
+                self.recovery.generation().max(self.route_generation + 1),
+                self.recovery.request_id(),
+            ),
+        };
+
+        match self.open_candidate_and_commit(now_mono, gen, req_id) {
+            Ok(()) => Ok(()),
+            Err(stage_err) => {
+                let avail = self.probe_worker.snapshot().outputs;
+                let act = self.recovery.on_open_failed(
+                    monotonic_ms(),
+                    gen,
+                    req_id,
+                    stage_err.clone(),
+                    &avail,
+                );
+                match act {
+                    recovery::RecoveryAction::EnterUnavailable { ref error }
+                    | recovery::RecoveryAction::QuarantineHungOpen { ref error, .. } => {
+                        self.health_state = AudioHealthState::Unavailable(error.summary());
+                    }
+                    _ => {
+                        self.health_state = AudioHealthState::Reconnecting;
+                    }
+                }
+                Err(stage_err.summary())
+            }
+        }
+    }
+
+    /// Internal transactional stream open used by both `start()` and bounded recovery attempts.
+    pub(super) fn open_candidate_and_commit(
+        &mut self,
+        now_mono: u64,
+        generation: u64,
+        request_id: u64,
+    ) -> Result<(), StageError> {
         platform::before_start();
 
         let (_in_dev, out_dev) = self.find_devices();
-        let out_dev = out_dev.ok_or_else(|| "No output playback device found".to_string())?;
+        let out_dev = out_dev.ok_or_else(|| {
+            StageError::new(
+                ErrorStage::Enumerate,
+                "No output playback device found",
+                true,
+            )
+        })?;
 
         platform::prepare_output_device(self, &out_dev);
 
-        if let Ok(dev_name) = out_dev.name() {
-            let detected = super::hardware_detect::HardwareChipProfile::detect(Some(&dev_name));
-            self.update_chip_profile(detected);
-        }
-
-        let dev_name_lower = out_dev
-            .name()
-            .map(|n| n.trim().to_lowercase())
-            .unwrap_or_default();
+        let out_name = out_dev.name().unwrap_or_default();
+        let dev_name_lower = out_name.trim().to_lowercase();
         let is_linux_pipewire = cfg!(target_os = "linux")
             && (dev_name_lower == "pipewire"
                 || dev_name_lower == "default"
@@ -502,103 +664,70 @@ impl AudioStreamer {
                 .map(|c| c.sample_rate().0)
                 .unwrap_or(48000)
         };
-        let channels = 2;
-        let requested_hw_frames = self.sync_mode.hardware_buffer_frames();
-        let buffer_size = if is_linux_pipewire {
-            cpal::BufferSize::Default
-        } else {
-            match requested_hw_frames {
-                Some(frames) => cpal::BufferSize::Fixed(frames),
-                None => cpal::BufferSize::Default,
-            }
-        };
+        let channels = 2u16;
+
+        // Always let the operating system negotiate the hardware buffer (`BufferSize::Default`).
         let mut config = StreamConfig {
             channels,
             sample_rate: cpal::SampleRate(sample_rate),
-            buffer_size,
+            buffer_size: cpal::BufferSize::Default,
         };
 
-        let mut audio_pipe = if let Ok(mut pipe) = self.pipeline.lock() {
-            pipe.set_sample_rate(sample_rate as f32);
-            pipe.clone()
+        // Clone pipeline at candidate sample rate WITHOUT mutating `self.pipeline` until open succeeds.
+        let mut audio_pipe = if let Ok(pipe) = self.pipeline.lock() {
+            let mut cloned = pipe.clone();
+            cloned.set_sample_rate(sample_rate as f32);
+            cloned
         } else {
             AudioPipeline::new(sample_rate as f32)
         };
-        // Offload 2,048-point visualization FFT off the real-time audio callback to AnalysisWorker.
         audio_pipe.telemetry.defer_spectrum_fft = true;
         let initial_bank = audio_pipe.prepare_param_bank(0);
 
-        // Keep the in-memory TrackPlayer locked to the active hardware DAC sample rate
-        // so song playback speed, duration, and waveform timeline match wall-clock time 1:1.
-        self.player.set_target_sample_rate(sample_rate);
+        let route_constraints = RouteConstraints {
+            input_sample_rate: sample_rate,
+            output_sample_rate: sample_rate,
+            platform_floor_frames: platform::min_safe_target_frames(),
+            observed_hw_frames: self.active_hw_buffer_frames.load(Ordering::Relaxed).max(64),
+            producer_block_frames: 256,
+            ring_capacity_frames: 32_768,
+            game_mode_active: self.is_game_mode_enabled(),
+        };
+        let resolved = buffering::resolve_policy_target(&self.buffering.policy(), &route_constraints)
+            .map_err(|e| StageError::new(ErrorStage::Configure, e, false))?;
 
-        let effective_target = self
-            .sync_mode
-            .target_frames()
-            .max(platform::min_safe_target_frames());
-        let (writer, mut reader) = create_servo_ring_buffer(32768, effective_target);
-        let initial_resampler = if self.is_game_mode_enabled() {
-            crate::dsp::servo::ResamplingMode::FastHermite
-        } else {
-            self.sync_mode.recommended_resampler()
-        };
+        let (writer, mut reader) = create_servo_ring_buffer(32_768, resolved.effective_frames);
         let servo_ctrl = reader.control();
-        let initial_max_auto = if self.is_game_mode_enabled() {
-            512.max(effective_target)
-        } else {
-            2048
-        };
-        let start_now = now_epoch_ms();
-        servo_ctrl.set_user_target_frames(effective_target, initial_max_auto, start_now);
-        servo_ctrl.start_grace_window(start_now, 3_500);
-        reader.set_resampling_mode(initial_resampler);
-        self.servo_control = Some(servo_ctrl.clone());
+        servo_ctrl.set_user_target_frames(resolved.effective_frames, resolved.max_frames, now_mono);
+        servo_ctrl.start_grace_window(now_mono, buffering::TRANSITION_GRACE_MS);
+        reader.set_resampling_mode(resolved.effective_resampling);
 
         let (param_tx, param_rx) = create_param_slot_channel(32, initial_bank);
-        if let Ok(mut tx_guard) = self.param_tx.lock() {
-            *tx_guard = Some(param_tx);
-        }
-
-        if let Some(mut old_worker) = self.analysis_worker.take() {
-            old_worker.stop();
-        }
         let (analysis_worker, analysis_tx) = AnalysisWorker::spawn(sample_rate, 64);
-        self.analysis_worker = Some(analysis_worker);
-        self.callback_metrics.reset();
-
-        if let Some(old_ipc) = self.ipc_server.take() {
-            old_ipc.stop();
-        }
         let ipc = Arc::new(super::transport::IpcAudioServer::new_with_config(
             writer,
             sample_rate,
             super::transport::IpcSampleRatePolicy::ConvertToTarget,
         ));
-        let writer_arc = ipc.writer();
-        self.writer_handle = Some(writer_arc);
-        match ipc.start() {
-            Ok(()) => {
-                self.ipc_listener_status = IpcListenerStatus::Running;
-            }
-            Err(err) => {
-                let reason = ipc
-                    .last_start_error()
-                    .unwrap_or_else(|| format!("IPC listener failed to bind: {}", err));
-                self.ipc_listener_status = IpcListenerStatus::Failed(reason.clone());
-                self.pending_health_notice = Some(format!(
-                    "Local playback is ready, but external IPC listener failed to start ({})",
-                    reason
-                ));
-            }
-        }
-        self.ipc_server = Some(ipc);
+        let (telemetry_tx, telemetry_rx) = create_snapshot_channel(TelemetrySnapshot::default());
+        let liveness = Arc::new(CallbackLiveness::new(generation));
 
-        let out_name = out_dev.name().unwrap_or_default();
+        let mut candidate = CandidateSession {
+            committed: false,
+            generation,
+            sample_rate,
+            servo_ctrl: servo_ctrl.clone(),
+            param_tx: Some(param_tx),
+            analysis_worker: Some(analysis_worker),
+            ipc_server: Some(ipc),
+            telemetry_rx: Some(telemetry_rx),
+            liveness: Arc::clone(&liveness),
+        };
+
         let out_is_external_dac = is_external_usb_dac_name(&out_name);
         let callback_sr = sample_rate.max(8000) as f64;
         let needs_rebuild_out = Arc::clone(&self.needs_rebuild);
 
-        let (telemetry_tx, telemetry_rx) = create_snapshot_channel(TelemetrySnapshot::default());
         let factory = callback::OutputCallbackFactory {
             reader_handoff: Arc::new(Mutex::new(Some(reader))),
             pipe_handoff: Arc::new(Mutex::new(Some(audio_pipe))),
@@ -620,53 +749,158 @@ impl AudioStreamer {
             callback_sr,
             promote_rt_thread: !cfg!(test),
         };
-        let make_pcm_cb = move || factory.build_cb();
+        let cb_liveness = Arc::clone(&liveness);
+        let make_pcm_cb = move || factory.build_cb_with_liveness(Arc::clone(&cb_liveness));
 
-        platform::open_output_stream(
+        // Open OS output stream BEFORE mutating active AudioStreamer resources.
+        // On failure, `candidate` drops and cleans up its staged workers cleanly.
+        if let Err(err_msg) = platform::open_output_stream(
             self,
             out_dev,
             &mut config,
             sample_rate,
             is_linux_pipewire,
-            requested_hw_frames,
+            None,
             needs_rebuild_out,
             make_pcm_cb,
-        )?;
-        self.telemetry_reader = telemetry_rx;
+        ) {
+            let stage = if err_msg.starts_with("HUNG_OPEN:") {
+                ErrorStage::HungOpen
+            } else if err_msg.contains("play") {
+                ErrorStage::Play
+            } else {
+                ErrorStage::Build
+            };
+            let transient = stage != ErrorStage::HungOpen;
+            return Err(StageError::new(stage, err_msg, transient));
+        }
+
+        // === COMMIT TRANSACTION ===
+        candidate.committed = true;
+        self.route_generation = candidate.generation;
+
+        if let Ok(mut pipe) = self.pipeline.lock() {
+            pipe.set_sample_rate(candidate.sample_rate as f32);
+        }
+        self.player.set_target_sample_rate(candidate.sample_rate);
+        if !out_name.is_empty() {
+            let detected = super::hardware_detect::HardwareChipProfile::detect(Some(&out_name));
+            self.update_chip_profile(detected);
+            self.active_output_label = out_name.clone();
+        }
+
+        // Retire previous workers cleanly before installing the committed ones.
+        if let Some(mut old_worker) = self.analysis_worker.take() {
+            old_worker.stop();
+        }
+        if let Some(old_ipc) = self.ipc_server.take() {
+            old_ipc.stop();
+        }
+        if let Some(old_ctrl) = self.servo_control.take() {
+            old_ctrl.shutdown_resampler_worker();
+        }
+
+        self.servo_control = Some(candidate.servo_ctrl.clone());
+        if let Ok(mut tx_guard) = self.param_tx.lock() {
+            *tx_guard = candidate.param_tx.take();
+        }
+        self.analysis_worker = candidate.analysis_worker.take();
+        if let Some(rx) = candidate.telemetry_rx.take() {
+            self.telemetry_reader = rx;
+        }
+        self.active_liveness = Some(Arc::clone(&candidate.liveness));
+        self.last_callback_epoch_ms.store(0, Ordering::Release);
+        self.callback_metrics.reset();
+
+        if let Some(ipc) = candidate.ipc_server.take() {
+            let writer_arc = ipc.writer();
+            self.writer_handle = Some(writer_arc);
+            match ipc.start() {
+                Ok(()) => {
+                    self.ipc_listener_status = IpcListenerStatus::Running;
+                }
+                Err(err) => {
+                    let reason = ipc
+                        .last_start_error()
+                        .unwrap_or_else(|| format!("IPC listener failed to bind: {}", err));
+                    self.ipc_listener_status = IpcListenerStatus::Failed(reason.clone());
+                    let _ = self.recovery.on_open_failed(
+                        monotonic_ms(),
+                        generation,
+                        request_id,
+                        StageError::new(ErrorStage::IpcBind, reason.clone(), false),
+                        &[],
+                    );
+                    self.pending_health_notice = Some(format!(
+                        "Local playback is ready, but external IPC listener failed to start ({})",
+                        reason
+                    ));
+                }
+            }
+            self.ipc_server = Some(ipc);
+        }
+
+        // Update buffering controller with the committed route & recall any volatile session hint.
+        let committed_device = self.active_output_label.clone();
+        self.buffering
+            .on_route_changed(committed_device.clone(), route_constraints, now_mono);
+        let hinted_target = self.buffering.current_target_frames();
+        if let Some(ref ctrl) = self.servo_control {
+            ctrl.set_target_frames_smooth(hinted_target);
+            ctrl.set_auto_cushion_bumped(self.buffering.is_adapted_above_base());
+        }
 
         self.negotiated_format = NegotiatedFormat {
             output_sample_rate: sample_rate,
             input_sample_rate: sample_rate,
             channels,
-            requested_buffer_frames: requested_hw_frames,
+            requested_buffer_frames: None,
             active_buffer_frames: self.active_hw_buffer_frames.load(Ordering::Relaxed),
-            fell_back_to_default_buffer: requested_hw_frames.is_some()
-                && matches!(config.buffer_size, cpal::BufferSize::Default),
+            fell_back_to_default_buffer: false,
         };
 
         self.is_running.store(true, Ordering::SeqCst);
-        self.started_at_epoch_ms = now_epoch_ms();
+        self.started_at_epoch_ms = types::now_epoch_ms();
+        self.last_obs_underruns = 0;
+        self.last_obs_overflows = 0;
+        self.last_obs_deadline_misses = 0;
         self.reset_underrun_window();
         self.health_state = AudioHealthState::Connecting;
+
+        self.recovery.on_open_succeeded(
+            monotonic_ms(),
+            generation,
+            request_id,
+            Some(committed_device),
+        );
 
         // Strictly honor `input_capture_enabled`: ONLY switch OS default output & capture when armed.
         if self.is_input_capture_enabled() {
             self.engine_type = AudioEngineType::PureRustIpc;
-            if let Err(reason) = self.activate_system_capture_streams() {
-                self.input_capture_enabled.store(false, Ordering::SeqCst);
-                self.engine_type = AudioEngineType::DirectHardware;
-                self.deactivate_system_capture_streams();
-                self.health_state = AudioHealthState::AppOnlyFallback(reason);
-            } else if let Some(ctrl) = &self.servo_control {
-                // Start the 3.5s grace window AFTER capture streams finish attaching
-                // so startup prefill / PipeWire routing never counts as user-facing hiccups.
-                ctrl.start_grace_window(now_epoch_ms(), 3_500);
-                self.reset_underrun_window();
+            match self.activate_system_capture_streams() {
+                Ok(kind) => {
+                    self.recovery
+                        .set_capture_status(CaptureStatus::Active(kind), monotonic_ms());
+                    if let Some(ctrl) = &self.servo_control {
+                        let now = monotonic_ms();
+                        ctrl.start_grace_window(now, buffering::TRANSITION_GRACE_MS);
+                        self.buffering.start_grace(now, buffering::TRANSITION_GRACE_MS);
+                        self.reset_underrun_window();
+                    }
+                }
+                Err(reason) => {
+                    self.input_capture_enabled.store(false, Ordering::SeqCst);
+                    self.engine_type = AudioEngineType::DirectHardware;
+                    self.deactivate_system_capture_streams();
+                    let _ = self.recovery.on_capture_failed(monotonic_ms(), reason.clone());
+                    self.health_state = AudioHealthState::AppOnlyFallback(reason);
+                }
             }
         } else {
             self.engine_type = AudioEngineType::DirectHardware;
             self.active_capture_backend = CaptureBackendKind::None;
-            // Ensure macOS isn't left stranded on an unread virtual device from an earlier session.
+            self.recovery
+                .set_capture_status(CaptureStatus::Inactive, monotonic_ms());
             platform::after_start_without_capture();
         }
 
@@ -675,12 +909,14 @@ impl AudioStreamer {
 
     pub fn stop(&mut self) {
         self.want_running.store(false, Ordering::SeqCst);
+        self.recovery.request_stop(monotonic_ms());
         let _ = self.player.cancel_decode();
         self.stop_internal();
     }
 
     fn stop_internal(&mut self) {
         self.is_running.store(false, Ordering::SeqCst);
+        self.active_liveness = None;
         if let Some(mut shm) = self.shm_capture.take() {
             shm.stop();
         }
@@ -709,9 +945,10 @@ impl AudioStreamer {
         self.started_at_epoch_ms = 0;
     }
 
-    /// Full termination on application exit: stops audio streams and restores OS default output cleanly.
+    /// Full termination on application exit: stops audio streams, probe worker, and restores OS default output cleanly.
     pub fn terminate(&mut self) {
         self.stop();
+        self.probe_worker.stop();
         platform::terminate_platform(self);
     }
 }

@@ -65,12 +65,16 @@ pub fn volume_config_path() -> PathBuf {
 
 /// Loads the full persistent volume/audio configuration from disk, falling back to safe defaults.
 pub fn load_config() -> VolumeConfig {
-    let path = volume_config_path();
+    load_config_from_path(&volume_config_path())
+}
+
+/// Loads a `VolumeConfig` from an explicit file path, falling back to safe defaults.
+pub fn load_config_from_path(path: &std::path::Path) -> VolumeConfig {
     if !path.exists() {
         return VolumeConfig::default();
     }
 
-    if let Ok(mut file) = File::open(&path) {
+    if let Ok(mut file) = File::open(path) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
             if let Ok(mut cfg) = serde_json::from_str::<VolumeConfig>(&contents) {

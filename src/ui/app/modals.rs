@@ -1,5 +1,8 @@
 //! Single source of truth for modal z-order precedence and text-input capture.
 
+use crate::ui::audio_diagnostics_modal::AudioDiagnosticsAction;
+use crate::ui::audio_settings_modal::{AudioSettingsAction, AudioSettingsModal};
+use crate::ui::context_menu::copy_to_clipboard;
 use crate::ui::keybinds_modal::KeybindsCategory;
 use crate::ui::layout_modal::{LayoutAction, LayoutModal};
 use crate::ui::mode_modal::WorkstationMode;
@@ -18,6 +21,8 @@ pub enum ActiveModal {
     SetupWizard,
     Update,
     VisualPicker,
+    AudioDiagnostics,
+    AudioSettings,
     HearingSafety,
     Layout,
     DownloaderOverlay,
@@ -51,6 +56,10 @@ impl App {
             && self.visuals.picker.is_open
         {
             Some(ActiveModal::VisualPicker)
+        } else if self.audio_diagnostics_modal.is_open {
+            Some(ActiveModal::AudioDiagnostics)
+        } else if self.audio_settings_modal.is_some() {
+            Some(ActiveModal::AudioSettings)
         } else if self.hearing_modal.is_open {
             Some(ActiveModal::HearingSafety)
         } else if self.layout_modal.is_some() {
@@ -85,6 +94,79 @@ impl App {
 
     pub fn is_capturing_text_input(&self) -> bool {
         matches!(self.active_modal(), Some(modal) if modal != ActiveModal::ModeSelector)
+    }
+
+    pub(super) fn open_audio_settings(&mut self) {
+        self.audio_settings_dialog_seq = self.audio_settings_dialog_seq.wrapping_add(1);
+        let snap = self.streamer.engine_snapshot();
+        self.audio_settings_modal = Some(AudioSettingsModal::new(
+            self.audio_settings_dialog_seq,
+            &snap,
+        ));
+    }
+
+    pub(super) fn open_audio_diagnostics(&mut self) {
+        self.audio_diagnostics_modal.open();
+    }
+
+    pub(super) fn handle_audio_settings_action(&mut self, action: AudioSettingsAction) {
+        match action {
+            AudioSettingsAction::None => {}
+            AudioSettingsAction::Cancel => {
+                self.audio_settings_modal = None;
+            }
+            AudioSettingsAction::OpenDetails => {
+                self.open_audio_diagnostics();
+            }
+            AudioSettingsAction::Apply {
+                dialog_id,
+                policy,
+                restore_defaults_cleared_hints,
+            } => {
+                // Guard against stale completions closing a newer dialog instance.
+                let matches_current = self
+                    .audio_settings_modal
+                    .as_ref()
+                    .map(|m| m.dialog_id == dialog_id)
+                    .unwrap_or(false);
+                if !matches_current {
+                    return;
+                }
+                let result = if restore_defaults_cleared_hints {
+                    self.streamer.restore_buffering_defaults(true)
+                } else {
+                    self.streamer.apply_buffering_policy(policy, true)
+                };
+                match result {
+                    Ok((_, msg)) => {
+                        self.audio_settings_modal = None;
+                        self.set_status(&msg);
+                    }
+                    Err(err) => {
+                        if let Some(ref mut modal) = self.audio_settings_modal {
+                            modal.pending_submit = false;
+                            modal.error = Some(format!(
+                                "Could not apply/save ({}). Draft kept — press Apply to retry or Esc to cancel.",
+                                err
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_audio_diagnostics_action(&mut self, action: AudioDiagnosticsAction) {
+        match action {
+            AudioDiagnosticsAction::None | AudioDiagnosticsAction::Close => {}
+            AudioDiagnosticsAction::CopySummary => {
+                let summary = self.streamer.engine_snapshot().format_anonymized_summary();
+                match copy_to_clipboard(&summary) {
+                    Ok(()) => self.set_status("Copied anonymized audio diagnostics summary."),
+                    Err(err) => self.set_status(&format!("Clipboard copy failed: {}", err)),
+                }
+            }
+        }
     }
 
     pub(super) fn open_layout(&mut self) {

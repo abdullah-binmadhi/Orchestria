@@ -351,6 +351,23 @@ impl App {
             return Some(false);
         }
 
+        // 3e2. Audio Diagnostics & Recovery Details modal: block background events
+        if self.audio_diagnostics_modal.is_open {
+            let act = self.audio_diagnostics_modal.handle_mouse(mouse);
+            self.handle_audio_diagnostics_action(act);
+            return Some(false);
+        }
+
+        // 3e3. Advanced Audio Settings modal: block background events
+        if self.audio_settings_modal.is_some() {
+            let snap = self.streamer.engine_snapshot();
+            if let Some(ref mut modal) = self.audio_settings_modal {
+                let act = modal.handle_mouse(mouse, &snap);
+                self.handle_audio_settings_action(act);
+            }
+            return Some(false);
+        }
+
         // 3f. Hearing Safety & Listening Comfort Popup: full mouse support
         if self.hearing_modal.is_open {
             let act = self.hearing_modal.handle_mouse(col, row, mouse.kind);

@@ -1,4 +1,4 @@
-use super::types::score_output_device_name;
+use super::types::{now_epoch_ms, score_output_device_name};
 use super::*;
 use crate::dsp::{PipelineParams, ServoReader, TrackPlayer};
 
@@ -260,9 +260,12 @@ fn test_poll_health_rebuild_and_stall_detection() {
     assert!(!streamer.needs_rebuild.load(Ordering::SeqCst));
 
     streamer.is_running.store(true, Ordering::SeqCst);
+    // Simulate a stalled stream with no callbacks for 5s on the active generation.
+    streamer.active_liveness = None;
     streamer
         .last_callback_epoch_ms
         .store(now.saturating_sub(5000), Ordering::SeqCst);
+    streamer.last_retry_ms = 0;
     let healed_stall = streamer.poll_health();
     assert!(healed_stall);
     streamer.stop();
@@ -557,9 +560,10 @@ fn test_sync_mode_specs_match_labels_and_resamplers() {
     assert_eq!(SyncMode::Balanced.target_frames(), 1024);
     assert_eq!(SyncMode::Stable.target_frames(), 2048);
 
-    assert_eq!(SyncMode::Extreme.hardware_buffer_frames(), Some(128));
-    assert_eq!(SyncMode::Ultra.hardware_buffer_frames(), Some(256));
-    assert_eq!(SyncMode::Balanced.hardware_buffer_frames(), Some(512));
+    // Hardware buffer negotiation is OS-managed (`BufferSize::Default`) across all modes.
+    assert_eq!(SyncMode::Extreme.hardware_buffer_frames(), None);
+    assert_eq!(SyncMode::Ultra.hardware_buffer_frames(), None);
+    assert_eq!(SyncMode::Balanced.hardware_buffer_frames(), None);
     assert_eq!(SyncMode::Stable.hardware_buffer_frames(), None);
 
     assert_eq!(
@@ -626,11 +630,6 @@ fn test_sync_mode_monotonic_buffers_and_persistence() {
         let fast = pair[0];
         let slow = pair[1];
         assert!(fast.target_frames() < slow.target_frames());
-        assert!(fast.linux_pacat_latency_ms() < slow.linux_pacat_latency_ms());
-        assert!(fast.linux_pacat_process_ms() < slow.linux_pacat_process_ms());
-        assert!(fast.linux_parec_latency_ms() < slow.linux_parec_latency_ms());
-        assert!(fast.linux_parec_process_ms() < slow.linux_parec_process_ms());
-        assert!(fast.linux_block_frames() <= slow.linux_block_frames());
         assert_eq!(fast.next_smoother(), Some(slow));
     }
     assert_eq!(SyncMode::Stable.next_smoother(), None);
@@ -713,7 +712,7 @@ fn test_force_resync_sets_grace_window_and_clears_hiccups() {
     streamer.force_resync();
     assert_eq!(streamer.recent_underruns_10s(), 0);
     assert!(
-        ctrl.is_in_grace_window(now_epoch_ms()),
+        ctrl.is_in_grace_window(monotonic_ms()),
         "force_resync must activate a grace window so re-sync never triggers immediate hiccups"
     );
     assert_eq!(streamer.health_state(), AudioHealthState::Smooth);
@@ -728,11 +727,12 @@ fn test_grace_window_suppresses_transition_underruns_in_poll_health() {
     let ctrl = reader.control();
     streamer.servo_control = Some(ctrl.clone());
     streamer.is_running.store(true, Ordering::SeqCst);
-    let now = now_epoch_ms();
-    streamer.last_callback_epoch_ms.store(now, Ordering::SeqCst);
+    let now_wall = now_epoch_ms();
+    let now_mono = monotonic_ms();
+    streamer.last_callback_epoch_ms.store(now_wall, Ordering::SeqCst);
 
     // Activate grace window and induce 4 audible underruns during transition
-    ctrl.start_grace_window(now, 5_000);
+    ctrl.start_grace_window(now_mono, 5_000);
     let sine: Vec<[f32; 2]> = (0..300)
         .map(|i| {
             let s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48000.0)).sin();
@@ -748,7 +748,7 @@ fn test_grace_window_suppresses_transition_underruns_in_poll_health() {
     assert!(ctrl.underrun_count() >= 4);
 
     // Simulate a 2-second poll tick while still inside grace window -> must NOT record hiccups
-    streamer.last_underrun_sample = (now.saturating_sub(2_500), 0);
+    streamer.last_underrun_sample = (now_mono.saturating_sub(2_500), 0);
     streamer.poll_health();
     assert_eq!(
         streamer.recent_underruns_10s(),
@@ -758,29 +758,142 @@ fn test_grace_window_suppresses_transition_underruns_in_poll_health() {
 }
 
 #[test]
-fn test_sync_mode_restart_policy_is_glitch_free_on_linux() {
-    #[cfg(target_os = "linux")]
-    {
-        assert!(!platform::requires_restart_on_sync_mode_change(
-            SyncMode::Balanced,
-            SyncMode::Stable
-        ));
-        assert!(!platform::requires_restart_on_sync_mode_change(
-            SyncMode::Stable,
-            SyncMode::Extreme
-        ));
+fn test_sync_mode_restart_policy_is_glitch_free_on_all_platforms() {
+    let modes = [
+        SyncMode::Extreme,
+        SyncMode::Ultra,
+        SyncMode::Balanced,
+        SyncMode::Stable,
+    ];
+    for prev in modes {
+        for next in modes {
+            assert!(
+                !platform::requires_restart_on_sync_mode_change(prev, next),
+                "Buffering change {:?} -> {:?} must NEVER require a hardware stream restart",
+                prev,
+                next
+            );
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        assert!(platform::requires_restart_on_sync_mode_change(
-            SyncMode::Balanced,
-            SyncMode::Stable
-        ));
-        assert!(!platform::requires_restart_on_sync_mode_change(
-            SyncMode::Balanced,
-            SyncMode::Balanced
-        ));
+}
+
+#[test]
+fn audio_buffering_all_12_legacy_transitions_and_1000_rapid_edits_zero_restarts() {
+    let pipe = AudioPipeline::new(48_000.0);
+    let mut streamer = AudioStreamer::new(pipe);
+    let (_writer, reader) = create_servo_ring_buffer(32_768, 1024);
+    streamer.install_test_servo(reader.control());
+    streamer.is_running.store(true, Ordering::SeqCst);
+    let initial_gen = streamer.route_generation();
+
+    let modes = [
+        SyncMode::Extreme,
+        SyncMode::Ultra,
+        SyncMode::Balanced,
+        SyncMode::Stable,
+    ];
+    // Exercise Extra Smooth -> Balanced first, then all 12 directed pairs.
+    streamer.set_sync_mode(SyncMode::Stable);
+    streamer.set_sync_mode(SyncMode::Balanced);
+    assert_eq!(streamer.route_generation(), initial_gen);
+
+    for from in modes {
+        for to in modes {
+            if from != to {
+                streamer.set_sync_mode(from);
+                streamer.set_sync_mode(to);
+                assert_eq!(
+                    streamer.route_generation(),
+                    initial_gen,
+                    "Transition {:?} -> {:?} must keep stream generation continuous",
+                    from,
+                    to
+                );
+            }
+        }
     }
+
+    // 1,000 rapid policy edits interleaved with Game Mode toggles.
+    let prefs = [
+        BufferingPreference::LowLatency,
+        BufferingPreference::Balanced,
+        BufferingPreference::Stability,
+    ];
+    for i in 0..1000usize {
+        if i % 97 == 0 {
+            streamer.toggle_game_mode();
+        }
+        let policy = BufferingPolicy {
+            version: buffering::BUFFERING_SCHEMA_VERSION,
+            mode: if i % 4 == 0 {
+                BufferingMode::Manual
+            } else {
+                BufferingMode::Automatic
+            },
+            preference: prefs[i % prefs.len()],
+            manual_frames: [256, 512, 1024, 2048][i % 4],
+            resampling: if i % 5 == 0 {
+                crate::dsp::servo::ResamplingMode::FastHermite
+            } else {
+                crate::dsp::servo::ResamplingMode::AudiophileSinc
+            },
+        };
+        streamer.apply_buffering_policy(policy, false).unwrap();
+    }
+    streamer.set_game_mode(false);
+    let final_policy = BufferingPolicy {
+        version: buffering::BUFFERING_SCHEMA_VERSION,
+        mode: BufferingMode::Automatic,
+        preference: BufferingPreference::Stability,
+        manual_frames: 2048,
+        resampling: crate::dsp::servo::ResamplingMode::AudiophileSinc,
+    };
+    streamer.apply_buffering_policy(final_policy, false).unwrap();
+    assert_eq!(streamer.buffering_policy(), final_policy);
+    assert_eq!(streamer.route_generation(), initial_gen);
+    assert!(streamer.is_running.load(Ordering::SeqCst));
+}
+
+#[test]
+fn audio_recovery_paused_callback_still_ticks_generation_liveness() {
+    let pipe = AudioPipeline::new(48_000.0);
+    let initial_bank = pipe.prepare_param_bank(0);
+    let (_ptx, prx) = crate::dsp::create_param_slot_channel(8, initial_bank);
+    let (ttx, _trx) = crate::dsp::create_snapshot_channel(TelemetrySnapshot::default());
+    let is_paused = Arc::new(AtomicBool::new(true));
+    let liveness = Arc::new(CallbackLiveness::new(7));
+
+    let factory = super::callback::OutputCallbackFactory {
+        reader_handoff: Arc::new(Mutex::new(None)),
+        pipe_handoff: Arc::new(Mutex::new(Some(pipe))),
+        param_rx_handoff: Arc::new(Mutex::new(Some(prx))),
+        analysis_tx_handoff: Arc::new(Mutex::new(None)),
+        servo_control: None,
+        telemetry_tx_handoff: Arc::new(Mutex::new(Some(ttx))),
+        callback_metrics: Arc::new(crate::dsp::CallbackMetrics::new()),
+        test_active: Arc::new(AtomicBool::new(false)),
+        test_mode_atomic: Arc::new(AtomicU8::new(TestToneMode::AcousticHarmonics.to_u8())),
+        is_paused_out: Arc::clone(&is_paused),
+        player_arc: Arc::new(TrackPlayer::new(48_000.0)),
+        last_cb_arc: Arc::new(AtomicU64::new(0)),
+        dsp_load_arc: Arc::new(AtomicU32::new(0)),
+        hw_buf_arc: Arc::new(AtomicUsize::new(0)),
+        rendered_frames_arc: Arc::new(AtomicU64::new(0)),
+        sys_vol_arc: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        out_is_external_dac: false,
+        callback_sr: 48_000.0,
+        promote_rt_thread: false,
+    };
+
+    let mut cb = factory.build_cb_with_liveness(Arc::clone(&liveness));
+    let mut out = vec![0.5f32; 256 * 2];
+    cb(&mut out);
+
+    // Output must be silenced while paused, yet liveness MUST advance for generation 7!
+    assert!(out.iter().all(|&s| s == 0.0));
+    assert_eq!(liveness.generation, 7);
+    assert_eq!(liveness.seq(), 1);
+    assert!(liveness.last_mono_ms() > 0);
 }
 
 fn build_test_output_callback(

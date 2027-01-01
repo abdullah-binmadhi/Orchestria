@@ -63,9 +63,15 @@ jobs:
             src/queue/sort.rs
             src/queue/tests.rs
             src/driver/interface.rs
+            src/dsp/buffering_storage.rs
+            src/dsp/streamer/buffering.rs
+            src/dsp/streamer/recovery.rs
+            src/dsp/streamer/snapshot.rs
             src/harvest/updater/state_machine.rs
             src/ui/app/actions.rs
             src/ui/app/render_routing/layout.rs
+            src/ui/audio_diagnostics_modal.rs
+            src/ui/audio_settings_modal.rs
             src/ui/layout_modal.rs
             src/ui/layout_settings.rs
             src/release_facts.rs

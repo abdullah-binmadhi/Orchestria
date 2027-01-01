@@ -1,6 +1,5 @@
 use super::super::actions::AppAction;
 use super::super::App;
-use crate::dsp::streamer::SyncMode;
 use crate::ui::context_menu::{ContextAction, ContextMenuState, ContextTarget};
 use crate::ui::keybinds_modal::rect_contains;
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
@@ -104,14 +103,35 @@ impl App {
                             let (_, msg) = self.streamer.set_input_capture_user(false);
                             self.routing_device_cache = None;
                             self.set_status(&msg);
-                        } else if rect_contains(eq_hb.routing_status_btn, col, row)
-                            || rect_contains(eq_hb.routing_pause_btn, col, row)
-                        {
+                        } else if rect_contains(eq_hb.routing_status_btn, col, row) {
+                            let snap = self.streamer.engine_snapshot();
+                            if matches!(
+                                snap.phase,
+                                crate::dsp::streamer::EnginePhase::Unavailable
+                                    | crate::dsp::streamer::EnginePhase::Recovering { .. }
+                            ) {
+                                self.dispatch_action(AppAction::OpenAudioDiagnostics);
+                            } else {
+                                self.dispatch_action(AppAction::TogglePause);
+                            }
+                        } else if rect_contains(eq_hb.routing_pause_btn, col, row) {
                             self.dispatch_action(AppAction::TogglePause);
                         } else if rect_contains(eq_hb.routing_auto_btn, col, row) {
                             self.execute_context_action(ContextAction::ToggleOutputAutoPick);
                         } else if rect_contains(eq_hb.routing_refresh_btn, col, row) {
                             self.execute_context_action(ContextAction::RefreshOutputs);
+                        } else if rect_contains(eq_hb.routing_advanced_btn, col, row) {
+                            self.dispatch_action(AppAction::OpenAudioSettings);
+                        } else if rect_contains(eq_hb.routing_details_btn, col, row) {
+                            self.dispatch_action(AppAction::OpenAudioDiagnostics);
+                        } else if rect_contains(eq_hb.routing_recover_btn, col, row) {
+                            self.dispatch_action(AppAction::RecoverAudio);
+                        } else if rect_contains(eq_hb.routing_choose_output_btn, col, row) {
+                            self.execute_context_action(ContextAction::CycleOutput);
+                        } else if rect_contains(eq_hb.routing_retry_capture_btn, col, row) {
+                            self.dispatch_action(AppAction::RetryCapture);
+                        } else if rect_contains(eq_hb.routing_use_auto_btn, col, row) {
+                            self.execute_context_action(ContextAction::UseAutomaticBuffering);
                         } else if rect_contains(eq_hb.routing_resync_btn, col, row) {
                             self.execute_context_action(ContextAction::ResyncAudio);
                         } else if rect_contains(eq_hb.routing_hearing_lower_btn, col, row) {
@@ -123,24 +143,6 @@ impl App {
                             self.hearing_modal.open();
                             self.set_status("Opened Hearing Safety & Gear Calibration.");
                         } else {
-                            // 4 plain-English delay presets
-                            let target_modes = [
-                                SyncMode::Extreme,
-                                SyncMode::Ultra,
-                                SyncMode::Balanced,
-                                SyncMode::Stable,
-                            ];
-                            for (idx, btn) in eq_hb.routing_sync_btns.iter().enumerate() {
-                                if rect_contains(*btn, col, row) {
-                                    let target = target_modes[idx];
-                                    self.streamer.set_sync_mode(target);
-                                    self.set_status(&format!(
-                                        "Audio Delay Preset: {}",
-                                        target.label()
-                                    ));
-                                    return;
-                                }
-                            }
                             // Individually clickable speaker / headphone rows
                             for (dev_name, dev_rect) in &eq_hb.routing_device_rows {
                                 if rect_contains(*dev_rect, col, row) {

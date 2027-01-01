@@ -19,6 +19,9 @@ impl App {
         let command = parts[0].to_lowercase();
         match command.as_str() {
             "layout" => self.open_layout(),
+            "audio" => self.open_audio_settings(),
+            "audio-details" | "audiodetails" => self.open_audio_diagnostics(),
+            "recover" => self.dispatch_action(super::AppAction::RecoverAudio),
             "mic" | "syseq" | "soundengine" => {
                 let sub = parts.get(1).map(|s| *s).unwrap_or("toggle");
                 match sub {
@@ -231,7 +234,7 @@ impl App {
                 self.quit_requested = true;
             }
             "help" => {
-                self.set_status("Commands: :layout  :save <name>  :gear [speaker|headphone|bookshelf|sync]  :dac [oem|ifi|ibasso|chord|schiit|cycle]  :chip [status|rescan]  :mic [on|off|toggle]  :bypass  :resync  :q");
+                self.set_status("Commands: :audio  :audio-details  :recover  :layout  :save <name>  :gear [...]  :dac [...]  :mic [on|off]  :bypass  :resync  :q");
             }
             "save" => {
                 if let Some(name) = parts.get(1) {
@@ -638,6 +641,22 @@ impl App {
                 self.streamer.force_resync();
                 self.set_status("Audio engine re-synced cleanly.");
             }
+            ContextAction::RecoverAudio => {
+                self.dispatch_action(super::AppAction::RecoverAudio);
+            }
+            ContextAction::RetryCapture => {
+                self.dispatch_action(super::AppAction::RetryCapture);
+            }
+            ContextAction::OpenAudioSettings => {
+                self.open_audio_settings();
+            }
+            ContextAction::OpenAudioDiagnostics => {
+                self.open_audio_diagnostics();
+            }
+            ContextAction::UseAutomaticBuffering => match self.streamer.use_automatic_buffering() {
+                Ok(msg) => self.set_status(&msg),
+                Err(err) => self.set_status(&format!("Could not switch to Automatic: {}", err)),
+            },
             ContextAction::ToggleAudioPause => self.dispatch_action(super::AppAction::TogglePause),
             ContextAction::CycleOutput => {
                 let dev = self.streamer.cycle_output_device();
@@ -645,7 +664,6 @@ impl App {
                 self.sync_active_transducer_gear();
                 self.set_status(&format!("Sound output switched to: {}", dev));
             }
-            ContextAction::CycleDelay => self.dispatch_action(super::AppAction::CycleSyncMode),
             ContextAction::ToggleSystemEq => {
                 let (_, msg) = self.streamer.toggle_input_capture();
                 self.set_status(&msg);

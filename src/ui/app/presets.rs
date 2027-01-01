@@ -8,7 +8,6 @@ use crate::autoeq::storage::{
 };
 use crate::dsp::biquad::{BiquadFilter, BiquadFilterType};
 use crate::dsp::enhancer::MasteringPreset;
-use crate::dsp::streamer::SyncMode;
 use crate::ui::preset_modal::PresetModalState;
 
 use super::{App, FREQS_10_BAND};
@@ -379,8 +378,8 @@ impl App {
         self.selected_profile_idx = 0;
         self.profile_list_state.select(Some(0));
 
-        // 4. Reset Sync cushion mode to default
-        self.streamer.set_sync_mode(SyncMode::Balanced);
+        // 4. Restore Automatic / Balanced / High Precision Sinc buffering defaults
+        let _ = self.streamer.restore_buffering_defaults(true);
         self.streamer.force_resync();
 
         // 5. Heal CoreAudio routing & unpause

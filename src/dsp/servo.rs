@@ -21,7 +21,8 @@ use std::time::Duration;
 
 pub use super::resampler::{resample_stereo_hq, AntiAliasSincBank};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ResamplingMode {
     #[default]
     AudiophileSinc,
@@ -94,7 +95,7 @@ impl ServoWriter {
     }
 }
 
-const CUSHION_LADDER: [usize; 7] = [256, 384, 512, 768, 1024, 1536, 2048];
+const CUSHION_LADDER: [usize; 9] = [256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096];
 const AUTO_CUSHION_GRACE_MS: u64 = 2_000;
 const AUTO_CUSHION_COOLDOWN_MS: u64 = 10_000;
 const AUTO_CUSHION_UNDERRUN_THRESHOLD: u64 = 3;

@@ -1,6 +1,8 @@
 use super::{
-    platform, types::now_epoch_ms, AudioEngineType, AudioHealthState, AudioStreamer,
-    CaptureBackendKind,
+    platform,
+    recovery::CaptureStatus,
+    types::{monotonic_ms, now_epoch_ms},
+    AudioEngineType, AudioHealthState, AudioStreamer, CaptureBackendKind,
 };
 use crate::dsp::hardware_detect::HardwareChipProfile;
 use cpal::traits::StreamTrait;
@@ -63,6 +65,8 @@ impl AudioStreamer {
             self.health_state = AudioHealthState::AppOnlyFallback(
                 "App-Only EQ active; normal speakers untouched.".to_string(),
             );
+            self.recovery
+                .set_capture_status(CaptureStatus::Inactive, monotonic_ms());
             return (
                 false,
                 format!(
@@ -90,14 +94,22 @@ impl AudioStreamer {
         if self.is_running.load(Ordering::SeqCst) {
             match self.activate_system_capture_streams() {
                 Ok(kind) => {
-                    self.health_state = if self
-                        .servo_control
-                        .as_ref()
-                        .map(|c| c.is_auto_cushion_bumped())
-                        .unwrap_or(false)
+                    self.recovery
+                        .set_capture_status(CaptureStatus::Active(kind), monotonic_ms());
+                    self.health_state = if self.buffering.is_adapted_above_base()
+                        || self
+                            .servo_control
+                            .as_ref()
+                            .map(|c| c.is_auto_cushion_bumped())
+                            .unwrap_or(false)
                     {
                         AudioHealthState::SmoothExtraCushion
-                    } else if self.last_callback_epoch_ms.load(Ordering::SeqCst) > 0 {
+                    } else if self
+                        .active_liveness
+                        .as_ref()
+                        .map(|l| l.has_started())
+                        .unwrap_or_else(|| self.last_callback_epoch_ms.load(Ordering::SeqCst) > 0)
+                    {
                         AudioHealthState::Smooth
                     } else {
                         AudioHealthState::Connecting
@@ -126,6 +138,7 @@ impl AudioStreamer {
                     self.engine_type = AudioEngineType::DirectHardware;
                     self.deactivate_system_capture_streams();
                     self.health_state = AudioHealthState::AppOnlyFallback(reason.clone());
+                    let _ = self.recovery.on_capture_failed(monotonic_ms(), reason.clone());
                     self.pending_health_notice = Some(
                         "System-wide sound needs setup. Press F12 to finish, or keep listening with App-Only EQ."
                             .to_string(),

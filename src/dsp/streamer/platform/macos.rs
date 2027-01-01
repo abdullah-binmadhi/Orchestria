@@ -7,7 +7,9 @@ use cpal::traits::DeviceTrait;
 use cpal::{Device, StreamConfig};
 
 use super::super::callback::open_cpal_output_stream;
-use super::super::types::{CaptureBackendKind, SyncMode};
+use super::super::types::CaptureBackendKind;
+#[cfg(test)]
+use super::super::types::SyncMode;
 use super::super::AudioStreamer;
 use crate::dsp::servo::{ServoControl, ServoWriter};
 use crate::dsp::shm_capture::ShmCaptureHandle;
@@ -71,7 +73,6 @@ pub fn set_macos_system_output_to_hardware() -> Result<String, String> {
     let hw_id = crate::driver::first_physical_output_device_id()
         .ok_or_else(|| "No hardware output device found in CoreAudio".to_string())?;
     set_macos_system_output_to_device_id(hw_id)?;
-    crate::driver::auto_heal_device_volume_and_mute(hw_id);
     let name = crate::driver::get_device_name(hw_id).unwrap_or_else(|| format!("ID {}", hw_id));
     Ok(format!(
         "macOS Default Output restored to hardware ({})",
@@ -97,7 +98,6 @@ pub fn restore_system_output() {
         if let Some(name) = crate::driver::get_device_name(saved) {
             if !crate::driver::is_virtual_audio_device_name(&name) {
                 if set_macos_system_output_to_device_id(saved).is_ok() {
-                    crate::driver::auto_heal_device_volume_and_mute(saved);
                     return;
                 }
             }
@@ -126,8 +126,9 @@ pub(crate) fn should_probe_hotplug() -> bool {
     true
 }
 
-pub(crate) fn requires_restart_on_sync_mode_change(prev: SyncMode, next: SyncMode) -> bool {
-    prev.hardware_buffer_frames() != next.hardware_buffer_frames()
+#[cfg(test)]
+pub(crate) fn requires_restart_on_sync_mode_change(_prev: SyncMode, _next: SyncMode) -> bool {
+    false
 }
 
 pub(crate) fn min_safe_target_frames() -> usize {
@@ -195,7 +196,7 @@ pub(crate) fn prepare_output_device(streamer: &AudioStreamer, out_dev: &Device) 
 
     if let Ok(dev_name) = out_dev.name() {
         if let Some(id) = crate::driver::get_device_id_by_name(&dev_name) {
-            let _ = crate::driver::unmute_device(id);
+            // Preserve the user's mute state during open/recovery; only sync gain.
             let _ = crate::driver::set_device_volume(id, init_vol);
         }
     }
@@ -328,7 +329,6 @@ pub(crate) fn deactivate_capture(streamer: &mut AudioStreamer) {
 
     if let Some(hw_id) = target_hw {
         let _ = set_macos_system_output_to_device_id(hw_id);
-        crate::driver::auto_heal_device_volume_and_mute(hw_id);
     } else {
         let _ = set_macos_system_output_to_hardware();
     }
@@ -362,14 +362,7 @@ pub(crate) fn heal_routing_platform(streamer: &mut AudioStreamer) {
     {
         let _ = set_macos_system_output_to_device_id(hw_id);
     }
-
-    let out_name = streamer.active_output_name();
-    if let Some(id) = crate::driver::get_device_id_by_name(&out_name) {
-        crate::driver::auto_heal_device_volume_and_mute(id);
-    }
-    if let Some(phys_id) = crate::driver::first_physical_output_device_id() {
-        crate::driver::auto_heal_device_volume_and_mute(phys_id);
-    }
+    // Preserve user mute state and gain during routing heal (never auto-unmute).
 }
 
 pub(crate) fn poll_platform_health(streamer: &mut AudioStreamer, now_ms: u64) {

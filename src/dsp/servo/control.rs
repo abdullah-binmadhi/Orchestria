@@ -116,11 +116,24 @@ impl ServoControl {
     }
 
     pub fn set_target_frames(&self, target: usize) {
-        let clamped = target.max(64);
+        let clamped = target.max(64).min(self.capacity_frames());
         let prev = self.0.target_frames.swap(clamped, Ordering::Relaxed);
         if clamped < prev {
             self.0.pending_trim.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Updates the ring target frames WITHOUT arming `pending_trim`, allowing the near-target
+    /// two-zone PID PLL (`±1000 ppm`) to converge smoothly with zero dropped frames and zero
+    /// crossfade splice. Used for automatic step-ups and zero-drop automatic trial reductions.
+    pub fn set_target_frames_smooth(&self, target: usize) {
+        let clamped = target.max(64).min(self.capacity_frames());
+        self.0.target_frames.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Marks whether the effective target is currently adapted above the user's base preference.
+    pub fn set_auto_cushion_bumped(&self, bumped: bool) {
+        self.0.auto_cushion_bumped.store(bumped, Ordering::Relaxed);
     }
 
     /// Sets a user-chosen cushion target, resets the auto-cushion flag, and starts the 2s grace window.

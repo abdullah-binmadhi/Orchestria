@@ -2,6 +2,7 @@
 
 pub mod analysis_worker;
 pub mod biquad;
+pub mod buffering_storage;
 pub mod callback_metrics;
 pub mod editor_dsp;
 pub mod enhancer;

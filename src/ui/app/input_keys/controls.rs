@@ -200,14 +200,6 @@ impl App {
                     self.sync_active_transducer_gear();
                     self.set_status(&format!("Sound output switched to: {}", dev));
                 }
-                KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Right | KeyCode::Enter => {
-                    let (_, msg) = self.streamer.cycle_sync_mode(true);
-                    self.set_status(&msg);
-                }
-                KeyCode::Left => {
-                    let (_, msg) = self.streamer.cycle_sync_mode(false);
-                    self.set_status(&msg);
-                }
                 _ => {}
             },
             4 => {

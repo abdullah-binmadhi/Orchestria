@@ -187,19 +187,40 @@ impl LinuxOutputStream {
     where
         F: FnOnce() -> Result<Stream, String> + Send + 'static,
     {
+        static HUNG_OPEN_QUARANTINED: AtomicBool = AtomicBool::new(false);
+        if HUNG_OPEN_QUARANTINED.load(Ordering::Acquire) {
+            return Err(
+                "HUNG_OPEN: Previous PipeWire/ALSA open is still hung; restart Orchestria or audio service."
+                    .to_string(),
+            );
+        }
+
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out_worker = Arc::clone(&timed_out);
 
         let thread = std::thread::Builder::new()
             .name("orchestria-linux-output".to_string())
             .spawn(move || match build_and_play() {
                 Ok(stream) => {
+                    if timed_out_worker.load(Ordering::Acquire) {
+                        // Quarantined late completion: drop immediately and release quarantine.
+                        let _ = stream.pause();
+                        drop(stream);
+                        HUNG_OPEN_QUARANTINED.store(false, Ordering::Release);
+                        return;
+                    }
                     let _ = ready_tx.send(Ok(()));
                     let _ = stop_rx.recv();
                     let _ = stream.pause();
                     drop(stream);
                 }
                 Err(e) => {
+                    if timed_out_worker.load(Ordering::Acquire) {
+                        HUNG_OPEN_QUARANTINED.store(false, Ordering::Release);
+                        return;
+                    }
                     let _ = ready_tx.send(Err(e));
                 }
             })
@@ -217,9 +238,11 @@ impl LinuxOutputStream {
                 Err(e)
             }
             Err(_) => {
+                timed_out.store(true, Ordering::Release);
+                HUNG_OPEN_QUARANTINED.store(true, Ordering::Release);
                 drop(stop_tx);
                 Err(
-                    "Audio output open timed out (PipeWire/ALSA backend did not respond in 1.5s)"
+                    "HUNG_OPEN: Audio output open timed out (PipeWire/ALSA backend did not respond in 1.5s)"
                         .to_string(),
                 )
             }
@@ -419,6 +442,7 @@ pub(crate) fn should_probe_hotplug() -> bool {
 /// On Linux PipeWire/PulseAudio, `pacat` and `parec` run continuously at a fixed low-jitter
 /// 256-frame transport block, so switching delay presets adjusts `ServoRingBuffer` lock-free
 /// in place with zero stream teardown or audio dropout.
+#[cfg(test)]
 pub(crate) fn requires_restart_on_sync_mode_change(_prev: SyncMode, _next: SyncMode) -> bool {
     false
 }
@@ -501,13 +525,6 @@ where
         )
     });
 
-    if let Some(ref sink) = target_sink {
-        streamer.platform.saved_linux_sink = Some(sink.clone());
-        streamer.platform.active_linux_sink = Some(sink.clone());
-        let detected = crate::dsp::hardware_detect::HardwareChipProfile::detect(Some(sink));
-        streamer.update_chip_profile(detected);
-    }
-
     let mut local_config = config.clone();
     let sync_mode = streamer.sync_mode;
     let selected_is_raw_alsa = streamer
@@ -558,6 +575,12 @@ where
             )
         })?
     };
+    if let Some(ref sink) = target_sink {
+        streamer.platform.saved_linux_sink = Some(sink.clone());
+        streamer.platform.active_linux_sink = Some(sink.clone());
+        let detected = crate::dsp::hardware_detect::HardwareChipProfile::detect(Some(sink));
+        streamer.update_chip_profile(detected);
+    }
     streamer.platform.linux_output = Some(linux_out);
     Ok(())
 }

@@ -107,8 +107,11 @@ impl AudioStreamer {
             .unwrap_or(0);
         let chosen = outputs[next_idx].clone();
         self.selected_output_name = Some(chosen.clone());
+        self.active_output_label = chosen.clone();
         self.user_pinned_output = true;
-        self.known_output_devices = outputs;
+        self.known_output_devices = outputs.clone();
+        self.probe_worker
+            .update_sync(outputs, platform::live_os_default_output_name());
         let new_chip = HardwareChipProfile::detect(Some(&chosen));
         self.update_chip_profile(new_chip);
         if self.is_running.load(Ordering::SeqCst) || self.want_running.load(Ordering::SeqCst) {
@@ -130,8 +133,11 @@ impl AudioStreamer {
         let next_idx = (cur_idx + delta).rem_euclid(len) as usize;
         let chosen = outputs[next_idx].clone();
         self.selected_output_name = Some(chosen.clone());
+        self.active_output_label = chosen.clone();
         self.user_pinned_output = true;
-        self.known_output_devices = outputs;
+        self.known_output_devices = outputs.clone();
+        self.probe_worker
+            .update_sync(outputs, platform::live_os_default_output_name());
         let new_chip = HardwareChipProfile::detect(Some(&chosen));
         self.update_chip_profile(new_chip);
         if self.is_running.load(Ordering::SeqCst) || self.want_running.load(Ordering::SeqCst) {
@@ -151,8 +157,11 @@ impl AudioStreamer {
             return "No Outputs Found".to_string();
         };
         self.selected_output_name = Some(chosen.clone());
+        self.active_output_label = chosen.clone();
         self.user_pinned_output = true;
-        self.known_output_devices = outputs;
+        self.known_output_devices = outputs.clone();
+        self.probe_worker
+            .update_sync(outputs, platform::live_os_default_output_name());
         let new_chip = HardwareChipProfile::detect(Some(&chosen));
         self.update_chip_profile(new_chip);
         if self.is_running.load(Ordering::SeqCst) || self.want_running.load(Ordering::SeqCst) {
@@ -247,11 +256,14 @@ impl AudioStreamer {
             None
         };
 
-        self.known_output_devices = outputs;
+        self.known_output_devices = outputs.clone();
+        self.probe_worker
+            .update_sync(outputs, platform::live_os_default_output_name());
 
         if let Some(target) = new_target {
             if target != current || selected_missing {
                 self.selected_output_name = Some(target.clone());
+                self.active_output_label = target.clone();
                 let new_chip = HardwareChipProfile::detect(Some(&target));
                 self.update_chip_profile(new_chip);
                 if self.is_running.load(Ordering::SeqCst)
@@ -363,6 +375,11 @@ impl AudioStreamer {
                         .unwrap_or(false)
                 })
                 .cloned();
+            // Strictly honor user-pinned outputs: never silently redirect pinned headphones/DACs
+            // to built-in speakers when the pinned device is disconnected.
+            if out_dev.is_none() && self.user_pinned_output {
+                return (in_dev, None);
+            }
         }
         if out_dev.is_none() {
             let mut candidates: Vec<(u8, Device)> = out_devs

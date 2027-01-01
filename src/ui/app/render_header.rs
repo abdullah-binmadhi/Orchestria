@@ -85,9 +85,15 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
                 crate::dsp::AudioHealthState::SmoothExtraCushion => (
-                    "[● Sound: Smooth (Extra Cushion)]".to_string(),
+                    "[● Sound: Smooth (Auto)]".to_string(),
                     Style::default()
                         .fg(self.theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                crate::dsp::AudioHealthState::JitterAtCeiling => (
+                    "[▲ Sound: Jitter]".to_string(),
+                    Style::default()
+                        .fg(self.theme.warning)
                         .add_modifier(Modifier::BOLD),
                 ),
                 crate::dsp::AudioHealthState::Connecting => (
@@ -97,7 +103,7 @@ impl App {
                         .add_modifier(Modifier::BOLD),
                 ),
                 crate::dsp::AudioHealthState::Reconnecting => (
-                    "[◌ Sound: Reconnecting...]".to_string(),
+                    "[◌ Sound: Recovering...]".to_string(),
                     Style::default()
                         .fg(self.theme.warning)
                         .add_modifier(Modifier::BOLD),
@@ -106,6 +112,12 @@ impl App {
                     "[○ Sound: App-Only EQ]".to_string(),
                     Style::default()
                         .fg(self.theme.secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                crate::dsp::AudioHealthState::Unavailable(_) => (
+                    "[✕ Sound: Unavailable]".to_string(),
+                    Style::default()
+                        .fg(self.theme.error)
                         .add_modifier(Modifier::BOLD),
                 ),
             }

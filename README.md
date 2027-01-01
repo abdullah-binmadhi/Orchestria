@@ -12,7 +12,7 @@
 
 ### Tune your headphones across apps. Play and organize your music from the terminal.
 
-![Version](https://img.shields.io/badge/version-v1.5.9-6366f1?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.6.0-6366f1?style=flat-square)
 ![CI](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/ci.yml/badge.svg)
 ![Nightly](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/nightly.yml/badge.svg)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square)
@@ -279,7 +279,7 @@ sequenceDiagram
 
 ```text
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────╮
-│  ORCHESTRIA v1.5.9                                   [VOL: 65%]  [PRESET: Balanced]  [OEM+ Pure]  │
+│  ORCHESTRIA v1.6.0                                   [VOL: 65%]  [PRESET: Balanced]  [OEM+ Pure]  │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────┤
 │  Search or paste link: [ https://music.youtube.com/playlist?list=...                       ]      │
 ├────────────────────────────────────────────────────────────────┬──────────────────────────────────┤
@@ -309,7 +309,7 @@ sequenceDiagram
 | `Ctrl+D` / `F6` / `Shift+D` | Switch to the next sound flavor |
 | `Ctrl+U` | Check for updates / open "What's New" |
 | `F12` | Open setup & health check |
-| `:` | Open command bar (`:layout`, `:update`, `:rollback`, `:setup`, `:q`) |
+| `:` | Open command bar (`:audio`, `:audio-details`, `:recover`, `:layout`, `:update`, `:rollback`, `:setup`, `:q`) |
 | `+` / `-` | Volume up / down |
 | `Q` | Quit (asks to confirm first and restores your speakers/headphones) |
 
@@ -329,6 +329,16 @@ pending changes, choose **Apply**, **Discard**, or **Stay**.
 
 **Original** is the default. To remove a saved override, choose **Reset this tab** and then
 **Apply**. Your other tabs keep their own settings.
+
+### Automatic audio buffering & recovery
+
+Orchestria manages software buffering automatically by default across macOS, Linux, and Windows,
+leaving hardware buffer negotiation to the OS (`BufferSize::Default`) so buffering edits apply live
+with zero stream restarts. On **EQ & Sound → Audio Output**, press `s` (or run `:audio`) to open
+**Advanced Audio Settings** (`Automatic` Low Latency / Balanced / Stability or `Manual` steps and
+`Resampling`), or press `d` (`:audio-details`) to inspect live audio diagnostics and copy an
+anonymized summary. When a device disconnects or capture fails, use **Recover Audio** (`:recover`)
+or **Retry Capture** directly without restarting Orchestria.
 
 <details>
 <summary><b>Downloads (Workspace 1) shortcuts</b></summary>

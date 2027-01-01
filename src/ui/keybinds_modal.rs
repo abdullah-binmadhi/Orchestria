@@ -264,6 +264,18 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
             "Open Listening Level Estimate, comfort target & gear calibration",
         ));
         r.push(HelpRow::Binding(
+            "s / :audio",
+            "Open Advanced Audio Settings (Automatic / Manual buffering)",
+        ));
+        r.push(HelpRow::Binding(
+            "d / :audio-details",
+            "Open Audio Diagnostics & Recovery Details",
+        ));
+        r.push(HelpRow::Binding(
+            "R (Audio Output)",
+            "Re-Sync software buffer timing (or Recover Audio when unavailable)",
+        ));
+        r.push(HelpRow::Binding(
             "Tab / Click",
             "Switch Sound Enhancer categories (Tone, Polish, Analog, Gaming)",
         ));

@@ -428,7 +428,9 @@ fn test_gear_wizard_modal_workflow_and_dsp_retuning() {
     app.handle_tab_key(KeyCode::Char('g'));
     assert!(app.gear_modal.is_open);
 
-    // Step 0: Device Type -> Select In-Ear Monitors (idx 2)
+    // Step 0: Device Type -> Select In-Ear Monitors (idx 2), anchored from idx 0
+    // so host speakers/headphones don't skew relative Down steps.
+    app.gear_modal.selected_option = 0;
     app.gear_modal.handle_key(KeyCode::Down);
     app.gear_modal.handle_key(KeyCode::Down);
     app.gear_modal.handle_key(KeyCode::Enter);
@@ -1197,7 +1199,8 @@ fn layout_routing_verification_matrix() {
                     assert!(hb.routing_device_rows.is_empty());
                 } else {
                     assert!(hb.routing_pause_btn.width > 0);
-                    assert!(hb.routing_sync_btns.iter().all(|rect| rect.width > 0));
+                    assert!(hb.routing_advanced_btn.width > 0);
+                    assert!(hb.routing_resync_btn.width > 0);
                     assert_eq!(hb.routing_hearing_card.x, group.x);
                     assert_eq!(hb.routing_hearing_card.bottom(), group.bottom());
                 }
@@ -1244,9 +1247,10 @@ fn layout_routing_controls_match_both_edges_at_an_offset() {
     let mut buttons = vec![
         hb.routing_mode_sys,
         hb.routing_mode_app,
+        hb.routing_advanced_btn,
+        hb.routing_resync_btn,
         hb.routing_pause_btn,
     ];
-    buttons.extend(hb.routing_sync_btns);
     buttons.extend(hb.routing_device_rows.iter().map(|(_, rect)| *rect));
     for rect in &buttons {
         assert!(rect.width > 0 && rect.x >= hb.routing_group.x);
@@ -1350,7 +1354,8 @@ fn test_routing_resize_clears_hidden_buttons_and_ignores_margins() {
     let hb = &app.system_eq_hitboxes;
     assert_eq!(hb.routing_hearing_card, Rect::default());
     assert_eq!(hb.routing_auto_btn, Rect::default());
-    assert_eq!(hb.routing_sync_btns, [Rect::default(); 4]);
+    assert_eq!(hb.routing_advanced_btn, Rect::default());
+    assert_eq!(hb.routing_resync_btn, Rect::default());
     assert!(hb.routing_device_rows.is_empty());
     assert!(hb.routing_hearing_adjust_btn.width > 0);
     app.handle_tab_key(KeyCode::Char('.'));
@@ -1364,11 +1369,13 @@ fn test_routing_resize_clears_hidden_buttons_and_ignores_margins() {
     assert_eq!(hb.routing_actions_btn, Rect::default());
     assert!(hb.routing_pause_btn.width > 0);
     assert!(hb.routing_refresh_btn.width > 0);
-    assert!(hb.routing_sync_btns.iter().all(|btn| btn.width > 0));
+    assert!(hb.routing_advanced_btn.width > 0);
+    assert!(hb.routing_resync_btn.width > 0);
     assert!(hb.routing_hearing_card.y > hb.routing_pause_btn.y);
     routing_frame(&mut app, 90, 27);
     let hb = &app.system_eq_hitboxes;
-    assert!(hb.routing_sync_btns.iter().all(|btn| btn.width > 0));
+    assert!(hb.routing_advanced_btn.width > 0);
+    assert!(hb.routing_resync_btn.width > 0);
     assert!(hb.routing_refresh_btn.width > 0);
     assert!(hb.routing_pause_btn.width > 0);
     assert_eq!(hb.routing_hearing_card.width, 49);
@@ -2328,21 +2335,24 @@ fn test_full_mouse_support_on_all_four_workspaces_and_delete_job_cleanup() {
         "Reset All should restore Room Width to 100%"
     );
 
-    // Switch to [3] Audio Output and click Extra Smooth (index 3) delay preset & App Only pill
+    // Switch to [3] Audio Output and click [ Advanced Settings ] to open buffering dialog
     app.active_tab = 2;
     terminal.draw(|f| app.render(f)).unwrap();
-    let smooth_btn = app.system_eq_hitboxes.routing_sync_btns[3];
+    let adv_btn = app.system_eq_hitboxes.routing_advanced_btn;
     assert!(
-        smooth_btn.width > 0,
-        "Extra Smooth button hitbox must exist"
+        adv_btn.width > 0,
+        "Advanced Settings button hitbox must exist"
     );
     app.handle_mouse_event(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: smooth_btn.x + 2,
-        row: smooth_btn.y,
+        column: adv_btn.x + 2,
+        row: adv_btn.y,
         modifiers: KeyModifiers::NONE,
     });
-    assert_eq!(app.streamer.sync_mode, SyncMode::Stable);
+    assert!(app.audio_settings_modal.is_some());
+    assert_eq!(app.active_modal(), Some(ActiveModal::AudioSettings));
+    // Close modal cleanly via Esc before continuing workspace checks
+    app.audio_settings_modal = None;
     assert!(!app.system_eq_hitboxes.routing_device_rows.is_empty());
 
     // 3. StreamingHub: click Search bar, Shuffle & Loop
@@ -4774,6 +4784,155 @@ fn layout_preview_survives_small_terminal_resizes() {
                 assert_eq!(app.layout_modal.as_ref().unwrap().preview(), Some(pref));
                 assert_eq!(app.live_target(), LayoutTarget::AudioOutput);
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn audio_buffering_ui_settings_and_details_modal_flow() {
+    use crate::dsp::buffering_storage::buffering_config_path;
+    use crate::dsp::streamer::{BufferingMode, BufferingPreference};
+    use crate::ui::audio_settings_modal::format_khz;
+    use crossterm::event::KeyEvent;
+
+    struct CleanupGuard(std::path::PathBuf);
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let cfg_path = buffering_config_path();
+    let _ = std::fs::remove_file(&cfg_path);
+    let _cleanup = CleanupGuard(cfg_path);
+
+    assert_eq!(format_khz(44_100), "44.1");
+    assert_eq!(format_khz(48_000), "48");
+    assert_eq!(format_khz(88_200), "88.2");
+    assert_eq!(format_khz(96_000), "96");
+
+    let mut app = routing_fixture();
+    app.layout_settings.set_fixture(
+        LayoutTarget::AudioOutput,
+        routing_preference(Preset::Auto, 100, 100),
+    );
+    let _ = routing_frame(&mut app, 140, 36);
+    assert!(app.audio_settings_modal.is_none());
+    assert!(!app.audio_diagnostics_modal.is_open);
+
+    // Lowercase `s` on Audio Output opens Advanced Audio Settings (Shift+S still opens Save Preset).
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(app.active_modal(), Some(ActiveModal::AudioSettings));
+    let dialog = routing_frame(&mut app, 140, 36);
+    assert!((0..36).any(|y| routing_row(&dialog, y).contains("Advanced Audio Settings")));
+    assert!((0..36).any(|y| routing_row(&dialog, y).contains("Restore Defaults")));
+
+    // Tab to Preference, step to Stability, then open Details on top via `d`.
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+        .await;
+    app.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE))
+        .await;
+    assert_eq!(
+        app.audio_settings_modal.as_ref().unwrap().draft.preference,
+        BufferingPreference::Stability
+    );
+    // Draft change must NOT have committed to streamer yet!
+    assert_eq!(
+        app.streamer.buffering_policy().preference,
+        BufferingPreference::Balanced
+    );
+
+    // Press `d` inside Advanced Audio Settings -> opens Diagnostics Details modal on top!
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE))
+        .await;
+    assert_eq!(app.active_modal(), Some(ActiveModal::AudioDiagnostics));
+    let det_frame = routing_frame(&mut app, 140, 36);
+    assert!((0..36).any(|y| routing_row(&det_frame, y).contains("Audio Diagnostics & Recovery Details")));
+    assert!((0..36).any(|y| routing_row(&det_frame, y).contains("Copy Summary")));
+
+    // Esc closes Details, revealing Advanced Audio Settings underneath.
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .await;
+    assert_eq!(app.active_modal(), Some(ActiveModal::AudioSettings));
+
+    // Click `[ Apply ]` -> commits draft live with zero restart and closes modal!
+    let dialog2 = routing_frame(&mut app, 140, 36);
+    layout_mouse(
+        &mut app,
+        layout_label(&dialog2, "[ Apply ]"),
+        crossterm::event::MouseEventKind::Down(MouseButton::Left),
+    );
+    assert!(app.audio_settings_modal.is_none());
+    assert_eq!(app.streamer.buffering_policy().mode, BufferingMode::Automatic);
+    assert_eq!(
+        app.streamer.buffering_policy().preference,
+        BufferingPreference::Stability
+    );
+
+    // `:audio` and `:audio-details` commands open their respective modals cleanly.
+    app.execute_command(":audio-details");
+    assert_eq!(app.active_modal(), Some(ActiveModal::AudioDiagnostics));
+    // Verify narrow terminal renders Diagnostics modal without panicking.
+    let _ = routing_frame(&mut app, 28, 12);
+    app.audio_diagnostics_modal.close();
+
+    app.execute_command(":audio");
+    assert_eq!(app.active_modal(), Some(ActiveModal::AudioSettings));
+    // Open Mode dropdown via Enter, then click "Manual" choice (which overlaps Preference row)
+    // to verify reverse hit-testing gives dropdown choices priority over underlying fields.
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    let dd_frame = routing_frame(&mut app, 140, 36);
+    layout_mouse(
+        &mut app,
+        layout_label(&dd_frame, "Manual"),
+        crossterm::event::MouseEventKind::Down(MouseButton::Left),
+    );
+    assert_eq!(
+        app.audio_settings_modal.as_ref().unwrap().draft.mode,
+        BufferingMode::Manual
+    );
+    // Verify narrow terminal renders Settings modal without panicking.
+    let _ = routing_frame(&mut app, 28, 12);
+    app.audio_settings_modal = None;
+}
+
+#[test]
+fn audio_recovery_ui_renders_all_geometries_and_readings_28x8() {
+    let mut app = routing_fixture();
+    app.layout_settings.set_fixture(
+        LayoutTarget::AudioOutput,
+        routing_preference(Preset::Auto, 100, 100),
+    );
+
+    // Exercise every Section 8 geometry including Readings (28x8 body -> 28x15 total)
+    // and narrow Paired width 90 (health_inner < 48 wraps actions onto 2 rows).
+    for (w, h) in [
+        (28, 15),
+        (49, 40),
+        (80, 20),
+        (89, 40),
+        (90, 27),
+        (100, 24),
+        (140, 36),
+        (240, 76),
+    ] {
+        let frame = routing_frame(&mut app, w, h);
+        let text: String = (0..h)
+            .map(|y| routing_row(&frame, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if w == 28 && h == 15 {
+            assert!(
+                text.contains("[ Actions (.) ]"),
+                "Readings 28x8 must expose [ Actions (.) ]"
+            );
+            assert!(app.system_eq_hitboxes.routing_actions_btn.width > 0);
+        } else if w == 90 && h == 27 {
+            assert!(app.system_eq_hitboxes.routing_advanced_btn.width > 0);
+            assert!(app.system_eq_hitboxes.routing_resync_btn.width > 0);
+            assert!(app.system_eq_hitboxes.routing_pause_btn.width > 0);
+            assert!(app.system_eq_hitboxes.routing_details_btn.width > 0);
         }
     }
 }

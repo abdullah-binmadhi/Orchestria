@@ -1,4 +1,78 @@
-//! Shared enums, health labels, and device scoring helpers for the audio streamer.
+//! Shared enums, health labels, monotonic liveness, and device scoring helpers for the audio streamer.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::Instant;
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Process-local monotonic clock in milliseconds (always `>= 1` so `0` unambiguously means unset).
+#[inline]
+pub fn monotonic_ms() -> u64 {
+    monotonic_ms_from(Instant::now())
+}
+
+/// Converts a captured `Instant` into process-local monotonic milliseconds (`>= 1`) without
+/// issuing a second OS clock read on the real-time audio callback path.
+#[inline]
+pub fn monotonic_ms_from(now: Instant) -> u64 {
+    let origin = *MONOTONIC_EPOCH.get_or_init(|| now);
+    now.saturating_duration_since(origin)
+        .as_millis()
+        .min((u64::MAX - 1) as u128) as u64
+        + 1
+}
+
+/// Generation-scoped, lock-free callback liveness tracker shared between one opened output
+/// stream generation and the recovery watchdog.
+///
+/// Updated at callback entry BEFORE pause early-return so both silent tracks and paused streams
+/// prove real hardware clocking for their exact stream generation.
+#[derive(Debug)]
+pub struct CallbackLiveness {
+    pub generation: u64,
+    callback_seq: AtomicU64,
+    last_mono_ms: AtomicU64,
+}
+
+impl CallbackLiveness {
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            callback_seq: AtomicU64::new(0),
+            last_mono_ms: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn record_callback(&self, now_mono_ms: u64) {
+        self.last_mono_ms.store(now_mono_ms, Ordering::Release);
+        self.callback_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn seq(&self) -> u64 {
+        self.callback_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_mono_ms(&self) -> u64 {
+        self.last_mono_ms.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn has_started(&self) -> bool {
+        self.seq() > 0
+    }
+
+    /// Snapshot as `(generation, callback_seq, last_mono_ms)`.
+    #[inline]
+    pub fn snapshot(&self) -> (u64, u64, u64) {
+        let seq = self.callback_seq.load(Ordering::Acquire);
+        let mono = self.last_mono_ms.load(Ordering::Acquire);
+        (self.generation, seq, mono)
+    }
+}
 
 /// Explicit audio source arbitration priority enforced on every output callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,14 +119,16 @@ impl IpcListenerStatus {
     }
 }
 
-/// Plain-English live sound engine health state shown in the top bar.
+/// Plain-English live sound engine health state shown in the top bar and Audio Output tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioHealthState {
     Connecting,
     Smooth,
     SmoothExtraCushion,
+    JitterAtCeiling,
     Reconnecting,
     AppOnlyFallback(String),
+    Unavailable(String),
 }
 
 impl AudioHealthState {
@@ -60,9 +136,11 @@ impl AudioHealthState {
         match self {
             Self::Connecting => "Connecting...",
             Self::Smooth => "Smooth",
-            Self::SmoothExtraCushion => "Smooth (Extra Cushion)",
-            Self::Reconnecting => "Reconnecting...",
+            Self::SmoothExtraCushion => "Smooth (Auto Cushion)",
+            Self::JitterAtCeiling => "Jitter at Ceiling",
+            Self::Reconnecting => "Recovering...",
             Self::AppOnlyFallback(_) => "App-Only EQ",
+            Self::Unavailable(_) => "Output Unavailable",
         }
     }
 }
@@ -184,59 +262,9 @@ impl SyncMode {
         }
     }
 
-    /// Preferred OS hardware audio callback quantum (`cpal::BufferSize::Fixed`), with automatic fallback to `Default`.
+    /// Hardware buffer negotiation is OS-managed (`cpal::BufferSize::Default`) across all platforms.
     pub fn hardware_buffer_frames(&self) -> Option<u32> {
-        match self {
-            SyncMode::Extreme => Some(128),
-            SyncMode::Ultra => Some(256),
-            SyncMode::Balanced => Some(512),
-            SyncMode::Stable => None,
-        }
-    }
-
-    pub fn linux_pacat_latency_ms(&self) -> u32 {
-        match self {
-            SyncMode::Extreme => 8,
-            SyncMode::Ultra => 14,
-            SyncMode::Balanced => 24,
-            SyncMode::Stable => 48,
-        }
-    }
-
-    pub fn linux_pacat_process_ms(&self) -> u32 {
-        match self {
-            SyncMode::Extreme => 3,
-            SyncMode::Ultra => 5,
-            SyncMode::Balanced => 8,
-            SyncMode::Stable => 16,
-        }
-    }
-
-    pub fn linux_parec_latency_ms(&self) -> u32 {
-        match self {
-            SyncMode::Extreme => 6,
-            SyncMode::Ultra => 10,
-            SyncMode::Balanced => 15,
-            SyncMode::Stable => 24,
-        }
-    }
-
-    pub fn linux_parec_process_ms(&self) -> u32 {
-        match self {
-            SyncMode::Extreme => 2,
-            SyncMode::Ultra => 4,
-            SyncMode::Balanced => 5,
-            SyncMode::Stable => 8,
-        }
-    }
-
-    pub fn linux_block_frames(&self) -> usize {
-        match self {
-            SyncMode::Extreme => 128,
-            SyncMode::Ultra => 256,
-            SyncMode::Balanced => 512,
-            SyncMode::Stable => 512,
-        }
+        None
     }
 
     pub fn next_smoother(&self) -> Option<SyncMode> {

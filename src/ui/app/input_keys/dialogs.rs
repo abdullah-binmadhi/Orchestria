@@ -213,6 +213,23 @@ impl App {
             return Some(KeyOutcome::Continue);
         }
 
+        // 1e2. If Audio Diagnostics & Recovery Details modal is open, intercept its keys
+        if self.active_modal() == Some(ActiveModal::AudioDiagnostics) {
+            let act = self.audio_diagnostics_modal.handle_key(key);
+            self.handle_audio_diagnostics_action(act);
+            return Some(KeyOutcome::Continue);
+        }
+
+        // 1e3. If Advanced Audio Settings modal is open, intercept its keys
+        if self.active_modal() == Some(ActiveModal::AudioSettings) {
+            let snap = self.streamer.engine_snapshot();
+            if let Some(ref mut modal) = self.audio_settings_modal {
+                let act = modal.handle_key(key, &snap);
+                self.handle_audio_settings_action(act);
+            }
+            return Some(KeyOutcome::Continue);
+        }
+
         // 1f. If Hearing Safety & Listening Comfort Popup is open, intercept its keys
         if self.active_modal() == Some(ActiveModal::HearingSafety) {
             let act = self.hearing_modal.handle_key(key.code);

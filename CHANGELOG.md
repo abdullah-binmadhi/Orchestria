@@ -96,6 +96,18 @@ All notable changes to `harvester` are documented here. Versioning follows
 - **AcoustID `meta` is posted as a repeated form field** (`meta=recordings&meta=releases&…`) instead of one `+`-joined string, which URL-encoded to a literal `+` and silently returned results with no recordings block (no title/artist resolution). Verified against the live API on a real track (title + artist + MusicBrainz recording id + 0.98 confidence).
 - **Local secret file for API keys:** a gitignored `.env` (or `ORCHESTRIA_ENV_FILE`) is loaded into the process environment at startup, so GUI launches that do not inherit shell exports still find `ACOUSTID_API_KEY`; real environment variables still win and values are never logged or written back. `.env.example` documents the keys.
 
+## [1.6.0] — 2027-01-01
+
+### Added
+
+- **Automatic audio buffering & live Advanced Audio Settings** — Automatic buffering is now the default across macOS, Linux, and Windows, scaling targets by sample rate (44.1 / 48 / 96 / 192 kHz), stepping up smoothly during jitter, and lowering via the PID PLL with zero dropped frames or hardware stream restarts. Press `s` or run `:audio` on Audio Output to adjust `Automatic` / `Manual` buffering and `Resampling` in a local draft modal, saved atomically to `~/.config/orchestria/audio-buffering.json` with read-only migration from legacy `volume.json` presets.
+- **Bounded audio recovery & Audio Diagnostics modal** — Added transactional stream opens (`CandidateSession`), generation-scoped monotonic callback liveness, bounded recovery incidents (3 attempts / 10 s), hung-open quarantine, `user_pinned_output` protection, sleep/wake grace, off-thread device probing, and dedicated `Recovering`, `Unavailable`, and `System Capture Unavailable` Audio Output states. Press `d` or run `:audio-details` to inspect recent anonymized events and copy a diagnostic summary.
+
+### Fixed
+
+- Stopped silently unmuting physical audio devices on macOS during open, recovery, and routing heal.
+- Fixed paused-stream false stall restarts, hung-open retry loops, monotonic/wall clock collisions in capture retry and grace windows, Game Mode overwriting saved buffering settings, dropdown mouse hit-testing z-order, narrow-window modal bounds, `[ Choose Output ]` / `[ Use Auto ]` hitboxes, 44.1 kHz rate formatting, and host-dependent test flakes in CI.
+
 ## [1.5.9] — 2027-01-01
 
 ### Added

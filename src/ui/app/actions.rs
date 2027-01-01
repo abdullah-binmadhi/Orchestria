@@ -25,7 +25,10 @@ pub enum AppAction {
     OpenUpdateModal,
     OpenSetupModal,
     CycleVisualMode,
-    CycleSyncMode,
+    OpenAudioSettings,
+    OpenAudioDiagnostics,
+    RecoverAudio,
+    RetryCapture,
     ResetAllSettings,
     OpenExitConfirm,
     TogglePause,
@@ -117,10 +120,23 @@ impl App {
                     self.visuals.mode.short_label()
                 ));
             }
-            AppAction::CycleSyncMode => {
-                let (_, msg) = self.streamer.cycle_sync_mode(true);
-                self.set_status(&msg);
+            AppAction::OpenAudioSettings => {
+                self.open_audio_settings();
             }
+            AppAction::OpenAudioDiagnostics => {
+                self.open_audio_diagnostics();
+            }
+            AppAction::RecoverAudio => match self.streamer.recover_audio() {
+                Ok(msg) => {
+                    self.sync_active_transducer_gear();
+                    self.set_status(&msg);
+                }
+                Err(err) => self.set_status(&format!("Recover Audio failed: {}", err)),
+            },
+            AppAction::RetryCapture => match self.streamer.retry_capture() {
+                Ok(msg) => self.set_status(&msg),
+                Err(err) => self.set_status(&format!("Retry Capture failed: {}", err)),
+            },
             AppAction::ResetAllSettings => {
                 self.reset_all_settings();
             }
