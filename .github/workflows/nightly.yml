@@ -126,7 +126,10 @@ jobs:
           ISO_HOME="$(mktemp -d)"
           trap 'rm -rf "$ISO_HOME"' EXIT
           mkdir -p target
-          HOME="$ISO_HOME" cargo test --locked --lib -- --ignored --test-threads=1 --nocapture | tee target/live_providers.log
+          # Keep the installed toolchain and dependency cache when isolating app data.
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          HOME="$ISO_HOME" cargo test --locked --lib harvest:: -- --ignored --test-threads=1 --nocapture 2>&1 | tee target/live_providers.log
 
       - name: Upload live provider log
         if: always()

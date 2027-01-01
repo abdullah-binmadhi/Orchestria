@@ -1,6 +1,7 @@
 //! Single source of truth for modal z-order precedence and text-input capture.
 
 use crate::ui::keybinds_modal::KeybindsCategory;
+use crate::ui::layout_modal::{LayoutAction, LayoutModal};
 use crate::ui::mode_modal::WorkstationMode;
 
 use super::App;
@@ -18,6 +19,7 @@ pub enum ActiveModal {
     Update,
     VisualPicker,
     HearingSafety,
+    Layout,
     DownloaderOverlay,
     StreamingOverlay,
     Nicotine,
@@ -51,6 +53,8 @@ impl App {
             Some(ActiveModal::VisualPicker)
         } else if self.hearing_modal.is_open {
             Some(ActiveModal::HearingSafety)
+        } else if self.layout_modal.is_some() {
+            Some(ActiveModal::Layout)
         } else if self.active_mode == WorkstationMode::Downloader
             && self.downloader.is_capturing_input()
         {
@@ -81,6 +85,64 @@ impl App {
 
     pub fn is_capturing_text_input(&self) -> bool {
         matches!(self.active_modal(), Some(modal) if modal != ActiveModal::ModeSelector)
+    }
+
+    pub(super) fn open_layout(&mut self) {
+        let target = self.live_target();
+        self.layout_modal = Some(LayoutModal::new(
+            target,
+            self.layout_settings.resolve(target),
+            self.layout_settings.warning(),
+        ));
+    }
+
+    pub(super) fn handle_layout_action(&mut self, action: LayoutAction) {
+        let Some(modal) = &mut self.layout_modal else {
+            return;
+        };
+        let next = match action {
+            LayoutAction::None => return,
+            LayoutAction::Hearing => {
+                self.hearing_modal.open();
+                return;
+            }
+            LayoutAction::Cancel => None,
+            LayoutAction::Switch(target) => Some(target),
+            LayoutAction::Apply(pref) => {
+                let target = modal.target;
+                if let Err(error) = self.layout_settings.apply(target, pref) {
+                    modal.error = Some(error);
+                    return;
+                }
+                let pending = modal.pending;
+                let message = if pref.is_some() {
+                    format!("{} layout saved.", target.label())
+                } else {
+                    format!("{} layout reset to Original.", target.label())
+                };
+                self.set_status(&message);
+                pending
+            }
+        };
+        if let Some(target) = next {
+            self.layout_modal.as_mut().unwrap().switch(
+                target,
+                self.layout_settings.resolve(target),
+                self.layout_settings.warning(),
+            );
+            return;
+        }
+        self.layout_modal = None;
+        // Ignore workspace mouse events until the live frame has rebuilt every hitbox.
+        self.awaiting_live_frame = true;
+        self.system_eq_hitboxes = Default::default();
+        self.downloader.hitboxes = Default::default();
+        self.streaming_hub.hitboxes = Default::default();
+        self.streaming_hub.queue_row_rects.clear();
+        self.streaming_hub.queue_list_area = Default::default();
+        self.visuals.last_tile_rects.clear();
+        self.header_mode_hitboxes.clear();
+        self.header_hitboxes = Default::default();
     }
 
     pub(super) fn clear_workspace_text_edit_flags(&mut self) {

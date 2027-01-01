@@ -512,12 +512,12 @@ impl VisualsDashboard {
         phase: f32,
         eq_gains: &[f32; 10],
     ) {
+        self.last_tile_rects.clear();
         if area.width < 10 || area.height < 6 {
             return;
         }
 
         self.update_telemetry(spectrum, peak_l, peak_r, phase);
-        self.last_tile_rects.clear();
         let frame = TileFrame {
             theme,
             spectrum,

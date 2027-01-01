@@ -30,7 +30,9 @@ impl App {
             return KeyOutcome::RefreshScreen;
         }
 
-        self.downloader.cancel_auto_open();
+        if self.layout_modal.is_none() {
+            self.downloader.cancel_auto_open();
+        }
         if let Some(outcome) = self.handle_dialog_key(key).await {
             return outcome;
         }

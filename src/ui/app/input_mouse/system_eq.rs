@@ -1,7 +1,7 @@
 use super::super::actions::AppAction;
 use super::super::App;
 use crate::dsp::streamer::SyncMode;
-use crate::ui::context_menu::{ContextMenuState, ContextTarget};
+use crate::ui::context_menu::{ContextAction, ContextMenuState, ContextTarget};
 use crate::ui::keybinds_modal::rect_contains;
 use crossterm::event::{KeyCode, MouseButton, MouseEvent, MouseEventKind};
 
@@ -93,7 +93,10 @@ impl App {
                     }
                     2 => {
                         // Redesigned [3] Audio Output: mode pills, status pill, individual devices, actions, 4 speed presets
-                        if rect_contains(eq_hb.routing_mode_sys, col, row) {
+                        if rect_contains(eq_hb.routing_actions_btn, col, row) {
+                            self.context_menu =
+                                Some(ContextMenuState::open(ContextTarget::AudioOutput, col, row));
+                        } else if rect_contains(eq_hb.routing_mode_sys, col, row) {
                             let (_, msg) = self.streamer.set_input_capture_user(true);
                             self.routing_device_cache = None;
                             self.set_status(&msg);
@@ -106,23 +109,11 @@ impl App {
                         {
                             self.dispatch_action(AppAction::TogglePause);
                         } else if rect_contains(eq_hb.routing_auto_btn, col, row) {
-                            if self.streamer.user_pinned_output {
-                                let (dev, _) = self.streamer.rescan_output_devices(true);
-                                self.routing_device_cache = None;
-                                self.sync_active_transducer_gear();
-                                self.set_status(&format!("Auto-Pick Best ON -> {}", dev));
-                            } else {
-                                self.streamer.user_pinned_output = true;
-                                self.set_status("Auto-Pick Best OFF (Current speaker pinned).");
-                            }
+                            self.execute_context_action(ContextAction::ToggleOutputAutoPick);
                         } else if rect_contains(eq_hb.routing_refresh_btn, col, row) {
-                            let (dev, _) = self.streamer.rescan_output_devices(false);
-                            self.routing_device_cache = None;
-                            self.sync_active_transducer_gear();
-                            self.set_status(&format!("Refreshed audio devices (Active: {}).", dev));
+                            self.execute_context_action(ContextAction::RefreshOutputs);
                         } else if rect_contains(eq_hb.routing_resync_btn, col, row) {
-                            self.streamer.force_resync();
-                            self.set_status("Audio engine re-synced cleanly.");
+                            self.execute_context_action(ContextAction::ResyncAudio);
                         } else if rect_contains(eq_hb.routing_hearing_lower_btn, col, row) {
                             let msg = self.lower_volume_to_safe_limit();
                             self.set_status(&msg);
@@ -380,6 +371,9 @@ impl App {
                         col,
                         row,
                     ));
+                } else if self.active_tab == 2 {
+                    self.context_menu =
+                        Some(ContextMenuState::open(ContextTarget::AudioOutput, col, row));
                 } else {
                     self.context_menu = Some(ContextMenuState::open(
                         ContextTarget::SystemEqCanvas,

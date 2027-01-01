@@ -1,4 +1,42 @@
-# 08 — TUI Design (Textual)
+# 08 — TUI Design
+
+## Layout & Scaling in the Rust terminal UI
+
+Open `:layout` from any workstation or choose **Layout & Scaling…** in the right-click menu.
+The editor starts on the current tab. Use Tab and Shift+Tab for focus, arrows for values,
+Enter to select, and Esc to close a list, return from preview, or cancel. The mouse supports
+dropdowns, − and + buttons, and wheel changes over the focused control.
+
+| Workstation | Tabs | Fixed rows above the body, excluding the global header |
+| --- | --- | --- |
+| EQ & Sound | 10-Band EQ, Sound Enhancer, Audio Output, Presets & Gear, Visuals | 3 |
+| Downloads | Queue, Library, EQ Lab, Editor, Player | 1 |
+| Stream | Main view | 4 |
+
+The header and status bar use the full terminal width. The editor measures the selected
+tab after its navigation rows. **Custom** scales the measured body from 50% to 100% in
+5% steps. Each tab has a minimum size, limited by the available space. **Center** and
+**Top** both center the body horizontally. The editor reports the effective dimensions
+after clamping. On other tabs, **Balanced** uses 90% of the available height and
+**Compact** uses 75%, subject to the tab minimum.
+
+Audio Output calculates the controls and plots together. **Auto** uses the measured
+terminal cell height-to-width ratio, falling back to 2.0 when measurements are unavailable.
+**Balanced** uses the fixed 2.0 ratio. **Compact** targets shorter plots and **Full**
+uses the entire body. **Original** preserves the original panel splits and plot width cap.
+
+**Preview** draws the selected target while keeping live navigation and playback in place.
+Use Left and Right for width, Up and Down for height, and Esc to return to the draft.
+When changing targets with pending edits, **Apply** saves before switching, **Discard**
+switches without saving, and **Stay** keeps editing the current draft.
+
+Only **Apply** writes the local versioned file `~/.config/orchestria/layout.json`.
+If another instance is saving, the editor keeps your draft. Retry **Apply** after the other save finishes. The adjacent `layout.lock` file can remain after closing the app.
+**Reset this tab** followed by **Apply** removes that tab’s override. **Original** is
+the current default for every workstation. Invalid entries fall back to Original and
+the editor reports a warning so the file can be repaired before saving.
+
+## Historical Textual design
 
 > **Historical Reference (Legacy Python / Textual Era)** — Retained for design history. For the current Rust architecture and testing workflow, see [`docs/02-architecture.md`](02-architecture.md) and [`docs/09-resilience-testing.md`](09-resilience-testing.md).
 

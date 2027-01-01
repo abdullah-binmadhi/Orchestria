@@ -28,7 +28,9 @@ impl App {
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some(action) = menu.hit_test(col, row) {
                         self.context_menu = None;
-                        self.clear_workspace_text_edit_flags();
+                        if action != crate::ui::context_menu::ContextAction::OpenLayout {
+                            self.clear_workspace_text_edit_flags();
+                        }
                         return Some(self.execute_context_action(action));
                     }
                     self.context_menu = None;
@@ -353,6 +355,12 @@ impl App {
         if self.hearing_modal.is_open {
             let act = self.hearing_modal.handle_mouse(col, row, mouse.kind);
             self.apply_hearing_modal_action(act);
+            return Some(false);
+        }
+
+        if let Some(modal) = &mut self.layout_modal {
+            let action = modal.handle_mouse(mouse);
+            self.handle_layout_action(action);
             return Some(false);
         }
 

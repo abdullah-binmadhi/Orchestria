@@ -2,6 +2,7 @@ use super::*;
 use crate::dsp::streamer::SyncMode;
 use crate::ui::context_menu::{ContextAction, ContextMenuState, ContextTarget};
 use crate::ui::keybinds_modal::{KeybindsCategory, KeybindsHit};
+use crate::ui::layout_settings::{Alignment, LayoutPreference, Preset};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent};
 use ratatui::style::Modifier;
 
@@ -14,6 +15,10 @@ async fn downloader_queue_routes_keyboard_mouse_and_context_to_the_same_job() {
     let mut app = App::new_test();
     app.mode_modal.is_open = false;
     app.active_mode = WorkstationMode::Downloader;
+    app.layout_settings.set_fixture(
+        LayoutTarget::Queue,
+        routing_preference(Preset::Custom, 75, 80),
+    );
     for id in [11, 22, 33] {
         let candidate = crate::harvest::nicotine::NicotineCandidate {
             username: format!("peer{id}"),
@@ -54,6 +59,7 @@ async fn downloader_queue_routes_keyboard_mouse_and_context_to_the_same_job() {
         modifiers: KeyModifiers::NONE,
     };
     let second = app.downloader.hitboxes.queue_row_rects[1].0;
+    assert!(second.x > 1 && second.y > 5);
     app.handle_mouse_event(click(second, MouseButton::Left));
     assert_eq!(app.downloader.queue.selected_id, Some(22));
     for code in [KeyCode::Down, KeyCode::Up, KeyCode::Enter] {
@@ -1007,6 +1013,7 @@ fn test_transducer_aware_gear_commands_and_switching() {
 #[test]
 fn test_routing_tab_redesign_rendering_and_engine_switch() {
     let mut app = App::new_test();
+    app.mode_modal.is_open = false;
     app.active_mode = WorkstationMode::SystemEq;
     app.active_tab = 2; // [3] Routing tab
 
@@ -1028,6 +1035,794 @@ fn test_routing_tab_redesign_rendering_and_engine_switch() {
             );
         }
     }
+}
+
+fn routing_fixture() -> App {
+    let mut app = App::new_test();
+    app.mode_modal.is_open = false;
+    app.active_mode = WorkstationMode::SystemEq;
+    app.active_tab = 2;
+    app.streamer
+        .is_running
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    app.streamer.sync_mode = SyncMode::Balanced;
+    app.hearing_safety.config.safe_limit_db = 75;
+    let output = "External headphones with a long device name for testing".to_string();
+    app.routing_device_cache = Some((
+        Instant::now(),
+        output.clone(),
+        output.clone(),
+        vec![output, "Speakers".into(), "USB DAC".into()],
+    ));
+    app.routing_cushion_history = vec![100.0; 60].into();
+    app.routing_peak_history = vec![-60.0; 60].into();
+    app.routing_spl_history = vec![35.0; 60].into();
+    app
+}
+
+fn routing_preference(preset: Preset, width_percent: u16, height_percent: u16) -> LayoutPreference {
+    LayoutPreference {
+        preset,
+        width_percent,
+        height_percent,
+        alignment: Alignment::Center,
+    }
+}
+
+fn routing_frame(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| app.render(f)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn routing_row(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+    (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol())
+        .collect()
+}
+
+#[test]
+fn test_routing_original_wide_baseline() {
+    let mut app = routing_fixture();
+    let frame = routing_frame(&mut app, 240, 76);
+    let hb = &app.system_eq_hitboxes;
+    assert_eq!(hb.routing_hearing_card, Rect::new(0, 22, 120, 53));
+    assert_eq!(hb.routing_device_rows.len(), 3);
+    assert_eq!(
+        hb.routing_device_rows[0].0,
+        app.routing_device_cache.as_ref().unwrap().1
+    );
+    assert_eq!(frame[(125, 10)].symbol(), "╭");
+    assert_eq!(frame[(120, 22)].symbol(), "╭");
+    assert!(routing_row(&frame, 73).contains("Adjust Estimate"));
+    for (x, y) in [(0, 43), (120, 48)] {
+        assert_ne!(frame[(x + 72, y)].symbol(), " ");
+        assert_eq!(frame[(x + 73, y)].symbol(), " ");
+    }
+    assert!(routing_row(&frame, 72).contains("45dB"));
+    app.hearing_safety.config.show_digital_view = true;
+    app.streamer
+        .is_paused
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let frame = routing_frame(&mut app, 240, 76);
+    assert!(routing_row(&frame, 72).contains("Quiet"));
+    assert_ne!(frame[(72, 72)].symbol(), " ");
+    assert_eq!(frame[(73, 72)].symbol(), " ");
+    assert!(routing_row(&frame, 73).contains("Paused"));
+}
+
+#[test]
+fn test_routing_original_threshold_crossing() {
+    use crate::dsp::hearing_safety::HearingLevelZone;
+    let mut app = routing_fixture();
+    app.routing_spl_history = (0..60).map(|i| if i < 30 { 55.0 } else { 88.0 }).collect();
+    app.hearing_safety.zone = HearingLevelZone::TooLoud;
+    app.hearing_safety.smoothed_spl_db = Some(88.0);
+    let frame = routing_frame(&mut app, 240, 76);
+    assert_eq!(frame[(72, 30)].fg, app.theme.error);
+    assert_eq!(frame[(9, 68)].fg, app.theme.success);
+    assert!(routing_row(&frame, 73).contains("Loud"));
+    assert!(app.system_eq_hitboxes.routing_hearing_lower_btn.width > 0);
+}
+
+#[test]
+#[ignore = "Manual comparison of Audio Output render time and terminal captures"]
+fn capture_routing_layouts() {
+    let mut app = routing_fixture();
+    // Keep slow debug runs from replacing the fixture with live OS devices.
+    let draw = |frame: &mut ratatui::Frame<'_>, app: &mut App| {
+        app.routing_device_cache.as_mut().unwrap().0 = Instant::now();
+        app.render(frame);
+    };
+    for (width, height) in [(240, 76), (320, 100)] {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        for pref in [
+            routing_preference(Preset::Original, 100, 100),
+            routing_preference(Preset::Auto, 100, 100),
+            routing_preference(Preset::Full, 100, 100),
+            routing_preference(Preset::Custom, 100, 65),
+        ] {
+            app.layout_settings
+                .set_fixture(LayoutTarget::AudioOutput, pref);
+            terminal.draw(|f| draw(f, &mut app)).unwrap();
+            let start = Instant::now();
+            for _ in 0..100 {
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+            }
+            eprintln!(
+                "{:?} {width} × {height} mean draw time: {:?}",
+                pref.preset,
+                start.elapsed() / 100
+            );
+            let buffer = terminal.backend().buffer();
+            for y in 0..buffer.area.height {
+                println!("{}", routing_row(buffer, y));
+            }
+        }
+    }
+}
+
+#[test]
+fn layout_routing_verification_matrix() {
+    use crate::dsp::hearing_safety::HearingLevelZone;
+    let mut app = routing_fixture();
+    app.hearing_safety.zone = HearingLevelZone::TooLoud;
+    app.hearing_safety.smoothed_spl_db = Some(88.0);
+    for (width, height) in [
+        (80, 20),
+        (100, 24),
+        (140, 36),
+        (151, 43),
+        (153, 43),
+        (180, 50),
+        (240, 76),
+        (320, 100),
+    ] {
+        for preset in [Preset::Original, Preset::Auto, Preset::Full, Preset::Custom] {
+            let pref = routing_preference(preset, 100, 65);
+            app.layout_settings
+                .set_fixture(LayoutTarget::AudioOutput, pref);
+            for aspect in [1.6, 2.0, 2.4] {
+                app.routing_cell_aspect = aspect;
+                let frame = routing_frame(&mut app, width, height);
+                let hb = &app.system_eq_hitboxes;
+                let group = hb.routing_group;
+                assert!(group.y >= 6 && group.bottom() < height);
+                assert!(group.right() <= width);
+                if preset == Preset::Original {
+                    assert_eq!(group, Rect::new(0, 6, width, height - 7));
+                } else if width < 110 {
+                    assert!(hb.routing_actions_btn.width > 0);
+                    assert!(hb.routing_device_rows.is_empty());
+                } else {
+                    assert!(hb.routing_pause_btn.width > 0);
+                    assert!(hb.routing_sync_btns.iter().all(|rect| rect.width > 0));
+                    assert_eq!(hb.routing_hearing_card.x, group.x);
+                    assert_eq!(hb.routing_hearing_card.bottom(), group.bottom());
+                }
+                assert!((0..height).any(|y| routing_row(&frame, y).contains("Loud")));
+            }
+        }
+    }
+    assert!(!app.layout_settings.test_path().exists());
+}
+
+#[test]
+fn layout_digital_warning_survives_stacked_and_paired_resizes() {
+    use crate::dsp::hearing_safety::HearingLevelZone;
+    let mut app = routing_fixture();
+    app.hearing_safety.config.show_digital_view = true;
+    app.layout_settings.set_fixture(
+        LayoutTarget::AudioOutput,
+        routing_preference(Preset::Auto, 100, 100),
+    );
+    for zone in [HearingLevelZone::TooLoud, HearingLevelZone::GettingLoud] {
+        app.hearing_safety.zone = zone;
+        for width in [49, 89, 90, 240] {
+            let frame = routing_frame(&mut app, width, 50);
+            let adjust = app.system_eq_hitboxes.routing_hearing_adjust_btn;
+            let footer = routing_row(&frame, adjust.y);
+            assert!(footer.contains(zone.label()));
+            assert_eq!(frame[(adjust.x, adjust.y)].symbol(), "[");
+            assert_eq!(frame[(adjust.right() - 1, adjust.y)].symbol(), "]");
+        }
+    }
+}
+
+#[test]
+fn layout_routing_controls_match_both_edges_at_an_offset() {
+    use crate::ui::keybinds_modal::rect_contains;
+    use crossterm::event::MouseEventKind::Down as Click;
+    let mut app = routing_fixture();
+    app.layout_settings.set_fixture(
+        LayoutTarget::AudioOutput,
+        routing_preference(Preset::Custom, 75, 65),
+    );
+    let frame = routing_frame(&mut app, 240, 76);
+    let hb = app.system_eq_hitboxes.clone();
+    let mut buttons = vec![
+        hb.routing_mode_sys,
+        hb.routing_mode_app,
+        hb.routing_pause_btn,
+    ];
+    buttons.extend(hb.routing_sync_btns);
+    buttons.extend(hb.routing_device_rows.iter().map(|(_, rect)| *rect));
+    for rect in &buttons {
+        assert!(rect.width > 0 && rect.x >= hb.routing_group.x);
+        assert!(rect.right() <= hb.routing_group.right());
+        for x in [rect.x, rect.right() - 1] {
+            assert_eq!(
+                buttons
+                    .iter()
+                    .filter(|r| rect_contains(**r, x, rect.y))
+                    .count(),
+                1
+            );
+        }
+        assert!(!rect_contains(*rect, rect.x - 1, rect.y));
+        assert!(!rect_contains(*rect, rect.right(), rect.y));
+        if !hb.routing_device_rows.iter().any(|(_, row)| row == rect) {
+            assert_eq!(frame[(rect.right() - 1, rect.y)].symbol(), "]");
+        }
+    }
+    let paused = app.streamer.is_paused();
+    let button = hb.routing_pause_btn;
+    for x in [button.x, button.right() - 1] {
+        layout_mouse(
+            &mut app,
+            Rect::new(x, button.y, 1, 1),
+            Click(MouseButton::Left),
+        );
+    }
+    assert_eq!(app.streamer.is_paused(), paused);
+    layout_mouse(
+        &mut app,
+        Rect::new(button.right(), button.y, 1, 1),
+        Click(MouseButton::Left),
+    );
+    assert_eq!(app.streamer.is_paused(), paused);
+}
+
+#[test]
+fn test_routing_responsive_guides_and_footers() {
+    let mut app = routing_fixture();
+    for (mode, top, rows) in [
+        (routing_preference(Preset::Auto, 100, 100), 18, 25),
+        (routing_preference(Preset::Full, 100, 100), 6, 50),
+        (routing_preference(Preset::Custom, 100, 65), 18, 26),
+    ] {
+        app.layout_settings
+            .set_fixture(LayoutTarget::AudioOutput, mode);
+        app.hearing_safety.config.show_digital_view = false;
+        let frame = routing_frame(&mut app, 240, 76);
+        let chart = top + 16;
+        let footer = chart + rows + 1;
+        assert_eq!(frame[(120, top + 4)].symbol(), "╭");
+        assert_eq!(frame[(120, chart)].symbol(), "╭");
+        assert_eq!(app.system_eq_hitboxes.routing_hearing_adjust_btn.y, footer);
+        assert!(routing_row(&frame, footer).contains("Adjust Estimate"));
+        assert!(routing_row(&frame, footer).contains("Stability"));
+        for (x, axis) in [(0, "┼"), (120, "┤")] {
+            let guide = (chart + 1..footer)
+                .find(|&y| {
+                    frame[(x + 8, y)].symbol() == axis && frame[(x + 117, y)].symbol() != " "
+                })
+                .unwrap();
+            assert_eq!(frame[(x + 118, guide)].symbol(), " ");
+        }
+        app.hearing_safety.config.show_digital_view = true;
+        let digital = routing_frame(&mut app, 240, 76);
+        assert!(routing_row(&digital, footer - 1).contains("Quiet"));
+        assert_ne!(digital[(117, footer - 1)].symbol(), " ");
+        assert_eq!(digital[(118, footer - 1)].symbol(), " ");
+    }
+}
+
+#[test]
+fn test_routing_resize_clears_hidden_buttons_and_ignores_margins() {
+    use crossterm::event::MouseEventKind;
+    let mut app = routing_fixture();
+    app.layout_settings.set_fixture(
+        LayoutTarget::AudioOutput,
+        routing_preference(Preset::Custom, 75, 65),
+    );
+    routing_frame(&mut app, 240, 76);
+    let hb = &app.system_eq_hitboxes;
+    assert_eq!(hb.routing_group, Rect::new(30, 18, 180, 45));
+    let adjust = hb.routing_hearing_adjust_btn;
+    let click = |column, row, button| MouseEvent {
+        kind: MouseEventKind::Down(button),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse_event(click(2, 30, MouseButton::Right));
+    assert!(app.context_menu.is_none());
+    app.handle_mouse_event(click(adjust.x, adjust.y, MouseButton::Left));
+    assert!(app.hearing_modal.is_open);
+    app.hearing_modal.is_open = false;
+    app.layout_settings.set_fixture(
+        LayoutTarget::AudioOutput,
+        routing_preference(Preset::Auto, 100, 100),
+    );
+    routing_frame(&mut app, 100, 24);
+    let hb = &app.system_eq_hitboxes;
+    assert_eq!(hb.routing_hearing_card, Rect::default());
+    assert_eq!(hb.routing_auto_btn, Rect::default());
+    assert_eq!(hb.routing_sync_btns, [Rect::default(); 4]);
+    assert!(hb.routing_device_rows.is_empty());
+    assert!(hb.routing_hearing_adjust_btn.width > 0);
+    app.handle_tab_key(KeyCode::Char('.'));
+    assert_eq!(
+        app.context_menu.as_ref().unwrap().target,
+        ContextTarget::AudioOutput
+    );
+    app.context_menu = None;
+    routing_frame(&mut app, 70, 40);
+    let hb = &app.system_eq_hitboxes;
+    assert_eq!(hb.routing_actions_btn, Rect::default());
+    assert!(hb.routing_pause_btn.width > 0);
+    assert!(hb.routing_refresh_btn.width > 0);
+    assert!(hb.routing_sync_btns.iter().all(|btn| btn.width > 0));
+    assert!(hb.routing_hearing_card.y > hb.routing_pause_btn.y);
+    routing_frame(&mut app, 90, 27);
+    let hb = &app.system_eq_hitboxes;
+    assert!(hb.routing_sync_btns.iter().all(|btn| btn.width > 0));
+    assert!(hb.routing_refresh_btn.width > 0);
+    assert!(hb.routing_pause_btn.width > 0);
+    assert_eq!(hb.routing_hearing_card.width, 49);
+}
+
+#[test]
+fn test_routing_mode_does_not_change_sound_enhancer() {
+    let mut app = routing_fixture();
+    app.active_tab = 1;
+    let original = routing_frame(&mut app, 160, 40);
+    app.layout_settings.set_fixture(
+        LayoutTarget::AudioOutput,
+        routing_preference(Preset::Auto, 100, 100),
+    );
+    let auto = routing_frame(&mut app, 160, 40);
+    assert_eq!(original, auto);
+}
+
+async fn layout_keys(app: &mut App, codes: &[KeyCode]) {
+    for &code in codes {
+        let key = crossterm::event::KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(matches!(
+            app.handle_key_event(key).await,
+            KeyOutcome::Continue
+        ));
+    }
+}
+
+fn layout_mouse(app: &mut App, position: Rect, kind: crossterm::event::MouseEventKind) {
+    assert!(position.width > 0);
+    app.handle_mouse_event(MouseEvent {
+        kind,
+        column: position.x,
+        row: position.y,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+fn layout_label(frame: &ratatui::buffer::Buffer, label: &str) -> Rect {
+    for y in 0..frame.area.height {
+        let row = routing_row(frame, y);
+        if let Some(index) = row.find(label) {
+            return Rect::new(row[..index].chars().count() as u16, y, 1, 1);
+        }
+    }
+    panic!("Missing layout control {label}");
+}
+
+#[tokio::test]
+async fn layout_selectors_confirm_changes_and_keep_the_live_tab() {
+    use crossterm::event::MouseEventKind::Down as Click;
+    use KeyCode::*;
+    let mut app = routing_fixture();
+    let path = app.layout_settings.test_path().to_owned();
+    app.execute_command(":layout");
+    let frame = routing_frame(&mut app, 240, 76);
+    layout_mouse(
+        &mut app,
+        layout_label(&frame, "Workstation ["),
+        Click(MouseButton::Left),
+    );
+    layout_keys(&mut app, &[Down]).await;
+    let choices = routing_frame(&mut app, 240, 76);
+    layout_mouse(
+        &mut app,
+        layout_label(&choices, "▸ Downloads"),
+        Click(MouseButton::Left),
+    );
+    assert_eq!(
+        app.layout_modal.as_ref().unwrap().target,
+        LayoutTarget::Queue
+    );
+    for target in LayoutTarget::DOWNLOADS.into_iter().skip(1) {
+        layout_keys(&mut app, &[Right]).await;
+        assert_eq!(app.layout_modal.as_ref().unwrap().target, target);
+    }
+    layout_keys(&mut app, &[Tab, Right, BackTab, Left]).await;
+    let prompt = routing_frame(&mut app, 240, 76);
+    layout_label(&prompt, "Save changes to Player?");
+    layout_label(&prompt, "[ Discard ]");
+    layout_keys(&mut app, &[Enter]).await;
+    assert_eq!(
+        app.layout_modal.as_ref().unwrap().target,
+        LayoutTarget::Player
+    );
+    assert_eq!(
+        app.layout_modal.as_ref().unwrap().draft.preset,
+        Preset::Balanced
+    );
+    assert!(!path.exists());
+    layout_keys(&mut app, &[BackTab, Left, Tab, Enter]).await;
+    assert_eq!(
+        app.layout_modal.as_ref().unwrap().target,
+        LayoutTarget::Editor
+    );
+    assert_eq!(
+        app.layout_settings.resolve(LayoutTarget::Player).preset,
+        Preset::Balanced
+    );
+    layout_keys(&mut app, &[Tab, Right, BackTab, Left, BackTab, Enter]).await;
+    assert_eq!(
+        app.layout_modal.as_ref().unwrap().target,
+        LayoutTarget::EqLab
+    );
+    assert_eq!(
+        app.layout_settings.resolve(LayoutTarget::Editor),
+        LayoutPreference::default()
+    );
+    layout_keys(&mut app, &[BackTab, Right]).await;
+    let stream = routing_frame(&mut app, 240, 76);
+    layout_label(&stream, "Tab         Main view");
+    layout_label(&stream, "Available 240 × 68");
+    layout_keys(&mut app, &[BackTab, Right]).await;
+    for target in LayoutTarget::EQ {
+        assert_eq!(app.layout_modal.as_ref().unwrap().target, target);
+        layout_keys(&mut app, &[Right]).await;
+    }
+    layout_keys(&mut app, &[Esc]).await;
+    assert_eq!(app.live_target(), LayoutTarget::AudioOutput);
+    assert_eq!(
+        app.layout_settings.resolve(LayoutTarget::AudioOutput),
+        LayoutPreference::default()
+    );
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn layout_preview_every_target_at_an_offset_preserves_selections() {
+    use KeyCode::*;
+    let mut app = routing_fixture();
+    app.selected_band = 4;
+    app.downloader.editor.view_start = 0.25;
+    app.downloader.queue.list_state.select(Some(2));
+    app.downloader.library.list_state.select(Some(3));
+    app.streaming_hub.queue_list_state.select(Some(4));
+    let category = app.mastering_category;
+    let selected = app.mastering_preset_list_state.clone();
+    let pref = routing_preference(Preset::Custom, 75, 65);
+    app.execute_command(":layout");
+    for workstation in LayoutTarget::WORKSTATIONS {
+        for &target in LayoutTarget::tabs(workstation) {
+            app.layout_modal
+                .as_mut()
+                .unwrap()
+                .switch(target, pref, None);
+            let dialog = routing_frame(&mut app, 240, 76);
+            layout_mouse(
+                &mut app,
+                layout_label(&dialog, "[ Preview ]"),
+                crossterm::event::MouseEventKind::Down(MouseButton::Left),
+            );
+            let frame = routing_frame(&mut app, 240, 76);
+            let (navigation, body) = app.scaled_workspace.unwrap();
+            assert_eq!(navigation.width, 240);
+            assert_eq!(body.x, 30);
+            assert_eq!(body.width, 180);
+            assert_eq!(
+                body.height,
+                match workstation {
+                    WorkstationMode::SystemEq => 45,
+                    WorkstationMode::Downloader => 46,
+                    WorkstationMode::StreamingHub => 44,
+                }
+            );
+            assert!(matches!(frame[(body.x, body.y)].symbol(), "╭" | "┌"));
+            assert_eq!(frame[(body.x - 1, body.y)].symbol(), " ");
+            assert_eq!(app.live_target(), LayoutTarget::AudioOutput);
+            assert_eq!(app.selected_band, 4);
+            assert_eq!(app.mastering_category, category);
+            assert_eq!(app.mastering_preset_list_state, selected);
+            assert_eq!(app.downloader.editor.view_start, 0.25);
+            assert_eq!(app.downloader.queue.list_state.selected(), Some(2));
+            assert_eq!(app.downloader.library.list_state.selected(), Some(3));
+            assert_eq!(app.streaming_hub.queue_list_state.selected(), Some(4));
+            layout_keys(&mut app, &[Esc]).await;
+        }
+    }
+    layout_keys(&mut app, &[Esc]).await;
+    assert!(!app.layout_settings.test_path().exists());
+}
+
+#[tokio::test]
+async fn layout_preview_inactive_tab_restores_navigation_and_blocks_stale_clicks() {
+    use crossterm::event::MouseEventKind::Down as Click;
+    use KeyCode::*;
+    let mut app = routing_fixture();
+    app.active_mode = WorkstationMode::Downloader;
+    app.downloader.active_tab = crate::ui::downloader::DownloaderTab::Visuals;
+    app.downloader.player.set_volume_pct(40);
+    app.execute_command(":layout");
+    layout_keys(&mut app, &[BackTab, BackTab, Left, Right, Right]).await;
+    let frame = routing_frame(&mut app, 240, 76);
+    layout_label(&frame, "Available 240 × 69");
+    layout_mouse(
+        &mut app,
+        layout_label(&frame, "[ Preview ]"),
+        Click(MouseButton::Left),
+    );
+    let preview = routing_frame(&mut app, 240, 76);
+    layout_label(&preview, "Audio Path");
+    let pause = app.system_eq_hitboxes.routing_pause_btn;
+    let paused = app.streamer.is_paused();
+    layout_mouse(&mut app, pause, Click(MouseButton::Left));
+    layout_keys(&mut app, &[Char(' '), Char('1'), Esc, Esc]).await;
+    assert_eq!(app.live_target(), LayoutTarget::Player);
+    assert_eq!(app.streamer.is_paused(), paused);
+    assert_eq!(app.downloader.player.volume_pct(), 40);
+    layout_mouse(&mut app, pause, Click(MouseButton::Right));
+    assert!(app.context_menu.is_none());
+    let live = routing_frame(&mut app, 240, 76);
+    layout_label(&live, "Audio Player & Live Spectrum");
+    assert_eq!(app.system_eq_hitboxes.routing_pause_btn, Rect::default());
+    assert!(!app.layout_settings.test_path().exists());
+}
+
+#[test]
+fn layout_scaled_eq_player_and_visualizer_use_absolute_hitboxes() {
+    use crossterm::event::MouseEventKind::{Down as Click, ScrollUp};
+    let mut app = routing_fixture();
+    let custom = routing_preference(Preset::Custom, 75, 65);
+    for target in [
+        LayoutTarget::GraphicEq,
+        LayoutTarget::Visuals,
+        LayoutTarget::StreamMain,
+    ] {
+        app.layout_settings.set_fixture(target, custom);
+    }
+    app.active_tab = 0;
+    routing_frame(&mut app, 240, 76);
+    let band = app.system_eq_hitboxes.eq_band_cols[3];
+    assert!(band.x > 30 && band.y > 18);
+    layout_mouse(
+        &mut app,
+        Rect::new(band.x, band.y + 2, 1, 1),
+        Click(MouseButton::Left),
+    );
+    assert_eq!(app.selected_band, 3);
+    assert_eq!(app.band_gains[3], 12.0);
+    layout_mouse(&mut app, Rect::new(1, band.y, 1, 1), ScrollUp);
+    assert_eq!(app.band_gains[3], 12.0);
+    app.active_tab = 4;
+    routing_frame(&mut app, 240, 76);
+    let wide = app.system_eq_hitboxes.visuals_area;
+    assert_eq!(wide, Rect::new(30, 18, 180, 45));
+    routing_frame(&mut app, 140, 36);
+    let smaller = app.system_eq_hitboxes.visuals_area;
+    assert_eq!(smaller, Rect::new(17, 11, 105, 19));
+    assert!(app
+        .visuals
+        .tile_at(wide.right() - 1, wide.bottom() - 1)
+        .is_none());
+    app.active_mode = WorkstationMode::StreamingHub;
+    routing_frame(&mut app, 240, 76);
+    let hb = app.streaming_hub.hitboxes.clone();
+    assert_eq!(hb.search_bar, Rect::new(0, 3, 240, 4));
+    assert!(hb.vol_bar.x > 30 && hb.vol_bar.y > 19);
+    layout_mouse(&mut app, hb.vol_bar, Click(MouseButton::Left));
+    assert_eq!(app.downloader.player.volume_pct(), 0);
+    let end = Rect::new(hb.vol_bar.right() - 1, hb.vol_bar.y, 1, 1);
+    layout_mouse(&mut app, end, Click(MouseButton::Left));
+    assert_eq!(app.downloader.player.volume_pct(), 100);
+    let mode = app.streaming_hub.viz_mode;
+    layout_mouse(&mut app, hb.viz_area, Click(MouseButton::Left));
+    assert_eq!(app.streaming_hub.viz_mode, mode.next());
+    routing_frame(&mut app, 100, 24);
+    assert!(!crate::ui::keybinds_modal::rect_contains(
+        app.streaming_hub.hitboxes.vol_bar,
+        end.x,
+        end.y
+    ));
+}
+
+#[tokio::test]
+async fn layout_command_preview_cancel_apply_restart_and_reset() {
+    use crossterm::event::MouseEventKind::Down as Click;
+    use KeyCode::*;
+    let mut app = routing_fixture();
+    let path = app.layout_settings.test_path().to_owned();
+    let expected = routing_preference(Preset::Custom, 100, 65);
+    for apply in [false, true] {
+        layout_keys(&mut app, &[Char(':')]).await;
+        for c in "layout".chars() {
+            layout_keys(&mut app, &[Char(c)]).await;
+        }
+        layout_keys(&mut app, &[Enter]).await;
+        assert_eq!(app.active_modal(), Some(ActiveModal::Layout));
+        routing_frame(&mut app, 240, 76);
+        layout_keys(
+            &mut app,
+            &[Tab, Tab, Left, Left, Left, Left, Left, Left, Left],
+        )
+        .await;
+        let frame = routing_frame(&mut app, 240, 76);
+        assert_eq!(app.layout_modal.as_ref().unwrap().draft, expected);
+        layout_label(&frame, "Effective 240 × 45");
+        layout_keys(&mut app, &[Tab, Tab, Enter]).await;
+        let preview = routing_frame(&mut app, 240, 76);
+        assert!(routing_row(&preview, 75).contains("100% × 65%"));
+        assert_eq!(
+            app.system_eq_hitboxes.routing_group,
+            Rect::new(0, 18, 240, 45)
+        );
+        let pause = app.system_eq_hitboxes.routing_pause_btn;
+        let device = app.system_eq_hitboxes.routing_device_rows[0].1;
+        let paused = app.streamer.is_paused();
+        let output = app.streamer.active_output_name();
+        layout_mouse(&mut app, pause, Click(MouseButton::Left));
+        layout_mouse(&mut app, device, Click(MouseButton::Left));
+        layout_keys(&mut app, &[Char(' '), Char('1'), Char('q')]).await;
+        assert_eq!(app.streamer.is_paused(), paused);
+        assert_eq!(app.streamer.active_output_name(), output);
+        assert!(!app.exit_confirm.is_open);
+        assert_eq!(app.active_tab, 2);
+        assert_eq!(app.active_mode, WorkstationMode::SystemEq);
+        routing_frame(&mut app, 100, 24);
+        assert_eq!(app.layout_modal.as_ref().unwrap().draft, expected);
+        assert_eq!(app.system_eq_hitboxes.routing_pause_btn, Rect::default());
+        routing_frame(&mut app, 240, 76);
+        layout_keys(&mut app, &[Down]).await;
+        assert_eq!(app.layout_modal.as_ref().unwrap().draft.height_percent, 60);
+        layout_keys(&mut app, &[Up, Esc]).await;
+        assert_eq!(app.layout_modal.as_ref().unwrap().draft, expected);
+        assert!(!path.exists());
+        if apply {
+            layout_keys(&mut app, &[Tab, Tab, Tab, Enter]).await;
+        } else {
+            layout_keys(&mut app, &[Esc]).await;
+            assert!(!path.exists());
+        }
+        assert!(app.layout_modal.is_none());
+        assert_eq!(app.system_eq_hitboxes.routing_pause_btn, Rect::default());
+    }
+    let mut restarted = routing_fixture();
+    restarted.layout_settings = LayoutSettings::load_from(path.clone());
+    let bytes = std::fs::read(&path).unwrap();
+    routing_frame(&mut restarted, 100, 24);
+    routing_frame(&mut restarted, 240, 76);
+    assert_eq!(
+        restarted.system_eq_hitboxes.routing_group,
+        Rect::new(0, 18, 240, 45)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    restarted.execute_command(":layout");
+    let frame = routing_frame(&mut restarted, 240, 76);
+    layout_mouse(
+        &mut restarted,
+        layout_label(&frame, "Reset this tab"),
+        Click(MouseButton::Left),
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let frame = routing_frame(&mut restarted, 240, 76);
+    layout_mouse(
+        &mut restarted,
+        layout_label(&frame, "[ Apply ]"),
+        Click(MouseButton::Left),
+    );
+    assert_eq!(
+        LayoutSettings::load_from(path.clone()).resolve(LayoutTarget::AudioOutput),
+        LayoutPreference::default()
+    );
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn layout_context_dropdown_mouse_and_hearing_priority() {
+    use crossterm::event::MouseEventKind::{Down as Click, ScrollDown};
+    use KeyCode::*;
+    let mut app = routing_fixture();
+    routing_frame(&mut app, 240, 76);
+    let card = app.system_eq_hitboxes.routing_hearing_card;
+    layout_mouse(&mut app, card, Click(MouseButton::Right));
+    assert_eq!(
+        app.context_menu.as_ref().unwrap().selected_action(),
+        Some(ContextAction::OpenLayout)
+    );
+    layout_keys(&mut app, &[Enter, Enter, Down, Esc]).await;
+    assert_eq!(
+        app.layout_modal.as_ref().unwrap().draft.preset,
+        Preset::Original
+    );
+    layout_keys(&mut app, &[Enter]).await;
+    let choices = routing_frame(&mut app, 240, 76);
+    layout_mouse(
+        &mut app,
+        layout_label(&choices, "▸ Original"),
+        Click(MouseButton::Left),
+    );
+    layout_keys(&mut app, &[Right]).await;
+    let frame = routing_frame(&mut app, 240, 76);
+    assert_eq!(
+        app.layout_modal.as_ref().unwrap().draft.preset,
+        Preset::Auto
+    );
+    layout_mouse(&mut app, layout_label(&frame, "Width"), ScrollDown);
+    assert_eq!(
+        app.layout_modal.as_ref().unwrap().draft.preset,
+        Preset::Auto
+    );
+    layout_mouse(
+        &mut app,
+        layout_label(&frame, "[−]"),
+        Click(MouseButton::Left),
+    );
+    let draft = app.layout_modal.as_ref().unwrap().draft;
+    assert_eq!(draft, routing_preference(Preset::Custom, 95, 65));
+    let frame = routing_frame(&mut app, 240, 76);
+    layout_mouse(&mut app, layout_label(&frame, "Width"), ScrollDown);
+    assert_eq!(app.layout_modal.as_ref().unwrap().draft.width_percent, 90);
+    layout_mouse(
+        &mut app,
+        layout_label(&frame, "[ Preview ]"),
+        Click(MouseButton::Left),
+    );
+    app.hearing_safety.zone = crate::dsp::hearing_safety::HearingLevelZone::TooLoud;
+    let preview = routing_frame(&mut app, 240, 76);
+    layout_mouse(
+        &mut app,
+        layout_label(&preview, "Too loud"),
+        Click(MouseButton::Left),
+    );
+    assert_eq!(app.active_modal(), Some(ActiveModal::HearingSafety));
+    layout_keys(&mut app, &[Esc]).await;
+    assert_eq!(app.active_modal(), Some(ActiveModal::Layout));
+    assert!(app.layout_modal.as_ref().unwrap().preview().is_some());
+    layout_keys(&mut app, &[Esc, Esc]).await;
+    assert!(app.layout_modal.is_none());
+}
+
+#[tokio::test]
+async fn layout_failed_apply_retains_draft_and_retries() {
+    use KeyCode::*;
+    let mut app = routing_fixture();
+    let path = app.layout_settings.test_path().to_owned();
+    let parent = path.parent().unwrap();
+    app.execute_command(":layout");
+    routing_frame(&mut app, 80, 20);
+    layout_keys(&mut app, &[Right, BackTab, BackTab, BackTab]).await;
+    let draft = app.layout_modal.as_ref().unwrap().draft;
+    std::fs::write(parent, b"blocked").unwrap();
+    layout_keys(&mut app, &[Enter]).await;
+    assert_eq!(app.layout_modal.as_ref().unwrap().draft, draft);
+    assert!(app.layout_modal.as_ref().unwrap().error.is_some());
+    assert_eq!(
+        app.layout_settings.resolve(LayoutTarget::AudioOutput),
+        LayoutPreference::default()
+    );
+    std::fs::remove_file(parent).unwrap();
+    layout_keys(&mut app, &[Enter]).await;
+    assert!(app.layout_modal.is_none());
+    assert_eq!(
+        app.layout_settings.resolve(LayoutTarget::AudioOutput),
+        draft
+    );
+    std::fs::remove_dir_all(parent).unwrap();
 }
 
 #[test]
@@ -3883,6 +4678,10 @@ fn editor_waveform_clicks_map_to_visible_endpoints() {
     app.active_mode = WorkstationMode::Downloader;
     app.mode_modal.is_open = false;
     app.downloader.active_tab = crate::ui::downloader::DownloaderTab::Editor;
+    app.layout_settings.set_fixture(
+        LayoutTarget::Editor,
+        routing_preference(Preset::Custom, 75, 75),
+    );
     app.downloader
         .editor
         .load_buffer(None, "Song".into(), vec![[0.0; 2]; 8000], 8000.0);
@@ -3892,6 +4691,7 @@ fn editor_waveform_clicks_map_to_visible_endpoints() {
     terminal.draw(|f| app.render(f)).unwrap();
     let wave = app.downloader.hitboxes.editor_waveform_area;
     assert!(wave.width > 1);
+    assert!(wave.x > 5 && wave.y > 8);
     for (column, frame) in [(wave.x, 2000), (wave.right() - 1, 6000)] {
         app.handle_mouse_event(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Right),
@@ -3941,5 +4741,39 @@ async fn overlapping_keybinds_and_command_bar_keep_input_priority() {
         assert!(app.keybinds_modal.is_open);
         app.keybinds_modal.close();
         assert_eq!(app.active_mode, mode);
+    }
+}
+
+#[test]
+fn layout_preview_survives_small_terminal_resizes() {
+    let mut app = routing_fixture();
+    app.execute_command(":layout");
+    for workstation in LayoutTarget::WORKSTATIONS {
+        for &target in LayoutTarget::tabs(workstation) {
+            let pref = routing_preference(Preset::Custom, 50, 50);
+            app.layout_modal
+                .as_mut()
+                .unwrap()
+                .switch(target, pref, None);
+            let dialog = routing_frame(&mut app, 120, 40);
+            layout_mouse(
+                &mut app,
+                layout_label(&dialog, "[ Preview ]"),
+                crossterm::event::MouseEventKind::Down(MouseButton::Left),
+            );
+            for (w, h) in [
+                (120, 40),
+                (80, 20),
+                (49, 16),
+                (30, 10),
+                (10, 4),
+                (1, 1),
+                (180, 60),
+            ] {
+                routing_frame(&mut app, w, h);
+                assert_eq!(app.layout_modal.as_ref().unwrap().preview(), Some(pref));
+                assert_eq!(app.live_target(), LayoutTarget::AudioOutput);
+            }
+        }
     }
 }

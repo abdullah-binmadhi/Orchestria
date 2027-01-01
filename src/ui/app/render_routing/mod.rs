@@ -7,5 +7,6 @@
 mod audio_output;
 mod autoeq_browser;
 mod curves;
+pub(super) mod layout;
 
 pub(crate) use curves::render_braille_curve;

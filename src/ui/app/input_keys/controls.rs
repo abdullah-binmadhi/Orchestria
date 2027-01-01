@@ -179,6 +179,15 @@ impl App {
                 }
             }
             2 => match code {
+                KeyCode::Char('.') if self.system_eq_hitboxes.routing_actions_btn.width > 0 => {
+                    use crate::ui::context_menu::{ContextMenuState, ContextTarget};
+                    let button = self.system_eq_hitboxes.routing_actions_btn;
+                    self.context_menu = Some(ContextMenuState::open(
+                        ContextTarget::AudioOutput,
+                        button.x,
+                        button.y,
+                    ));
+                }
                 KeyCode::Up => {
                     let dev = self.streamer.step_output_device(-1);
                     self.routing_device_cache = None;

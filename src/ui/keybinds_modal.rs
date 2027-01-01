@@ -351,6 +351,10 @@ fn rows_for_category(category: KeybindsCategory) -> Vec<HelpRow> {
         ));
         r.push(HelpRow::Binding("T", "Switch color theme"));
         r.push(HelpRow::Binding(":", "Open quick command bar"));
+        r.push(HelpRow::Binding(
+            ":layout / Right-click",
+            "Adjust a workstation tab, preview and reset its layout",
+        ));
         r.push(HelpRow::Binding("Esc", "Close active popup or menu"));
         r.push(HelpRow::Binding("Ctrl+L", "Refresh full screen display"));
         r.push(HelpRow::Binding("Ctrl+C", "Quit Orchestria cleanly"));

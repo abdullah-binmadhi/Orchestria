@@ -33,14 +33,36 @@ impl App {
     /// Handles all mouse interactions (Left-Click, Right-Click Context Menus, Hover, Scroll Wheel).
     /// Returns `true` if the user clicked Quit.
     pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> bool {
-        if !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_)) {
+        if self.layout_modal.is_none()
+            && !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_))
+        {
             self.downloader.cancel_auto_open();
         }
         if let Some(quit) = self.handle_blocking_modal_mouse(mouse) {
             return quit;
         }
+        if self.awaiting_live_frame {
+            return false;
+        }
         if self.handle_header_mouse(mouse) {
             return false;
+        }
+        if let Some((navigation, body)) = self.scaled_workspace {
+            let in_body = rect_contains(body, mouse.column, mouse.row);
+            let in_navigation = rect_contains(navigation, mouse.column, mouse.row);
+            let in_gear_popup = self.active_mode == WorkstationMode::SystemEq
+                && self.active_tab == 3
+                && self.gear_dropdown_open
+                && rect_contains(
+                    self.system_eq_hitboxes.gear_dropdown_area,
+                    mouse.column,
+                    mouse.row,
+                );
+            let navigation_click =
+                in_navigation && mouse.kind == MouseEventKind::Down(MouseButton::Left);
+            if !in_body && !in_gear_popup && !navigation_click {
+                return false;
+            }
         }
         match self.active_mode {
             WorkstationMode::Downloader => self.handle_downloader_mouse(mouse),

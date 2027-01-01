@@ -12,7 +12,7 @@
 
 ### Tune your headphones across apps. Play and organize your music from the terminal.
 
-![Version](https://img.shields.io/badge/version-v1.5.8-6366f1?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.5.9-6366f1?style=flat-square)
 ![CI](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/ci.yml/badge.svg)
 ![Nightly](https://github.com/abdullah-binmadhi/Orchestria/actions/workflows/nightly.yml/badge.svg)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square)
@@ -279,7 +279,7 @@ sequenceDiagram
 
 ```text
 ╭───────────────────────────────────────────────────────────────────────────────────────────────────╮
-│  ORCHESTRIA v1.5.8                                   [VOL: 65%]  [PRESET: Balanced]  [OEM+ Pure]  │
+│  ORCHESTRIA v1.5.9                                   [VOL: 65%]  [PRESET: Balanced]  [OEM+ Pure]  │
 ├───────────────────────────────────────────────────────────────────────────────────────────────────┤
 │  Search or paste link: [ https://music.youtube.com/playlist?list=...                       ]      │
 ├────────────────────────────────────────────────────────────────┬──────────────────────────────────┤
@@ -309,9 +309,26 @@ sequenceDiagram
 | `Ctrl+D` / `F6` / `Shift+D` | Switch to the next sound flavor |
 | `Ctrl+U` | Check for updates / open "What's New" |
 | `F12` | Open setup & health check |
-| `:` | Open command bar (`:update`, `:rollback`, `:setup`, `:q`) |
+| `:` | Open command bar (`:layout`, `:update`, `:rollback`, `:setup`, `:q`) |
 | `+` / `-` | Volume up / down |
 | `Q` | Quit (asks to confirm first and restores your speakers/headphones) |
+
+### Adjust one tab’s layout
+
+Type `:layout` and press Enter, or right-click the workspace and choose **Layout & Scaling…**.
+Pick a **Workstation** and **Tab**. Stream has one **Main view**. For tall graphs on a Mac,
+choose **EQ & Sound → Audio Output → Auto**. You can also select **Custom** and try
+**100% width, 65% height**. The editor shows how much space the tab can use at your current window size.
+
+Use Tab and Shift+Tab to move between fields, arrow keys to change values, and Enter to select.
+You can click the lists and the − and + buttons or scroll over the focused control.
+**Preview** shows the selected tab. Left and Right adjust width, Up and Down adjust height,
+and Esc returns to the editor. **Apply** saves the selected tab locally in
+`~/.config/orchestria/layout.json`. **Cancel** discards the draft. When switching tabs with
+pending changes, choose **Apply**, **Discard**, or **Stay**.
+
+**Original** is the default. To remove a saved override, choose **Reset this tab** and then
+**Apply**. Your other tabs keep their own settings.
 
 <details>
 <summary><b>Downloads (Workspace 1) shortcuts</b></summary>

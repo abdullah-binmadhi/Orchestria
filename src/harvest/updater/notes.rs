@@ -1,6 +1,9 @@
 /// Curated, jargon-free release highlights for the current Orchestria build.
 /// Also read by `.github/workflows/release.yml` to publish clean GitHub Release notes.
 pub const BUILTIN_CURRENT_RELEASE_NOTES: &[&str] = &[
+    "[NEW] v1.5.9 — Layout & Scaling for all 11 views. Open :layout or right-click to pick a workstation and tab, preview a preset, or set your own width, height and alignment. Save or reset each tab independently. Original remains the default.",
+    "[IMPROVED] If the graphs look stretched on your Mac, open EQ & Sound → Audio Output and choose Auto in :layout. The graphs adapt to your terminal and use the available width. Smaller windows switch to stacked charts or compact readings.",
+    "[FIXED] Scrolled menus keep the same action under your pointer, Digital view shows loudness warnings, and two open copies of Orchestria can save layouts without losing changes to other tabs.",
     "[FIXED] v1.5.8 — Smarter Soulseek Search Accuracy, Visible Artist Column & Linux PipeWire Audio Fix: Kept artist names in every Soulseek search and deep swarm pass with relevance-first ranking and typo tolerance, added an Artist / Folder column and full Folder/File details to the Release Picker so you can tell tracks apart at a glance, and fixed silent startup audio on Linux PipeWire/WirePlumber by keeping Orchestria_Audio and its capture/output streams unmuted at full unity gain while prioritizing PipeWire over raw ALSA.",
     "[FIXED] v1.5.7 — Verified Cross-Platform Release for Download Queue & Soulseek Sharing: Fixed macOS listener port-collision detection and Windows build checks so the new Downloads queue and live Soulseek sharing ship cleanly on macOS, Windows, and Linux.",
     "[FIXED] v1.5.6 — Release Build Check Fix: Restored cross-platform release checks after the v1.5.5 download queue and Soulseek sharing release by moving a UI queue test out of the background Soulseek module.",

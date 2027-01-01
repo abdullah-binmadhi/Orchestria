@@ -110,12 +110,20 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn test_get_default_output_device_id() {
-        let dev_id = get_default_output_device_id();
-        assert!(
-            dev_id.is_some(),
-            "System must have a default output audio device"
-        );
-        let id = dev_id.unwrap();
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let Some(id) = get_default_output_device_id() else {
+            // Headless macOS runners may have no default device. Cross-check
+            // independently so a broken lookup still fails on audio hosts.
+            let output = cpal::default_host()
+                .default_output_device()
+                .and_then(|device| device.name().ok());
+            assert!(
+                output.is_none(),
+                "Driver missed CPAL default output {output:?}"
+            );
+            return;
+        };
+        assert_ne!(id, 0);
         let name = get_device_name(id);
         assert!(name.is_some(), "Default output device must have a name");
         println!("Default audio device ID {}: {}", id, name.unwrap());

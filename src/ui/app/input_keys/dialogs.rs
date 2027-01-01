@@ -220,6 +220,12 @@ impl App {
             return Some(KeyOutcome::Continue);
         }
 
+        if let Some(modal) = &mut self.layout_modal {
+            let action = modal.handle_key(key);
+            self.handle_layout_action(action);
+            return Some(KeyOutcome::Continue);
+        }
+
         None
     }
 

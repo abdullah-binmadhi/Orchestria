@@ -30,6 +30,7 @@ pub enum ContextTarget {
     EditorCanvas,
     EditorWaveform(usize),
     SystemEqCanvas,
+    AudioOutput,
     HearingSafetyPanel,
     VisualsTile(usize),
     StreamingTrack(usize),
@@ -119,6 +120,12 @@ pub enum ContextAction {
 
     // System EQ & Sound
     ToggleSystemEq,
+    ToggleOutputAutoPick,
+    RefreshOutputs,
+    ResyncAudio,
+    ToggleAudioPause,
+    CycleOutput,
+    CycleDelay,
     SwitchDac,
     ToggleGameMode,
     ToggleTestSound,
@@ -151,6 +158,7 @@ pub enum ContextAction {
     StreamingRemoveTrack(usize),
 
     // Global
+    OpenLayout,
     SwitchWorkspace,
     CycleTheme,
     OpenKeybinds,
@@ -176,6 +184,7 @@ pub struct ContextMenuState {
     pub items: Vec<ContextMenuItem>,
     /// Index among selectable `Entry` items (skipping dividers).
     pub cursor: usize,
+    first_row: usize,
     pub rect: Rect,
     /// `(row_rect, entry_index, action)` populated on render.
     pub hitboxes: Vec<(Rect, usize, ContextAction)>,
@@ -183,7 +192,25 @@ pub struct ContextMenuState {
 
 impl ContextMenuState {
     pub fn open(target: ContextTarget, anchor_x: u16, anchor_y: u16) -> Self {
-        let (title, items) = build_items(&target);
+        let (title, mut items) = build_items(&target);
+        if matches!(
+            target,
+            ContextTarget::SystemEqCanvas
+                | ContextTarget::DownloaderCanvas
+                | ContextTarget::DownloaderEqCanvas
+                | ContextTarget::DownloaderPlayerCanvas
+                | ContextTarget::EditorCanvas
+                | ContextTarget::EditorWaveform(_)
+                | ContextTarget::VisualsTile(_)
+                | ContextTarget::StreamingCanvas
+        ) {
+            items.push(entry(
+                "Layout & Scaling…",
+                ":layout",
+                ContextAction::OpenLayout,
+                EntryTone::Accent,
+            ));
+        }
         Self {
             title,
             target,
@@ -191,6 +218,7 @@ impl ContextMenuState {
             anchor_y,
             items,
             cursor: 0,
+            first_row: 0,
             rect: Rect::default(),
             hitboxes: Vec::new(),
         }
@@ -840,9 +868,86 @@ fn build_items(target: &ContextTarget) -> (String, Vec<ContextMenuItem>) {
                 ),
             ],
         ),
+        ContextTarget::AudioOutput => (
+            " Audio Output ".to_string(),
+            vec![
+                entry(
+                    "Adjust estimate",
+                    "H",
+                    ContextAction::OpenHearingSafety,
+                    EntryTone::Primary,
+                ),
+                entry(
+                    "Layout & Scaling…",
+                    ":layout",
+                    ContextAction::OpenLayout,
+                    EntryTone::Accent,
+                ),
+                entry(
+                    "Lower volume",
+                    "",
+                    ContextAction::LowerVolumeToSafe,
+                    EntryTone::Accent,
+                ),
+                entry(
+                    "Estimate / Digital",
+                    "",
+                    ContextAction::ToggleHearingDigitalView,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Pause / Resume",
+                    "Space",
+                    ContextAction::ToggleAudioPause,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Re-Sync Audio",
+                    "R",
+                    ContextAction::ResyncAudio,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Auto-Pick Best",
+                    "",
+                    ContextAction::ToggleOutputAutoPick,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Refresh Devices",
+                    "",
+                    ContextAction::RefreshOutputs,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Switch output",
+                    "D",
+                    ContextAction::CycleOutput,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "Cycle delay preset",
+                    "S",
+                    ContextAction::CycleDelay,
+                    EntryTone::Normal,
+                ),
+                entry(
+                    "System / App Only",
+                    "X",
+                    ContextAction::ToggleSystemEq,
+                    EntryTone::Normal,
+                ),
+            ],
+        ),
         ContextTarget::HearingSafetyPanel => (
             " Listening Estimate ".to_string(),
             vec![
+                entry(
+                    "Layout & Scaling…",
+                    ":layout",
+                    ContextAction::OpenLayout,
+                    EntryTone::Accent,
+                ),
                 entry(
                     "Adjust Level Estimate & Gear Power...",
                     "H",
@@ -1182,9 +1287,28 @@ pub fn render_context_menu(
     f.render_widget(block, rect);
 
     let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
-    let mut entry_idx: usize = 0;
-
-    for (row_offset, item) in menu.items.iter().enumerate() {
+    // The cursor counts actions, while the viewport also includes divider rows.
+    let selected_row = menu
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| matches!(item, ContextMenuItem::Entry { .. }))
+        .nth(menu.cursor)
+        .map_or(0, |(row, _)| row);
+    // Keep hovered actions under the pointer. Scroll only when the selection
+    // leaves the viewport, and reveal earlier rows when the window grows.
+    let visible = inner.height as usize;
+    let first = menu
+        .first_row
+        .min(selected_row)
+        .max((selected_row + 1).saturating_sub(visible))
+        .min(menu.items.len().saturating_sub(visible));
+    menu.first_row = first;
+    let mut entry_idx = menu.items[..first]
+        .iter()
+        .filter(|item| matches!(item, ContextMenuItem::Entry { .. }))
+        .count();
+    for (row_offset, item) in menu.items.iter().skip(first).enumerate() {
         if row_offset >= inner.height as usize {
             break;
         }
@@ -1365,6 +1489,26 @@ mod tests {
             menu.selected_action(),
             Some(ContextAction::ReleaseDownloadTrack)
         );
+    }
+
+    #[test]
+    fn layout_scrolled_menu_keeps_hovered_action_under_pointer() {
+        let theme = ThemePalette::for_kind(ThemeKind::TokyoNight);
+        let mut terminal = Terminal::new(TestBackend::new(60, 9)).unwrap();
+        let mut menu = ContextMenuState::open(ContextTarget::AudioOutput, 0, 0);
+        menu.move_up();
+        terminal
+            .draw(|f| render_context_menu(f, f.area(), &mut menu, &theme))
+            .unwrap();
+        assert!(menu.first_row > 0);
+        let (rect, _, action) = menu.hitboxes[0].clone();
+        assert!(menu.update_hover(rect.x, rect.y));
+        terminal
+            .draw(|f| render_context_menu(f, f.area(), &mut menu, &theme))
+            .unwrap();
+        assert_eq!(menu.hit_test(rect.x, rect.y), Some(action));
+        menu.move_down();
+        assert!(menu.selected_action().is_some());
     }
 
     #[test]

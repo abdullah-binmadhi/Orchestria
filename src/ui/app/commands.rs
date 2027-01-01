@@ -18,6 +18,7 @@ impl App {
         }
         let command = parts[0].to_lowercase();
         match command.as_str() {
+            "layout" => self.open_layout(),
             "mic" | "syseq" | "soundengine" => {
                 let sub = parts.get(1).map(|s| *s).unwrap_or("toggle");
                 match sub {
@@ -230,7 +231,7 @@ impl App {
                 self.quit_requested = true;
             }
             "help" => {
-                self.set_status("Commands: :save <name>  :gear [speaker|headphone|bookshelf|sync]  :dac [oem|ifi|ibasso|chord|schiit|cycle]  :chip [status|rescan]  :mic [on|off|toggle]  :bypass  :resync  :q");
+                self.set_status("Commands: :layout  :save <name>  :gear [speaker|headphone|bookshelf|sync]  :dac [oem|ifi|ibasso|chord|schiit|cycle]  :chip [status|rescan]  :mic [on|off|toggle]  :bypass  :resync  :q");
             }
             "save" => {
                 if let Some(name) = parts.get(1) {
@@ -616,6 +617,35 @@ impl App {
             }
 
             // System EQ & Sound
+            ContextAction::ToggleOutputAutoPick => {
+                if self.streamer.user_pinned_output {
+                    let (dev, _) = self.streamer.rescan_output_devices(true);
+                    self.routing_device_cache = None;
+                    self.sync_active_transducer_gear();
+                    self.set_status(&format!("Auto-Pick Best ON -> {}", dev));
+                } else {
+                    self.streamer.user_pinned_output = true;
+                    self.set_status("Auto-Pick Best OFF (Current speaker pinned).");
+                }
+            }
+            ContextAction::RefreshOutputs => {
+                let (dev, _) = self.streamer.rescan_output_devices(false);
+                self.routing_device_cache = None;
+                self.sync_active_transducer_gear();
+                self.set_status(&format!("Refreshed audio devices (Active: {}).", dev));
+            }
+            ContextAction::ResyncAudio => {
+                self.streamer.force_resync();
+                self.set_status("Audio engine re-synced cleanly.");
+            }
+            ContextAction::ToggleAudioPause => self.dispatch_action(super::AppAction::TogglePause),
+            ContextAction::CycleOutput => {
+                let dev = self.streamer.cycle_output_device();
+                self.routing_device_cache = None;
+                self.sync_active_transducer_gear();
+                self.set_status(&format!("Sound output switched to: {}", dev));
+            }
+            ContextAction::CycleDelay => self.dispatch_action(super::AppAction::CycleSyncMode),
             ContextAction::ToggleSystemEq => {
                 let (_, msg) = self.streamer.toggle_input_capture();
                 self.set_status(&msg);
@@ -735,6 +765,7 @@ impl App {
             }
 
             // Shared / Global
+            ContextAction::OpenLayout => self.open_layout(),
             ContextAction::SwitchWorkspace => {
                 self.mode_modal.toggle();
             }

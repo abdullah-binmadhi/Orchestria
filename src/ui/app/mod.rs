@@ -13,6 +13,8 @@ use crate::ui::context_menu::{render_context_menu, ContextMenuState};
 use crate::ui::downloader::DownloaderState;
 use crate::ui::gear_modal::GearWizardModal;
 use crate::ui::keybinds_modal::{render_keybinds_modal, KeybindsModalState};
+use crate::ui::layout_modal::LayoutModal;
+use crate::ui::layout_settings::{LayoutSettings, LayoutTarget, Preset};
 use crate::ui::mode_modal::{ModeModal, WorkstationMode};
 use crate::ui::nicotine_modal::{NicotineModal, NicotineModalAction};
 use crate::ui::preset_modal::{render_preset_modal, PresetModalState};
@@ -45,6 +47,7 @@ mod render_eq;
 mod render_header;
 pub(crate) use render_header::friendly_device_name;
 mod render_routing;
+use render_routing::layout;
 
 #[cfg(test)]
 mod tests;
@@ -95,6 +98,8 @@ pub struct SystemEqHitboxes {
     pub routing_hearing_adjust_btn: Rect,
     pub routing_hearing_lower_btn: Rect,
     pub routing_hearing_card: Rect,
+    pub routing_group: Rect,
+    pub routing_actions_btn: Rect,
     // [4] Presets & Gear + [5] Visuals
     pub autoeq_gear_btn: Rect,
     pub autoeq_gear_new_btn: Rect,
@@ -150,6 +155,11 @@ pub struct App {
     pub routing_drift_history: VecDeque<f32>,
     pub last_routing_sample: Instant,
     pub(super) routing_device_cache: Option<(Instant, String, String, Vec<String>)>,
+    layout_settings: LayoutSettings,
+    layout_modal: Option<LayoutModal>,
+    scaled_workspace: Option<(Rect, Rect)>,
+    awaiting_live_frame: bool,
+    routing_cell_aspect: f32,
     pub hearing_safety: crate::dsp::hearing_safety::HearingSafetyTracker,
     pub hearing_modal: crate::ui::hearing_modal::HearingSafetyModal,
     pub(super) cached_os_volume: (Option<Instant>, f32),
@@ -322,6 +332,7 @@ impl App {
             fallback
         };
 
+        let layout_settings = LayoutSettings::load();
         let mut app = Self {
             active_tab: 0,
             selected_band: 5, // default to 1 kHz
@@ -331,7 +342,10 @@ impl App {
             selected_profile_idx: 0,
             profiles,
             streamer,
-            status_message: status,
+            status_message: layout_settings
+                .warning()
+                .map(str::to_owned)
+                .unwrap_or(status),
             status_time: Instant::now(),
             profile_list_state: list_state,
             theme: ThemePalette::default(),
@@ -379,6 +393,11 @@ impl App {
             routing_drift_history: VecDeque::from(vec![0.0; 60]),
             last_routing_sample: Instant::now(),
             routing_device_cache: None,
+            layout_settings,
+            layout_modal: None,
+            scaled_workspace: None,
+            awaiting_live_frame: false,
+            routing_cell_aspect: layout::FALLBACK_ASPECT,
             hearing_safety: crate::dsp::hearing_safety::HearingSafetyTracker::load(),
             hearing_modal: crate::ui::hearing_modal::HearingSafetyModal::new(),
             cached_os_volume: (None, 0.70),
@@ -482,6 +501,11 @@ impl App {
             routing_drift_history: VecDeque::from(vec![0.0; 60]),
             last_routing_sample: Instant::now(),
             routing_device_cache: None,
+            layout_settings: LayoutSettings::load(),
+            layout_modal: None,
+            scaled_workspace: None,
+            awaiting_live_frame: false,
+            routing_cell_aspect: layout::FALLBACK_ASPECT,
             hearing_safety: crate::dsp::hearing_safety::HearingSafetyTracker::default(),
             hearing_modal: crate::ui::hearing_modal::HearingSafetyModal::new(),
             cached_os_volume: (None, 0.70),
@@ -559,6 +583,7 @@ impl App {
         let stdout = stdout();
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
+        self.routing_cell_aspect = layout::cell_aspect();
 
         match self.downloader.soulseek.resume_sharing().await {
             Ok(Some(user)) => {
@@ -698,7 +723,8 @@ impl App {
                 || self.mode_modal.is_open
                 || self.gear_modal.is_open
                 || self.preset_modal.is_active()
-                || self.nicotine_modal.is_open;
+                || self.nicotine_modal.is_open
+                || self.layout_modal.is_some();
             let busy_for_auto_relaunch = self.streamer.player.is_playing()
                 || self.downloader.queue.jobs.iter().any(|j| {
                     !matches!(
@@ -779,6 +805,8 @@ impl App {
             }
             if let Some(ev) = next_event {
                 match ev {
+                    Event::Resize(_, _) => self.routing_cell_aspect = layout::cell_aspect(),
+                    Event::Paste(_) if self.layout_modal.is_some() => {}
                     Event::Paste(text) => {
                         if self.nicotine_modal.is_open && !self.nicotine_modal.is_connecting {
                             let clean = text.trim();
@@ -866,10 +894,126 @@ impl App {
         Ok(())
     }
 
-    fn render(&mut self, f: &mut ratatui::Frame) {
+    fn live_target(&self) -> LayoutTarget {
+        match self.active_mode {
+            WorkstationMode::SystemEq => LayoutTarget::EQ
+                .get(self.active_tab)
+                .copied()
+                .unwrap_or(LayoutTarget::GraphicEq),
+            WorkstationMode::Downloader => self.downloader.active_tab.into(),
+            WorkstationMode::StreamingHub => LayoutTarget::StreamMain,
+        }
+    }
+
+    fn render_workspace(&mut self, f: &mut ratatui::Frame, header: Rect, area: Rect) {
+        let preview = self
+            .layout_modal
+            .as_ref()
+            .and_then(|modal| modal.preview().map(|draft| (modal.target, draft)));
+        let (target, pref) = preview.unwrap_or_else(|| {
+            let target = self.live_target();
+            (target, self.layout_settings.resolve(target))
+        });
+        let workstation = target.workstation();
+        let (navigation, available) = target.split(area);
+        let routing =
+            (target == LayoutTarget::AudioOutput).then(|| self.routing_layout(available, pref));
+        let body = match &routing {
+            Some(layout) => layout.group,
+            None => target.body(available, pref),
+        };
+        self.scaled_workspace = (pref.preset != Preset::Original).then_some((navigation, body));
+        self.awaiting_live_frame = false;
+
+        if let Some(modal) = &self.layout_modal {
+            let (space, effective) = if preview.is_some() {
+                (available, body)
+            } else {
+                let (_, space) = modal.target.split(area);
+                let effective = if modal.target == LayoutTarget::AudioOutput {
+                    self.routing_layout(space, modal.draft).group
+                } else {
+                    modal.target.body(space, modal.draft)
+                };
+                (space, effective)
+            };
+            self.layout_modal
+                .as_mut()
+                .unwrap()
+                .update_size(space, effective);
+        }
+
+        self.render_header(f, header, workstation);
         let diag = self.streamer.diagnostic_snapshot();
         let spectrum = diag.audio.spectrum_32;
+        match workstation {
+            WorkstationMode::Downloader => {
+                self.downloader.live_spectrum = spectrum;
+                // Stateful lists scroll to the selected row and the editor follows the playhead.
+                let saved = preview.map(|_| {
+                    (
+                        self.downloader.queue.list_state.clone(),
+                        self.downloader.library.list_state.clone(),
+                        self.downloader.editor.view_start,
+                    )
+                });
+                self.downloader.render_with_layout(
+                    f,
+                    area,
+                    &self.theme,
+                    target,
+                    (navigation, body),
+                );
+                if let Some((queue, library, pan)) = saved {
+                    self.downloader.queue.list_state = queue;
+                    self.downloader.library.list_state = library;
+                    self.downloader.editor.view_start = pan;
+                }
+            }
+            WorkstationMode::StreamingHub => {
+                self.streaming_hub.live_spectrum = spectrum;
+                let saved = preview.map(|_| self.streaming_hub.queue_list_state.clone());
+                if preview.is_none() {
+                    self.sync_dsp_telemetry();
+                }
+                self.streaming_hub
+                    .render_with_layout(f, area, &self.theme, (navigation, body));
+                if let Some(state) = saved {
+                    self.streaming_hub.queue_list_state = state;
+                }
+            }
+            WorkstationMode::SystemEq => {
+                self.render_tabs(f, navigation, target.tab_index());
+                match target {
+                    LayoutTarget::GraphicEq => self.render_graphic_eq(f, body),
+                    LayoutTarget::SoundEnhancer => {
+                        let category = self.mastering_category;
+                        self.render_mastering(f, body);
+                        if preview.is_some() {
+                            self.mastering_category = category;
+                        }
+                    }
+                    LayoutTarget::AudioOutput => self.render_routing(f, routing.unwrap()),
+                    LayoutTarget::PresetsGear => {
+                        let saved = preview.map(|_| self.mastering_preset_list_state.clone());
+                        self.render_autoeq_browser(f, body, available);
+                        if let Some(state) = saved {
+                            self.mastering_preset_list_state = state;
+                        }
+                    }
+                    LayoutTarget::Visuals => {
+                        self.system_eq_hitboxes.visuals_area = body;
+                        let gains = self.band_gains;
+                        self.visuals
+                            .render_with_diagnostic(f, body, &self.theme, &diag, &gains);
+                    }
+                    _ => unreachable!("Expected an EQ & Sound tab"),
+                }
+            }
+        }
+    }
 
+    fn render(&mut self, f: &mut ratatui::Frame) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -879,51 +1023,13 @@ impl App {
             ])
             .split(f.area());
 
-        self.render_header(f, chunks[0]);
-
-        match self.active_mode {
-            WorkstationMode::Downloader => {
-                self.downloader.live_spectrum = spectrum;
-                self.downloader.render(f, chunks[1], &self.theme);
-            }
-            WorkstationMode::StreamingHub => {
-                self.streaming_hub.live_spectrum = spectrum;
-                self.sync_dsp_telemetry();
-                self.streaming_hub.render(f, chunks[1], &self.theme);
-            }
-            WorkstationMode::SystemEq => {
-                let eq_chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(3), // Tabs
-                        Constraint::Min(9),    // Tab contents
-                    ])
-                    .split(chunks[1]);
-
-                self.render_tabs(f, eq_chunks[0]);
-
-                match self.active_tab {
-                    0 => self.render_graphic_eq(f, eq_chunks[1]),
-                    1 => self.render_mastering(f, eq_chunks[1]),
-                    2 => self.render_routing(f, eq_chunks[1]),
-                    3 => self.render_autoeq_browser(f, eq_chunks[1]),
-                    4 => {
-                        self.system_eq_hitboxes.visuals_area = eq_chunks[1];
-                        let gains = self.band_gains;
-                        self.visuals.render_with_diagnostic(
-                            f,
-                            eq_chunks[1],
-                            &self.theme,
-                            &diag,
-                            &gains,
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-
+        self.render_workspace(f, chunks[0], chunks[1]);
         self.render_bottom_bar(f, chunks[2]);
+
+        if let Some(modal) = &mut self.layout_modal {
+            self.keybinds_btn_rect = Rect::default();
+            modal.render(f, chunks[2], &self.theme, self.hearing_safety.zone);
+        }
 
         // Render Mode Modal on top if open
         if self.mode_modal.is_open {

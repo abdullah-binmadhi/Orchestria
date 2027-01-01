@@ -5,6 +5,18 @@ use std::collections::VecDeque;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+// A large plot can contain thousands of adjacent cells with identical styles.
+// Keep the axis separate and allocate one string for each run of plot cells.
+fn push_cell(spans: &mut Vec<Span<'static>>, glyph: char, style: Style) {
+    if spans.len() > 1 {
+        if let Some(last) = spans.last_mut().filter(|last| last.style == style) {
+            last.content.to_mut().push(glyph);
+            return;
+        }
+    }
+    spans.push(Span::styled(glyph.to_string(), style));
+}
+
 /// Renders a smooth, high-resolution 2×4 Unicode Braille curve (line or filled area)
 /// with zero colored backgrounds and clean plain-English Y-axis labels.
 #[allow(clippy::too_many_arguments)]
@@ -106,14 +118,14 @@ pub(crate) fn render_braille_curve(
             if m != 0 {
                 let ch = char::from_u32(0x2800 + (m | r) as u32).unwrap_or('⣿');
                 let color = if row == 0 { peak_color } else { line_color };
-                spans.push(Span::styled(ch.to_string(), Style::default().fg(color)));
+                push_cell(&mut spans, ch, Style::default().fg(color));
             } else if r != 0 {
                 let ch = char::from_u32(0x2800 + r as u32).unwrap_or('⠄');
-                spans.push(Span::styled(ch.to_string(), Style::default().fg(dim_color)));
+                push_cell(&mut spans, ch, Style::default().fg(dim_color));
             } else if row == rows - 1 {
-                spans.push(Span::styled("─", Style::default().fg(dim_color)));
+                push_cell(&mut spans, '─', Style::default().fg(dim_color));
             } else {
-                spans.push(Span::raw(" "));
+                push_cell(&mut spans, ' ', Style::default());
             }
         }
         lines.push(Line::from(spans));
@@ -221,26 +233,71 @@ pub(crate) fn render_hearing_braille_curve(
             let combined = om | sm | rm;
             if om != 0 {
                 let ch = char::from_u32(0x2800 + combined as u32).unwrap_or('⣿');
-                spans.push(Span::styled(
-                    ch.to_string(),
-                    Style::default().fg(over_color),
-                ));
+                push_cell(&mut spans, ch, Style::default().fg(over_color));
             } else if sm != 0 {
                 let ch = char::from_u32(0x2800 + combined as u32).unwrap_or('⣿');
-                spans.push(Span::styled(
-                    ch.to_string(),
-                    Style::default().fg(safe_color),
-                ));
+                push_cell(&mut spans, ch, Style::default().fg(safe_color));
             } else if rm != 0 {
                 let ch = char::from_u32(0x2800 + rm as u32).unwrap_or('⠄');
-                spans.push(Span::styled(ch.to_string(), Style::default().fg(dim_color)));
+                push_cell(&mut spans, ch, Style::default().fg(dim_color));
             } else if row == rows - 1 {
-                spans.push(Span::styled("─", Style::default().fg(dim_color)));
+                push_cell(&mut spans, '─', Style::default().fg(dim_color));
             } else {
-                spans.push(Span::raw(" "));
+                push_cell(&mut spans, ' ', Style::default());
             }
         }
         lines.push(Line::from(spans));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_braille_runs_preserve_glyphs_and_colors() {
+        let samples = VecDeque::from([0.0, 0.0]);
+        let lines = render_braille_curve(
+            &samples,
+            -6.0,
+            6.0,
+            149,
+            74,
+            [" +6 ", "  0 ", " -6 "],
+            Color::Blue,
+            Color::Red,
+            Color::Gray,
+            false,
+            Some(0.0),
+        );
+        assert_eq!(lines.len(), 74);
+        for line in &lines {
+            assert_eq!(line.width(), 157);
+            assert_eq!(line.spans.len(), 2);
+        }
+        assert_eq!(lines[0].spans[1].content.as_ref(), " ".repeat(149));
+        assert_eq!(lines[37].spans[1].content.as_ref(), "⠉".repeat(149));
+        assert_eq!(lines[37].spans[1].style.fg, Some(Color::Blue));
+        assert_eq!(lines[73].spans[1].content.as_ref(), "─".repeat(149));
+        let hearing = render_hearing_braille_curve(
+            &VecDeque::from([95.0, 95.0]),
+            45.0,
+            95.0,
+            75.0,
+            149,
+            74,
+            [" 95dB".into(), " 75dB".into(), " 45dB".into()],
+            Color::Green,
+            Color::Red,
+            Color::Gray,
+        );
+        for line in &hearing {
+            assert_eq!(line.width(), 157);
+            assert_eq!(line.spans.len(), 2);
+            assert_eq!(line.spans[1].content.as_ref(), "⣿".repeat(149));
+        }
+        assert_eq!(hearing[0].spans[1].style.fg, Some(Color::Red));
+        assert_eq!(hearing[73].spans[1].style.fg, Some(Color::Green));
+    }
 }

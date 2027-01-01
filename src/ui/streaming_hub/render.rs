@@ -4,6 +4,7 @@ use super::{
 };
 use crate::harvest::library_sync::{PlatformColorMode, TrackSortMode};
 use crate::harvest::playlist_parser::StreamingService;
+use crate::ui::layout_settings::LayoutTarget;
 use crate::ui::theme::ThemePalette;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -12,22 +13,23 @@ use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph};
 
 impl StreamingHubState {
     pub fn render(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
-        let v_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(4), // Search Bar & Platform Status
-                Constraint::Min(10), // Split Queue / Player (full height — no bottom keybind wall!)
-            ])
-            .split(area);
+        self.render_with_layout(f, area, theme, LayoutTarget::StreamMain.split(area));
+    }
 
-        // 1. Search Bar
-        self.render_search_bar(f, v_chunks[0], theme);
+    pub(in crate::ui) fn render_with_layout(
+        &mut self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        theme: &ThemePalette,
+        (search, body): (Rect, Rect),
+    ) {
+        self.render_search_bar(f, search, theme);
 
         // 2. Main area: Split horizontally (Queue Left, Now Playing Right)
         let mid_chunks = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-            .split(v_chunks[1]);
+            .split(body);
 
         self.render_queue_panel(f, mid_chunks[0], theme);
         self.render_now_playing_panel(f, mid_chunks[1], theme);
@@ -693,47 +695,43 @@ impl StreamingHubState {
             return;
         }
 
-        let (title, artist, service, media_label, playback_src, is_playing, is_resolving, has_track) =
-            if let Some(idx) = self.currently_playing_idx {
-                if let Some(item) = self.queue.get(idx) {
-                    let measured = item
-                        .media_info
-                        .as_ref()
-                        .map(|m| m.short_label())
-                        .unwrap_or_else(|| "Unknown".to_string());
-                    let src = self
-                        .match_metadata
-                        .get(&item.entry_id)
-                        .map(|m| {
-                            if m.from_cache {
-                                "yt-dlp (cache)"
-                            } else {
-                                "yt-dlp"
-                            }
-                        })
-                        .unwrap_or("pending");
-                    (
-                        item.title.as_str(),
-                        item.artist.as_str(),
-                        Some(item.service),
-                        measured,
-                        src,
-                        item.status == StreamItemStatus::Playing,
-                        item.status == StreamItemStatus::Resolving,
-                        true,
-                    )
-                } else {
-                    (
-                        "Ready to Play",
-                        "Pick a song or press [S] to search",
-                        None,
-                        "Unknown".to_string(),
-                        "—",
-                        false,
-                        false,
-                        false,
-                    )
-                }
+        let (
+            title,
+            artist,
+            service,
+            media_label,
+            playback_src,
+            is_playing,
+            is_resolving,
+            has_track,
+        ) = if let Some(idx) = self.currently_playing_idx {
+            if let Some(item) = self.queue.get(idx) {
+                let measured = item
+                    .media_info
+                    .as_ref()
+                    .map(|m| m.short_label())
+                    .unwrap_or_else(|| "Unknown".to_string());
+                let src = self
+                    .match_metadata
+                    .get(&item.entry_id)
+                    .map(|m| {
+                        if m.from_cache {
+                            "yt-dlp (cache)"
+                        } else {
+                            "yt-dlp"
+                        }
+                    })
+                    .unwrap_or("pending");
+                (
+                    item.title.as_str(),
+                    item.artist.as_str(),
+                    Some(item.service),
+                    measured,
+                    src,
+                    item.status == StreamItemStatus::Playing,
+                    item.status == StreamItemStatus::Resolving,
+                    true,
+                )
             } else {
                 (
                     "Ready to Play",
@@ -745,7 +743,19 @@ impl StreamingHubState {
                     false,
                     false,
                 )
-            };
+            }
+        } else {
+            (
+                "Ready to Play",
+                "Pick a song or press [S] to search",
+                None,
+                "Unknown".to_string(),
+                "—",
+                false,
+                false,
+                false,
+            )
+        };
 
         let compact_h = inner.height < 19;
         let ctrl_h = if compact_h { 4 } else { 6 };

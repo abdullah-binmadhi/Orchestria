@@ -96,6 +96,19 @@ All notable changes to `harvester` are documented here. Versioning follows
 - **AcoustID `meta` is posted as a repeated form field** (`meta=recordings&meta=releases&…`) instead of one `+`-joined string, which URL-encoded to a literal `+` and silently returned results with no recordings block (no title/artist resolution). Verified against the live API on a real track (title + artist + MusicBrainz recording id + 0.98 confidence).
 - **Local secret file for API keys:** a gitignored `.env` (or `ORCHESTRIA_ENV_FILE`) is loaded into the process environment at startup, so GUI launches that do not inherit shell exports still find `ACOUSTID_API_KEY`; real environment variables still win and values are never logged or written back. `.env.example` documents the keys.
 
+## [1.5.9] — 2027-01-01
+
+### Added
+
+- **Per-tab terminal sizing** — Open `:layout` or choose **Layout & Scaling…** to preview and save a layout for any of the 11 views in EQ & Sound, Downloads, and Stream. Audio Output gains full-width plots, automatic aspect sizing, and a compact readings view for small windows. **Original** remains the default. **Reset this tab** followed by **Apply** removes one local override.
+
+### Fixed
+
+- Audio Output can now adapt to terminal cell proportions with **Auto**, reducing stretched graphs on macOS. Digital view keeps loudness warnings visible.
+- Hovering over a scrolled menu keeps the intended action under the pointer. Layout previews block input to hidden controls.
+- Concurrent layout saves protect changes to other tabs and keep the draft available for retry.
+- Driver discovery and audio queue tests use more reliable fixtures. Nightly provider checks exclude the manual layout benchmark.
+
 ## [0.2.0] — 2026-09-18
 
 Milestone 10 release: Neural Audio Enhancement Workbench.

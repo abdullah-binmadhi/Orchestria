@@ -9,7 +9,12 @@ use super::super::render_header::truncate_text;
 use super::super::{App, FREQS_10_BAND};
 
 impl App {
-    pub(crate) fn render_autoeq_browser(&mut self, f: &mut ratatui::Frame, area: Rect) {
+    pub(crate) fn render_autoeq_browser(
+        &mut self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        available: Rect,
+    ) {
         let v_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(3), Constraint::Min(0)])
@@ -95,7 +100,7 @@ impl App {
 
         // Render saved-gear dropdown overlay on top when open
         if self.gear_dropdown_open {
-            self.render_gear_dropdown(f, area);
+            self.render_gear_dropdown(f, available);
         } else {
             self.system_eq_hitboxes.gear_dropdown_area = Rect::default();
             self.system_eq_hitboxes.gear_dropdown_rows.clear();

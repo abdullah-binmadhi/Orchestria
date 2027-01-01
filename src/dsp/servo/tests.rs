@@ -887,9 +887,10 @@ fn a2_full_ready_and_retire_queues_stay_bounded_and_recover() {
     }
     assert_eq!(ctrl.resampler_stats().retire_queued, RESAMPLER_QUEUE_CAP);
 
-    // Push one ready config via the ring? With retire full, read() must NOT drop or swap.
+    // Re-prime above the 512-frame target after the ratio changes so this read
+    // exercises the full retirement queue even when the earlier reads drained it.
     let prev_applied = ctrl.applied_config_generation();
-    assert_eq!(writer.write(&[[0.25; 2]; 256]), 256);
+    assert_eq!(writer.write(&[[0.25; 2]; 1024]), 1024);
     let n = reader.read(&mut out);
     assert_eq!(n, 128);
     assert_eq!(ctrl.applied_config_generation(), prev_applied);

@@ -65,6 +65,9 @@ jobs:
             src/driver/interface.rs
             src/harvest/updater/state_machine.rs
             src/ui/app/actions.rs
+            src/ui/app/render_routing/layout.rs
+            src/ui/layout_modal.rs
+            src/ui/layout_settings.rs
             src/release_facts.rs
             tests/architecture_boundaries.rs
             tests/release_qualification.rs

@@ -48,6 +48,10 @@ pub fn read_bundle_version(bundle_dir: &Path) -> Option<u32> {
 /// 4. a source checkout with `drivers/orchestria_hal/Makefile`, searched upward from the binary, canonical binary,
 ///    and working directory.
 pub fn locate_driver_source(exe_dir: &Path, cwd: &Path) -> Option<DriverSource> {
+    locate_with_cache(exe_dir, cwd, &user_driver_cache_dir())
+}
+
+fn locate_with_cache(exe_dir: &Path, cwd: &Path, cache: &Path) -> Option<DriverSource> {
     let mut bundle_candidates = vec![exe_dir.join("OrchestriaAudio.driver")];
 
     if let Ok(exe_path) = std::env::current_exe() {
@@ -90,7 +94,7 @@ pub fn locate_driver_source(exe_dir: &Path, cwd: &Path) -> Option<DriverSource> 
         bundle_candidates.push(prefix.join("libexec").join("OrchestriaAudio.driver"));
     }
 
-    bundle_candidates.push(user_driver_cache_dir().join("OrchestriaAudio.driver"));
+    bundle_candidates.push(cache.join("OrchestriaAudio.driver"));
 
     for candidate in bundle_candidates {
         if candidate.is_dir() {
@@ -182,7 +186,7 @@ mod tests {
         let exe_dir = root.join("target").join("release");
         std::fs::create_dir_all(&exe_dir).expect("create target dir");
         assert_eq!(
-            locate_driver_source(&exe_dir, &root),
+            locate_with_cache(&exe_dir, &root, &root.join("cache")),
             Some(DriverSource::SourceTree(source))
         );
         let _ = std::fs::remove_dir_all(&root);

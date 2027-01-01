@@ -12,7 +12,12 @@ use crate::ui::mode_modal::WorkstationMode;
 use super::{App, HeaderHitboxes, SystemEqHitboxes};
 
 impl App {
-    pub(super) fn render_header(&mut self, f: &mut ratatui::Frame, area: Rect) {
+    pub(super) fn render_header(
+        &mut self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        workstation: WorkstationMode,
+    ) {
         self.header_mode_hitboxes.clear();
         self.header_hitboxes = HeaderHitboxes::default();
 
@@ -42,7 +47,7 @@ impl App {
             (WorkstationMode::StreamingHub, "Stream"),
         ];
         for (mode, label) in modes {
-            let active = self.active_mode == mode;
+            let active = workstation == mode;
             let pill = if active {
                 format!("[▸ {}]", label)
             } else {
@@ -225,7 +230,7 @@ impl App {
         f.render_widget(p, area);
     }
 
-    pub(super) fn render_tabs(&mut self, f: &mut ratatui::Frame, area: Rect) {
+    pub(super) fn render_tabs(&mut self, f: &mut ratatui::Frame, area: Rect, tab: usize) {
         self.system_eq_hitboxes = SystemEqHitboxes::default();
         let compact = area.width < 102;
         let labels = if compact {
@@ -261,7 +266,7 @@ impl App {
         let sep_w = sep.chars().count() as u16;
 
         for (i, label) in labels.iter().enumerate() {
-            let active = i == self.active_tab;
+            let active = i == tab;
             let text = if active {
                 format!("▸ {}", label)
             } else {

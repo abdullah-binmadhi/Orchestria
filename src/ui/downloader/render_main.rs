@@ -5,6 +5,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph};
 
+use crate::ui::layout_settings::LayoutTarget;
 use crate::ui::theme::ThemePalette;
 
 use super::state::DownloaderState;
@@ -12,18 +13,19 @@ use super::types::{safe_truncate, DownloaderHitboxes, DownloaderTab, JobPhase, F
 
 impl DownloaderState {
     pub fn render(&mut self, f: &mut ratatui::Frame, area: Rect, theme: &ThemePalette) {
+        let target = LayoutTarget::from(self.active_tab);
+        self.render_with_layout(f, area, theme, target, target.split(area));
+    }
+
+    pub(in crate::ui) fn render_with_layout(
+        &mut self,
+        f: &mut ratatui::Frame,
+        area: Rect,
+        theme: &ThemePalette,
+        target: LayoutTarget,
+        (bar_area, body): (Rect, Rect),
+    ) {
         self.hitboxes = DownloaderHitboxes::default();
-
-        let root_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1), // Sleek 1-line action bar (sub-tabs + Search button + Soulseek pill)
-                Constraint::Min(10),   // Tab Content Workspace
-            ])
-            .split(area);
-
-        // 1. Sleek 1-Line Action Bar (replaces both the old 3-line Studio Workspace box & Picture 3)
-        let bar_area = root_chunks[0];
         let mut left_spans: Vec<Span> = Vec::new();
         let mut lx = bar_area.x + 1;
         left_spans.push(Span::raw(" "));
@@ -47,7 +49,7 @@ impl DownloaderState {
             ]
         };
         for (tab, label) in subtabs {
-            let active = self.active_tab == tab;
+            let active = target == LayoutTarget::from(tab);
             let text = if compact {
                 label.to_string()
             } else {
@@ -135,12 +137,13 @@ impl DownloaderState {
         f.render_widget(Paragraph::new(Line::from(left_spans)), bar_area);
 
         // 2. Tab Content Routing
-        match self.active_tab {
-            DownloaderTab::Queue => self.render_queue_tab(f, root_chunks[1], theme),
-            DownloaderTab::Library => self.render_library_tab(f, root_chunks[1], theme),
-            DownloaderTab::Eq => self.render_eq_tab(f, root_chunks[1], theme),
-            DownloaderTab::Editor => self.render_editor_tab(f, root_chunks[1], theme),
-            DownloaderTab::Visuals => self.render_visuals_tab(f, root_chunks[1], theme),
+        match target {
+            LayoutTarget::Queue => self.render_queue_tab(f, body, theme),
+            LayoutTarget::Library => self.render_library_tab(f, body, theme),
+            LayoutTarget::EqLab => self.render_eq_tab(f, body, theme),
+            LayoutTarget::Editor => self.render_editor_tab(f, body, theme),
+            LayoutTarget::Player => self.render_visuals_tab(f, body, theme),
+            _ => unreachable!("Expected a Downloads tab"),
         }
 
         // 3. Modals & Overlays
