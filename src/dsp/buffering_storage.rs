@@ -217,8 +217,10 @@ mod tests {
         assert!(!buf_path.exists(), "Migration must be read-only");
 
         // 2. sync_mode: Some(Balanced) -> Automatic/Balanced
-        let mut bal_cfg = VolumeConfig::default();
-        bal_cfg.sync_mode = Some(SyncMode::Balanced);
+        let bal_cfg = VolumeConfig {
+            sync_mode: Some(SyncMode::Balanced),
+            ..Default::default()
+        };
         fs::write(&vol_path, serde_json::to_string_pretty(&bal_cfg).unwrap()).unwrap();
         let loaded_bal = load_buffering_policy_from_paths(&buf_path, &vol_path);
         assert_eq!(
@@ -234,8 +236,10 @@ mod tests {
             (SyncMode::Ultra, 512, ResamplingMode::AudiophileSinc),
             (SyncMode::Stable, 2048, ResamplingMode::AudiophileSinc),
         ] {
-            let mut cfg = VolumeConfig::default();
-            cfg.sync_mode = Some(mode);
+            let cfg = VolumeConfig {
+                sync_mode: Some(mode),
+                ..Default::default()
+            };
             fs::write(&vol_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
             let loaded_m = load_buffering_policy_from_paths(&buf_path, &vol_path);
             assert_eq!(
@@ -291,8 +295,10 @@ mod tests {
         let buf_path = dir.join("audio-buffering.json");
         let vol_path = dir.join("volume.json");
 
-        let mut legacy = VolumeConfig::default();
-        legacy.sync_mode = Some(SyncMode::Extreme);
+        let legacy = VolumeConfig {
+            sync_mode: Some(SyncMode::Extreme),
+            ..Default::default()
+        };
         fs::write(&vol_path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
 
         let policy = BufferingPolicy {

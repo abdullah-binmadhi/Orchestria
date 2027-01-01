@@ -938,7 +938,7 @@ impl App {
             ..
         } = snap.phase
         {
-            let secs_left = (snap.recovery_remaining_ms + 999) / 1000;
+            let secs_left = snap.recovery_remaining_ms.div_ceil(1000);
             let err_short = snap
                 .actionable_error
                 .as_ref()

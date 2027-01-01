@@ -259,6 +259,9 @@ fn test_poll_health_rebuild_and_stall_detection() {
     assert!(healed);
     assert!(!streamer.needs_rebuild.load(Ordering::SeqCst));
 
+    // Reset recovery state so the legacy wall-clock stall path is exercised deterministically
+    // even on headless CI runners where `restart()` above enters `Recovering` with no audio hardware.
+    streamer.stop();
     streamer.is_running.store(true, Ordering::SeqCst);
     // Simulate a stalled stream with no callbacks for 5s on the active generation.
     streamer.active_liveness = None;

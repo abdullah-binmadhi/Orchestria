@@ -465,30 +465,28 @@ impl AudioStreamer {
         // 1. If the recovery state machine is active (Opening / Running / Paused / Recovering / Unavailable),
         //    tick it with generation-scoped CallbackLiveness.
         let liveness_snap = self.active_liveness.as_ref().map(|l| l.snapshot());
-        if self.needs_rebuild.swap(false, Ordering::SeqCst) {
-            if is_running || want_running {
-                let err = StageError::new(
-                    ErrorStage::CallbackStall,
-                    "Audio driver signaled stream reset.",
-                    true,
-                );
-                self.health_state = AudioHealthState::Reconnecting;
-                let act = if self.recovery.generation() > 0 && self.recovery.want_running() {
-                    self.recovery.on_stream_error_signal(
-                        now_mono,
-                        self.route_generation,
-                        err,
-                        &avail_outputs,
-                    )
-                } else {
-                    // Legacy test path where is_running was flipped without start().
-                    self.heal_routing();
-                    let _ = self.restart();
-                    return true;
-                };
-                let _ = self.execute_recovery_action(now_mono, act);
+        if self.needs_rebuild.swap(false, Ordering::SeqCst) && (is_running || want_running) {
+            let err = StageError::new(
+                ErrorStage::CallbackStall,
+                "Audio driver signaled stream reset.",
+                true,
+            );
+            self.health_state = AudioHealthState::Reconnecting;
+            let act = if self.recovery.generation() > 0 && self.recovery.want_running() {
+                self.recovery.on_stream_error_signal(
+                    now_mono,
+                    self.route_generation,
+                    err,
+                    &avail_outputs,
+                )
+            } else {
+                // Legacy test path where is_running was flipped without start().
+                self.heal_routing();
+                let _ = self.restart();
                 return true;
-            }
+            };
+            let _ = self.execute_recovery_action(now_mono, act);
+            return true;
         }
 
         if self.recovery.want_running() {
